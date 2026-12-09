@@ -1389,6 +1389,54 @@ fn sync_window_origin_from_x11(nswin: usize) {
     }
 }
 
+fn invoke_window_delegate_sel(nswin: usize, sel_cstr: &CStr) {
+    let del = WINDOW_DELEGATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&nswin).copied());
+    if let Some(d) = del {
+        let sel = sel_register_name(sel_cstr.as_ptr());
+        let imp = resolve_macho_imp(d as *mut c_void, sel);
+        if imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                unsafe { core::mem::transmute(imp) };
+            f(d as *mut c_void, sel, nswin as *mut c_void);
+        }
+    }
+}
+
+fn attach_transient_parent_if_dialog(nswin: usize) {
+    if nswin == 0 || window_is_popup(nswin) {
+        return;
+    }
+    let Some(wid) = win_id_for_window(nswin) else {
+        return;
+    };
+    if menubar::has_menubar(wid) {
+        return;
+    }
+    let parent = KEY_WINDOW.load(Ordering::Acquire);
+    if parent == 0 || parent == nswin {
+        return;
+    }
+    let Some(parent_wid) = win_id_for_window(parent) else {
+        return;
+    };
+    let is_modal = MODAL_SESSIONS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|&(_, w)| w == nswin);
+    let is_panel = objc_opt_is_kind_of_class(
+        nswin as *const c_void,
+        (&raw const OBJC_CLASS_NSPANEL) as *const c_void,
+    ) != 0;
+    if is_modal || is_panel || !menubar::has_menubar(wid) {
+        darwin_gui::x11_backend::set_transient_for(wid, parent_wid);
+    }
+}
+
 fn notify_menu_will_open(menu_ptr: usize) {
     let del = menubar::menu_delegate(menu_ptr);
     if del == 0 {
@@ -1555,12 +1603,16 @@ pub fn pump_x11_events() -> usize {
                 if let Some(nswin) = find_nswin_by_win_id(win_id) {
                     let inset = darwin_gui::x11_backend::window_top_inset(win_id);
                     let (_sw, sh) = darwin_gui::x11_backend::screen_dimensions();
-                    let mut guard = WINDOW_FRAMES.lock().unwrap();
-                    let map = guard.get_or_insert_with(HashMap::new);
-                    if let Some(frame) = map.get_mut(&nswin) {
-                        frame.origin.x = x as f64;
-                        frame.origin.y = sh - (y as f64 + inset as f64 + frame.size.height);
+                    {
+                        let mut guard = WINDOW_FRAMES.lock().unwrap();
+                        let map = guard.get_or_insert_with(HashMap::new);
+                        if let Some(frame) = map.get_mut(&nswin) {
+                            frame.origin.x = x as f64;
+                            frame.origin.y = sh - (y as f64 + inset as f64 + frame.size.height);
+                        }
                     }
+                    post_ns_notification("NSWindowDidMoveNotification", nswin as *mut c_void);
+                    invoke_window_delegate_sel(nswin, c"windowDidMove:");
                 }
             }
             darwin_gui::x11_backend::X11Event::Resize {
@@ -1600,21 +1652,9 @@ pub fn pump_x11_events() -> usize {
                         }
                     }
                     if view.is_some() {
-                        let del = WINDOW_DELEGATES
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|m| m.get(&nswin).copied());
-                        if let Some(d) = del {
-                            let sel = sel_register_name(c"windowDidResize:".as_ptr());
-                            let imp = resolve_macho_imp(d as *mut c_void, sel);
-                            if imp != 0 {
-                                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
-                                    unsafe { core::mem::transmute(imp) };
-                                f(d as *mut c_void, sel, nswin as *mut c_void);
-                            }
-                        }
+                        invoke_window_delegate_sel(nswin, c"windowDidResize:");
                     }
+                    post_ns_notification("NSWindowDidResizeNotification", nswin as *mut c_void);
                     mark_window_dirty(nswin);
                 }
             }
@@ -2683,23 +2723,15 @@ pub extern "C" fn objc_msg_send_builtin(
                 }
             }
             if let Some(wid) = win_id_for_window(self_obj as usize) {
-                if window_is_popup(self_obj as usize) {
-                    let inset = darwin_gui::x11_backend::window_top_inset(wid);
-                    let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, inset);
-                    darwin_gui::x11_backend::set_window_frame(
-                        wid,
-                        x11_x,
-                        x11_y,
-                        r.size.width as u32,
-                        r.size.height as u32,
-                    );
-                } else {
-                    darwin_gui::x11_backend::resize_window(
-                        wid,
-                        r.size.width as u32,
-                        r.size.height as u32,
-                    );
-                }
+                let inset = darwin_gui::x11_backend::window_top_inset(wid);
+                let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, inset);
+                darwin_gui::x11_backend::set_window_frame(
+                    wid,
+                    x11_x,
+                    x11_y,
+                    r.size.width as u32,
+                    r.size.height as u32,
+                );
             }
             core::ptr::null_mut()
         }
@@ -2948,6 +2980,7 @@ pub extern "C" fn objc_msg_send_builtin(
             core::ptr::null_mut()
         }
         "makeKeyAndOrderFront:" => {
+            attach_transient_parent_if_dialog(self_obj as usize);
             WINDOW_VISIBLE
                 .lock()
                 .unwrap()
@@ -2963,6 +2996,7 @@ pub extern "C" fn objc_msg_send_builtin(
             core::ptr::null_mut()
         }
         "orderFront:" | "orderFrontRegardless" => {
+            attach_transient_parent_if_dialog(self_obj as usize);
             WINDOW_VISIBLE
                 .lock()
                 .unwrap()
@@ -3195,6 +3229,45 @@ pub extern "C" fn objc_msg_send_builtin(
             });
             view as *mut c_void
         }
+        "beginSheet:completionHandler:" | "beginCriticalSheet:completionHandler:" => {
+            if !a1.is_null() {
+                if let (Some(swid), Some(pwid)) = (
+                    win_id_for_window(a1 as usize),
+                    win_id_for_window(self_obj as usize),
+                ) {
+                    darwin_gui::x11_backend::set_transient_for(swid, pwid);
+                }
+                WINDOW_VISIBLE
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(a1 as usize, true);
+                if let Some(wid) = win_id_for_window(a1 as usize) {
+                    darwin_gui::x11_backend::show_window(wid);
+                }
+                if window_can_become_key(a1 as usize) {
+                    set_key_window(a1 as usize);
+                }
+                mark_window_dirty(a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "endSheet:" | "endSheet:returnCode:" => {
+            if !a1.is_null() {
+                WINDOW_VISIBLE
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(a1 as usize, false);
+                if let Some(wid) = win_id_for_window(a1 as usize) {
+                    darwin_gui::x11_backend::hide_window(wid);
+                }
+                if KEY_WINDOW.load(Ordering::Acquire) == a1 as usize {
+                    set_key_window(self_obj as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
         "beginModalSessionForWindow:" => {
             if a1.is_null() {
                 return core::ptr::null_mut();
@@ -3202,6 +3275,7 @@ pub extern "C" fn objc_msg_send_builtin(
             let session_id = NEXT_MODAL_SESSION.fetch_add(1, Ordering::Relaxed);
             MODAL_SESSIONS.lock().unwrap().push((session_id, a1 as usize));
             MODAL_STOPPED.store(false, Ordering::Release);
+            attach_transient_parent_if_dialog(a1 as usize);
             WINDOW_VISIBLE
                 .lock()
                 .unwrap()
@@ -3573,8 +3647,13 @@ pub extern "C" fn objc_msg_send_stret(
                 (*ver).minor = os.minor as i64;
                 (*ver).patch = os.patch as i64;
             },
-            "convertRectToBacking:" | "convertRectFromBacking:" => unsafe {
-                *(sret as *mut darwin_gui::coregraphics::CGRect) = stack_rect;
+            "convertRectToBacking:"
+            | "convertRectFromBacking:"
+            | "contentRectForFrameRect:"
+            | "frameRectForContentRect:"
+            | "contentRectForFrameRect:styleMask:"
+            | "frameRectForContentRect:styleMask:" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) = sanitize_rect(stack_rect);
             },
             "convertRectToScreen:" => {
                 sync_window_origin_from_x11(self_obj as usize);
@@ -3650,8 +3729,7 @@ pub extern "C" fn objc_msg_send_stret(
                         };
                 }
             }
-            "frame" | "visibleFrame" | "bounds" | "contentRectForFrameRect:"
-            | "frameRectForContentRect:" => {
+            "frame" | "visibleFrame" | "bounds" => {
                 if sname == "frame" {
                     sync_window_origin_from_x11(self_obj as usize);
                 }
@@ -4788,5 +4866,43 @@ mod tests {
             set_fn_u(menu, c"itemAtIndex:".as_ptr(), 0),
             item
         );
+
+        // Verify frameRectForContentRect: & contentRectForFrameRect: honor stack_rect rather than stale WINDOW_FRAMES
+        let test_win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+        WINDOW_FRAMES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                test_win as usize,
+                darwin_gui::coregraphics::CGRect {
+                    origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                    size: darwin_gui::coregraphics::CGSize {
+                        width: 640.0,
+                        height: 480.0,
+                    },
+                },
+            );
+        let desired = darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 1450.0, y: 520.0 },
+            size: darwin_gui::coregraphics::CGSize {
+                width: 640.0,
+                height: 480.0,
+            },
+        };
+        let mut out_frame = darwin_gui::coregraphics::CGRect::default();
+        objc_msg_send_stret(
+            (&raw mut out_frame) as *mut c_void,
+            test_win,
+            c"frameRectForContentRect:".as_ptr(),
+            0,
+            0,
+            0,
+            desired,
+        );
+        assert_eq!(out_frame.origin.x, 1450.0);
+        assert_eq!(out_frame.origin.y, 520.0);
+        assert_eq!(out_frame.size.width, 640.0);
+        assert_eq!(out_frame.size.height, 480.0);
     }
 }

@@ -70,6 +70,29 @@ type FnXResizeWindow = unsafe extern "C" fn(*mut c_void, c_ulong, c_uint, c_uint
 type FnXMoveResizeWindow =
     unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int;
 type FnXRaiseWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+#[repr(C)]
+#[derive(Default)]
+struct XSizeHints {
+    flags: isize,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    min_width: c_int,
+    min_height: c_int,
+    max_width: c_int,
+    max_height: c_int,
+    width_inc: c_int,
+    height_inc: c_int,
+    min_aspect_x: c_int,
+    min_aspect_y: c_int,
+    max_aspect_x: c_int,
+    max_aspect_y: c_int,
+    base_width: c_int,
+    base_height: c_int,
+    win_gravity: c_int,
+}
+
 type FnXTranslateCoordinates = unsafe extern "C" fn(
     *mut c_void,
     c_ulong,
@@ -80,6 +103,8 @@ type FnXTranslateCoordinates = unsafe extern "C" fn(
     *mut c_int,
     *mut c_ulong,
 ) -> c_int;
+type FnXSetWMNormalHints = unsafe extern "C" fn(*mut c_void, c_ulong, *mut XSizeHints);
+type FnXSetTransientForHint = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_int;
 type FnXFlush = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnXDefaultGC = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
 type FnXDefaultVisual = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
@@ -278,6 +303,8 @@ struct X11Api {
     x_move_resize_window: FnXMoveResizeWindow,
     x_raise_window: FnXRaiseWindow,
     x_translate_coordinates: FnXTranslateCoordinates,
+    x_set_wm_normal_hints: FnXSetWMNormalHints,
+    x_set_transient_for_hint: FnXSetTransientForHint,
     x_flush: FnXFlush,
     x_create_image: FnXCreateImage,
     x_put_image: FnXPutImage,
@@ -362,6 +389,8 @@ fn init_x11() -> Option<X11Api> {
             x_move_resize_window: load_sym(lib, c"XMoveResizeWindow")?,
             x_raise_window: load_sym(lib, c"XRaiseWindow")?,
             x_translate_coordinates: load_sym(lib, c"XTranslateCoordinates")?,
+            x_set_wm_normal_hints: load_sym(lib, c"XSetWMNormalHints")?,
+            x_set_transient_for_hint: load_sym(lib, c"XSetTransientForHint")?,
             x_flush: load_sym(lib, c"XFlush")?,
             x_create_image: load_sym(lib, c"XCreateImage")?,
             x_put_image: load_sym(lib, c"XPutImage")?,
@@ -394,6 +423,30 @@ pub fn screen_dimensions() -> (f64, f64) {
 
 pub fn create_window(x: i32, y: i32, w: u32, h: u32, title: &str) -> u64 {
     create_window_ex(x, y, w, h, title, false, 0)
+}
+
+unsafe fn apply_position_hints(
+    api: &X11Api,
+    win: c_ulong,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) {
+    const US_POSITION: isize = 1 << 0;
+    const P_POSITION: isize = 1 << 2;
+    const P_WIN_GRAVITY: isize = 1 << 9;
+    const STATIC_GRAVITY: c_int = 10;
+    let mut hints = XSizeHints {
+        flags: US_POSITION | P_POSITION | P_WIN_GRAVITY,
+        x,
+        y,
+        width: w as c_int,
+        height: h as c_int,
+        win_gravity: STATIC_GRAVITY,
+        ..XSizeHints::default()
+    };
+    unsafe { (api.x_set_wm_normal_hints)(api.display, win, &raw mut hints) };
 }
 
 pub fn create_window_ex(
@@ -483,6 +536,9 @@ pub fn create_window_ex(
         if let Ok(ctitle) = CString::new(title) {
             (api.x_store_name)(api.display, win, ctitle.as_ptr());
         }
+        if !override_redirect {
+            apply_position_hints(api, win, x, y, cw, total_h);
+        }
         (api.x_flush)(api.display);
         let id = api.next_win_id;
         api.next_win_id += 1;
@@ -505,11 +561,20 @@ pub fn create_window_ex(
 pub fn show_window(win_id: u64) {
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
+            let is_or = api.win_override_redirect.get(&win_id).copied() == Some(true);
+            if !is_or {
+                let (x, y) = api.win_pos.get(&win_id).copied().unwrap_or((0, 0));
+                let (cw, ch) = api.win_sizes.get(&win_id).copied().unwrap_or((640, 480));
+                let inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
+                let total_h = ch.saturating_add(inset);
+                apply_position_hints(api, win, x, y, cw, total_h);
+                (api.x_move_resize_window)(api.display, win, x, y, cw, total_h);
+            }
             if std::env::var("MACRUN_TRACE_GUI").is_ok() {
                 eprintln!("[macrun-gui] X11 show_window(id={win_id}, xwin=0x{win:x})");
             }
             (api.x_map_window)(api.display, win);
-            if api.win_override_redirect.get(&win_id).copied() == Some(true) {
+            if is_or {
                 (api.x_raise_window)(api.display, win);
             }
             (api.x_flush)(api.display);
@@ -548,13 +613,36 @@ pub fn set_window_frame(win_id: u64, x: i32, y: i32, content_w: u32, content_h: 
             let inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
             let cw = content_w.max(1);
             let ch = content_h.max(1);
+            let total_h = ch.saturating_add(inset);
             api.win_sizes.insert(win_id, (cw, ch));
             api.win_pos.insert(win_id, (x, y));
-            (api.x_move_resize_window)(api.display, win, x, y, cw, ch.saturating_add(inset));
-            if api.win_override_redirect.get(&win_id).copied() == Some(true) {
+            let is_or = api.win_override_redirect.get(&win_id).copied() == Some(true);
+            if !is_or {
+                apply_position_hints(api, win, x, y, cw, total_h);
+            }
+            if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+                eprintln!(
+                    "[macrun-gui] X11 set_window_frame(id={win_id}, pos=({x},{y}), {cw}x{ch}, inset={inset})"
+                );
+            }
+            (api.x_move_resize_window)(api.display, win, x, y, cw, total_h);
+            if is_or {
                 (api.x_raise_window)(api.display, win);
             }
             (api.x_flush)(api.display);
+        }
+    });
+}
+
+pub fn set_transient_for(win_id: u64, parent_win_id: u64) {
+    let _ = with_x11(|api| unsafe {
+        if let (Some(&win), Some(&parent)) =
+            (api.windows.get(&win_id), api.windows.get(&parent_win_id))
+        {
+            if win != parent {
+                (api.x_set_transient_for_hint)(api.display, win, parent);
+                (api.x_flush)(api.display);
+            }
         }
     });
 }
