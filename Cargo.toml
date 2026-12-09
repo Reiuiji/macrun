@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/darwin-macho",
+    "crates/darwin-abi",
+    "crates/darwin-sys",
+    "crates/darwin-dyld",
+    "crates/darwin-gui",
+    "crates/darwin-libs",
+    "crates/darwin-exec",
+    "crates/darwin-prefix",
+    "crates/macrun",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+darwin-macho = { path = "crates/darwin-macho" }
+darwin-abi = { path = "crates/darwin-abi" }
+darwin-sys = { path = "crates/darwin-sys" }
+darwin-dyld = { path = "crates/darwin-dyld" }
+darwin-gui = { path = "crates/darwin-gui" }
+darwin-libs = { path = "crates/darwin-libs" }
+darwin-exec = { path = "crates/darwin-exec" }
+darwin-prefix = { path = "crates/darwin-prefix" }

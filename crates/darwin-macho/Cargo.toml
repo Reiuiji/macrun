@@ -1,0 +1,7 @@
+[package]
+name = "darwin-macho"
+version.workspace = true
+edition.workspace = true
+description = "Mach-O and Universal/Fat binary parser, dyld info opcodes, chained fixups, and export trie"
+
+[dependencies]

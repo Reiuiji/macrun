@@ -1,0 +1,11 @@
+[package]
+name = "darwin-libs"
+version.workspace = true
+edition.workspace = true
+description = "Native ABI thunks for macOS libSystem.B.dylib and umbrella libraries"
+
+[dependencies]
+darwin-abi.workspace = true
+darwin-sys.workspace = true
+darwin-dyld.workspace = true
+darwin-gui.workspace = true

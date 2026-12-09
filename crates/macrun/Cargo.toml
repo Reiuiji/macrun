@@ -1,0 +1,18 @@
+[package]
+name = "macrun"
+version.workspace = true
+edition.workspace = true
+description = "Pure-userspace macOS ABI translator CLI for Linux"
+
+[[bin]]
+name = "macrun"
+path = "src/main.rs"
+
+[dependencies]
+darwin-macho.workspace = true
+darwin-abi.workspace = true
+darwin-sys.workspace = true
+darwin-dyld.workspace = true
+darwin-libs.workspace = true
+darwin-exec.workspace = true
+darwin-prefix.workspace = true

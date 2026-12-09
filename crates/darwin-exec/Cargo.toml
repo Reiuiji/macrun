@@ -1,0 +1,12 @@
+[package]
+name = "darwin-exec"
+version.workspace = true
+edition.workspace = true
+description = "Execution backends (x86_64 native via Linux Syscall User Dispatch, arm64 seam)"
+
+[dependencies]
+darwin-macho.workspace = true
+darwin-abi.workspace = true
+darwin-sys.workspace = true
+darwin-dyld.workspace = true
+darwin-libs.workspace = true

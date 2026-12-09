@@ -1,0 +1,9 @@
+[package]
+name = "darwin-dyld"
+version.workspace = true
+edition.workspace = true
+description = "Userspace Mach-O loader, segment mapper, dynamic linker, chained fixups, and .app bundle resolver"
+
+[dependencies]
+darwin-macho.workspace = true
+darwin-abi.workspace = true

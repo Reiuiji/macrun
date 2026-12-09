@@ -1,0 +1,7 @@
+[package]
+name = "darwin-abi"
+version.workspace = true
+edition.workspace = true
+description = "Darwin/macOS ABI constants, syscall numbers (x86_64 & arm64), errno, flags, and struct translations"
+
+[dependencies]

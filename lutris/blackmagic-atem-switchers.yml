@@ -1,0 +1,28 @@
+name: Blackmagic ATEM Switchers (macOS via macrun)
+game_slug: blackmagic-atem-switchers
+version: macrun-0.1
+slug: blackmagic-atem-switchers-macrun
+runner: wine
+
+script:
+  files:
+    - mac_installer: "N/A:Select Blackmagic_ATEM_Switchers_Macintosh_11.0.1.zip (or .dmg / .pkg)"
+  game:
+    arch: win64
+    prefix: $GAMEDIR
+    exe: drive_c/macrun-apps/ATEM Software Control.macrun.exe
+  installer:
+    - task:
+        name: create_prefix
+        arch: win64
+        prefix: $GAMEDIR
+    - task:
+        name: wineexec
+        prefix: $GAMEDIR
+        executable: mac_installer
+  wine:
+    version: macrun-0.1
+    esync: false
+    fsync: false
+    dxvk: false
+    vkd3d: false

@@ -1,0 +1,9 @@
+[package]
+name = "darwin-prefix"
+version.workspace = true
+edition.workspace = true
+description = "macOS bottle/prefix manager, .zip/.dmg/.pkg/.app installer, and Lutris/Bottles runner integration"
+
+[dependencies]
+darwin-dyld.workspace = true
+darwin-sys.workspace = true
