@@ -2389,8 +2389,52 @@ pub extern "C" fn cf_locale_get_identifier(_locale: *const c_void) -> *mut c_voi
     create_cf_string_from_str("en_US")
 }
 
-pub extern "C" fn cf_locale_get_value(_locale: *const c_void, _key: *const c_void) -> *const c_void {
-    core::ptr::null()
+static LOCALE_VALUES: std::sync::Mutex<Option<std::collections::HashMap<&'static str, usize>>> =
+    std::sync::Mutex::new(None);
+
+pub extern "C" fn cf_locale_get_value(_locale: *const c_void, key: *const c_void) -> *const c_void {
+    let Some(key_str) = read_cf_string(key) else {
+        return core::ptr::null();
+    };
+    let (canonical_key, val_str): (&'static str, &'static str) = match key_str.as_str() {
+        "kCFLocaleDecimalSeparatorKey" | "kCFLocaleDecimalSeparator" => {
+            ("kCFLocaleDecimalSeparatorKey", ".")
+        }
+        "kCFLocaleGroupingSeparatorKey" | "kCFLocaleGroupingSeparator" => {
+            ("kCFLocaleGroupingSeparatorKey", ",")
+        }
+        "kCFLocaleLanguageCodeKey" | "kCFLocaleLanguageCode" => ("kCFLocaleLanguageCodeKey", "en"),
+        "kCFLocaleCountryCodeKey" | "kCFLocaleCountryCode" => ("kCFLocaleCountryCodeKey", "US"),
+        "kCFLocaleCurrencySymbolKey" | "kCFLocaleCurrencySymbol" => {
+            ("kCFLocaleCurrencySymbolKey", "$")
+        }
+        "kCFLocaleCurrencyCodeKey" | "kCFLocaleCurrencyCode" => {
+            ("kCFLocaleCurrencyCodeKey", "USD")
+        }
+        "kCFLocaleMeasurementSystemKey" | "kCFLocaleMeasurementSystem" => {
+            ("kCFLocaleMeasurementSystemKey", "U.S.")
+        }
+        "kCFLocaleQuotationBeginDelimiterKey" => {
+            ("kCFLocaleQuotationBeginDelimiterKey", "\u{201c}")
+        }
+        "kCFLocaleQuotationEndDelimiterKey" => ("kCFLocaleQuotationEndDelimiterKey", "\u{201d}"),
+        "kCFLocaleAlternateQuotationBeginDelimiterKey" => {
+            ("kCFLocaleAlternateQuotationBeginDelimiterKey", "\u{2018}")
+        }
+        "kCFLocaleAlternateQuotationEndDelimiterKey" => {
+            ("kCFLocaleAlternateQuotationEndDelimiterKey", "\u{2019}")
+        }
+        "kCFLocaleIdentifier" | "kCFLocaleIdentifierKey" => ("kCFLocaleIdentifierKey", "en_US"),
+        _ => return core::ptr::null(),
+    };
+    let mut guard = LOCALE_VALUES.lock().unwrap();
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(&ptr) = map.get(canonical_key) {
+        return ptr as *const c_void;
+    }
+    let cf = create_cf_string_from_str(val_str) as usize;
+    map.insert(canonical_key, cf);
+    cf as *const c_void
 }
 
 pub extern "C" fn cf_locale_copy_preferred_languages() -> *mut c_void {
@@ -3463,6 +3507,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         ("_kUTTypeInkText", "com.apple.ink.text"),
         ("_kUTTypeTIFF", "public.tiff"),
         ("_kUTTypeVCard", "public.vcard"),
+        ("_NSPasteboardNameDrag", "Apple CFPasteboard drag"),
+        ("_NSPasteboardNameGeneral", "Apple CFPasteboard general"),
+        ("_NSDragPboard", "Apple CFPasteboard drag"),
+        ("_NSGeneralPboard", "Apple CFPasteboard general"),
         ("_kCFDateFormatterAMSymbol", "AMSymbol"),
         ("_kCFDateFormatterPMSymbol", "PMSymbol"),
         ("_kCFDateFormatterMonthSymbols", "monthSymbols"),
@@ -3925,5 +3973,30 @@ mod tests {
         cf_release(props);
 
         set_active_security_settings(MacSecuritySettings::default());
+    }
+
+    #[test]
+    fn locale_get_value_returns_decimal_and_grouping_separators() {
+        let locale = cf_locale_copy_current();
+        let cases = [
+            ("kCFLocaleDecimalSeparatorKey", "."),
+            ("kCFLocaleDecimalSeparator", "."),
+            ("kCFLocaleGroupingSeparatorKey", ","),
+            ("kCFLocaleLanguageCodeKey", "en"),
+            ("kCFLocaleCountryCodeKey", "US"),
+            ("kCFLocaleCurrencySymbolKey", "$"),
+            ("kCFLocaleCurrencyCodeKey", "USD"),
+        ];
+        for (key_name, expected) in cases {
+            let key = create_cf_string_from_str(key_name);
+            let val = cf_locale_get_value(locale, key as *const c_void);
+            assert!(!val.is_null(), "expected value for {key_name}");
+            assert_eq!(read_cf_string(val).as_deref(), Some(expected));
+            cf_release(key);
+        }
+        let script_key = create_cf_string_from_str("kCFLocaleScriptCodeKey");
+        assert!(cf_locale_get_value(locale, script_key as *const c_void).is_null());
+        cf_release(script_key);
+        cf_release(locale);
     }
 }

@@ -124,6 +124,7 @@ define_objc_class!(OBJC_CLASS_NSBUTTON, OBJC_META_NSBUTTON, c"NSButton");
 define_objc_class!(OBJC_CLASS_NSCOLORPANEL, OBJC_META_NSCOLORPANEL, c"NSColorPanel");
 define_objc_class!(OBJC_CLASS_NSCOLORSAMPLER, OBJC_META_NSCOLORSAMPLER, c"NSColorSampler");
 define_objc_class!(OBJC_CLASS_NSDRAGGINGITEM, OBJC_META_NSDRAGGINGITEM, c"NSDraggingItem");
+define_objc_class!(OBJC_CLASS_NSDRAGGINGSESSION, OBJC_META_NSDRAGGINGSESSION, c"NSDraggingSession");
 define_objc_class!(OBJC_CLASS_NSFONTMANAGER, OBJC_META_NSFONTMANAGER, c"NSFontManager");
 define_objc_class!(OBJC_CLASS_NSFONTPANEL, OBJC_META_NSFONTPANEL, c"NSFontPanel");
 define_objc_class!(OBJC_CLASS_NSMUTABLESET, OBJC_META_NSMUTABLESET, c"NSMutableSet");
@@ -186,6 +187,12 @@ static NSTHREAD_MAIN_SINGLETON: SingletonInstance = SingletonInstance {
 static NSWORKSPACE_SINGLETON: SingletonInstance = SingletonInstance {
     isa: &raw const OBJC_CLASS_NSWORKSPACE,
 };
+static NSPASTEBOARD_DRAG_SINGLETON: SingletonInstance = SingletonInstance {
+    isa: &raw const OBJC_CLASS_NSPASTEBOARD,
+};
+static NSPASTEBOARD_GENERAL_SINGLETON: SingletonInstance = SingletonInstance {
+    isa: &raw const OBJC_CLASS_NSPASTEBOARD,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -223,6 +230,53 @@ static APP_IS_RUNNING: AtomicBool = AtomicBool::new(false);
 static APP_ACTIVATED: AtomicBool = AtomicBool::new(false);
 static APP_STOPPED: AtomicBool = AtomicBool::new(false);
 static KEY_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static IMAGE_SIZES: Mutex<Option<HashMap<usize, darwin_gui::coregraphics::CGSize>>> =
+    Mutex::new(None);
+static NEXT_DRAG_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Clone)]
+struct ActiveDragState {
+    source_view: usize,
+    session_obj: usize,
+    pasteboard: usize,
+    source_op_mask: usize,
+    current_dest_view: usize,
+    current_dest_win: usize,
+    last_op: usize,
+    location_in_window: darwin_gui::coregraphics::CGPoint,
+    last_screen_pt: darwin_gui::coregraphics::CGPoint,
+    sequence_number: usize,
+}
+
+static ACTIVE_DRAG: Mutex<Option<ActiveDragState>> = Mutex::new(None);
+// (win_id, button, x, y, timestamp_secs, click_count)
+static LAST_CLICK: Mutex<Option<(u64, u32, i32, i32, f64, isize)>> = Mutex::new(None);
+
+fn next_click_count(win_id: u64, button: u32, x: i32, y: i32, now: f64) -> isize {
+    let mut guard = LAST_CLICK.lock().unwrap();
+    let count = match *guard {
+        Some((prev_win, prev_btn, prev_x, prev_y, prev_t, prev_cnt))
+            if prev_win == win_id
+                && prev_btn == button
+                && (now - prev_t) >= 0.0
+                && (now - prev_t) <= 0.5
+                && (x - prev_x).abs() <= 6
+                && (y - prev_y).abs() <= 6 =>
+        {
+            (prev_cnt + 1).min(3)
+        }
+        _ => 1,
+    };
+    *guard = Some((win_id, button, x, y, now, count));
+    count
+}
+
+fn current_click_count(win_id: u64, button: u32) -> isize {
+    match *LAST_CLICK.lock().unwrap() {
+        Some((prev_win, prev_btn, _, _, _, cnt)) if prev_win == win_id && prev_btn == button => cnt,
+        _ => 1,
+    }
+}
 
 #[repr(C)]
 struct NsNotificationObj {
@@ -875,6 +929,33 @@ extern "C" fn objc_convert_point_view(
     pt
 }
 
+extern "C" fn objc_dragging_location(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> darwin_gui::coregraphics::CGPoint {
+    ACTIVE_DRAG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|d| d.location_in_window)
+        .unwrap_or(darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 })
+}
+
+extern "C" fn objc_image_size(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> darwin_gui::coregraphics::CGSize {
+    IMAGE_SIZES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(self_obj as usize)).copied())
+        .unwrap_or(darwin_gui::coregraphics::CGSize {
+            width: 32.0,
+            height: 32.0,
+        })
+}
+
 #[inline]
 fn builtin_float_imp(sname: &str) -> usize {
     match sname {
@@ -887,6 +968,8 @@ fn builtin_float_imp(sname: &str) -> usize {
         | "convertPointFromBacking:" => objc_identity_cgsize as *const () as usize,
         "locationInWindow" => objc_event_location_in_window as *const () as usize,
         "mouseLocation" => objc_event_mouse_location as *const () as usize,
+        "draggingLocation" => objc_dragging_location as *const () as usize,
+        "size" => objc_image_size as *const () as usize,
         "deltaY" | "scrollingDeltaY" => objc_event_delta_y as *const () as usize,
         "deltaX" | "scrollingDeltaX" => objc_event_delta_zero as *const () as usize,
         "timestamp" => objc_event_timestamp as *const () as usize,
@@ -1437,19 +1520,184 @@ fn attach_transient_parent_if_dialog(nswin: usize) {
     }
 }
 
-fn notify_menu_will_open(menu_ptr: usize) {
-    let del = menubar::menu_delegate(menu_ptr);
-    if del == 0 {
+fn app_delegate() -> usize {
+    WINDOW_DELEGATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&((&raw const NSAPP_SINGLETON) as usize)).copied())
+        .unwrap_or(0)
+}
+
+/// Resolve an Objective-C menu/control target using AppKit's responder chain when `target == 0`.
+pub fn resolve_action_target(target: usize, action: *const c_char) -> *mut c_void {
+    if target != 0 {
+        return target as *mut c_void;
+    }
+    if action.is_null() {
+        return (&raw const NSAPP_SINGLETON) as *mut c_void;
+    }
+    let key_win = KEY_WINDOW.load(Ordering::Acquire);
+    let win_del = if key_win != 0 {
+        WINDOW_DELEGATES
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&key_win).copied())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let app_del = app_delegate();
+    let app_ptr = (&raw const NSAPP_SINGLETON) as usize;
+    let candidates = [key_win, win_del, app_del, app_ptr];
+
+    for obj in candidates {
+        if obj != 0 && resolve_macho_imp(obj as *mut c_void, action) != 0 {
+            return obj as *mut c_void;
+        }
+    }
+    for obj in candidates {
+        if obj != 0 && objc_opt_responds_to_selector(obj as *const c_void, action as *const c_void) != 0
+        {
+            return obj as *mut c_void;
+        }
+    }
+    app_ptr as *mut c_void
+}
+
+fn validate_nsapp_menu_item(item_ptr: usize) -> bool {
+    let act = menubar::item_action(item_ptr);
+    if act != 0 && sel_str(act as *const c_char) == "unhideAllApplications:" {
+        // No windows are hidden individually in macrun; match macOS where "Show All" is disabled.
+        return false;
+    }
+    act != 0 || menubar::item_submenu(item_ptr) != 0
+}
+
+fn validate_menu_items(menu_ptr: usize) {
+    if !menubar::menu_autoenables_items(menu_ptr) {
         return;
     }
-    for sel_name in [c"menuNeedsUpdate:", c"menuWillOpen:"] {
-        let sel = sel_register_name(sel_name.as_ptr());
-        let imp = resolve_macho_imp(del as *mut c_void, sel);
-        if imp != 0 {
-            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
-                unsafe { core::mem::transmute(imp) };
-            f(del as *mut c_void, sel, menu_ptr as *mut c_void);
+    let validate_sel = sel_register_name(c"validateMenuItem:".as_ptr());
+    let app_del = app_delegate();
+    let app_ptr = (&raw const NSAPP_SINGLETON) as usize;
+    let items = menubar::menu_items(menu_ptr);
+
+    for item_ptr in items {
+        if item_ptr == 0 || menubar::item_is_separator(item_ptr) || menubar::item_hidden(item_ptr) {
+            continue;
         }
+        let action = menubar::item_action(item_ptr);
+        let target = menubar::item_target(item_ptr);
+        let submenu = menubar::item_submenu(item_ptr);
+        let act_name = if action != 0 {
+            sel_str(action as *const c_char)
+        } else {
+            ""
+        };
+
+        if submenu != 0 && (action == 0 || act_name == "submenuAction:") {
+            let validator = if target != 0 { target } else { app_del };
+            let imp = if validator != 0 {
+                resolve_macho_imp(validator as *mut c_void, validate_sel)
+            } else {
+                0
+            };
+            if imp != 0 {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> u8 =
+                    unsafe { core::mem::transmute(imp) };
+                let ok = f(validator as *mut c_void, validate_sel, item_ptr as *mut c_void) != 0;
+                menubar::set_item_enabled(item_ptr, ok);
+            } else {
+                menubar::set_item_enabled(item_ptr, true);
+            }
+            continue;
+        }
+
+        if action != 0 {
+            let validator = resolve_action_target(target, action as *const c_char) as usize;
+            let imp = resolve_macho_imp(validator as *mut c_void, validate_sel);
+            if imp != 0 {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> u8 =
+                    unsafe { core::mem::transmute(imp) };
+                let ok = f(validator as *mut c_void, validate_sel, item_ptr as *mut c_void) != 0;
+                menubar::set_item_enabled(item_ptr, ok);
+            } else if validator == app_ptr {
+                menubar::set_item_enabled(item_ptr, validate_nsapp_menu_item(item_ptr));
+            } else if resolve_macho_imp(validator as *mut c_void, action as *const c_char) != 0 {
+                menubar::set_item_enabled(item_ptr, true);
+            }
+        }
+    }
+}
+
+fn notify_menu_will_open(menu_ptr: usize) {
+    let del = menubar::menu_delegate(menu_ptr);
+    if del != 0 {
+        for sel_name in [c"menuNeedsUpdate:", c"menuWillOpen:"] {
+            let sel = sel_register_name(sel_name.as_ptr());
+            let imp = resolve_macho_imp(del as *mut c_void, sel);
+            if imp != 0 {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                    unsafe { core::mem::transmute(imp) };
+                f(del as *mut c_void, sel, menu_ptr as *mut c_void);
+            }
+        }
+        let update_sel = sel_register_name(c"menu:updateItem:atIndex:shouldCancel:".as_ptr());
+        let update_imp = resolve_macho_imp(del as *mut c_void, update_sel);
+        if update_imp != 0 {
+            let items = menubar::menu_items(menu_ptr);
+            let f: extern "C" fn(
+                *mut c_void,
+                *const c_char,
+                *mut c_void,
+                *mut c_void,
+                usize,
+                u8,
+            ) -> u8 = unsafe { core::mem::transmute(update_imp) };
+            for (idx, item_ptr) in items.into_iter().enumerate() {
+                if f(
+                    del as *mut c_void,
+                    update_sel,
+                    menu_ptr as *mut c_void,
+                    item_ptr as *mut c_void,
+                    idx,
+                    0,
+                ) == 0
+                {
+                    break;
+                }
+            }
+        }
+    }
+    validate_menu_items(menu_ptr);
+    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        let mtitle = menubar::menu_title(menu_ptr);
+        let items: Vec<String> = menubar::menu_items(menu_ptr)
+            .into_iter()
+            .map(|p| {
+                if menubar::item_is_separator(p) {
+                    "---".to_string()
+                } else {
+                    let act = menubar::item_action(p);
+                    let act_s = if act != 0 {
+                        sel_str(act as *const c_char)
+                    } else {
+                        "-"
+                    };
+                    format!(
+                        "{:?}(en={},hid={},act={},sub=0x{:x})",
+                        menubar::item_title(p),
+                        menubar::item_enabled(p),
+                        menubar::item_hidden(p),
+                        act_s,
+                        menubar::item_submenu(p)
+                    )
+                }
+            })
+            .collect();
+        eprintln!("[macrun-gui] open menu {mtitle:?} (0x{menu_ptr:x}): {items:?}");
     }
 }
 
@@ -1471,16 +1719,268 @@ fn invoke_menu_action(item_ptr: usize, target: usize, action: usize) {
     if action == 0 {
         return;
     }
-    let recv = if target != 0 {
-        target as *mut c_void
-    } else {
-        (&raw const NSAPP_SINGLETON) as *mut c_void
-    };
+    let recv = resolve_action_target(target, action as *const c_char);
     let send_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
         unsafe { core::mem::transmute(objc_msg_send as *const ()) };
     send_fn(recv, action as *const c_char, item_ptr as *mut c_void);
     let kw = KEY_WINDOW.load(Ordering::Acquire);
     if kw != 0 {
+        mark_window_dirty(kw);
+    }
+}
+
+fn send_drag_dest_op(view: usize, sel_cstr: &CStr, drag_info: usize) -> usize {
+    if view == 0 || drag_info == 0 {
+        return 0;
+    }
+    let sel = sel_register_name(sel_cstr.as_ptr());
+    let imp = resolve_macho_imp(view as *mut c_void, sel);
+    if imp == 0 {
+        return 0;
+    }
+    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> usize =
+        unsafe { core::mem::transmute(imp) };
+    f(view as *mut c_void, sel, drag_info as *mut c_void)
+}
+
+fn send_drag_ended(
+    source_view: usize,
+    session_obj: usize,
+    screen_pt: darwin_gui::coregraphics::CGPoint,
+    final_op: usize,
+) {
+    if source_view == 0 || session_obj == 0 {
+        return;
+    }
+    let sel = sel_register_name(c"draggingSession:endedAtPoint:operation:".as_ptr());
+    let imp = resolve_macho_imp(source_view as *mut c_void, sel);
+    if imp == 0 {
+        return;
+    }
+    let f: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        darwin_gui::coregraphics::CGPoint,
+        usize,
+    ) = unsafe { core::mem::transmute(imp) };
+    f(
+        source_view as *mut c_void,
+        sel,
+        session_obj as *mut c_void,
+        screen_pt,
+        final_op,
+    );
+}
+
+fn start_drag_session(source_view: usize, pasteboard: usize, start_win: usize) -> *mut c_void {
+    let session_obj = objc_alloc((&raw const OBJC_CLASS_NSDRAGGINGSESSION) as *mut c_void);
+    let pb = if pasteboard != 0 {
+        pasteboard
+    } else {
+        (&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize
+    };
+    let mask_sel =
+        sel_register_name(c"draggingSession:sourceOperationMaskForDraggingContext:".as_ptr());
+    let mask_imp = if source_view != 0 {
+        resolve_macho_imp(source_view as *mut c_void, mask_sel)
+    } else {
+        0
+    };
+    let source_op_mask = if mask_imp != 0 {
+        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize) -> usize =
+            unsafe { core::mem::transmute(mask_imp) };
+        f(source_view as *mut c_void, mask_sel, session_obj, 1)
+    } else {
+        0xffff_ffffusize
+    };
+
+    let cur_ev = CURRENT_EVENT.load(Ordering::Acquire);
+    let start_loc = if is_ns_event(cur_ev as *mut c_void) {
+        unsafe { (*(cur_ev as *const NsEventObj)).location_in_window }
+    } else {
+        darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 }
+    };
+    let start_screen = *LAST_SCREEN_MOUSE.lock().unwrap();
+    let seq = NEXT_DRAG_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    *ACTIVE_DRAG.lock().unwrap() = Some(ActiveDragState {
+        source_view,
+        session_obj: session_obj as usize,
+        pasteboard: pb,
+        source_op_mask,
+        current_dest_view: 0,
+        current_dest_win: start_win,
+        last_op: 0,
+        location_in_window: start_loc,
+        last_screen_pt: start_screen,
+        sequence_number: seq,
+    });
+    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        eprintln!(
+            "[macrun-gui] drag start(source=0x{source_view:x}, op_mask=0x{source_op_mask:x}, session=0x{:x})",
+            session_obj as usize
+        );
+    }
+    session_obj
+}
+
+fn handle_drag_mouse_move(nswin: usize, x: i32, y: i32, mods: usize) {
+    let frame = window_frame_or_default(nswin);
+    let cocoa_y = (frame.size.height - y as f64).max(0.0);
+    let loc = darwin_gui::coregraphics::CGPoint {
+        x: x as f64,
+        y: cocoa_y,
+    };
+    let screen_pt = darwin_gui::coregraphics::CGPoint {
+        x: frame.origin.x + x as f64,
+        y: frame.origin.y + cocoa_y,
+    };
+    *LAST_SCREEN_MOUSE.lock().unwrap() = screen_pt;
+    CURRENT_MODIFIER_FLAGS.store(mods, Ordering::Relaxed);
+    let ev_ptr = alloc_ns_event(NsEventObj {
+        isa: &raw const OBJC_CLASS_NSEVENT,
+        event_type: 6,
+        window: nswin as *mut c_void,
+        location_in_window: loc,
+        button_number: 0,
+        click_count: 1,
+        modifier_flags: mods,
+        key_code: 0,
+        chars_cf: empty_cf_string(),
+        delta_y: 0.0,
+        timestamp: event_timestamp_secs(),
+    });
+    CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
+
+    let dest_view = view_for_window(nswin).unwrap_or(0);
+    let (session_obj, old_dest_view) = {
+        let mut g = ACTIVE_DRAG.lock().unwrap();
+        let Some(ref mut st) = *g else {
+            return;
+        };
+        st.location_in_window = loc;
+        st.last_screen_pt = screen_pt;
+        st.current_dest_win = nswin;
+        (st.session_obj, st.current_dest_view)
+    };
+
+    if dest_view != old_dest_view {
+        if old_dest_view != 0 {
+            send_drag_dest_op(old_dest_view, c"draggingExited:", session_obj);
+        }
+        let op = if dest_view != 0 {
+            send_drag_dest_op(dest_view, c"draggingEntered:", session_obj)
+        } else {
+            0
+        };
+        if let Some(ref mut st) = *ACTIVE_DRAG.lock().unwrap() {
+            st.current_dest_view = dest_view;
+            st.last_op = op;
+        }
+    } else if dest_view != 0 {
+        let op = send_drag_dest_op(dest_view, c"draggingUpdated:", session_obj);
+        if let Some(ref mut st) = *ACTIVE_DRAG.lock().unwrap() {
+            st.last_op = op;
+        }
+    }
+    mark_window_dirty(nswin);
+}
+
+fn finish_active_drag(nswin_opt: Option<(usize, i32, i32, usize)>, cancelled: bool) {
+    if !cancelled {
+        if let Some((nswin, x, y, mods)) = nswin_opt {
+            let frame = window_frame_or_default(nswin);
+            let cocoa_y = (frame.size.height - y as f64).max(0.0);
+            let loc = darwin_gui::coregraphics::CGPoint {
+                x: x as f64,
+                y: cocoa_y,
+            };
+            let screen_pt = darwin_gui::coregraphics::CGPoint {
+                x: frame.origin.x + x as f64,
+                y: frame.origin.y + cocoa_y,
+            };
+            *LAST_SCREEN_MOUSE.lock().unwrap() = screen_pt;
+            CURRENT_MODIFIER_FLAGS.store(mods, Ordering::Relaxed);
+            let ev_ptr = alloc_ns_event(NsEventObj {
+                isa: &raw const OBJC_CLASS_NSEVENT,
+                event_type: 2,
+                window: nswin as *mut c_void,
+                location_in_window: loc,
+                button_number: 0,
+                click_count: 1,
+                modifier_flags: mods,
+                key_code: 0,
+                chars_cf: empty_cf_string(),
+                delta_y: 0.0,
+                timestamp: event_timestamp_secs(),
+            });
+            CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
+            if let Some(ref mut st) = *ACTIVE_DRAG.lock().unwrap() {
+                st.location_in_window = loc;
+                st.last_screen_pt = screen_pt;
+                st.current_dest_win = nswin;
+            }
+        }
+    }
+
+    let snap = ACTIVE_DRAG.lock().unwrap().clone();
+    let Some(st) = snap else {
+        return;
+    };
+    let dest_win = nswin_opt.map(|(w, _, _, _)| w).unwrap_or(st.current_dest_win);
+    let dest_view = if !cancelled && dest_win != 0 {
+        view_for_window(dest_win).unwrap_or(st.current_dest_view)
+    } else {
+        st.current_dest_view
+    };
+
+    let final_op = if !cancelled && dest_view != 0 {
+        let op = if dest_view != st.current_dest_view {
+            if st.current_dest_view != 0 {
+                send_drag_dest_op(st.current_dest_view, c"draggingExited:", st.session_obj);
+            }
+            send_drag_dest_op(dest_view, c"draggingEntered:", st.session_obj)
+        } else {
+            send_drag_dest_op(dest_view, c"draggingUpdated:", st.session_obj)
+        };
+        if let Some(ref mut cur) = *ACTIVE_DRAG.lock().unwrap() {
+            cur.current_dest_view = dest_view;
+            cur.last_op = op;
+        }
+        if op != 0 {
+            let ok = send_drag_dest_op(dest_view, c"performDragOperation:", st.session_obj);
+            if (ok & 0xff) != 0 { op } else { 0 }
+        } else {
+            0
+        }
+    } else {
+        if st.current_dest_view != 0 {
+            send_drag_dest_op(st.current_dest_view, c"draggingExited:", st.session_obj);
+        }
+        0
+    };
+
+    let end_pt = ACTIVE_DRAG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|cur| cur.last_screen_pt)
+        .unwrap_or(st.last_screen_pt);
+    // Clear ACTIVE_DRAG before notifying the drag source so endedAtPoint: can exit any modal loop cleanly.
+    *ACTIVE_DRAG.lock().unwrap() = None;
+
+    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        eprintln!(
+            "[macrun-gui] drag finish(cancelled={cancelled}, dest=0x{dest_view:x}, final_op=0x{final_op:x})"
+        );
+    }
+    send_drag_ended(st.source_view, st.session_obj, end_pt, final_op);
+    if dest_win != 0 {
+        mark_window_dirty(dest_win);
+    }
+    let kw = KEY_WINDOW.load(Ordering::Acquire);
+    if kw != 0 && kw != dest_win {
         mark_window_dirty(kw);
     }
 }
@@ -1526,6 +2026,52 @@ pub fn pump_x11_events() -> usize {
     let events = darwin_gui::x11_backend::pump_events();
     let count = events.len();
     for ev in events {
+        if ACTIVE_DRAG.lock().unwrap().is_some() {
+            match ev {
+                darwin_gui::x11_backend::X11Event::MouseMove {
+                    win_id,
+                    x,
+                    y,
+                    state,
+                } => {
+                    if let Some(nswin) = find_nswin_by_win_id(win_id) {
+                        let adj_y = if menubar::has_menubar(win_id) {
+                            y - menubar::MENU_BAR_HEIGHT as i32
+                        } else {
+                            y
+                        };
+                        handle_drag_mouse_move(nswin, x, adj_y, map_x11_modifiers(state));
+                    }
+                    continue;
+                }
+                darwin_gui::x11_backend::X11Event::MouseUp {
+                    win_id,
+                    button,
+                    x,
+                    y,
+                    state,
+                } => {
+                    let btn_bit = 1usize << (button.saturating_sub(1).min(7));
+                    CURRENT_PRESSED_BUTTONS.fetch_and(!btn_bit, Ordering::Relaxed);
+                    let mods = map_x11_modifiers(state);
+                    let target = find_nswin_by_win_id(win_id).map(|nswin| {
+                        let adj_y = if menubar::has_menubar(win_id) {
+                            y - menubar::MENU_BAR_HEIGHT as i32
+                        } else {
+                            y
+                        };
+                        (nswin, x, adj_y, mods)
+                    });
+                    finish_active_drag(target, false);
+                    continue;
+                }
+                darwin_gui::x11_backend::X11Event::KeyDown { keysym: 0xff1b, .. } => {
+                    finish_active_drag(None, true);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let effective_ev = match menubar::handle_x11_event(
             &ev,
             find_nswin_by_win_id,
@@ -1682,6 +2228,8 @@ pub fn pump_x11_events() -> usize {
                     x: frame.origin.x + x as f64,
                     y: frame.origin.y + cocoa_y,
                 };
+                let now = event_timestamp_secs();
+                let click_cnt = next_click_count(win_id, button, x, y, now);
                 let (ev_type, btn_num, sel): (usize, isize, &CStr) = match button {
                     3 => (3, 1, c"rightMouseDown:"),
                     2 => (25, 2, c"otherMouseDown:"),
@@ -1696,12 +2244,12 @@ pub fn pump_x11_events() -> usize {
                         y: cocoa_y,
                     },
                     button_number: btn_num,
-                    click_count: 1,
+                    click_count: click_cnt,
                     modifier_flags: mods,
                     key_code: 0,
                     chars_cf: empty_cf_string(),
                     delta_y: 0.0,
-                    timestamp: event_timestamp_secs(),
+                    timestamp: now,
                 });
                 CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
                 if let Some(view) = view_for_window(nswin) {
@@ -1749,7 +2297,7 @@ pub fn pump_x11_events() -> usize {
                         y: cocoa_y,
                     },
                     button_number: btn_num,
-                    click_count: 1,
+                    click_count: current_click_count(win_id, button),
                     modifier_flags: mods,
                     key_code: 0,
                     chars_cf: empty_cf_string(),
@@ -2142,6 +2690,54 @@ pub extern "C" fn objc_msg_send_builtin(
             set_len.unwrap_or_else(|| cf::cf_array_get_count(self_obj).max(0) as usize)
                 as *mut c_void
         }
+        "indexOfObjectWithOptions:passingTest:" => {
+            const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff;
+            #[repr(C)]
+            struct ObjcBlockLiteral {
+                _isa: *const c_void,
+                _flags: i32,
+                _reserved: i32,
+                invoke: usize,
+            }
+            let block_ptr = a2;
+            if !is_valid_ptr(block_ptr) {
+                return NS_NOT_FOUND as *mut c_void;
+            }
+            let invoke = unsafe { (*(block_ptr as *const ObjcBlockLiteral)).invoke };
+            if invoke == 0 {
+                return NS_NOT_FOUND as *mut c_void;
+            }
+            let count = cf::cf_array_get_count(self_obj).max(0) as usize;
+            if count == 0 {
+                return NS_NOT_FOUND as *mut c_void;
+            }
+            let predicate: extern "C" fn(*mut c_void, *const c_void, usize, *mut u8) -> u8 =
+                unsafe { core::mem::transmute(invoke) };
+            let reverse = ((a1 as usize) & 2) != 0;
+            let mut stop: u8 = 0;
+            if reverse {
+                for idx in (0..count).rev() {
+                    let elem = cf::cf_array_get_value_at_index(self_obj, idx as isize);
+                    if predicate(block_ptr as *mut c_void, elem, idx, &mut stop) != 0 {
+                        return idx as *mut c_void;
+                    }
+                    if stop != 0 {
+                        break;
+                    }
+                }
+            } else {
+                for idx in 0..count {
+                    let elem = cf::cf_array_get_value_at_index(self_obj, idx as isize);
+                    if predicate(block_ptr as *mut c_void, elem, idx, &mut stop) != 0 {
+                        return idx as *mut c_void;
+                    }
+                    if stop != 0 {
+                        break;
+                    }
+                }
+            }
+            NS_NOT_FOUND as *mut c_void
+        }
         "set" | "setWithCapacity:" => {
             let obj = objc_alloc((&raw const OBJC_CLASS_NSMUTABLESET) as *mut c_void);
             if !obj.is_null() {
@@ -2351,6 +2947,33 @@ pub extern "C" fn objc_msg_send_builtin(
             (cf::cf_preferences_synchronize(core::ptr::null(), core::ptr::null(), core::ptr::null())
                 as usize) as *mut c_void
         }
+        "arrayWithObjects:" => {
+            let mut ptrs: Vec<*const c_void> = Vec::with_capacity(8);
+            let reg_args = [a1 as usize, a2, a3, a4];
+            let mut hit_nil = false;
+            for v in reg_args {
+                if v == 0 {
+                    hit_nil = true;
+                    break;
+                }
+                ptrs.push(v as *const c_void);
+            }
+            if !hit_nil {
+                let stack_words: [usize; 4] = unsafe { core::mem::transmute(stack_rect) };
+                for v in stack_words {
+                    if v == 0 {
+                        break;
+                    }
+                    ptrs.push(v as *const c_void);
+                }
+            }
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
         "arrayWithObjects:count:" => cf::cf_array_create(
             core::ptr::null(),
             a1 as *const *const c_void,
@@ -2451,7 +3074,12 @@ pub extern "C" fn objc_msg_send_builtin(
             self_obj
         }
         "separatorItem" => {
-            let item = objc_alloc((&raw const OBJC_CLASS_NSMENUITEM) as *mut c_void);
+            let cls = if !self_obj.is_null() {
+                self_obj
+            } else {
+                (&raw const OBJC_CLASS_NSMENUITEM) as *mut c_void
+            };
+            let item = objc_alloc(cls);
             if !item.is_null() {
                 menubar::register_menu_item(item as usize, true);
             }
@@ -3186,6 +3814,123 @@ pub extern "C" fn objc_msg_send_builtin(
         }
         "hasPreciseScrollingDeltas" | "isARepeat" | "subtype" => core::ptr::null_mut(),
         "currentEvent" => CURRENT_EVENT.load(Ordering::Acquire) as *mut c_void,
+        "pasteboardWithName:" => {
+            let name = cf::read_cf_string(a1).unwrap_or_default();
+            if name.to_ascii_lowercase().contains("drag") {
+                (&raw const NSPASTEBOARD_DRAG_SINGLETON) as *mut c_void
+            } else {
+                (&raw const NSPASTEBOARD_GENERAL_SINGLETON) as *mut c_void
+            }
+        }
+        "generalPasteboard" => (&raw const NSPASTEBOARD_GENERAL_SINGLETON) as *mut c_void,
+        "pasteboardItems" => {
+            cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
+        }
+        "initWithPasteboardWriter:" | "initWithSize:" => self_obj,
+        "setDraggingFrame:contents:" | "registerForDraggedTypes:" | "unregisterDraggedTypes" => {
+            core::ptr::null_mut()
+        }
+        "initWithCGImage:size:" => {
+            let w = darwin_gui::coregraphics::cg_image_get_width(a1);
+            let h = darwin_gui::coregraphics::cg_image_get_height(a1);
+            if w > 0 && h > 0 {
+                IMAGE_SIZES
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(
+                        self_obj as usize,
+                        darwin_gui::coregraphics::CGSize {
+                            width: w as f64,
+                            height: h as f64,
+                        },
+                    );
+            }
+            self_obj
+        }
+        "draggingSourceOperationMask" => ACTIVE_DRAG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.source_op_mask)
+            .unwrap_or(0) as *mut c_void,
+        "draggingPasteboard" => ACTIVE_DRAG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.pasteboard)
+            .unwrap_or((&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize)
+            as *mut c_void,
+        "draggingSource" => ACTIVE_DRAG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.source_view)
+            .unwrap_or(0) as *mut c_void,
+        "draggingDestinationWindow" => ACTIVE_DRAG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.current_dest_win)
+            .unwrap_or(0) as *mut c_void,
+        "draggingSequenceNumber" => ACTIVE_DRAG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.sequence_number)
+            .unwrap_or(0) as *mut c_void,
+        "beginDraggingSessionWithItems:event:source:" => {
+            let src = if a3 != 0 { a3 } else { self_obj as usize };
+            let start_win = VIEW_TO_WINDOW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&src).copied())
+                .unwrap_or_else(|| KEY_WINDOW.load(Ordering::Acquire));
+            start_drag_session(
+                src,
+                (&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize,
+                start_win,
+            )
+        }
+        "dragImage:at:offset:event:pasteboard:source:slideBack:" => {
+            let is_view = VIEW_TO_WINDOW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&(self_obj as usize)));
+            let (start_win, fallback_src) = if is_view {
+                let w = VIEW_TO_WINDOW
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).copied())
+                    .unwrap_or(0);
+                (w, self_obj as usize)
+            } else {
+                let w = self_obj as usize;
+                (w, view_for_window(w).unwrap_or(0))
+            };
+            let src = if a4 != 0 { a4 } else { fallback_src };
+            let pb = if a3 != 0 {
+                a3
+            } else {
+                (&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize
+            };
+            let _session = start_drag_session(src, pb, start_win);
+            while ACTIVE_DRAG.lock().unwrap().is_some() && !APP_STOPPED.load(Ordering::Acquire) {
+                let xcnt = pump_x11_events();
+                let fired = cf::pump_main_runloop();
+                flush_dirty_layers();
+                if xcnt == 0 && fired == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+            }
+            if ACTIVE_DRAG.lock().unwrap().is_some() {
+                finish_active_drag(None, true);
+            }
+            core::ptr::null_mut()
+        }
         "setHidden:" => {
             let hide = (a1 as usize & 0xff) != 0;
             if is_ns_menu_item(self_obj) {
@@ -3447,6 +4192,24 @@ pub extern "C" fn objc_msg_send_builtin(
             } else {
                 core::ptr::null_mut()
             }
+        }
+        "validateMenuItem:" => {
+            (if validate_nsapp_menu_item(a1 as usize) {
+                1usize
+            } else {
+                0usize
+            }) as *mut c_void
+        }
+        "sendAction:to:from:" => {
+            let action = a1 as *const c_char;
+            if action.is_null() {
+                return core::ptr::null_mut();
+            }
+            let recv = resolve_action_target(a2, action);
+            let send_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+            send_fn(recv, action, a3 as *mut c_void);
+            1usize as *mut c_void
         }
         "stop:" => {
             APP_STOPPED.store(true, Ordering::Release);
@@ -4219,6 +4982,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSColorPanel", &raw const OBJC_CLASS_NSCOLORPANEL);
     reg!("_OBJC_CLASS_$_NSColorSampler", &raw const OBJC_CLASS_NSCOLORSAMPLER);
     reg!("_OBJC_CLASS_$_NSDraggingItem", &raw const OBJC_CLASS_NSDRAGGINGITEM);
+    reg!("_OBJC_CLASS_$_NSDraggingSession", &raw const OBJC_CLASS_NSDRAGGINGSESSION);
     reg!("_OBJC_CLASS_$_NSFontManager", &raw const OBJC_CLASS_NSFONTMANAGER);
     reg!("_OBJC_CLASS_$_NSFontPanel", &raw const OBJC_CLASS_NSFONTPANEL);
     reg!("_OBJC_CLASS_$_NSMutableSet", &raw const OBJC_CLASS_NSMUTABLESET);
@@ -4904,5 +5668,483 @@ mod tests {
         assert_eq!(out_frame.origin.y, 520.0);
         assert_eq!(out_frame.size.width, 640.0);
         assert_eq!(out_frame.size.height, 480.0);
+    }
+
+    #[test]
+    fn separator_item_preserves_subclass_isa() {
+        let ro = Box::new(MachOClassRo {
+            flags: 0,
+            instance_start: 8,
+            instance_size: 64,
+            reserved: 0,
+            ivar_layout: core::ptr::null(),
+            name: c"QCocoaNSMenuItemTestSub".as_ptr(),
+            base_methods: core::ptr::null(),
+        });
+        let sub_cls = Box::new(MachOObjcClass {
+            isa: (&raw const OBJC_META_NSMENUITEM) as *const MachOObjcClass,
+            superclass: (&raw const OBJC_CLASS_NSMENUITEM) as *const MachOObjcClass,
+            cache: core::ptr::null_mut(),
+            vtable: core::ptr::null(),
+            data: (&*ro as *const MachOClassRo) as usize,
+        });
+        let msg_noarg: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let sep = msg_noarg(
+            (&*sub_cls as *const MachOObjcClass) as *mut c_void,
+            c"separatorItem".as_ptr(),
+        );
+        assert!(!sep.is_null());
+        let isa = unsafe { *(sep as *const *const MachOObjcClass) };
+        assert_eq!(isa, &*sub_cls as *const MachOObjcClass);
+        assert!(menubar::item_is_separator(sep as usize));
+        let is_kind = objc_opt_is_kind_of_class(sep, (&*sub_cls as *const MachOObjcClass) as *const c_void);
+        assert_eq!(is_kind, 1);
+    }
+
+    #[test]
+    fn array_with_objects_and_reverse_passing_test() {
+        #[repr(C)]
+        struct TestBlock {
+            isa: *const c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: usize,
+            target: *const c_void,
+            visited: [usize; 4],
+            visited_len: usize,
+        }
+        extern "C" fn block_match(
+            block: *mut TestBlock,
+            obj: *const c_void,
+            _idx: usize,
+            _stop: *mut u8,
+        ) -> u8 {
+            unsafe {
+                let b = &mut *block;
+                if b.visited_len < 4 {
+                    b.visited[b.visited_len] = obj as usize;
+                    b.visited_len += 1;
+                }
+                if obj == b.target { 1 } else { 0 }
+            }
+        }
+
+        let arr_fn: extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let a = 0x1010_0001usize as *const c_void;
+        let b = 0x1010_0002usize as *const c_void;
+        let c = 0x1010_0003usize as *const c_void;
+        let arr = arr_fn(
+            (&raw const OBJC_CLASS_NSARRAY) as *mut c_void,
+            c"arrayWithObjects:".as_ptr(),
+            a,
+            b,
+            c,
+            core::ptr::null(),
+        );
+        assert_eq!(cf::cf_array_get_count(arr), 3);
+
+        let mut blk = TestBlock {
+            isa: (&raw const NS_CONCRETE_GLOBAL_BLOCK) as *const c_void,
+            flags: 0,
+            reserved: 0,
+            invoke: block_match as *const () as usize,
+            target: b,
+            visited: [0; 4],
+            visited_len: 0,
+        };
+        let idx_fn: extern "C" fn(*mut c_void, *const c_char, usize, *mut TestBlock) -> usize =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let found = idx_fn(
+            arr,
+            c"indexOfObjectWithOptions:passingTest:".as_ptr(),
+            2,
+            &raw mut blk,
+        );
+        assert_eq!(found, 1);
+        assert_eq!(&blk.visited[..blk.visited_len], &[c as usize, b as usize]);
+
+        blk.target = 0x1010_9999usize as *const c_void;
+        blk.visited_len = 0;
+        let not_found = idx_fn(
+            arr,
+            c"indexOfObjectWithOptions:passingTest:".as_ptr(),
+            2,
+            &raw mut blk,
+        );
+        assert_eq!(not_found, 0x7fff_ffff_ffff_ffff);
+        assert_eq!(
+            &blk.visited[..blk.visited_len],
+            &[c as usize, b as usize, a as usize]
+        );
+    }
+
+    #[test]
+    fn responder_chain_dispatches_nil_target_to_app_delegate() {
+        #[repr(C)]
+        struct PtrMethodEntry {
+            name: *const c_char,
+            types: *const c_char,
+            imp: usize,
+        }
+        #[repr(C)]
+        struct PtrMethodList {
+            entsize_and_flags: u32,
+            count: u32,
+            entries: [PtrMethodEntry; 1],
+        }
+        extern "C" fn custom_action_imp(
+            _self_obj: *mut c_void,
+            _sel: *const c_char,
+            _sender: *mut c_void,
+        ) {
+        }
+
+        let method_list = Box::new(PtrMethodList {
+            entsize_and_flags: 24,
+            count: 1,
+            entries: [PtrMethodEntry {
+                name: c"macrun_test_delegate_action:".as_ptr(),
+                types: c"v@:@".as_ptr(),
+                imp: custom_action_imp as *const () as usize,
+            }],
+        });
+        let ro = Box::new(MachOClassRo {
+            flags: 0,
+            instance_start: 8,
+            instance_size: 64,
+            reserved: 0,
+            ivar_layout: core::ptr::null(),
+            name: c"TestMenuAppDelegate".as_ptr(),
+            base_methods: (&*method_list as *const PtrMethodList) as *const c_void,
+        });
+        let del_cls = Box::new(MachOObjcClass {
+            isa: (&raw const OBJC_METACLASS_NSOBJECT) as *const MachOObjcClass,
+            superclass: (&raw const OBJC_CLASS_NSOBJECT) as *const MachOObjcClass,
+            cache: core::ptr::null_mut(),
+            vtable: core::ptr::null(),
+            data: (&*ro as *const MachOClassRo) as usize,
+        });
+        let del_obj = objc_alloc((&*del_cls as *const MachOObjcClass) as *mut c_void);
+
+        let set_del_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let prev_del = app_delegate();
+        set_del_fn(
+            (&raw const NSAPP_SINGLETON) as *mut c_void,
+            c"setDelegate:".as_ptr(),
+            del_obj,
+        );
+        let resolved = resolve_action_target(0, c"macrun_test_delegate_action:".as_ptr());
+        assert_eq!(resolved, del_obj);
+        set_del_fn(
+            (&raw const NSAPP_SINGLETON) as *mut c_void,
+            c"setDelegate:".as_ptr(),
+            prev_del as *mut c_void,
+        );
+
+        let show_all_item = 0x9100_0001usize;
+        menubar::init_menu_item(
+            show_all_item,
+            "Show All",
+            c"unhideAllApplications:".as_ptr() as usize,
+            "",
+        );
+        let val_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> usize =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        assert_eq!(
+            val_fn(
+                (&raw const NSAPP_SINGLETON) as *mut c_void,
+                c"validateMenuItem:".as_ptr(),
+                show_all_item as *mut c_void,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn drag_session_lifecycle_and_dragging_location_abi() {
+        static DRAG_TEST_GUARD: Mutex<()> = Mutex::new(());
+        let _guard = DRAG_TEST_GUARD.lock().unwrap();
+
+        #[repr(C)]
+        struct PtrMethodEntry {
+            name: *const c_char,
+            types: *const c_char,
+            imp: usize,
+        }
+        #[repr(C)]
+        struct PtrMethodList {
+            entsize_and_flags: u32,
+            count: u32,
+            entries: [PtrMethodEntry; 6],
+        }
+
+        static CALL_LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static LAST_LOC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+        static LAST_END_PT: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+        static LAST_END_OP: AtomicUsize = AtomicUsize::new(99);
+        static LAST_PERFORM_MASK: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn mock_source_mask(
+            _self_obj: *mut c_void,
+            _sel: *const c_char,
+            _session: *mut c_void,
+            _ctx: usize,
+        ) -> usize {
+            CALL_LOG.lock().unwrap().push("sourceMask");
+            1 // NSDragOperationCopy
+        }
+        extern "C" fn mock_dragging_entered(
+            _self_obj: *mut c_void,
+            _sel: *const c_char,
+            sender: *mut c_void,
+        ) -> usize {
+            CALL_LOG.lock().unwrap().push("entered");
+            let get_pt: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGPoint =
+                unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+            let pt = get_pt(sender, c"draggingLocation".as_ptr());
+            *LAST_LOC.lock().unwrap() = (pt.x, pt.y);
+            1
+        }
+        extern "C" fn mock_dragging_updated(
+            _self_obj: *mut c_void,
+            _sel: *const c_char,
+            _sender: *mut c_void,
+        ) -> usize {
+            CALL_LOG.lock().unwrap().push("updated");
+            1
+        }
+        extern "C" fn mock_dragging_exited(
+            _self_obj: *mut c_void,
+            _sel: *const c_char,
+            _sender: *mut c_void,
+        ) -> usize {
+            CALL_LOG.lock().unwrap().push("exited");
+            0
+        }
+        extern "C" fn mock_perform_drag(
+            _self_obj: *mut c_void,
+            _sel: *const c_char,
+            sender: *mut c_void,
+        ) -> u8 {
+            CALL_LOG.lock().unwrap().push("perform");
+            let get_pt: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGPoint =
+                unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+            let pt = get_pt(sender, c"draggingLocation".as_ptr());
+            *LAST_LOC.lock().unwrap() = (pt.x, pt.y);
+            let get_u: extern "C" fn(*mut c_void, *const c_char) -> usize =
+                unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+            LAST_PERFORM_MASK.store(
+                get_u(sender, c"draggingSourceOperationMask".as_ptr()),
+                Ordering::SeqCst,
+            );
+            1
+        }
+        extern "C" fn mock_drag_ended(
+            _self_obj: *mut c_void,
+            _sel: *const c_char,
+            _session: *mut c_void,
+            pt: darwin_gui::coregraphics::CGPoint,
+            op: usize,
+        ) {
+            CALL_LOG.lock().unwrap().push("ended");
+            *LAST_END_PT.lock().unwrap() = (pt.x, pt.y);
+            LAST_END_OP.store(op, Ordering::SeqCst);
+        }
+
+        let method_list = Box::new(PtrMethodList {
+            entsize_and_flags: 24,
+            count: 6,
+            entries: [
+                PtrMethodEntry {
+                    name: c"draggingSession:sourceOperationMaskForDraggingContext:".as_ptr(),
+                    types: c"Q@:@q".as_ptr(),
+                    imp: mock_source_mask as *const () as usize,
+                },
+                PtrMethodEntry {
+                    name: c"draggingEntered:".as_ptr(),
+                    types: c"Q@:@".as_ptr(),
+                    imp: mock_dragging_entered as *const () as usize,
+                },
+                PtrMethodEntry {
+                    name: c"draggingUpdated:".as_ptr(),
+                    types: c"Q@:@".as_ptr(),
+                    imp: mock_dragging_updated as *const () as usize,
+                },
+                PtrMethodEntry {
+                    name: c"draggingExited:".as_ptr(),
+                    types: c"v@:@".as_ptr(),
+                    imp: mock_dragging_exited as *const () as usize,
+                },
+                PtrMethodEntry {
+                    name: c"performDragOperation:".as_ptr(),
+                    types: c"B@:@".as_ptr(),
+                    imp: mock_perform_drag as *const () as usize,
+                },
+                PtrMethodEntry {
+                    name: c"draggingSession:endedAtPoint:operation:".as_ptr(),
+                    types: c"v@:@{CGPoint=dd}Q".as_ptr(),
+                    imp: mock_drag_ended as *const () as usize,
+                },
+            ],
+        });
+        let ro = Box::new(MachOClassRo {
+            flags: 0,
+            instance_start: 8,
+            instance_size: 64,
+            reserved: 0,
+            ivar_layout: core::ptr::null(),
+            name: c"TestDragView".as_ptr(),
+            base_methods: (&*method_list as *const PtrMethodList) as *const c_void,
+        });
+        let view_cls = Box::new(MachOObjcClass {
+            isa: (&raw const OBJC_METACLASS_NSOBJECT) as *const MachOObjcClass,
+            superclass: (&raw const OBJC_CLASS_NSVIEW) as *const MachOObjcClass,
+            cache: core::ptr::null_mut(),
+            vtable: core::ptr::null(),
+            data: (&*ro as *const MachOClassRo) as usize,
+        });
+        let view_obj = objc_alloc((&*view_cls as *const MachOObjcClass) as *mut c_void);
+        let win_obj = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+
+        WINDOW_FRAMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+            win_obj as usize,
+            darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 100.0, y: 200.0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: 800.0,
+                    height: 600.0,
+                },
+            },
+        );
+        WINDOW_VIEWS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(win_obj as usize, view_obj as usize);
+        VIEW_TO_WINDOW
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(view_obj as usize, win_obj as usize);
+
+        // Also check pasteboardWithName: and NSImage initWithCGImage:size:
+        let pb_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let drag_pb = pb_fn(
+            (&raw const OBJC_CLASS_NSPASTEBOARD) as *mut c_void,
+            c"pasteboardWithName:".as_ptr(),
+            cf::create_cf_string_from_str("Apple CFPasteboard drag"),
+        );
+        assert_eq!(drag_pb as usize, (&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize);
+
+        let img_init: extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+        ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let cg_img = darwin_gui::coregraphics::cg_image_create(
+            48,
+            24,
+            8,
+            32,
+            48 * 4,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+            false,
+            0,
+        );
+        let ns_img = img_init(
+            objc_alloc((&raw const OBJC_CLASS_NSIMAGE) as *mut c_void),
+            c"initWithCGImage:size:".as_ptr(),
+            cg_img,
+        );
+        let get_sz: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGSize =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let img_sz = get_sz(ns_img, c"size".as_ptr());
+        assert_eq!((img_sz.width, img_sz.height), (48.0, 24.0));
+
+        // 1) Normal drag lifecycle: begin -> move -> update -> drop
+        CALL_LOG.lock().unwrap().clear();
+        let begin_fn: extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let session = begin_fn(
+            view_obj,
+            c"beginDraggingSessionWithItems:event:source:".as_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            view_obj,
+        );
+        assert!(!session.is_null());
+
+        handle_drag_mouse_move(win_obj as usize, 150, 100, 0);
+        assert_eq!(*LAST_LOC.lock().unwrap(), (150.0, 500.0));
+        handle_drag_mouse_move(win_obj as usize, 320, 250, 0);
+        finish_active_drag(Some((win_obj as usize, 320, 250, 0)), false);
+
+        assert!(ACTIVE_DRAG.lock().unwrap().is_none());
+        assert_eq!(LAST_PERFORM_MASK.load(Ordering::SeqCst), 1);
+        assert_eq!(*LAST_LOC.lock().unwrap(), (320.0, 350.0));
+        assert_eq!(*LAST_END_PT.lock().unwrap(), (420.0, 550.0));
+        assert_eq!(LAST_END_OP.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            CALL_LOG.lock().unwrap().as_slice(),
+            &["sourceMask", "entered", "updated", "updated", "perform", "ended"]
+        );
+
+        // 2) Cancel path: begin -> move -> cancel -> exited + ended with op=0
+        CALL_LOG.lock().unwrap().clear();
+        LAST_END_OP.store(99, Ordering::SeqCst);
+        let _session2 = begin_fn(
+            view_obj,
+            c"beginDraggingSessionWithItems:event:source:".as_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            view_obj,
+        );
+        handle_drag_mouse_move(win_obj as usize, 200, 120, 0);
+        finish_active_drag(None, true);
+        assert!(ACTIVE_DRAG.lock().unwrap().is_none());
+        assert_eq!(LAST_END_OP.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            CALL_LOG.lock().unwrap().as_slice(),
+            &["sourceMask", "entered", "exited", "ended"]
+        );
+    }
+
+    #[test]
+    fn mouse_click_count_tracks_double_and_triple_clicks() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap();
+        *LAST_CLICK.lock().unwrap() = None;
+
+        assert_eq!(next_click_count(1, 1, 100, 200, 10.0), 1);
+        assert_eq!(current_click_count(1, 1), 1);
+        assert_eq!(next_click_count(1, 1, 103, 197, 10.2), 2);
+        assert_eq!(current_click_count(1, 1), 2);
+        assert_eq!(next_click_count(1, 1, 104, 198, 10.4), 3);
+        assert_eq!(next_click_count(1, 1, 104, 198, 10.5), 3);
+        // Exceeding 0.5s resets to 1
+        assert_eq!(next_click_count(1, 1, 104, 198, 11.1), 1);
+        // Exceeding 6px distance resets to 1
+        assert_eq!(next_click_count(1, 1, 120, 198, 11.2), 1);
+        // Changing window or button resets to 1
+        assert_eq!(next_click_count(2, 1, 120, 198, 11.3), 1);
+        assert_eq!(next_click_count(2, 3, 120, 198, 11.4), 1);
     }
 }

@@ -103,6 +103,8 @@ struct OpenMenuDropdown {
     top_index: usize,
     menu_ptr: usize,
     popup_win_id: u64,
+    popup_x: i32,
+    popup_y: i32,
     popup_w: u32,
     popup_h: u32,
     hovered_row: Option<usize>,
@@ -130,7 +132,7 @@ static MENU_ITEMS: Mutex<Option<HashMap<usize, NsMenuItemData>>> = Mutex::new(No
 static MAIN_MENU: AtomicUsize = AtomicUsize::new(0);
 static MENUBAR_WIN_IDS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static TOP_BAR_HOVER: Mutex<Option<(u64, usize)>> = Mutex::new(None);
-static ACTIVE_DROPDOWN: Mutex<Option<OpenMenuDropdown>> = Mutex::new(None);
+static ACTIVE_DROPDOWNS: Mutex<Vec<OpenMenuDropdown>> = Mutex::new(Vec::new());
 
 pub fn register_menu(menu_ptr: usize, title: &str) {
     if menu_ptr == 0 {
@@ -860,8 +862,8 @@ pub fn draw_menubar_for_window(win_id: u64, width: u32) {
     );
 
     let open_idx = {
-        let g = ACTIVE_DROPDOWN.lock().unwrap();
-        g.as_ref()
+        let g = ACTIVE_DROPDOWNS.lock().unwrap();
+        g.first()
             .filter(|d| d.owner_win_id == win_id)
             .map(|d| d.top_index)
     };
@@ -972,7 +974,7 @@ fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
             .collect()
     };
 
-    // Collapse leading/trailing/consecutive separators cleanly
+    // Filter empty non-action/non-submenu placeholder items, then collapse separators cleanly.
     let mut filtered = Vec::new();
     let mut prev_sep = true;
     for it in raw_items {
@@ -982,6 +984,10 @@ fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
                 prev_sep = true;
             }
         } else {
+            let clean = it.title.replace('&', "");
+            if clean.trim().is_empty() && it.action == 0 && it.submenu == 0 {
+                continue;
+            }
             filtered.push(it);
             prev_sep = false;
         }
@@ -993,7 +999,7 @@ fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
     let mut max_title_w = 100i32;
     let mut max_short_w = 0i32;
     let mut rows = Vec::with_capacity(filtered.len());
-    let mut y = 4i32;
+    let mut y = 5i32;
 
     for it in filtered {
         let item_ptr = it.represented_object;
@@ -1004,14 +1010,14 @@ fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
                 action: 0,
                 submenu: 0,
                 y_top: y,
-                y_bottom: y + 9,
+                y_bottom: y + 11,
                 is_separator: true,
                 enabled: false,
                 checked: false,
                 title: String::new(),
                 shortcut: String::new(),
             });
-            y += 9;
+            y += 11;
         } else {
             let clean_title = it.title.replace('&', "");
             let mut shortcut = if it.submenu != 0 {
@@ -1030,7 +1036,7 @@ fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
             };
             max_title_w = max_title_w.max(tw);
             max_short_w = max_short_w.max(sw);
-            let row_h = 24i32;
+            let row_h = 22i32;
             rows.push(DropdownRow {
                 item_ptr,
                 target: it.target,
@@ -1049,8 +1055,46 @@ fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
     }
 
     let width = (24 + max_title_w + max_short_w + 18).clamp(180, 480) as u32;
-    let height = (y + 4).max(28) as u32;
+    let height = (y + 5).max(28) as u32;
     (rows, width, height)
+}
+
+fn put_pixel_bgra(buf: &mut [u8], buf_w: usize, buf_h: usize, x: i32, y: i32, bgra: [u8; 4]) {
+    if x >= 0 && y >= 0 && (x as usize) < buf_w && (y as usize) < buf_h {
+        let off = (y as usize * buf_w + x as usize) * 4;
+        buf[off..off + 4].copy_from_slice(&bgra);
+    }
+}
+
+fn draw_line_2px_bgra(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    bgra: [u8; 4],
+) {
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+    for i in 0..=steps {
+        let px = x0 + ((x1 - x0) * i + steps / 2) / steps;
+        let py = y0 + ((y1 - y0) * i + steps / 2) / steps;
+        put_pixel_bgra(buf, buf_w, buf_h, px, py, bgra);
+        put_pixel_bgra(buf, buf_w, buf_h, px, py + 1, bgra);
+    }
+}
+
+fn draw_checkmark_bgra(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    x: i32,
+    cy: i32,
+    bgra: [u8; 4],
+) {
+    draw_line_2px_bgra(buf, buf_w, buf_h, x + 1, cy, x + 4, cy + 3, bgra);
+    draw_line_2px_bgra(buf, buf_w, buf_h, x + 4, cy + 3, x + 10, cy - 4, bgra);
 }
 
 fn draw_dropdown(d: &OpenMenuDropdown) {
@@ -1061,8 +1105,8 @@ fn draw_dropdown(d: &OpenMenuDropdown) {
     }
     let mut pixels = vec![0u8; w * h * 4];
     fill_rect_bgra(&mut pixels, w, h, 0, 0, w as i32, h as i32, [0x2b, 0x2b, 0x2b, 0xff]);
-    // Subtle 1px border #4e4e4e
-    fill_rect_bgra(&mut pixels, w, h, 0, 0, w as i32, 1, [0x4e, 0x4e, 0x4e, 0xff]);
+    // Subtle 1px border #525252
+    fill_rect_bgra(&mut pixels, w, h, 0, 0, w as i32, 1, [0x52, 0x52, 0x52, 0xff]);
     fill_rect_bgra(
         &mut pixels,
         w,
@@ -1071,9 +1115,9 @@ fn draw_dropdown(d: &OpenMenuDropdown) {
         h as i32 - 1,
         w as i32,
         1,
-        [0x4e, 0x4e, 0x4e, 0xff],
+        [0x52, 0x52, 0x52, 0xff],
     );
-    fill_rect_bgra(&mut pixels, w, h, 0, 0, 1, h as i32, [0x4e, 0x4e, 0x4e, 0xff]);
+    fill_rect_bgra(&mut pixels, w, h, 0, 0, 1, h as i32, [0x52, 0x52, 0x52, 0xff]);
     fill_rect_bgra(
         &mut pixels,
         w,
@@ -1082,7 +1126,7 @@ fn draw_dropdown(d: &OpenMenuDropdown) {
         0,
         1,
         h as i32,
-        [0x4e, 0x4e, 0x4e, 0xff],
+        [0x52, 0x52, 0x52, 0xff],
     );
 
     for (idx, row) in d.rows.iter().enumerate() {
@@ -1092,11 +1136,11 @@ fn draw_dropdown(d: &OpenMenuDropdown) {
                 &mut pixels,
                 w,
                 h,
-                8,
+                12,
                 cy,
-                w as i32 - 16,
+                w as i32 - 24,
                 1,
-                [0x48, 0x48, 0x48, 0xff],
+                [0x58, 0x58, 0x58, 0xff],
             );
             continue;
         }
@@ -1106,9 +1150,9 @@ fn draw_dropdown(d: &OpenMenuDropdown) {
                 &mut pixels,
                 w,
                 h,
-                3,
+                4,
                 row.y_top + 1,
-                w as i32 - 6,
+                w as i32 - 8,
                 row.y_bottom - row.y_top - 2,
                 [0xb3, 0x64, 0x2d, 0xff],
             );
@@ -1118,9 +1162,9 @@ fn draw_dropdown(d: &OpenMenuDropdown) {
         } else {
             [0xf2, 0xf2, 0xf2, 0xff]
         };
-        let baseline = row.y_top + 16;
+        let baseline = row.y_top + 15;
         if row.checked {
-            coretext::draw_text_bgra(&mut pixels, w, h, 7, baseline, 13.0, text_rgba, "*");
+            draw_checkmark_bgra(&mut pixels, w, h, 7, row.y_top + 11, text_rgba);
         }
         coretext::draw_text_bgra(&mut pixels, w, h, 22, baseline, 13.0, text_rgba, &row.title);
         if !row.shortcut.is_empty() {
@@ -1148,15 +1192,29 @@ fn draw_dropdown(d: &OpenMenuDropdown) {
     );
 }
 
-pub fn close_dropdown(notify_did_close: fn(usize)) {
-    let closed = ACTIVE_DROPDOWN.lock().unwrap().take();
-    if let Some(d) = closed {
+fn close_dropdowns_from(start_level: usize, notify_did_close: fn(usize)) {
+    let (closed, owner_win_id) = {
+        let mut g = ACTIVE_DROPDOWNS.lock().unwrap();
+        if start_level >= g.len() {
+            return;
+        }
+        let owner = g.first().map(|d| d.owner_win_id).unwrap_or(0);
+        let drained: Vec<OpenMenuDropdown> = g.drain(start_level..).collect();
+        (drained, owner)
+    };
+    for d in closed.into_iter().rev() {
         x11_backend::destroy_window(d.popup_win_id);
         notify_did_close(d.menu_ptr);
-        if let Some((w, _)) = x11_backend::window_content_size(d.owner_win_id) {
-            draw_menubar_for_window(d.owner_win_id, w);
+    }
+    if start_level == 0 && owner_win_id != 0 {
+        if let Some((w, _)) = x11_backend::window_content_size(owner_win_id) {
+            draw_menubar_for_window(owner_win_id, w);
         }
     }
+}
+
+pub fn close_dropdown(notify_did_close: fn(usize)) {
+    close_dropdowns_from(0, notify_did_close);
 }
 
 pub fn open_dropdown(
@@ -1178,8 +1236,8 @@ pub fn open_dropdown(
         notify_did_close(slot.submenu_ptr);
         return;
     }
-    let (rx, ry) = x11_backend::get_window_root_pos(owner_win_id).unwrap_or((100, 100));
     let (sw, sh) = x11_backend::screen_dimensions();
+    let (rx, ry) = x11_backend::get_window_root_pos(owner_win_id).unwrap_or((100, 100));
     let px = (rx + slot.x0).clamp(0, (sw as i32 - popup_w as i32).max(0));
     let py = (ry + MENU_BAR_HEIGHT as i32).clamp(0, (sh as i32 - popup_h as i32).max(0));
     let popup_win_id = x11_backend::create_window_ex(
@@ -1201,17 +1259,91 @@ pub fn open_dropdown(
         top_index,
         menu_ptr: slot.submenu_ptr,
         popup_win_id,
+        popup_x: px,
+        popup_y: py,
         popup_w,
         popup_h,
         hovered_row: None,
         rows,
     };
-    *ACTIVE_DROPDOWN.lock().unwrap() = Some(dd.clone());
+    *ACTIVE_DROPDOWNS.lock().unwrap() = vec![dd.clone()];
     x11_backend::show_window(popup_win_id);
     draw_dropdown(&dd);
     if let Some((w, _)) = x11_backend::window_content_size(owner_win_id) {
         draw_menubar_for_window(owner_win_id, w);
     }
+}
+
+fn open_submenu_for_level(
+    parent_level: usize,
+    parent: &OpenMenuDropdown,
+    row: &DropdownRow,
+    notify_will_open: fn(usize),
+    notify_did_close: fn(usize),
+) {
+    if !row.enabled || row.submenu == 0 {
+        return;
+    }
+    let already_open = {
+        let g = ACTIVE_DROPDOWNS.lock().unwrap();
+        g.get(parent_level + 1)
+            .is_some_and(|child| child.menu_ptr == row.submenu)
+    };
+    if already_open {
+        return;
+    }
+    close_dropdowns_from(parent_level + 1, notify_did_close);
+    notify_will_open(row.submenu);
+    let (rows, popup_w, popup_h) = build_dropdown_rows(row.submenu);
+    if rows.is_empty() {
+        notify_did_close(row.submenu);
+        return;
+    }
+    let (sw, sh) = x11_backend::screen_dimensions();
+    let right_x = parent.popup_x + parent.popup_w as i32 - 2;
+    let raw_px = if right_x + popup_w as i32 > sw as i32 && parent.popup_x >= popup_w as i32 - 2 {
+        parent.popup_x - popup_w as i32 + 2
+    } else {
+        right_x
+    };
+    let raw_py = parent.popup_y + row.y_top - 5;
+    let px = raw_px.clamp(0, (sw as i32 - popup_w as i32).max(0));
+    let py = raw_py.clamp(0, (sh as i32 - popup_h as i32).max(0));
+    let popup_win_id = x11_backend::create_window_ex(
+        px,
+        py,
+        popup_w,
+        popup_h,
+        "macrun-menu",
+        true,
+        0,
+    );
+    if popup_win_id == 0 {
+        notify_did_close(row.submenu);
+        return;
+    }
+    let dd = OpenMenuDropdown {
+        owner_nswin: parent.owner_nswin,
+        owner_win_id: parent.owner_win_id,
+        top_index: parent.top_index,
+        menu_ptr: row.submenu,
+        popup_win_id,
+        popup_x: px,
+        popup_y: py,
+        popup_w,
+        popup_h,
+        hovered_row: None,
+        rows,
+    };
+    {
+        let mut g = ACTIVE_DROPDOWNS.lock().unwrap();
+        if g.len() > parent_level + 1 {
+            g.truncate(parent_level + 1);
+        }
+        g.push(dd.clone());
+    }
+    x11_backend::show_window(popup_win_id);
+    draw_dropdown(&dd);
 }
 
 pub fn handle_x11_event(
@@ -1220,14 +1352,12 @@ pub fn handle_x11_event(
     notify_will_open: fn(usize),
     notify_did_close: fn(usize),
 ) -> MenuEventAction {
-    let active = ACTIVE_DROPDOWN.lock().unwrap().clone();
+    let stack = ACTIVE_DROPDOWNS.lock().unwrap().clone();
     match ev {
         x11_backend::X11Event::Expose { win_id } => {
-            if let Some(ref dd) = active {
-                if dd.popup_win_id == *win_id {
-                    draw_dropdown(dd);
-                    return MenuEventAction::Consumed;
-                }
+            if let Some(dd) = stack.iter().find(|d| d.popup_win_id == *win_id) {
+                draw_dropdown(dd);
+                return MenuEventAction::Consumed;
             }
             if has_menubar(*win_id) {
                 if let Some((w, _)) = x11_backend::window_content_size(*win_id) {
@@ -1245,7 +1375,7 @@ pub fn handle_x11_event(
         x11_backend::X11Event::KeyDown {
             win_id, keysym, ..
         } => {
-            if active.as_ref().is_some_and(|dd| dd.popup_win_id == *win_id) {
+            if stack.iter().any(|d| d.popup_win_id == *win_id) {
                 if *keysym == 0xff1b {
                     close_dropdown(notify_did_close);
                 }
@@ -1254,30 +1384,50 @@ pub fn handle_x11_event(
             MenuEventAction::PassThrough
         }
         x11_backend::X11Event::KeyUp { win_id, .. } => {
-            if active.as_ref().is_some_and(|dd| dd.popup_win_id == *win_id) {
+            if stack.iter().any(|d| d.popup_win_id == *win_id) {
                 MenuEventAction::Consumed
             } else {
                 MenuEventAction::PassThrough
             }
         }
         x11_backend::X11Event::MouseMove { win_id, x, y, .. } => {
-            if let Some(ref dd) = active {
-                if dd.popup_win_id == *win_id {
-                    let row_idx = dd
-                        .rows
-                        .iter()
-                        .position(|r| !r.is_separator && *y >= r.y_top && *y < r.y_bottom);
-                    if dd.hovered_row != row_idx {
-                        let mut g = ACTIVE_DROPDOWN.lock().unwrap();
-                        if let Some(ref mut cur) = *g {
+            if let Some(level) = stack.iter().position(|d| d.popup_win_id == *win_id) {
+                let row_idx = stack[level]
+                    .rows
+                    .iter()
+                    .position(|r| !r.is_separator && *y >= r.y_top && *y < r.y_bottom);
+                if stack[level].hovered_row != row_idx {
+                    let updated_dd = {
+                        let mut g = ACTIVE_DROPDOWNS.lock().unwrap();
+                        if let Some(cur) = g.get_mut(level) {
                             cur.hovered_row = row_idx;
-                            let snap = cur.clone();
-                            drop(g);
-                            draw_dropdown(&snap);
+                            Some(cur.clone())
+                        } else {
+                            None
                         }
+                    };
+                    if let Some(ref snap) = updated_dd {
+                        draw_dropdown(snap);
                     }
-                    return MenuEventAction::Consumed;
+                    if let Some(idx) = row_idx {
+                        if let Some(row) = stack[level].rows.get(idx) {
+                            if row.enabled && row.submenu != 0 {
+                                open_submenu_for_level(
+                                    level,
+                                    &stack[level],
+                                    row,
+                                    notify_will_open,
+                                    notify_did_close,
+                                );
+                            } else {
+                                close_dropdowns_from(level + 1, notify_did_close);
+                            }
+                        }
+                    } else {
+                        close_dropdowns_from(level + 1, notify_did_close);
+                    }
                 }
+                return MenuEventAction::Consumed;
             }
             if !has_menubar(*win_id) {
                 return MenuEventAction::PassThrough;
@@ -1293,7 +1443,7 @@ pub fn handle_x11_event(
                         draw_menubar_for_window(*win_id, w);
                     }
                 }
-                if let (Some(idx), Some(dd)) = (hit, active) {
+                if let (Some(idx), Some(dd)) = (hit, stack.first()) {
                     if dd.owner_win_id == *win_id && dd.top_index != idx {
                         if let Some(nswin) = find_nswin(*win_id) {
                             open_dropdown(
@@ -1324,48 +1474,43 @@ pub fn handle_x11_event(
             }
         }
         x11_backend::X11Event::MouseDown { win_id, x, y, .. } => {
-            if let Some(ref dd) = active {
-                if dd.popup_win_id == *win_id {
-                    if let Some(row) = dd
-                        .rows
-                        .iter()
-                        .find(|r| !r.is_separator && r.enabled && *y >= r.y_top && *y < r.y_bottom)
-                        .cloned()
-                    {
-                        if row.action != 0 {
-                            close_dropdown(notify_did_close);
-                            return MenuEventAction::InvokeItem {
-                                item_ptr: row.item_ptr,
-                                target: row.target,
-                                action: row.action,
-                            };
-                        } else if row.submenu != 0 {
-                            let sub_slot = TopMenuSlot {
-                                x0: 0,
-                                x1: 0,
-                                title: row.title,
-                                submenu_ptr: row.submenu,
-                            };
-                            open_dropdown(
-                                dd.owner_nswin,
-                                dd.owner_win_id,
-                                dd.top_index,
-                                &sub_slot,
+            if let Some(level) = stack.iter().position(|d| d.popup_win_id == *win_id) {
+                let clicked_row = stack[level]
+                    .rows
+                    .iter()
+                    .find(|r| !r.is_separator && *y >= r.y_top && *y < r.y_bottom);
+                if let Some(row) = clicked_row {
+                    if row.enabled {
+                        if row.submenu != 0 {
+                            open_submenu_for_level(
+                                level,
+                                &stack[level],
+                                row,
                                 notify_will_open,
                                 notify_did_close,
                             );
+                        } else if row.action != 0 {
+                            let item_ptr = row.item_ptr;
+                            let target = row.target;
+                            let action = row.action;
+                            close_dropdown(notify_did_close);
+                            return MenuEventAction::InvokeItem {
+                                item_ptr,
+                                target,
+                                action,
+                            };
                         }
-                    } else {
-                        close_dropdown(notify_did_close);
                     }
-                    return MenuEventAction::Consumed;
+                } else {
+                    close_dropdown(notify_did_close);
                 }
+                return MenuEventAction::Consumed;
             }
             if has_menubar(*win_id) && *y < MENU_BAR_HEIGHT as i32 {
                 let slots = compute_top_bar_items();
                 if let Some(idx) = slots.iter().position(|s| *x >= s.x0 && *x < s.x1) {
-                    if active
-                        .as_ref()
+                    if stack
+                        .first()
                         .is_some_and(|dd| dd.owner_win_id == *win_id && dd.top_index == idx)
                     {
                         close_dropdown(notify_did_close);
@@ -1379,12 +1524,12 @@ pub fn handle_x11_event(
                             notify_did_close,
                         );
                     }
-                } else if active.is_some() {
+                } else if !stack.is_empty() {
                     close_dropdown(notify_did_close);
                 }
                 return MenuEventAction::Consumed;
             }
-            if active.is_some() {
+            if !stack.is_empty() {
                 close_dropdown(notify_did_close);
             }
             if has_menubar(*win_id) {
@@ -1397,7 +1542,7 @@ pub fn handle_x11_event(
         }
         x11_backend::X11Event::MouseUp { win_id, y, .. }
         | x11_backend::X11Event::Scroll { win_id, y, .. } => {
-            if active.as_ref().is_some_and(|dd| dd.popup_win_id == *win_id) {
+            if stack.iter().any(|d| d.popup_win_id == *win_id) {
                 return MenuEventAction::Consumed;
             }
             if has_menubar(*win_id) {
@@ -1468,5 +1613,146 @@ mod tests {
         assert!(pw >= 180 && ph >= 28);
 
         set_main_menu(0);
+    }
+
+    #[test]
+    fn empty_placeholders_collapse_separators_and_submenu_precedence() {
+        let menu = 0x9200_0001usize;
+        let lead_sep = 0x9200_0010usize;
+        let empty_item = 0x9200_0011usize;
+        let first_item = 0x9200_0012usize;
+        let mid_sep1 = 0x9200_0013usize;
+        let mid_sep2 = 0x9200_0014usize;
+        let sub_item = 0x9200_0015usize;
+        let sub_menu = 0x9200_0020usize;
+        let sub_child = 0x9200_0021usize;
+
+        register_menu(menu, "File");
+        register_menu(sub_menu, "Services");
+        register_menu_item(lead_sep, true);
+        init_menu_item(empty_item, "", 0, "");
+        init_menu_item(first_item, "Restore", 0x1001, "r");
+        register_menu_item(mid_sep1, true);
+        register_menu_item(mid_sep2, true);
+        init_menu_item(sub_item, "Services", 0x2002, "");
+        set_item_submenu(sub_item, sub_menu);
+        init_menu_item(sub_child, "Item", 0x3003, "");
+
+        menu_insert_item(menu, lead_sep, None);
+        menu_insert_item(menu, empty_item, None);
+        menu_insert_item(menu, first_item, None);
+        menu_insert_item(menu, mid_sep1, None);
+        menu_insert_item(menu, mid_sep2, None);
+        menu_insert_item(menu, sub_item, None);
+        menu_insert_item(sub_menu, sub_child, None);
+
+        let (rows, pw, ph) = build_dropdown_rows(menu);
+        assert_eq!(rows.len(), 3);
+        assert!(!rows[0].is_separator);
+        assert_eq!(rows[0].title, "Restore");
+        assert!(rows[1].is_separator);
+        assert!(!rows[2].is_separator);
+        assert_eq!(rows[2].title, "Services");
+        assert_eq!(rows[2].submenu, sub_menu);
+        assert_eq!(rows[2].action, 0x2002);
+        assert!(pw >= 180 && ph >= 40);
+
+        // Simulate clicking row[2] which has both submenu != 0 and action != 0:
+        // must attempt opening submenu (Consumed) rather than returning InvokeItem.
+        fn noop_hook(_: usize) {}
+        fn no_nswin(_: u64) -> Option<usize> {
+            None
+        }
+        static DROPDOWN_TEST_GUARD: Mutex<()> = Mutex::new(());
+        let _guard = DROPDOWN_TEST_GUARD.lock().unwrap();
+
+        let popup_win_id = 0x9999_0001u64;
+        *ACTIVE_DROPDOWNS.lock().unwrap() = vec![OpenMenuDropdown {
+            owner_nswin: 0,
+            owner_win_id: 0,
+            top_index: 0,
+            menu_ptr: menu,
+            popup_win_id,
+            popup_x: 100,
+            popup_y: 100,
+            popup_w: pw,
+            popup_h: ph,
+            hovered_row: None,
+            rows: rows.clone(),
+        }];
+        let ev = x11_backend::X11Event::MouseDown {
+            win_id: popup_win_id,
+            button: 1,
+            x: 20,
+            y: rows[2].y_top + 4,
+            state: 0,
+        };
+        let res = handle_x11_event(&ev, no_nswin, noop_hook, noop_hook);
+        assert_eq!(res, MenuEventAction::Consumed);
+        close_dropdown(noop_hook);
+
+        // Also verify hovering a submenu row opens child cascading submenu, and hovering a
+        // non-submenu row closes the child while keeping the parent open.
+        static LAST_WILL_OPEN: AtomicUsize = AtomicUsize::new(0);
+        static LAST_DID_CLOSE: AtomicUsize = AtomicUsize::new(0);
+        fn track_open(ptr: usize) {
+            LAST_WILL_OPEN.store(ptr, Ordering::SeqCst);
+        }
+        fn track_close(ptr: usize) {
+            LAST_DID_CLOSE.store(ptr, Ordering::SeqCst);
+        }
+
+        LAST_WILL_OPEN.store(0, Ordering::SeqCst);
+        LAST_DID_CLOSE.store(0, Ordering::SeqCst);
+        *ACTIVE_DROPDOWNS.lock().unwrap() = vec![OpenMenuDropdown {
+            owner_nswin: 0,
+            owner_win_id: 0,
+            top_index: 0,
+            menu_ptr: menu,
+            popup_win_id,
+            popup_x: 100,
+            popup_y: 100,
+            popup_w: pw,
+            popup_h: ph,
+            hovered_row: None,
+            rows: rows.clone(),
+        }];
+
+        let hover_sub = x11_backend::X11Event::MouseMove {
+            win_id: popup_win_id,
+            x: 20,
+            y: rows[2].y_top + 4,
+            state: 0,
+        };
+        assert_eq!(
+            handle_x11_event(&hover_sub, no_nswin, track_open, track_close),
+            MenuEventAction::Consumed
+        );
+        assert_eq!(LAST_WILL_OPEN.load(Ordering::SeqCst), sub_menu);
+        {
+            let stack = ACTIVE_DROPDOWNS.lock().unwrap();
+            assert_eq!(stack[0].hovered_row, Some(2));
+        }
+
+        let hover_regular = x11_backend::X11Event::MouseMove {
+            win_id: popup_win_id,
+            x: 20,
+            y: rows[0].y_top + 4,
+            state: 0,
+        };
+        assert_eq!(
+            handle_x11_event(&hover_regular, no_nswin, track_open, track_close),
+            MenuEventAction::Consumed
+        );
+        assert_eq!(LAST_DID_CLOSE.load(Ordering::SeqCst), sub_menu);
+        {
+            let stack = ACTIVE_DROPDOWNS.lock().unwrap();
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack[0].hovered_row, Some(0));
+        }
+
+        // Only remove fake popup entry (popup_win_id wasn't created via X11 backend).
+        close_dropdowns_from(1, noop_hook);
+        ACTIVE_DROPDOWNS.lock().unwrap().clear();
     }
 }
