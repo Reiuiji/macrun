@@ -1422,6 +1422,101 @@ pub extern "C" fn ct_return_null() -> *mut c_void {
     core::ptr::null_mut()
 }
 
+pub extern "C" fn ct_get_core_text_version() -> u32 {
+    0x000D_0000
+}
+
+pub extern "C" fn ct_font_get_type_id() -> u64 {
+    0x4354_466e
+}
+
+pub extern "C" fn ct_font_descriptor_get_type_id() -> u64 {
+    0x4354_4473
+}
+
+pub extern "C" fn ct_run_get_type_id() -> u64 {
+    0x4354_526e
+}
+
+pub extern "C" fn ct_font_get_glyph_count(_font: *const c_void) -> isize {
+    256
+}
+
+pub extern "C" fn ct_font_descriptor_is_system_ui_font(_desc: *const c_void) -> u8 {
+    0
+}
+
+pub extern "C" fn ct_font_copy_localized_name(
+    font: *const c_void,
+    _name_key: *const c_void,
+    actual_lang: *mut *const c_void,
+) -> *mut c_void {
+    if !actual_lang.is_null() {
+        unsafe { *actual_lang = core::ptr::null() };
+    }
+    ct_font_copy_family_name(font)
+}
+
+pub extern "C" fn ct_font_create_copy_with_attributes(
+    font: *const c_void,
+    size: f64,
+    _matrix: *const c_void,
+    _attrs: *const c_void,
+) -> *mut c_void {
+    if let Some(f) = unsafe { as_ct_font(font) } {
+        let sz = if size > 0.0 && size.is_finite() {
+            size
+        } else {
+            f.size
+        };
+        return alloc_font_for(&f.family, sz, f.bold, f.italic, f.face_idx);
+    }
+    alloc_font_for("Helvetica", size, false, false, None)
+}
+
+pub extern "C" fn ct_font_create_copy_with_symbolic_traits(
+    font: *const c_void,
+    size: f64,
+    _matrix: *const c_void,
+    sym_trait_value: u32,
+    sym_trait_mask: u32,
+) -> *mut c_void {
+    if let Some(f) = unsafe { as_ct_font(font) } {
+        let sz = if size > 0.0 && size.is_finite() {
+            size
+        } else {
+            f.size
+        };
+        let italic = if (sym_trait_mask & 1) != 0 {
+            (sym_trait_value & 1) != 0
+        } else {
+            f.italic
+        };
+        let bold = if (sym_trait_mask & 2) != 0 {
+            (sym_trait_value & 2) != 0
+        } else {
+            f.bold
+        };
+        return alloc_font_for(&f.family, sz, bold, italic, None);
+    }
+    alloc_font_for(
+        "Helvetica",
+        size,
+        (sym_trait_value & sym_trait_mask & 2) != 0,
+        (sym_trait_value & sym_trait_mask & 1) != 0,
+        None,
+    )
+}
+
+pub extern "C" fn ct_font_create_for_string(
+    current_font: *const c_void,
+    _string: *const c_void,
+    _range_loc: isize,
+    _range_len: isize,
+) -> *mut c_void {
+    ct_font_create_copy_with_attributes(current_font, 0.0, core::ptr::null(), core::ptr::null())
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -1488,6 +1583,23 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_kCTFontCascadeListAttribute", &raw const CT_KEY_CELLS[13]);
     reg!("_kCTFontFullNameKey", &raw const CT_KEY_CELLS[14]);
     reg!("_kCTFontPostScriptNameKey", &raw const CT_KEY_CELLS[15]);
+    reg!("_CTGetCoreTextVersion", ct_get_core_text_version);
+    reg!("_CTFontGetTypeID", ct_font_get_type_id);
+    reg!("_CTFontDescriptorGetTypeID", ct_font_descriptor_get_type_id);
+    reg!("_CTRunGetTypeID", ct_run_get_type_id);
+    reg!("_CTFontGetGlyphCount", ct_font_get_glyph_count);
+    reg!("_CTFontDescriptorIsSystemUIFont", ct_font_descriptor_is_system_ui_font);
+    reg!("_CTFontDescriptorCopyLocalizedAttribute", ct_return_null);
+    reg!("_CTFontCopyAvailableTables", ct_return_null);
+    reg!("_CTFontCopyCharacterSet", ct_return_null);
+    reg!("_CTFontCopyLocalizedName", ct_font_copy_localized_name);
+    reg!("_CTFontCopyVariation", ct_return_null);
+    reg!("_CTFontCopyVariationAxes", ct_return_null);
+    reg!("_CTFontCollectionCreateFromAvailableFonts", ct_return_null);
+    reg!("_CTFontCollectionCreateMatchingFontDescriptors", ct_return_null);
+    reg!("_CTFontCreateCopyWithAttributes", ct_font_create_copy_with_attributes);
+    reg!("_CTFontCreateCopyWithSymbolicTraits", ct_font_create_copy_with_symbolic_traits);
+    reg!("_CTFontCreateForString", ct_font_create_for_string);
 }
 
 #[cfg(test)]

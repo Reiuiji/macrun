@@ -1,0 +1,607 @@
+//! Extended `libobjc.A.dylib`, AppKit, Foundation, and Apple framework ABI shims and class stubs.
+
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+use crate::cf::create_cf_string_from_str;
+use crate::dispatch::block_copy;
+use crate::objc::{
+    DYNAMIC_METHODS, OBJC_CLASS_MAGIC, OBJC_CLASS_NSARRAY, OBJC_CLASS_NSDICTIONARY,
+    OBJC_CLASS_NSOBJECT, OBJC_EMPTY_CACHE, OBJC_META_NSCURSOR, OBJC_META_NSTRACKINGAREA,
+    OBJC_METACLASS_NSOBJECT, ObjcClass, objc_autorelease, objc_msg_send, objc_retain,
+};
+
+/// Objective-C exception type descriptor (`_OBJC_EHTYPE_id`).
+#[repr(C)]
+pub struct ObjcEhType {
+    pub vtable: usize,
+    pub name: *const c_char,
+    pub cls: *const c_void,
+}
+
+unsafe impl Sync for ObjcEhType {}
+unsafe impl Send for ObjcEhType {}
+
+pub static OBJC_EHTYPE_ID: ObjcEhType = ObjcEhType {
+    vtable: 0,
+    name: c"id".as_ptr(),
+    cls: core::ptr::null(),
+};
+
+/// Minimal Objective-C singleton object layout with an `isa` pointer.
+#[repr(C)]
+pub struct ExtraSingleton {
+    pub isa: *const ObjcClass,
+}
+
+unsafe impl Sync for ExtraSingleton {}
+unsafe impl Send for ExtraSingleton {}
+
+/// Pointer cell holding a constant Objective-C singleton reference (e.g., `UTType * const`).
+#[repr(transparent)]
+pub struct ExtraSingletonPtr(pub *const ExtraSingleton);
+
+unsafe impl Sync for ExtraSingletonPtr {}
+unsafe impl Send for ExtraSingletonPtr {}
+
+pub static NS_ARRAY0_STRUCT: ExtraSingleton = ExtraSingleton {
+    isa: &raw const OBJC_CLASS_NSARRAY,
+};
+
+pub static NS_DICTIONARY0_STRUCT: ExtraSingleton = ExtraSingleton {
+    isa: &raw const OBJC_CLASS_NSDICTIONARY,
+};
+
+static UTTYPE_INTERNET_LOCATION_OBJ: ExtraSingleton = ExtraSingleton {
+    isa: &raw const OBJC_CLASS_UTTYPE,
+};
+
+static UTTYPE_INTERNET_SHORTCUT_OBJ: ExtraSingleton = ExtraSingleton {
+    isa: &raw const OBJC_CLASS_UTTYPE,
+};
+
+pub static UTTYPE_INTERNET_LOCATION_CELL: ExtraSingletonPtr =
+    ExtraSingletonPtr(&raw const UTTYPE_INTERNET_LOCATION_OBJ);
+
+pub static UTTYPE_INTERNET_SHORTCUT_CELL: ExtraSingletonPtr =
+    ExtraSingletonPtr(&raw const UTTYPE_INTERNET_SHORTCUT_OBJ);
+
+macro_rules! define_extra_objc_class {
+    ($cls:ident, $meta:ident, $name:literal) => {
+        pub static $meta: ObjcClass = ObjcClass {
+            isa: &raw const OBJC_METACLASS_NSOBJECT,
+            superclass: &raw const OBJC_METACLASS_NSOBJECT,
+            cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
+            vtable: OBJC_CLASS_MAGIC as *const c_void,
+            name: $name.as_ptr(),
+        };
+        pub static $cls: ObjcClass = ObjcClass {
+            isa: &raw const $meta,
+            superclass: &raw const OBJC_CLASS_NSOBJECT,
+            cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
+            vtable: OBJC_CLASS_MAGIC as *const c_void,
+            name: $name.as_ptr(),
+        };
+    };
+}
+
+macro_rules! for_each_extra_class {
+    ($m:ident) => {
+        $m! {
+            // AppKit (15)
+            (OBJC_CLASS_NSACCESSIBILITYREMOTEUIELEMENT, OBJC_META_NSACCESSIBILITYREMOTEUIELEMENT, "NSAccessibilityRemoteUIElement", c"NSAccessibilityRemoteUIElement", "_OBJC_CLASS_$_NSAccessibilityRemoteUIElement"),
+            (OBJC_CLASS_NSANIMATION, OBJC_META_NSANIMATION, "NSAnimation", c"NSAnimation", "_OBJC_CLASS_$_NSAnimation"),
+            (OBJC_CLASS_NSANIMATIONCONTEXT, OBJC_META_NSANIMATIONCONTEXT, "NSAnimationContext", c"NSAnimationContext", "_OBJC_CLASS_$_NSAnimationContext"),
+            (OBJC_CLASS_NSFONTDESCRIPTOR, OBJC_META_NSFONTDESCRIPTOR, "NSFontDescriptor", c"NSFontDescriptor", "_OBJC_CLASS_$_NSFontDescriptor"),
+            (OBJC_CLASS_NSMUTABLEPARAGRAPHSTYLE, OBJC_META_NSMUTABLEPARAGRAPHSTYLE, "NSMutableParagraphStyle", c"NSMutableParagraphStyle", "_OBJC_CLASS_$_NSMutableParagraphStyle"),
+            (OBJC_CLASS_NSNEXTSTEPFRAME, OBJC_META_NSNEXTSTEPFRAME, "NSNextStepFrame", c"NSNextStepFrame", "_OBJC_CLASS_$_NSNextStepFrame"),
+            (OBJC_CLASS_NSPARAGRAPHSTYLE, OBJC_META_NSPARAGRAPHSTYLE, "NSParagraphStyle", c"NSParagraphStyle", "_OBJC_CLASS_$_NSParagraphStyle"),
+            (OBJC_CLASS_NSPASTEBOARDITEM, OBJC_META_NSPASTEBOARDITEM, "NSPasteboardItem", c"NSPasteboardItem", "_OBJC_CLASS_$_NSPasteboardItem"),
+            (OBJC_CLASS_NSSCROLLER, OBJC_META_NSSCROLLER, "NSScroller", c"NSScroller", "_OBJC_CLASS_$_NSScroller"),
+            (OBJC_CLASS_NSSPEECHSYNTHESIZER, OBJC_META_NSSPEECHSYNTHESIZER, "NSSpeechSynthesizer", c"NSSpeechSynthesizer", "_OBJC_CLASS_$_NSSpeechSynthesizer"),
+            (OBJC_CLASS_NSSPELLCHECKER, OBJC_META_NSSPELLCHECKER, "NSSpellChecker", c"NSSpellChecker", "_OBJC_CLASS_$_NSSpellChecker"),
+            (OBJC_CLASS_NSTHEMEFRAME, OBJC_META_NSTHEMEFRAME, "NSThemeFrame", c"NSThemeFrame", "_OBJC_CLASS_$_NSThemeFrame"),
+            (OBJC_CLASS_NSTITLEBARACCESSORYVIEWCONTROLLER, OBJC_META_NSTITLEBARACCESSORYVIEWCONTROLLER, "NSTitlebarAccessoryViewController", c"NSTitlebarAccessoryViewController", "_OBJC_CLASS_$_NSTitlebarAccessoryViewController"),
+            (OBJC_CLASS_NSTOOLBAR, OBJC_META_NSTOOLBAR, "NSToolbar", c"NSToolbar", "_OBJC_CLASS_$_NSToolbar"),
+            (OBJC_CLASS_NSWORKSPACEOPENCONFIGURATION, OBJC_META_NSWORKSPACEOPENCONFIGURATION, "NSWorkspaceOpenConfiguration", c"NSWorkspaceOpenConfiguration", "_OBJC_CLASS_$_NSWorkspaceOpenConfiguration"),
+            // CoreFoundation (4)
+            (OBJC_CLASS_NSCALENDAR, OBJC_META_NSCALENDAR, "NSCalendar", c"NSCalendar", "_OBJC_CLASS_$_NSCalendar"),
+            (OBJC_CLASS_NSCONSTANTDICTIONARY, OBJC_META_NSCONSTANTDICTIONARY, "NSConstantDictionary", c"NSConstantDictionary", "_OBJC_CLASS_$_NSConstantDictionary"),
+            (OBJC_CLASS_NSMUTABLEDICTIONARY, OBJC_META_NSMUTABLEDICTIONARY, "NSMutableDictionary", c"NSMutableDictionary", "_OBJC_CLASS_$_NSMutableDictionary"),
+            (OBJC_CLASS_NSSET, OBJC_META_NSSET, "NSSet", c"NSSet", "_OBJC_CLASS_$_NSSet"),
+            // Foundation (14)
+            (OBJC_CLASS_NSAPPLEEVENTDESCRIPTOR, OBJC_META_NSAPPLEEVENTDESCRIPTOR, "NSAppleEventDescriptor", c"NSAppleEventDescriptor", "_OBJC_CLASS_$_NSAppleEventDescriptor"),
+            (OBJC_CLASS_NSASSERTIONHANDLER, OBJC_META_NSASSERTIONHANDLER, "NSAssertionHandler", c"NSAssertionHandler", "_OBJC_CLASS_$_NSAssertionHandler"),
+            (OBJC_CLASS_NSCHARACTERSET, OBJC_META_NSCHARACTERSET, "NSCharacterSet", c"NSCharacterSet", "_OBJC_CLASS_$_NSCharacterSet"),
+            (OBJC_CLASS_NSCONSTANTDOUBLENUMBER, OBJC_META_NSCONSTANTDOUBLENUMBER, "NSConstantDoubleNumber", c"NSConstantDoubleNumber", "_OBJC_CLASS_$_NSConstantDoubleNumber"),
+            (OBJC_CLASS_NSDATEFORMATTER, OBJC_META_NSDATEFORMATTER, "NSDateFormatter", c"NSDateFormatter", "_OBJC_CLASS_$_NSDateFormatter"),
+            (OBJC_CLASS_NSDISTRIBUTEDNOTIFICATIONCENTER, OBJC_META_NSDISTRIBUTEDNOTIFICATIONCENTER, "NSDistributedNotificationCenter", c"NSDistributedNotificationCenter", "_OBJC_CLASS_$_NSDistributedNotificationCenter"),
+            (OBJC_CLASS_NSERROR, OBJC_META_NSERROR, "NSError", c"NSError", "_OBJC_CLASS_$_NSError"),
+            (OBJC_CLASS_NSKEYEDARCHIVER, OBJC_META_NSKEYEDARCHIVER, "NSKeyedArchiver", c"NSKeyedArchiver", "_OBJC_CLASS_$_NSKeyedArchiver"),
+            (OBJC_CLASS_NSKEYEDUNARCHIVER, OBJC_META_NSKEYEDUNARCHIVER, "NSKeyedUnarchiver", c"NSKeyedUnarchiver", "_OBJC_CLASS_$_NSKeyedUnarchiver"),
+            (OBJC_CLASS_NSLAYOUTCONSTRAINT, OBJC_META_NSLAYOUTCONSTRAINT, "NSLayoutConstraint", c"NSLayoutConstraint", "_OBJC_CLASS_$_NSLayoutConstraint"),
+            (OBJC_CLASS_NSMUTABLEATTRIBUTEDSTRING, OBJC_META_NSMUTABLEATTRIBUTEDSTRING, "NSMutableAttributedString", c"NSMutableAttributedString", "_OBJC_CLASS_$_NSMutableAttributedString"),
+            (OBJC_CLASS_NSNUMBERFORMATTER, OBJC_META_NSNUMBERFORMATTER, "NSNumberFormatter", c"NSNumberFormatter", "_OBJC_CLASS_$_NSNumberFormatter"),
+            (OBJC_CLASS_NSOPERATIONQUEUE, OBJC_META_NSOPERATIONQUEUE, "NSOperationQueue", c"NSOperationQueue", "_OBJC_CLASS_$_NSOperationQueue"),
+            (OBJC_CLASS_NSPROPERTYLISTSERIALIZATION, OBJC_META_NSPROPERTYLISTSERIALIZATION, "NSPropertyListSerialization", c"NSPropertyListSerialization", "_OBJC_CLASS_$_NSPropertyListSerialization"),
+            // AVFoundation (9)
+            (OBJC_CLASS_AVCAPTUREDEVICE, OBJC_META_AVCAPTUREDEVICE, "AVCaptureDevice", c"AVCaptureDevice", "_OBJC_CLASS_$_AVCaptureDevice"),
+            (OBJC_CLASS_AVCAPTUREDEVICEDISCOVERYSESSION, OBJC_META_AVCAPTUREDEVICEDISCOVERYSESSION, "AVCaptureDeviceDiscoverySession", c"AVCaptureDeviceDiscoverySession", "_OBJC_CLASS_$_AVCaptureDeviceDiscoverySession"),
+            (OBJC_CLASS_AVCAPTUREDEVICEINPUT, OBJC_META_AVCAPTUREDEVICEINPUT, "AVCaptureDeviceInput", c"AVCaptureDeviceInput", "_OBJC_CLASS_$_AVCaptureDeviceInput"),
+            (OBJC_CLASS_AVCAPTUREPHOTOOUTPUT, OBJC_META_AVCAPTUREPHOTOOUTPUT, "AVCapturePhotoOutput", c"AVCapturePhotoOutput", "_OBJC_CLASS_$_AVCapturePhotoOutput"),
+            (OBJC_CLASS_AVCAPTUREPHOTOSETTINGS, OBJC_META_AVCAPTUREPHOTOSETTINGS, "AVCapturePhotoSettings", c"AVCapturePhotoSettings", "_OBJC_CLASS_$_AVCapturePhotoSettings"),
+            (OBJC_CLASS_AVCAPTURESESSION, OBJC_META_AVCAPTURESESSION, "AVCaptureSession", c"AVCaptureSession", "_OBJC_CLASS_$_AVCaptureSession"),
+            (OBJC_CLASS_AVCAPTURESTILLIMAGEOUTPUT, OBJC_META_AVCAPTURESTILLIMAGEOUTPUT, "AVCaptureStillImageOutput", c"AVCaptureStillImageOutput", "_OBJC_CLASS_$_AVCaptureStillImageOutput"),
+            (OBJC_CLASS_AVCAPTUREVIDEODATAOUTPUT, OBJC_META_AVCAPTUREVIDEODATAOUTPUT, "AVCaptureVideoDataOutput", c"AVCaptureVideoDataOutput", "_OBJC_CLASS_$_AVCaptureVideoDataOutput"),
+            (OBJC_CLASS_AVSAMPLEBUFFERDISPLAYLAYER, OBJC_META_AVSAMPLEBUFFERDISPLAYLAYER, "AVSampleBufferDisplayLayer", c"AVSampleBufferDisplayLayer", "_OBJC_CLASS_$_AVSampleBufferDisplayLayer"),
+            // Vision (3)
+            (OBJC_CLASS_VNDETECTBARCODESREQUEST, OBJC_META_VNDETECTBARCODESREQUEST, "VNDetectBarcodesRequest", c"VNDetectBarcodesRequest", "_OBJC_CLASS_$_VNDetectBarcodesRequest"),
+            (OBJC_CLASS_VNDETECTFACELANDMARKSREQUEST, OBJC_META_VNDETECTFACELANDMARKSREQUEST, "VNDetectFaceLandmarksRequest", c"VNDetectFaceLandmarksRequest", "_OBJC_CLASS_$_VNDetectFaceLandmarksRequest"),
+            (OBJC_CLASS_VNIMAGEREQUESTHANDLER, OBJC_META_VNIMAGEREQUESTHANDLER, "VNImageRequestHandler", c"VNImageRequestHandler", "_OBJC_CLASS_$_VNImageRequestHandler"),
+            // MediaPlayer (3)
+            (OBJC_CLASS_MPMEDIAITEMARTWORK, OBJC_META_MPMEDIAITEMARTWORK, "MPMediaItemArtwork", c"MPMediaItemArtwork", "_OBJC_CLASS_$_MPMediaItemArtwork"),
+            (OBJC_CLASS_MPNOWPLAYINGINFOCENTER, OBJC_META_MPNOWPLAYINGINFOCENTER, "MPNowPlayingInfoCenter", c"MPNowPlayingInfoCenter", "_OBJC_CLASS_$_MPNowPlayingInfoCenter"),
+            (OBJC_CLASS_MPREMOTECOMMANDCENTER, OBJC_META_MPREMOTECOMMANDCENTER, "MPRemoteCommandCenter", c"MPRemoteCommandCenter", "_OBJC_CLASS_$_MPRemoteCommandCenter"),
+            // CoreBluetooth (3)
+            (OBJC_CLASS_CBCENTRALMANAGER, OBJC_META_CBCENTRALMANAGER, "CBCentralManager", c"CBCentralManager", "_OBJC_CLASS_$_CBCentralManager"),
+            (OBJC_CLASS_CBPERIPHERALMANAGER, OBJC_META_CBPERIPHERALMANAGER, "CBPeripheralManager", c"CBPeripheralManager", "_OBJC_CLASS_$_CBPeripheralManager"),
+            (OBJC_CLASS_CBUUID, OBJC_META_CBUUID, "CBUUID", c"CBUUID", "_OBJC_CLASS_$_CBUUID"),
+            // Metal (6)
+            (OBJC_CLASS_MTLCOMMANDBUFFERDESCRIPTOR, OBJC_META_MTLCOMMANDBUFFERDESCRIPTOR, "MTLCommandBufferDescriptor", c"MTLCommandBufferDescriptor", "_OBJC_CLASS_$_MTLCommandBufferDescriptor"),
+            (OBJC_CLASS_MTLFUNCTIONCONSTANTVALUES, OBJC_META_MTLFUNCTIONCONSTANTVALUES, "MTLFunctionConstantValues", c"MTLFunctionConstantValues", "_OBJC_CLASS_$_MTLFunctionConstantValues"),
+            (OBJC_CLASS_MTLRENDERPIPELINECOLORATTACHMENTDESCRIPTOR, OBJC_META_MTLRENDERPIPELINECOLORATTACHMENTDESCRIPTOR, "MTLRenderPipelineColorAttachmentDescriptor", c"MTLRenderPipelineColorAttachmentDescriptor", "_OBJC_CLASS_$_MTLRenderPipelineColorAttachmentDescriptor"),
+            (OBJC_CLASS_MTLSHAREDEVENTLISTENER, OBJC_META_MTLSHAREDEVENTLISTENER, "MTLSharedEventListener", c"MTLSharedEventListener", "_OBJC_CLASS_$_MTLSharedEventListener"),
+            (OBJC_CLASS_MTLVERTEXATTRIBUTEDESCRIPTOR, OBJC_META_MTLVERTEXATTRIBUTEDESCRIPTOR, "MTLVertexAttributeDescriptor", c"MTLVertexAttributeDescriptor", "_OBJC_CLASS_$_MTLVertexAttributeDescriptor"),
+            (OBJC_CLASS_MTLVERTEXBUFFERLAYOUTDESCRIPTOR, OBJC_META_MTLVERTEXBUFFERLAYOUTDESCRIPTOR, "MTLVertexBufferLayoutDescriptor", c"MTLVertexBufferLayoutDescriptor", "_OBJC_CLASS_$_MTLVertexBufferLayoutDescriptor"),
+            // OpenDirectory (4)
+            (OBJC_CLASS_ODNODE, OBJC_META_ODNODE, "ODNode", c"ODNode", "_OBJC_CLASS_$_ODNode"),
+            (OBJC_CLASS_ODQUERY, OBJC_META_ODQUERY, "ODQuery", c"ODQuery", "_OBJC_CLASS_$_ODQuery"),
+            (OBJC_CLASS_ODRECORD, OBJC_META_ODRECORD, "ODRecord", c"ODRecord", "_OBJC_CLASS_$_ODRecord"),
+            (OBJC_CLASS_ODSESSION, OBJC_META_ODSESSION, "ODSession", c"ODSession", "_OBJC_CLASS_$_ODSession"),
+            // CoreImage (2)
+            (OBJC_CLASS_CIDETECTOR, OBJC_META_CIDETECTOR, "CIDetector", c"CIDetector", "_OBJC_CLASS_$_CIDetector"),
+            (OBJC_CLASS_CIIMAGE, OBJC_META_CIIMAGE, "CIImage", c"CIImage", "_OBJC_CLASS_$_CIImage"),
+            // IOBluetooth (7)
+            (OBJC_CLASS_IOBLUETOOTHDEVICE, OBJC_META_IOBLUETOOTHDEVICE, "IOBluetoothDevice", c"IOBluetoothDevice", "_OBJC_CLASS_$_IOBluetoothDevice"),
+            (OBJC_CLASS_IOBLUETOOTHDEVICEINQUIRY, OBJC_META_IOBLUETOOTHDEVICEINQUIRY, "IOBluetoothDeviceInquiry", c"IOBluetoothDeviceInquiry", "_OBJC_CLASS_$_IOBluetoothDeviceInquiry"),
+            (OBJC_CLASS_IOBLUETOOTHHOSTCONTROLLER, OBJC_META_IOBLUETOOTHHOSTCONTROLLER, "IOBluetoothHostController", c"IOBluetoothHostController", "_OBJC_CLASS_$_IOBluetoothHostController"),
+            (OBJC_CLASS_IOBLUETOOTHL2CAPCHANNEL, OBJC_META_IOBLUETOOTHL2CAPCHANNEL, "IOBluetoothL2CAPChannel", c"IOBluetoothL2CAPChannel", "_OBJC_CLASS_$_IOBluetoothL2CAPChannel"),
+            (OBJC_CLASS_IOBLUETOOTHRFCOMMCHANNEL, OBJC_META_IOBLUETOOTHRFCOMMCHANNEL, "IOBluetoothRFCOMMChannel", c"IOBluetoothRFCOMMChannel", "_OBJC_CLASS_$_IOBluetoothRFCOMMChannel"),
+            (OBJC_CLASS_IOBLUETOOTHSDPSERVICERECORD, OBJC_META_IOBLUETOOTHSDPSERVICERECORD, "IOBluetoothSDPServiceRecord", c"IOBluetoothSDPServiceRecord", "_OBJC_CLASS_$_IOBluetoothSDPServiceRecord"),
+            (OBJC_CLASS_IOBLUETOOTHSDPUUID, OBJC_META_IOBLUETOOTHSDPUUID, "IOBluetoothSDPUUID", c"IOBluetoothSDPUUID", "_OBJC_CLASS_$_IOBluetoothSDPUUID"),
+            // Remaining (6)
+            (OBJC_CLASS_UTTYPE, OBJC_META_UTTYPE, "UTType", c"UTType", "_OBJC_CLASS_$_UTType"),
+            (OBJC_CLASS_CLLOCATIONMANAGER, OBJC_META_CLLOCATIONMANAGER, "CLLocationManager", c"CLLocationManager", "_OBJC_CLASS_$_CLLocationManager"),
+            (OBJC_CLASS_CWWIFICLIENT, OBJC_META_CWWIFICLIENT, "CWWiFiClient", c"CWWiFiClient", "_OBJC_CLASS_$_CWWiFiClient"),
+            (OBJC_CLASS_GCCONTROLLER, OBJC_META_GCCONTROLLER, "GCController", c"GCController", "_OBJC_CLASS_$_GCController"),
+            (OBJC_CLASS_LACONTEXT, OBJC_META_LACONTEXT, "LAContext", c"LAContext", "_OBJC_CLASS_$_LAContext"),
+            (OBJC_CLASS_SFCERTIFICATEPANEL, OBJC_META_SFCERTIFICATEPANEL, "SFCertificatePanel", c"SFCertificatePanel", "_OBJC_CLASS_$_SFCertificatePanel")
+        }
+    };
+}
+
+macro_rules! define_all_extra_classes {
+    ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal)),* $(,)?) => {
+        $(define_extra_objc_class!($cls, $meta, $name_cstr);)*
+    };
+}
+
+for_each_extra_class!(define_all_extra_classes);
+
+/// Look up an extra built-in Objective-C class by name for `objc_lookUpClass` / `NSClassFromString`.
+pub(crate) fn lookup_extra_class(name: &str) -> Option<*const c_void> {
+    macro_rules! match_extra_class {
+        ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal)),* $(,)?) => {
+            match name {
+                $($name_str => Some((&raw const $cls) as *const c_void),)*
+                _ => None,
+            }
+        };
+    }
+    for_each_extra_class!(match_extra_class)
+}
+
+// --- libobjc.A.dylib runtime functions ---
+
+/// Objective-C personality routine; returns `_URC_CONTINUE_UNWIND` (8).
+pub extern "C" fn objc_personality_v0(
+    _version: c_int,
+    _actions: c_int,
+    _exception_class: u64,
+    _exception_object: *mut c_void,
+    _context: *mut c_void,
+) -> c_int {
+    8
+}
+
+/// Begin an Objective-C `@catch` block and return the caught exception object.
+pub extern "C" fn objc_begin_catch(exc: *mut c_void) -> *mut c_void {
+    exc
+}
+
+/// End an Objective-C `@catch` block (no-op).
+pub extern "C" fn objc_end_catch() {}
+
+/// Return the C string name of a selector, or `"<null selector>"` if null.
+pub extern "C" fn sel_get_name(sel: *const c_char) -> *const c_char {
+    if sel.is_null() {
+        c"<null selector>".as_ptr()
+    } else {
+        sel
+    }
+}
+
+/// Return the class name C string with pointer bounds and magic validation.
+pub extern "C" fn class_get_name(cls: *const ObjcClass) -> *const c_char {
+    let addr = cls as usize;
+    if addr < 0x10000 || addr >= 0x0000_7fff_ffff_ffff || (addr & 7) != 0 {
+        return c"nil".as_ptr();
+    }
+    unsafe {
+        if (*cls).vtable as usize != OBJC_CLASS_MAGIC {
+            return c"MachOClass".as_ptr();
+        }
+        if (*cls).name.is_null() {
+            c"NSObject".as_ptr()
+        } else {
+            (*cls).name
+        }
+    }
+}
+
+/// Return a default instance size of 16 bytes for stubbed classes.
+pub extern "C" fn class_get_instance_size(_cls: *const c_void) -> usize {
+    16
+}
+
+/// Look up a method implementation registered in `DYNAMIC_METHODS`, falling back to `objc_msgSend`.
+pub extern "C" fn class_get_method_implementation(
+    cls: *const c_void,
+    sel: *const c_char,
+) -> *const c_void {
+    if !sel.is_null() {
+        let sname = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
+        if let Ok(guard) = DYNAMIC_METHODS.lock() {
+            if let Some(map) = guard.as_ref() {
+                if let Some(&imp) = map.get(&(cls as usize, sname.into_owned())) {
+                    return imp as *const c_void;
+                }
+            }
+        }
+    }
+    objc_msg_send as *const () as *const c_void
+}
+
+/// Look up an Objective-C property descriptor (returns null).
+pub extern "C" fn class_get_property(_cls: *const c_void, _name: *const c_char) -> *const c_void {
+    core::ptr::null()
+}
+
+/// Exchange two method implementations (safe no-op).
+pub extern "C" fn method_exchange_implementations(_m1: *mut c_void, _m2: *mut c_void) {}
+
+/// Retain and autorelease an Objective-C object.
+pub extern "C" fn objc_retain_autorelease(obj: *mut c_void) -> *mut c_void {
+    objc_autorelease(objc_retain(obj))
+}
+
+/// Copy/retain an Objective-C block onto the heap.
+pub extern "C" fn objc_retain_block(blk: *mut c_void) -> *mut c_void {
+    block_copy(blk)
+}
+
+/// Claim an autoreleased return value without retaining.
+pub extern "C" fn objc_unsafe_claim_autoreleased_return_value(obj: *mut c_void) -> *mut c_void {
+    obj
+}
+
+/// Store a weak reference at `loc` and return `obj`.
+pub extern "C" fn objc_store_weak(loc: *mut *mut c_void, obj: *mut c_void) -> *mut c_void {
+    if !loc.is_null() {
+        unsafe { *loc = obj };
+    }
+    obj
+}
+
+/// Load and retain a weak reference from `loc`.
+pub extern "C" fn objc_load_weak_retained(loc: *const *mut c_void) -> *mut c_void {
+    if loc.is_null() {
+        core::ptr::null_mut()
+    } else {
+        objc_retain(unsafe { *loc })
+    }
+}
+
+/// Clear a weak reference slot at `loc`.
+pub extern "C" fn objc_destroy_weak(loc: *mut *mut c_void) {
+    if !loc.is_null() {
+        unsafe { *loc = core::ptr::null_mut() };
+    }
+}
+
+/// Run C++ / ARC instance destruction (returns `obj`).
+pub extern "C" fn objc_destruct_instance(obj: *mut c_void) -> *mut c_void {
+    obj
+}
+
+/// Dispose of an Objective-C object instance (returns null).
+pub extern "C" fn object_dispose(_obj: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+// --- AppKit helper functions ---
+
+/// System alert beep stub.
+pub extern "C" fn ns_beep() {}
+
+/// Fill a rectangle in the current graphics context (no-op).
+pub extern "C" fn ns_rect_fill(_x: f64, _y: f64, _w: f64, _h: f64) {}
+
+/// Initialize the AppKit text kill ring (no-op).
+pub extern "C" fn ns_initialize_kill_ring() {}
+
+/// Append a string to the AppKit kill ring (no-op).
+pub extern "C" fn ns_append_to_kill_ring(_s: *const c_void) {}
+
+/// Prepend a string to the AppKit kill ring (no-op).
+pub extern "C" fn ns_prepend_to_kill_ring(_s: *const c_void) {}
+
+/// Start a new AppKit kill ring sequence (no-op).
+pub extern "C" fn ns_new_kill_ring_sequence() {}
+
+/// Mark the AppKit kill ring as yanked (no-op).
+pub extern "C" fn ns_set_kill_ring_to_yanked_state() {}
+
+/// Yank the top string from the AppKit kill ring (returns empty `NSString`).
+pub extern "C" fn ns_yank_from_kill_ring() -> *mut c_void {
+    create_cf_string_from_str("")
+}
+
+/// Register all 113 extra `libobjc.A.dylib`, AppKit, singleton, and class/metaclass symbols.
+pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
+    macro_rules! reg {
+        ($name:expr, $ptr:expr) => {
+            s.insert($name, $ptr as *const () as usize);
+        };
+    }
+
+    // 1. libobjc.A.dylib (18)
+    reg!("_OBJC_EHTYPE_id", &raw const OBJC_EHTYPE_ID);
+    reg!("___objc_personality_v0", objc_personality_v0);
+    reg!("_objc_begin_catch", objc_begin_catch);
+    reg!("_objc_end_catch", objc_end_catch);
+    reg!("_sel_getName", sel_get_name);
+    reg!("_class_getName", class_get_name);
+    reg!("_class_getInstanceSize", class_get_instance_size);
+    reg!("_class_getMethodImplementation", class_get_method_implementation);
+    reg!("_class_getProperty", class_get_property);
+    reg!("_method_exchangeImplementations", method_exchange_implementations);
+    reg!("_objc_retainAutorelease", objc_retain_autorelease);
+    reg!("_objc_retainBlock", objc_retain_block);
+    reg!("_objc_unsafeClaimAutoreleasedReturnValue", objc_unsafe_claim_autoreleased_return_value);
+    reg!("_objc_storeWeak", objc_store_weak);
+    reg!("_objc_loadWeakRetained", objc_load_weak_retained);
+    reg!("_objc_destroyWeak", objc_destroy_weak);
+    reg!("_objc_destructInstance", objc_destruct_instance);
+    reg!("_object_dispose", object_dispose);
+
+    // 2. AppKit functions (8)
+    reg!("_NSBeep", ns_beep);
+    reg!("_NSRectFill", ns_rect_fill);
+    reg!("__NSInitializeKillRing", ns_initialize_kill_ring);
+    reg!("__NSAppendToKillRing", ns_append_to_kill_ring);
+    reg!("__NSPrependToKillRing", ns_prepend_to_kill_ring);
+    reg!("__NSNewKillRingSequence", ns_new_kill_ring_sequence);
+    reg!("__NSSetKillRingToYankedState", ns_set_kill_ring_to_yanked_state);
+    reg!("__NSYankFromKillRing", ns_yank_from_kill_ring);
+
+    // 3. Singletons (4)
+    reg!("___NSArray0__struct", &raw const NS_ARRAY0_STRUCT);
+    reg!("___NSDictionary0__struct", &raw const NS_DICTIONARY0_STRUCT);
+    reg!("_UTTypeInternetLocation", &raw const UTTYPE_INTERNET_LOCATION_CELL);
+    reg!("_UTTypeInternetShortcut", &raw const UTTYPE_INTERNET_SHORTCUT_CELL);
+
+    // 4. AppKit metaclasses (7)
+    reg!("_OBJC_METACLASS_$_NSAnimation", &raw const OBJC_META_NSANIMATION);
+    reg!("_OBJC_METACLASS_$_NSCursor", &raw const OBJC_META_NSCURSOR);
+    reg!("_OBJC_METACLASS_$_NSNextStepFrame", &raw const OBJC_META_NSNEXTSTEPFRAME);
+    reg!("_OBJC_METACLASS_$_NSSpeechSynthesizer", &raw const OBJC_META_NSSPEECHSYNTHESIZER);
+    reg!("_OBJC_METACLASS_$_NSThemeFrame", &raw const OBJC_META_NSTHEMEFRAME);
+    reg!(
+        "_OBJC_METACLASS_$_NSTitlebarAccessoryViewController",
+        &raw const OBJC_META_NSTITLEBARACCESSORYVIEWCONTROLLER
+    );
+    reg!("_OBJC_METACLASS_$_NSTrackingArea", &raw const OBJC_META_NSTRACKINGAREA);
+
+    // 5. All 76 _OBJC_CLASS_$_* classes
+    macro_rules! register_extra_classes {
+        ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal)),* $(,)?) => {
+            $(reg!($sym, &raw const $cls);)*
+        };
+    }
+    for_each_extra_class!(register_extra_classes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_symbols_inserts_all_113_symbols() {
+        let mut map = HashMap::new();
+        register_symbols(&mut map);
+        assert_eq!(map.len(), 113);
+        for (&sym, &addr) in &map {
+            assert_ne!(addr, 0, "symbol {sym} resolved to 0");
+        }
+        assert!(map.contains_key("_OBJC_EHTYPE_id"));
+        assert!(map.contains_key("___objc_personality_v0"));
+        assert!(map.contains_key("_NSBeep"));
+        assert!(map.contains_key("__NSYankFromKillRing"));
+        assert!(map.contains_key("___NSArray0__struct"));
+        assert!(map.contains_key("___NSDictionary0__struct"));
+        assert!(map.contains_key("_UTTypeInternetLocation"));
+        assert!(map.contains_key("_UTTypeInternetShortcut"));
+        assert!(map.contains_key("_OBJC_METACLASS_$_NSCursor"));
+        assert!(map.contains_key("_OBJC_METACLASS_$_NSTrackingArea"));
+        assert!(map.contains_key("_OBJC_CLASS_$_NSAnimation"));
+        assert!(map.contains_key("_OBJC_CLASS_$_SFCertificatePanel"));
+    }
+
+    #[test]
+    fn lookup_extra_class_resolves_representative_classes() {
+        let cases = [
+            ("NSAnimation", &raw const OBJC_CLASS_NSANIMATION),
+            ("NSCalendar", &raw const OBJC_CLASS_NSCALENDAR),
+            ("NSError", &raw const OBJC_CLASS_NSERROR),
+            ("AVCaptureDevice", &raw const OBJC_CLASS_AVCAPTUREDEVICE),
+            ("VNImageRequestHandler", &raw const OBJC_CLASS_VNIMAGEREQUESTHANDLER),
+            ("MPNowPlayingInfoCenter", &raw const OBJC_CLASS_MPNOWPLAYINGINFOCENTER),
+            ("CBCentralManager", &raw const OBJC_CLASS_CBCENTRALMANAGER),
+            ("MTLCommandBufferDescriptor", &raw const OBJC_CLASS_MTLCOMMANDBUFFERDESCRIPTOR),
+            ("ODSession", &raw const OBJC_CLASS_ODSESSION),
+            ("CIImage", &raw const OBJC_CLASS_CIIMAGE),
+            ("IOBluetoothDevice", &raw const OBJC_CLASS_IOBLUETOOTHDEVICE),
+            ("UTType", &raw const OBJC_CLASS_UTTYPE),
+            ("CLLocationManager", &raw const OBJC_CLASS_CLLOCATIONMANAGER),
+            ("SFCertificatePanel", &raw const OBJC_CLASS_SFCERTIFICATEPANEL),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(lookup_extra_class(name), Some(expected as *const c_void));
+        }
+        assert_eq!(lookup_extra_class("DefinitelyNotAClass"), None);
+    }
+
+    #[test]
+    fn class_get_name_validates_bounds_magic_and_name() {
+        unsafe {
+            assert_eq!(
+                CStr::from_ptr(class_get_name(core::ptr::null())).to_str().unwrap(),
+                "nil"
+            );
+            assert_eq!(
+                CStr::from_ptr(class_get_name(0x1000 as *const ObjcClass)).to_str().unwrap(),
+                "nil"
+            );
+            assert_eq!(
+                CStr::from_ptr(class_get_name(0x0000_8000_0000_0000 as *const ObjcClass))
+                    .to_str()
+                    .unwrap(),
+                "nil"
+            );
+            let unaligned = ((&raw const OBJC_CLASS_UTTYPE) as usize + 1) as *const ObjcClass;
+            assert_eq!(CStr::from_ptr(class_get_name(unaligned)).to_str().unwrap(), "nil");
+
+            assert_eq!(
+                CStr::from_ptr(class_get_name(&raw const OBJC_CLASS_UTTYPE))
+                    .to_str()
+                    .unwrap(),
+                "UTType"
+            );
+
+            let unnamed_magic = ObjcClass {
+                isa: &raw const OBJC_METACLASS_NSOBJECT,
+                superclass: &raw const OBJC_CLASS_NSOBJECT,
+                cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
+                vtable: OBJC_CLASS_MAGIC as *const c_void,
+                name: core::ptr::null(),
+            };
+            assert_eq!(
+                CStr::from_ptr(class_get_name(&raw const unnamed_magic))
+                    .to_str()
+                    .unwrap(),
+                "NSObject"
+            );
+
+            let non_magic = ObjcClass {
+                isa: core::ptr::null(),
+                superclass: core::ptr::null(),
+                cache: core::ptr::null(),
+                vtable: core::ptr::null(),
+                name: c"Ignored".as_ptr(),
+            };
+            assert_eq!(
+                CStr::from_ptr(class_get_name(&raw const non_magic))
+                    .to_str()
+                    .unwrap(),
+                "MachOClass"
+            );
+        }
+    }
+
+    #[test]
+    fn sel_get_name_handles_null_and_valid_selector() {
+        unsafe {
+            assert_eq!(
+                CStr::from_ptr(sel_get_name(core::ptr::null())).to_str().unwrap(),
+                "<null selector>"
+            );
+            let sel = c"viewDidLoad".as_ptr();
+            assert_eq!(sel_get_name(sel), sel);
+            assert_eq!(CStr::from_ptr(sel_get_name(sel)).to_str().unwrap(), "viewDidLoad");
+        }
+    }
+
+    #[test]
+    fn weak_reference_helpers_round_trip_and_handle_null() {
+        let mut slot: *mut c_void = core::ptr::null_mut();
+        let dummy = 0x1234_5678usize as *mut c_void;
+
+        assert_eq!(objc_store_weak(&raw mut slot, dummy), dummy);
+        assert_eq!(slot, dummy);
+        assert_eq!(objc_load_weak_retained(&raw const slot), dummy);
+
+        objc_destroy_weak(&raw mut slot);
+        assert!(slot.is_null());
+        assert!(objc_load_weak_retained(&raw const slot).is_null());
+
+        assert_eq!(objc_store_weak(core::ptr::null_mut(), dummy), dummy);
+        assert!(objc_load_weak_retained(core::ptr::null()).is_null());
+        objc_destroy_weak(core::ptr::null_mut());
+    }
+
+    #[test]
+    fn uttype_singletons_dereference_to_uttype_isa() {
+        let mut map = HashMap::new();
+        register_symbols(&mut map);
+
+        for sym in ["_UTTypeInternetLocation", "_UTTypeInternetShortcut"] {
+            let cell_addr = map[sym];
+            unsafe {
+                let obj_ptr = *(cell_addr as *const *const ExtraSingleton);
+                assert!(!obj_ptr.is_null());
+                assert_eq!((*obj_ptr).isa, &raw const OBJC_CLASS_UTTYPE);
+                assert_eq!(
+                    CStr::from_ptr(class_get_name((*obj_ptr).isa)).to_str().unwrap(),
+                    "UTType"
+                );
+            }
+        }
+
+        let arr0 = map["___NSArray0__struct"] as *const ExtraSingleton;
+        let dict0 = map["___NSDictionary0__struct"] as *const ExtraSingleton;
+        unsafe {
+            assert_eq!((*arr0).isa, &raw const OBJC_CLASS_NSARRAY);
+            assert_eq!((*dict0).isa, &raw const OBJC_CLASS_NSDICTIONARY);
+        }
+    }
+
+    #[test]
+    fn runtime_and_kill_ring_stubs_behave_safely() {
+        assert_eq!(objc_personality_v0(1, 1, 0, core::ptr::null_mut(), core::ptr::null_mut()), 8);
+        let ptr = 0x2000_0000usize as *mut c_void;
+        assert_eq!(objc_begin_catch(ptr), ptr);
+        objc_end_catch();
+        assert_eq!(class_get_instance_size(core::ptr::null()), 16);
+        assert!(class_get_property(core::ptr::null(), core::ptr::null()).is_null());
+        assert_eq!(
+            class_get_method_implementation(core::ptr::null(), core::ptr::null()),
+            objc_msg_send as *const () as *const c_void
+        );
+        assert_eq!(objc_retain_autorelease(ptr), ptr);
+        assert_eq!(objc_unsafe_claim_autoreleased_return_value(ptr), ptr);
+        assert_eq!(objc_destruct_instance(ptr), ptr);
+        assert!(object_dispose(ptr).is_null());
+        assert!(!ns_yank_from_kill_ring().is_null());
+    }
+}

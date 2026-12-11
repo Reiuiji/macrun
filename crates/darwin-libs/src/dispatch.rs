@@ -83,6 +83,14 @@ pub static DISPATCH_SOURCE_TYPE_VNODE: [u64; 4] = [0; 4];
 pub static DISPATCH_SOURCE_TYPE_SIGNAL: [u64; 4] = [0; 4];
 #[unsafe(no_mangle)]
 pub static DISPATCH_SOURCE_TYPE_DATA_ADD: [u64; 4] = [0; 4];
+#[unsafe(no_mangle)]
+pub static DISPATCH_SOURCE_TYPE_MACH_RECV: [u64; 4] = [0; 4];
+#[unsafe(no_mangle)]
+pub static DISPATCH_SOURCE_TYPE_MEMORYPRESSURE: [u64; 4] = [0; 4];
+#[unsafe(no_mangle)]
+pub static DISPATCH_SOURCE_TYPE_PROC: [u64; 4] = [0; 4];
+#[unsafe(no_mangle)]
+pub static OS_ACTIVITY_CURRENT: [u64; 4] = [0; 4];
 
 struct DispatchQueue {
     label: String,
@@ -245,6 +253,20 @@ pub extern "C" fn dispatch_source_create() -> *mut c_void {
     })) as *mut c_void
 }
 
+pub extern "C" fn dispatch_source_merge_data(_source: *mut c_void, _value: usize) {}
+
+pub extern "C" fn dispatch_data_create(
+    _buffer: *const c_void,
+    _size: usize,
+    _queue: *mut c_void,
+    _destructor: *const c_void,
+) -> *mut c_void {
+    Box::into_raw(Box::new(DispatchQueue {
+        label: "data".to_string(),
+        ctx: 0,
+    })) as *mut c_void
+}
+
 pub extern "C" fn dispatch_set_context(obj: *mut c_void, ctx: *mut c_void) {
     if !obj.is_null() && obj != (&raw const DISPATCH_MAIN_Q) as *mut c_void {
         let q = unsafe { &mut *(obj as *mut DispatchQueue) };
@@ -403,6 +425,24 @@ pub extern "C" fn os_log_type_enabled(_oslog: *const c_void, _log_type: u8) -> u
 
 pub extern "C" fn os_log_noop() {}
 
+pub extern "C" fn os_activity_create(
+    _description: *const c_char,
+    _parent: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    (&raw const OS_ACTIVITY_CURRENT) as *mut c_void
+}
+
+pub extern "C" fn os_activity_scope_enter(_activity: *mut c_void, _state: *mut c_void) {}
+
+pub extern "C" fn os_activity_scope_leave(_state: *mut c_void) {}
+
+pub extern "C" fn os_signpost_enabled(_log: *const c_void) -> u8 {
+    0
+}
+
+pub extern "C" fn os_signpost_emit_with_name_impl() {}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -419,6 +459,9 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("__dispatch_source_type_vnode", &raw const DISPATCH_SOURCE_TYPE_VNODE);
     reg!("__dispatch_source_type_signal", &raw const DISPATCH_SOURCE_TYPE_SIGNAL);
     reg!("__dispatch_source_type_data_add", &raw const DISPATCH_SOURCE_TYPE_DATA_ADD);
+    reg!("__dispatch_source_type_mach_recv", &raw const DISPATCH_SOURCE_TYPE_MACH_RECV);
+    reg!("__dispatch_source_type_memorypressure", &raw const DISPATCH_SOURCE_TYPE_MEMORYPRESSURE);
+    reg!("__dispatch_source_type_proc", &raw const DISPATCH_SOURCE_TYPE_PROC);
     reg!("_dispatch_once", dispatch_once);
     reg!("_dispatch_once_f", dispatch_once_f);
     reg!("_dispatch_get_global_queue", dispatch_get_global_queue);
@@ -445,6 +488,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_dispatch_group_async", dispatch_after_noop);
     reg!("_dispatch_group_notify", dispatch_after_noop);
     reg!("_dispatch_source_create", dispatch_source_create);
+    reg!("_dispatch_source_merge_data", dispatch_source_merge_data);
+    reg!("_dispatch_data_create", dispatch_data_create);
     reg!("_dispatch_source_set_event_handler", dispatch_after_noop);
     reg!("_dispatch_source_set_event_handler_f", dispatch_after_noop);
     reg!("_dispatch_source_set_cancel_handler", dispatch_after_noop);
@@ -470,6 +515,12 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("__os_log_fault_impl", os_log_noop);
     reg!("__os_log_debug_impl", os_log_noop);
     reg!("_os_release", dispatch_release);
+    reg!("__os_activity_current", &raw const OS_ACTIVITY_CURRENT);
+    reg!("__os_activity_create", os_activity_create);
+    reg!("_os_activity_scope_enter", os_activity_scope_enter);
+    reg!("_os_activity_scope_leave", os_activity_scope_leave);
+    reg!("_os_signpost_enabled", os_signpost_enabled);
+    reg!("__os_signpost_emit_with_name_impl", os_signpost_emit_with_name_impl);
 
     // C++ new / delete & guards
     reg!("__Znwm", cpp_new);

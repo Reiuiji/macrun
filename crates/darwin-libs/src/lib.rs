@@ -7,19 +7,26 @@
 
 pub mod cf;
 pub mod dispatch;
+pub mod framework_keys;
+pub mod kqueue;
+pub mod launchd;
+pub mod mach;
 pub mod mdns;
+pub mod media;
 pub(crate) mod menubar;
 pub mod net;
 pub mod objc;
+pub mod objc_extra;
+pub mod vdsp;
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use darwin_abi::errno::{DARWIN_EINVAL, linux_to_darwin_errno};
+use darwin_abi::errno::{DARWIN_EAGAIN, DARWIN_EINVAL, linux_to_darwin_errno};
 use darwin_abi::flags::{
     darwin_to_linux_clock_id, darwin_to_linux_mmap_flags, darwin_to_linux_open_flags,
     darwin_to_linux_signal,
@@ -30,10 +37,6 @@ use darwin_dyld::SymbolResolver;
 use darwin_sys::linux::{
     NR_CLOCK_GETTIME, NR_FSTAT, NR_GETRANDOM, NR_LSTAT, NR_MMAP, NR_OPEN, NR_STAT,
     decode_linux_ret, raw_syscall2, raw_syscall3, raw_syscall6,
-};
-use darwin_sys::mach::{
-    MACH_HOST_SELF_PORT, MACH_TASK_SELF_PORT, MACH_THREAD_SELF_PORT, MachTimebaseInfo,
-    mach_absolute_time_ns,
 };
 use darwin_sys::{SyscallResult, dispatch_darwin_syscall, sysctl, vfs};
 
@@ -47,9 +50,6 @@ static MAIN_IMAGE_HEADER: std::sync::atomic::AtomicUsize =
 
 #[unsafe(no_mangle)]
 static DARWIN_STACK_CHK_GUARD: u64 = 0x000d_0a00_5a5a_cafe;
-
-#[unsafe(no_mangle)]
-static mut DARWIN_MACH_TASK_SELF: u32 = MACH_TASK_SELF_PORT;
 
 pub fn get_executable_path() -> String {
     EXECUTABLE_PATH
@@ -87,6 +87,7 @@ unsafe extern "C" {
     static mut stdin: *mut c_void;
     static mut stdout: *mut c_void;
     static mut stderr: *mut c_void;
+    static mut environ: *mut *mut c_char;
 
     fn __errno_location() -> *mut c_int;
 
@@ -136,6 +137,7 @@ unsafe extern "C" {
     fn getchar() -> c_int;
     fn fgetc(stream: *mut c_void) -> c_int;
     fn fgets(s: *mut c_char, n: c_int, stream: *mut c_void) -> *mut c_char;
+    fn getline(lineptr: *mut *mut c_char, n: *mut usize, stream: *mut c_void) -> isize;
     fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void;
     fn fdopen(fd: c_int, mode: *const c_char) -> *mut c_void;
     fn fclose(stream: *mut c_void) -> c_int;
@@ -159,6 +161,7 @@ unsafe extern "C" {
     fn free(ptr: *mut c_void);
     fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
     fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void;
+    fn malloc_usable_size(ptr: *mut c_void) -> usize;
 
     // Memory & strings
     fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
@@ -226,6 +229,7 @@ unsafe extern "C" {
     fn labs(j: c_long) -> c_long;
     fn rand() -> c_int;
     fn srand(seed: c_uint);
+    fn srandom(seed: c_uint);
 
     // Process / env / POSIX
     fn exit(status: c_int) -> !;
@@ -245,6 +249,16 @@ unsafe extern "C" {
     fn getgid() -> c_uint;
     fn getegid() -> c_uint;
     fn isatty(fd: c_int) -> c_int;
+    fn fork() -> c_int;
+    fn execve(
+        path: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int;
+    fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+    fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+    fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
@@ -270,6 +284,7 @@ unsafe extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn opendir(name: *const c_char) -> *mut c_void;
     fn readdir(dirp: *mut c_void) -> *mut LinuxDirent;
+    fn rewinddir(dirp: *mut c_void);
     fn closedir(dirp: *mut c_void) -> c_int;
     fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
     fn sem_open(name: *const c_char, oflag: c_int, ...) -> *mut c_void;
@@ -326,9 +341,15 @@ unsafe extern "C" {
     fn pthread_rwlock_unlock(rwlock: *mut c_void) -> c_int;
     fn pthread_equal(t1: c_ulong, t2: c_ulong) -> c_int;
     fn pthread_key_create(key: *mut c_uint, destructor: *const c_void) -> c_int;
-    fn pthread_key_delete(key: c_uint) -> c_int;
-    fn pthread_getspecific(key: c_uint) -> *mut c_void;
     fn pthread_setspecific(key: c_uint, value: *const c_void) -> c_int;
+    fn pthread_getattr_np(thread: c_ulong, attr: *mut c_void) -> c_int;
+    fn pthread_attr_getstack(
+        attr: *const c_void,
+        stackaddr: *mut *mut c_void,
+        stacksize: *mut usize,
+    ) -> c_int;
+    fn pthread_attr_destroy(attr: *mut c_void) -> c_int;
+    fn pthread_getname_np(thread: c_ulong, name: *mut c_char, len: usize) -> c_int;
     fn sched_yield() -> c_int;
     fn gethostname(name: *mut c_char, len: usize) -> c_int;
     fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
@@ -603,6 +624,13 @@ extern "C" fn darwin_readdir_r(
     fill_darwin_dirent(unsafe { &mut *entry }, unsafe { &*ent });
     unsafe { *result = entry };
     0
+}
+
+extern "C" fn darwin_rewinddir(dirp: *mut c_void) {
+    if !dirp.is_null() {
+        let d = unsafe { &mut *(dirp as *mut DarwinDir) };
+        unsafe { rewinddir(d.host_dir) };
+    }
 }
 
 extern "C" fn darwin_closedir(dirp: *mut c_void) -> c_int {
@@ -963,28 +991,9 @@ extern "C" fn darwin_sysctlbyname(
     }
 }
 
-extern "C" fn darwin_mach_absolute_time() -> u64 {
-    mach_absolute_time_ns()
-}
-
-extern "C" fn darwin_mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int {
-    if !info.is_null() {
-        unsafe {
-            (*info).numer = 1;
-            (*info).denom = 1;
-        }
-        0
-    } else {
-        4 // KERN_INVALID_ARGUMENT
-    }
-}
-
-extern "C" fn darwin_mach_host_self() -> u32 {
-    MACH_HOST_SELF_PORT
-}
-
-extern "C" fn darwin_mach_thread_self() -> u32 {
-    MACH_THREAD_SELF_PORT
+extern "C" fn darwin_close(fd: c_int) -> c_int {
+    kqueue::on_fd_closed(fd);
+    unsafe { close(fd) }
 }
 
 extern "C" fn darwin_arc4random_buf(buf: *mut c_void, nbytes: usize) {
@@ -1198,21 +1207,124 @@ struct GuestThreadStart {
     arg: *mut c_void,
 }
 
-extern "C" fn guest_thread_trampoline(raw: *mut c_void) -> *mut c_void {
-    let start = unsafe { Box::from_raw(raw as *mut GuestThreadStart) };
-    let mut tsd_page = vec![0u64; 512];
-    let tsd_base = tsd_page.as_mut_ptr() as u64;
-    tsd_page[0] = unsafe { pthread_self() } as u64;
+/// Slots `0..255` are reserved for Darwin static TSD (`%gs:0x0` = `pthread_self()`);
+/// dynamic `pthread_key_create` keys start at `256` (within Darwin `PTHREAD_KEYS_MAX = 512`).
+const DARWIN_TSD_USER_BASE: usize = 256;
+const DARWIN_TSD_SLOTS: usize = 1280;
+const DARWIN_PTHREAD_DESTRUCTOR_ITERATIONS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct DarwinKeySlot {
+    in_use: bool,
+    destructor: Option<extern "C" fn(*mut c_void)>,
+}
+
+static DARWIN_KEY_IN_USE: [AtomicBool; DARWIN_TSD_SLOTS] =
+    [const { AtomicBool::new(false) }; DARWIN_TSD_SLOTS];
+
+static DARWIN_TSD_KEYS: LazyLock<Mutex<Vec<DarwinKeySlot>>> = LazyLock::new(|| {
+    Mutex::new(vec![
+        DarwinKeySlot {
+            in_use: false,
+            destructor: None,
+        };
+        DARWIN_TSD_SLOTS
+    ])
+});
+
+static TSD_EXIT_KEY: LazyLock<c_uint> = LazyLock::new(|| {
+    let mut k: c_uint = 0;
+    let rc = unsafe { pthread_key_create(&raw mut k, darwin_tsd_thread_exit as *const c_void) };
+    assert_eq!(rc, 0, "pthread_key_create for TSD_EXIT_KEY failed");
+    k
+});
+
+thread_local! {
+    /// Raw pointer to this thread's heap-allocated `[u64; DARWIN_TSD_SLOTS]` page installed in `%gs`.
+    /// Stored as a raw pointer so Rust TLS teardown does not free it before glibc runs `darwin_tsd_thread_exit`.
+    static THREAD_TSD_PTR: Cell<*mut u64> = const { Cell::new(core::ptr::null_mut()) };
+}
+
+#[inline]
+fn current_thread_tsd_if_init() -> *mut u64 {
+    THREAD_TSD_PTR
+        .try_with(|c| c.get())
+        .unwrap_or(core::ptr::null_mut())
+}
+
+/// Initialize (idempotently) the current thread's `%gs`-indexed Darwin TSD page and arm
+/// thread-exit destructor cleanup via glibc's `TSD_EXIT_KEY`.
+pub fn init_thread_tsd() -> *mut u64 {
+    let existing = current_thread_tsd_if_init();
+    if !existing.is_null() {
+        return existing;
+    }
+
+    let mut page = Box::new([0u64; DARWIN_TSD_SLOTS]);
+    page[0] = unsafe { pthread_self() } as u64;
+    let ptr = Box::into_raw(page) as *mut u64;
+
     unsafe {
-        let _ = darwin_sys::linux::raw_syscall2(
+        let _ = raw_syscall2(
             darwin_sys::linux::NR_ARCH_PRCTL,
             darwin_sys::linux::ARCH_SET_GS,
-            tsd_base,
+            ptr as u64,
         );
     }
-    let ret = (start.func)(start.arg);
-    drop(tsd_page);
-    ret
+    let _ = THREAD_TSD_PTR.try_with(|c| c.set(ptr));
+    let exit_key = *TSD_EXIT_KEY;
+    unsafe {
+        let _ = pthread_setspecific(exit_key, ptr as *const c_void);
+    }
+    ptr
+}
+
+extern "C" fn darwin_tsd_thread_exit(raw: *mut c_void) {
+    let ptr = raw as *mut u64;
+    if ptr.is_null() {
+        return;
+    }
+
+    for _pass in 0..DARWIN_PTHREAD_DESTRUCTOR_ITERATIONS {
+        let mut called = false;
+        for dk in DARWIN_TSD_USER_BASE..DARWIN_TSD_SLOTS {
+            let val = unsafe { *ptr.add(dk) };
+            if val == 0 {
+                continue;
+            }
+            let dtor = {
+                let slots = DARWIN_TSD_KEYS.lock().unwrap();
+                let slot = slots[dk];
+                if slot.in_use { slot.destructor } else { None }
+            };
+            unsafe {
+                *ptr.add(dk) = 0;
+            }
+            if let Some(dtor) = dtor {
+                dtor(val as *mut c_void);
+                called = true;
+            }
+        }
+        if !called {
+            break;
+        }
+    }
+
+    let _ = THREAD_TSD_PTR.try_with(|c| c.set(core::ptr::null_mut()));
+    unsafe {
+        let _ = raw_syscall2(
+            darwin_sys::linux::NR_ARCH_PRCTL,
+            darwin_sys::linux::ARCH_SET_GS,
+            0,
+        );
+        drop(Box::from_raw(ptr as *mut [u64; DARWIN_TSD_SLOTS]));
+    }
+}
+
+extern "C" fn guest_thread_trampoline(raw: *mut c_void) -> *mut c_void {
+    let start = unsafe { Box::from_raw(raw as *mut GuestThreadStart) };
+    let _ = init_thread_tsd();
+    (start.func)(start.arg)
 }
 
 extern "C" fn darwin_pthread_create(
@@ -1815,36 +1927,88 @@ extern "C" fn darwin_pthread_key_create(key: *mut usize, destructor: *const c_vo
     if key.is_null() {
         return DARWIN_EINVAL;
     }
-    let mut lk: c_uint = 0;
-    let rc = unsafe { pthread_key_create(&raw mut lk, destructor) };
-    if rc == 0 {
-        unsafe { *key = lk as usize };
-        0
+    let dtor: Option<extern "C" fn(*mut c_void)> = if destructor.is_null() {
+        None
     } else {
-        linux_to_darwin_errno(rc)
+        Some(unsafe { core::mem::transmute::<*const c_void, extern "C" fn(*mut c_void)>(destructor) })
+    };
+
+    let allocated = {
+        let mut slots = DARWIN_TSD_KEYS.lock().unwrap();
+        let found = (DARWIN_TSD_USER_BASE..DARWIN_TSD_SLOTS).find(|&dk| !slots[dk].in_use);
+        match found {
+            Some(dk) => {
+                slots[dk] = DarwinKeySlot {
+                    in_use: true,
+                    destructor: dtor,
+                };
+                DARWIN_KEY_IN_USE[dk].store(true, Ordering::Release);
+                Some(dk)
+            }
+            None => None,
+        }
+    };
+
+    let Some(dk) = allocated else {
+        return DARWIN_EAGAIN;
+    };
+
+    let ptr = current_thread_tsd_if_init();
+    if !ptr.is_null() {
+        unsafe {
+            *ptr.add(dk) = 0;
+        }
     }
+    unsafe {
+        *key = dk;
+    }
+    0
 }
 
 extern "C" fn darwin_pthread_key_delete(key: usize) -> c_int {
-    let rc = unsafe { pthread_key_delete(key as c_uint) };
-    if rc == 0 {
-        0
-    } else {
-        linux_to_darwin_errno(rc)
+    if key >= DARWIN_TSD_SLOTS {
+        return DARWIN_EINVAL;
     }
+    if key >= DARWIN_TSD_USER_BASE {
+        let mut slots = DARWIN_TSD_KEYS.lock().unwrap();
+        if !slots[key].in_use {
+            return DARWIN_EINVAL;
+        }
+        slots[key] = DarwinKeySlot {
+            in_use: false,
+            destructor: None,
+        };
+        DARWIN_KEY_IN_USE[key].store(false, Ordering::Release);
+    }
+    let ptr = current_thread_tsd_if_init();
+    if !ptr.is_null() {
+        unsafe {
+            *ptr.add(key) = 0;
+        }
+    }
+    0
 }
 
 extern "C" fn darwin_pthread_getspecific(key: usize) -> *mut c_void {
-    unsafe { pthread_getspecific(key as c_uint) }
+    if key >= DARWIN_TSD_SLOTS {
+        return core::ptr::null_mut();
+    }
+    let ptr = init_thread_tsd();
+    unsafe { (*ptr.add(key)) as *mut c_void }
 }
 
 extern "C" fn darwin_pthread_setspecific(key: usize, val: *const c_void) -> c_int {
-    let rc = unsafe { pthread_setspecific(key as c_uint, val) };
-    if rc == 0 {
-        0
-    } else {
-        linux_to_darwin_errno(rc)
+    if key >= DARWIN_TSD_SLOTS {
+        return DARWIN_EINVAL;
     }
+    if key >= DARWIN_TSD_USER_BASE && !DARWIN_KEY_IN_USE[key].load(Ordering::Acquire) {
+        return DARWIN_EINVAL;
+    }
+    let ptr = init_thread_tsd();
+    unsafe {
+        *ptr.add(key) = val as u64;
+    }
+    0
 }
 
 extern "C" fn darwin_os_atomic_inc32(val: *mut i32) -> i32 {
@@ -1869,6 +2033,1070 @@ extern "C" fn darwin_check_fd_set_overflow(_fd: c_int, _addr: *const c_void, _is
 
 extern "C" fn darwin_exp10(x: f64) -> f64 {
     10.0_f64.powf(x)
+}
+
+extern "C" fn darwin_exp10f(x: f32) -> f32 {
+    10.0_f32.powf(x)
+}
+
+extern "C" fn darwin_strlcpy_chk(
+    dst: *mut c_char,
+    src: *const c_char,
+    len: usize,
+    _dstlen: usize,
+) -> usize {
+    darwin_strlcpy(dst, src, len)
+}
+
+extern "C" fn darwin_strlcat_chk(
+    dst: *mut c_char,
+    src: *const c_char,
+    len: usize,
+    _dstlen: usize,
+) -> usize {
+    darwin_strlcat(dst, src, len)
+}
+
+extern "C" fn darwin_strncat_chk(
+    dst: *mut c_char,
+    src: *const c_char,
+    len: usize,
+    _dstlen: usize,
+) -> *mut c_char {
+    unsafe { strncat(dst, src, len) }
+}
+
+extern "C" fn darwin_srandomdev() {
+    let mut seed: u32 = 0x5eed_cafe;
+    let _ = unsafe { raw_syscall3(NR_GETRANDOM, (&raw mut seed) as u64, 4, 0) };
+    unsafe { srandom(seed) };
+}
+
+extern "C" fn darwin_assert_rtn(
+    func: *const c_char,
+    file: *const c_char,
+    line: c_int,
+    expr: *const c_char,
+) -> ! {
+    let func_s = if func.is_null() {
+        "<unknown>"
+    } else {
+        unsafe { CStr::from_ptr(func) }.to_str().unwrap_or("<utf8>")
+    };
+    let file_s = if file.is_null() {
+        "<unknown>"
+    } else {
+        unsafe { CStr::from_ptr(file) }.to_str().unwrap_or("<utf8>")
+    };
+    let expr_s = if expr.is_null() {
+        "<unknown>"
+    } else {
+        unsafe { CStr::from_ptr(expr) }.to_str().unwrap_or("<utf8>")
+    };
+    eprintln!("Assertion failed: ({expr_s}), function {func_s}, file {file_s}, line {line}.");
+    std::process::abort()
+}
+
+extern "C" fn darwin_abort_report_np(fmt: *const c_char) -> ! {
+    let msg = if fmt.is_null() {
+        "abort_report_np"
+    } else {
+        unsafe { CStr::from_ptr(fmt) }.to_str().unwrap_or("<utf8>")
+    };
+    eprintln!("[macrun] abort_report_np: {msg}");
+    std::process::abort()
+}
+
+thread_local! {
+    static THREAD_QOS: Cell<(c_uint, c_int)> = const { Cell::new((0x15, 0)) };
+}
+
+extern "C" fn darwin_pthread_set_qos_class_self_np(qos: c_uint, relprio: c_int) -> c_int {
+    THREAD_QOS.with(|c| c.set((qos, relprio)));
+    0
+}
+
+extern "C" fn darwin_pthread_get_qos_class_np(
+    _thread: c_ulong,
+    qos: *mut c_uint,
+    relprio: *mut c_int,
+) -> c_int {
+    let (q, r) = THREAD_QOS.with(|c| c.get());
+    if !qos.is_null() {
+        unsafe { *qos = q };
+    }
+    if !relprio.is_null() {
+        unsafe { *relprio = r };
+    }
+    0
+}
+
+static DUMMY_QOS_OVERRIDE: usize = 0;
+
+extern "C" fn darwin_pthread_override_qos_class_start_np(
+    _thread: c_ulong,
+    _qos: c_uint,
+    _relprio: c_int,
+) -> *mut c_void {
+    (&raw const DUMMY_QOS_OVERRIDE) as *mut c_void
+}
+
+extern "C" fn darwin_pthread_attr_getstacksize(
+    _attr: *const c_void,
+    stacksize: *mut usize,
+) -> c_int {
+    if !stacksize.is_null() {
+        unsafe { *stacksize = 8 * 1024 * 1024 };
+    }
+    0
+}
+
+extern "C" fn darwin_pthread_attr_getschedpolicy(
+    _attr: *const c_void,
+    policy: *mut c_int,
+) -> c_int {
+    if !policy.is_null() {
+        unsafe { *policy = 0 };
+    }
+    0
+}
+
+fn linux_pthread_stack_bounds(thread: c_ulong) -> (*mut u8, usize) {
+    let target = if thread == 0 {
+        unsafe { pthread_self() }
+    } else {
+        thread
+    };
+    // sizeof(pthread_attr_t) is 56 bytes on x86_64 glibc; use 64-byte aligned buffer.
+    let mut attr = [0u64; 8];
+    let rc = unsafe { pthread_getattr_np(target, attr.as_mut_ptr() as *mut c_void) };
+    if rc != 0 {
+        return (core::ptr::null_mut(), 8 * 1024 * 1024);
+    }
+    let mut addr: *mut c_void = core::ptr::null_mut();
+    let mut size: usize = 0;
+    let grc = unsafe { pthread_attr_getstack(attr.as_ptr() as *const c_void, &raw mut addr, &raw mut size) };
+    unsafe {
+        let _ = pthread_attr_destroy(attr.as_mut_ptr() as *mut c_void);
+    }
+    if grc == 0 && !addr.is_null() && size > 0 {
+        // Darwin `pthread_get_stackaddr_np` returns the top (high end) of the stack.
+        (unsafe { (addr as *mut u8).add(size) }, size)
+    } else {
+        (core::ptr::null_mut(), 8 * 1024 * 1024)
+    }
+}
+
+extern "C" fn darwin_pthread_get_stackaddr_np(thread: c_ulong) -> *mut c_void {
+    linux_pthread_stack_bounds(thread).0 as *mut c_void
+}
+
+extern "C" fn darwin_pthread_get_stacksize_np(thread: c_ulong) -> usize {
+    linux_pthread_stack_bounds(thread).1
+}
+
+extern "C" fn darwin_pthread_stack_frame_decode_np(
+    frame_addr: usize,
+    ret_addr: *mut usize,
+) -> usize {
+    if frame_addr != 0 && !ret_addr.is_null() {
+        unsafe {
+            *ret_addr = *((frame_addr as *const usize).add(1));
+        }
+    }
+    frame_addr
+}
+
+// Darwin `malloc_zone_t` layout (64-bit)
+#[repr(C)]
+struct DarwinMallocZone {
+    reserved1: *const c_void,
+    reserved2: *const c_void,
+    size: extern "C" fn(*const DarwinMallocZone, *const c_void) -> usize,
+    malloc: extern "C" fn(*const DarwinMallocZone, usize) -> *mut c_void,
+    calloc: extern "C" fn(*const DarwinMallocZone, usize, usize) -> *mut c_void,
+    valloc: extern "C" fn(*const DarwinMallocZone, usize) -> *mut c_void,
+    free: extern "C" fn(*const DarwinMallocZone, *mut c_void),
+    realloc: extern "C" fn(*const DarwinMallocZone, *mut c_void, usize) -> *mut c_void,
+    destroy: extern "C" fn(*const DarwinMallocZone),
+    zone_name: *const c_char,
+    batch_malloc: extern "C" fn(*const DarwinMallocZone, usize, *mut *mut c_void, u32) -> u32,
+    batch_free: extern "C" fn(*const DarwinMallocZone, *mut *mut c_void, u32),
+    introspect: *const c_void,
+    version: u32,
+    memalign: extern "C" fn(*const DarwinMallocZone, usize, usize) -> *mut c_void,
+    free_definite_size: extern "C" fn(*const DarwinMallocZone, *mut c_void, usize),
+    pressure_relief: extern "C" fn(*const DarwinMallocZone, usize) -> usize,
+}
+
+unsafe impl Sync for DarwinMallocZone {}
+
+extern "C" fn zone_cb_size(_zone: *const DarwinMallocZone, ptr: *const c_void) -> usize {
+    darwin_malloc_size(ptr)
+}
+
+extern "C" fn zone_cb_malloc(_zone: *const DarwinMallocZone, size: usize) -> *mut c_void {
+    unsafe { malloc(size.max(1)) }
+}
+
+extern "C" fn zone_cb_calloc(
+    _zone: *const DarwinMallocZone,
+    nmemb: usize,
+    size: usize,
+) -> *mut c_void {
+    unsafe { calloc(nmemb.max(1), size.max(1)) }
+}
+
+extern "C" fn zone_cb_valloc(_zone: *const DarwinMallocZone, size: usize) -> *mut c_void {
+    darwin_malloc_zone_valloc(core::ptr::null(), size)
+}
+
+extern "C" fn zone_cb_free(_zone: *const DarwinMallocZone, ptr: *mut c_void) {
+    unsafe { free(ptr) };
+}
+
+extern "C" fn zone_cb_realloc(
+    _zone: *const DarwinMallocZone,
+    ptr: *mut c_void,
+    size: usize,
+) -> *mut c_void {
+    unsafe { realloc(ptr, size.max(1)) }
+}
+
+extern "C" fn zone_cb_destroy(_zone: *const DarwinMallocZone) {}
+
+extern "C" fn zone_cb_batch_malloc(
+    _zone: *const DarwinMallocZone,
+    size: usize,
+    results: *mut *mut c_void,
+    num_requested: u32,
+) -> u32 {
+    if results.is_null() {
+        return 0;
+    }
+    let mut count = 0u32;
+    for i in 0..num_requested as usize {
+        let p = unsafe { malloc(size.max(1)) };
+        if p.is_null() {
+            break;
+        }
+        unsafe { *results.add(i) = p };
+        count += 1;
+    }
+    count
+}
+
+extern "C" fn zone_cb_batch_free(
+    _zone: *const DarwinMallocZone,
+    to_be_freed: *mut *mut c_void,
+    num_to_be_freed: u32,
+) {
+    if to_be_freed.is_null() {
+        return;
+    }
+    for i in 0..num_to_be_freed as usize {
+        unsafe { free(*to_be_freed.add(i)) };
+    }
+}
+
+extern "C" fn zone_cb_memalign(
+    _zone: *const DarwinMallocZone,
+    alignment: usize,
+    size: usize,
+) -> *mut c_void {
+    darwin_malloc_zone_memalign(core::ptr::null(), alignment, size)
+}
+
+extern "C" fn zone_cb_free_definite_size(
+    _zone: *const DarwinMallocZone,
+    ptr: *mut c_void,
+    _size: usize,
+) {
+    unsafe { free(ptr) };
+}
+
+extern "C" fn zone_cb_pressure_relief(_zone: *const DarwinMallocZone, _goal: usize) -> usize {
+    0
+}
+
+static DARWIN_DEFAULT_ZONE_NAME: SyncCStr = SyncCStr(c"DefaultMallocZone".as_ptr());
+
+static mut DARWIN_DEFAULT_MALLOC_ZONE: DarwinMallocZone = DarwinMallocZone {
+    reserved1: core::ptr::null(),
+    reserved2: core::ptr::null(),
+    size: zone_cb_size,
+    malloc: zone_cb_malloc,
+    calloc: zone_cb_calloc,
+    valloc: zone_cb_valloc,
+    free: zone_cb_free,
+    realloc: zone_cb_realloc,
+    destroy: zone_cb_destroy,
+    zone_name: DARWIN_DEFAULT_ZONE_NAME.0,
+    batch_malloc: zone_cb_batch_malloc,
+    batch_free: zone_cb_batch_free,
+    introspect: core::ptr::null(),
+    version: 8,
+    memalign: zone_cb_memalign,
+    free_definite_size: zone_cb_free_definite_size,
+    pressure_relief: zone_cb_pressure_relief,
+};
+
+extern "C" fn darwin_malloc_default_zone() -> *mut c_void {
+    (&raw mut DARWIN_DEFAULT_MALLOC_ZONE) as *mut c_void
+}
+
+extern "C" fn darwin_malloc_create_zone(_start_size: usize, _flags: u32) -> *mut c_void {
+    darwin_malloc_default_zone()
+}
+
+extern "C" fn darwin_malloc_set_zone_name(_zone: *mut c_void, _name: *const c_char) {}
+
+extern "C" fn darwin_malloc_size(ptr: *const c_void) -> usize {
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { malloc_usable_size(ptr as *mut c_void) }
+    }
+}
+
+extern "C" fn darwin_malloc_zone_malloc(_zone: *const c_void, size: usize) -> *mut c_void {
+    unsafe { malloc(size.max(1)) }
+}
+
+extern "C" fn darwin_malloc_zone_calloc(
+    _zone: *const c_void,
+    nmemb: usize,
+    size: usize,
+) -> *mut c_void {
+    unsafe { calloc(nmemb.max(1), size.max(1)) }
+}
+
+extern "C" fn darwin_malloc_zone_valloc(_zone: *const c_void, size: usize) -> *mut c_void {
+    let mut out: *mut c_void = core::ptr::null_mut();
+    let rc = unsafe { posix_memalign(&raw mut out, 4096, size.max(1)) };
+    if rc == 0 { out } else { core::ptr::null_mut() }
+}
+
+extern "C" fn darwin_malloc_zone_realloc(
+    _zone: *const c_void,
+    ptr: *mut c_void,
+    size: usize,
+) -> *mut c_void {
+    unsafe { realloc(ptr, size.max(1)) }
+}
+
+extern "C" fn darwin_malloc_zone_free(_zone: *const c_void, ptr: *mut c_void) {
+    unsafe { free(ptr) };
+}
+
+extern "C" fn darwin_malloc_zone_memalign(
+    _zone: *const c_void,
+    alignment: usize,
+    size: usize,
+) -> *mut c_void {
+    let align = alignment.max(core::mem::size_of::<usize>()).next_power_of_two();
+    let mut out: *mut c_void = core::ptr::null_mut();
+    let rc = unsafe { posix_memalign(&raw mut out, align, size.max(1)) };
+    if rc == 0 { out } else { core::ptr::null_mut() }
+}
+
+extern "C" fn darwin_malloc_zone_statistics(_zone: *const c_void, stats: *mut c_void) {
+    if !stats.is_null() {
+        unsafe { core::ptr::write_bytes(stats as *mut u8, 0, 32) };
+    }
+}
+
+static mut DARWIN_ZONE_ADDRS: [usize; 1] = [0];
+
+extern "C" fn darwin_malloc_get_all_zones(
+    _task: u32,
+    _reader: *const c_void,
+    addresses: *mut *mut usize,
+    count: *mut u32,
+) -> c_int {
+    let z = darwin_malloc_default_zone() as usize;
+    unsafe {
+        DARWIN_ZONE_ADDRS[0] = z;
+        if !addresses.is_null() {
+            *addresses = (&raw mut DARWIN_ZONE_ADDRS) as *mut usize;
+        }
+        if !count.is_null() {
+            *count = 1;
+        }
+    }
+    0
+}
+
+static NEXT_NOTIFY_TOKEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+extern "C" fn darwin_notify_register_dispatch(
+    _name: *const c_char,
+    out_token: *mut c_int,
+    _queue: *const c_void,
+    _handler: *const c_void,
+) -> u32 {
+    if !out_token.is_null() {
+        unsafe { *out_token = NEXT_NOTIFY_TOKEN.fetch_add(1, Ordering::Relaxed) };
+    }
+    0
+}
+
+extern "C" fn darwin_notify_register_fd(
+    _name: *const c_char,
+    _notify_fd: *mut c_int,
+    _flags: c_int,
+    out_token: *mut c_int,
+) -> u32 {
+    if !out_token.is_null() {
+        unsafe { *out_token = NEXT_NOTIFY_TOKEN.fetch_add(1, Ordering::Relaxed) };
+    }
+    0
+}
+
+extern "C" fn darwin_notify_register_check(_name: *const c_char, out_token: *mut c_int) -> u32 {
+    if !out_token.is_null() {
+        unsafe { *out_token = NEXT_NOTIFY_TOKEN.fetch_add(1, Ordering::Relaxed) };
+    }
+    0
+}
+
+extern "C" fn darwin_notify_check(_token: c_int, check: *mut c_int) -> u32 {
+    if !check.is_null() {
+        unsafe { *check = 0 };
+    }
+    0
+}
+
+extern "C" fn darwin_notify_get_state(_token: c_int, state: *mut u64) -> u32 {
+    if !state.is_null() {
+        unsafe { *state = 0 };
+    }
+    0
+}
+
+extern "C" fn darwin_notify_ok_u32() -> u32 {
+    0
+}
+
+extern "C" fn darwin_change_fdguard_np(
+    _fd: c_int,
+    _guard: *const u64,
+    _guardflags: u32,
+    _nguard: *const u64,
+    _nguardflags: u32,
+    _fdflagsp: *mut c_int,
+) -> c_int {
+    0
+}
+
+extern "C" fn darwin_guarded_close_np(fd: c_int, _guard: *const u64) -> c_int {
+    unsafe { close(fd) }
+}
+
+extern "C" fn darwin_csr_get_active_config(config: *mut u32) -> c_int {
+    if !config.is_null() {
+        unsafe { *config = 0 };
+    }
+    0
+}
+
+extern "C" fn darwin_gethostuuid(uuid: *mut u8, _wait: *const Timespec) -> c_int {
+    if !uuid.is_null() {
+        const HOST_UUID: [u8; 16] = [
+            0x4d, 0x41, 0x43, 0x52, 0x55, 0x4e, 0x40, 0x00, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04,
+            0x05, 0x06,
+        ];
+        unsafe { core::ptr::copy_nonoverlapping(HOST_UUID.as_ptr(), uuid, 16) };
+    }
+    0
+}
+
+extern "C" fn darwin_getpeereid(_fd: c_int, euid: *mut u32, egid: *mut u32) -> c_int {
+    if !euid.is_null() {
+        unsafe { *euid = geteuid() };
+    }
+    if !egid.is_null() {
+        unsafe { *egid = getegid() };
+    }
+    0
+}
+
+extern "C" fn darwin_responsibility_get_pid_responsible_for_pid(pid: c_int) -> c_int {
+    pid
+}
+
+// ============================================================================
+// Darwin ABI `posix_spawn*` (heap-backed so caller stack slots are 8-byte ptrs)
+// ============================================================================
+
+const DARWIN_POSIX_SPAWN_SETPGROUP: i16 = 0x0002;
+const LINUX_F_SETFD: c_int = 2;
+
+struct DarwinSpawnAttr {
+    flags: i16,
+    pgroup: c_int,
+}
+
+enum SpawnFileAction {
+    Close(c_int),
+    Dup2(c_int, c_int),
+    Open {
+        fd: c_int,
+        path: CString,
+        linux_oflag: c_int,
+        mode: c_uint,
+    },
+    Chdir(CString),
+    Inherit(c_int),
+}
+
+struct DarwinSpawnFileActions {
+    actions: Vec<SpawnFileAction>,
+}
+
+extern "C" fn darwin_posix_spawnattr_init(attr: *mut *mut c_void) -> c_int {
+    if attr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let boxed = Box::new(DarwinSpawnAttr {
+        flags: 0,
+        pgroup: 0,
+    });
+    unsafe {
+        *attr = Box::into_raw(boxed) as *mut c_void;
+    }
+    0
+}
+
+extern "C" fn darwin_posix_spawnattr_destroy(attr: *mut *mut c_void) -> c_int {
+    if attr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *attr };
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(ptr as *mut DarwinSpawnAttr));
+            *attr = core::ptr::null_mut();
+        }
+    }
+    0
+}
+
+extern "C" fn darwin_posix_spawnattr_setflags(attr: *const *mut c_void, flags: i16) -> c_int {
+    if attr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *attr } as *mut DarwinSpawnAttr;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    unsafe { (*ptr).flags = flags };
+    0
+}
+
+extern "C" fn darwin_posix_spawnattr_getflags(
+    attr: *const *mut c_void,
+    flags: *mut i16,
+) -> c_int {
+    if attr.is_null() || flags.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *attr } as *const DarwinSpawnAttr;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    unsafe { *flags = (*ptr).flags };
+    0
+}
+
+extern "C" fn darwin_posix_spawnattr_setpgroup(attr: *const *mut c_void, pgroup: c_int) -> c_int {
+    if attr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *attr } as *mut DarwinSpawnAttr;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    unsafe { (*ptr).pgroup = pgroup };
+    0
+}
+
+extern "C" fn darwin_posix_spawnattr_getpgroup(
+    attr: *const *mut c_void,
+    pgroup: *mut c_int,
+) -> c_int {
+    if attr.is_null() || pgroup.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *attr } as *const DarwinSpawnAttr;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    unsafe { *pgroup = (*ptr).pgroup };
+    0
+}
+
+extern "C" fn darwin_posix_spawn_file_actions_init(fa: *mut *mut c_void) -> c_int {
+    if fa.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let boxed = Box::new(DarwinSpawnFileActions {
+        actions: Vec::new(),
+    });
+    unsafe {
+        *fa = Box::into_raw(boxed) as *mut c_void;
+    }
+    0
+}
+
+extern "C" fn darwin_posix_spawn_file_actions_destroy(fa: *mut *mut c_void) -> c_int {
+    if fa.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *fa };
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(ptr as *mut DarwinSpawnFileActions));
+            *fa = core::ptr::null_mut();
+        }
+    }
+    0
+}
+
+extern "C" fn darwin_posix_spawn_file_actions_addclose(
+    fa: *mut *mut c_void,
+    fd: c_int,
+) -> c_int {
+    if fa.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *fa } as *mut DarwinSpawnFileActions;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    unsafe { (*ptr).actions.push(SpawnFileAction::Close(fd)) };
+    0
+}
+
+extern "C" fn darwin_posix_spawn_file_actions_adddup2(
+    fa: *mut *mut c_void,
+    fd: c_int,
+    newfd: c_int,
+) -> c_int {
+    if fa.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *fa } as *mut DarwinSpawnFileActions;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    unsafe { (*ptr).actions.push(SpawnFileAction::Dup2(fd, newfd)) };
+    0
+}
+
+extern "C" fn darwin_posix_spawn_file_actions_addopen(
+    fa: *mut *mut c_void,
+    fd: c_int,
+    path: *const c_char,
+    darwin_oflag: c_int,
+    mode: c_uint,
+) -> c_int {
+    if fa.is_null() || path.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *fa } as *mut DarwinSpawnFileActions;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let raw_path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+    let host_path = vfs::translate_path_str(&raw_path);
+    let Ok(c_path) = CString::new(host_path.as_str()) else {
+        return DARWIN_EINVAL;
+    };
+    let linux_oflag = darwin_to_linux_open_flags(darwin_oflag);
+    unsafe {
+        (*ptr).actions.push(SpawnFileAction::Open {
+            fd,
+            path: c_path,
+            linux_oflag,
+            mode,
+        });
+    }
+    0
+}
+
+extern "C" fn darwin_posix_spawn_file_actions_addchdir_np(
+    fa: *mut *mut c_void,
+    path: *const c_char,
+) -> c_int {
+    if fa.is_null() || path.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *fa } as *mut DarwinSpawnFileActions;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let raw_path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+    let host_path = vfs::translate_path_str(&raw_path);
+    let Ok(c_path) = CString::new(host_path.as_str()) else {
+        return DARWIN_EINVAL;
+    };
+    unsafe { (*ptr).actions.push(SpawnFileAction::Chdir(c_path)) };
+    0
+}
+
+extern "C" fn darwin_posix_spawn_file_actions_addinherit_np(
+    fa: *mut *mut c_void,
+    fd: c_int,
+) -> c_int {
+    if fa.is_null() {
+        return DARWIN_EINVAL;
+    }
+    let ptr = unsafe { *fa } as *mut DarwinSpawnFileActions;
+    if ptr.is_null() {
+        return DARWIN_EINVAL;
+    }
+    unsafe { (*ptr).actions.push(SpawnFileAction::Inherit(fd)) };
+    0
+}
+
+fn is_macho_file(path: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        magic,
+        [0xfe, 0xed, 0xfa, 0xce]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xce, 0xfa, 0xed, 0xfe]
+            | [0xcf, 0xfa, 0xed, 0xfe]
+            | [0xca, 0xfe, 0xba, 0xbe]
+            | [0xca, 0xfe, 0xba, 0xbf]
+    )
+}
+
+fn darwin_posix_spawn_common(
+    pid_out: *mut c_int,
+    path: *const c_char,
+    file_actions: *const *mut c_void,
+    attrp: *const *mut c_void,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    search_path: bool,
+) -> c_int {
+    if path.is_null() || argv.is_null() {
+        return DARWIN_EINVAL;
+    }
+
+    let raw_path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    let mut resolved_host = vfs::translate_path_str(&raw_path);
+    let mut use_execvp = false;
+    if search_path && !raw_path.contains('/') && !std::path::Path::new(&resolved_host).exists() {
+        let found_in_path = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(&raw_path))
+                .find(|p| p.is_file())
+        });
+        if let Some(p) = found_in_path {
+            resolved_host = p.to_string_lossy().into_owned();
+        } else {
+            use_execvp = true;
+        }
+    }
+
+    let is_macho = !use_execvp && is_macho_file(&resolved_host);
+
+    // Pre-allocate all CStrings and pointer vectors BEFORE fork() so child is async-signal-safe.
+    let mut owned_cstrings: Vec<CString> = Vec::new();
+    let mut exec_argv_ptrs: Vec<*const c_char> = Vec::new();
+
+    let exec_path_c: CString;
+    if is_macho {
+        let Ok(macrun_exe) = std::env::current_exe() else {
+            return DARWIN_EINVAL;
+        };
+        let Ok(c_exe) = CString::new(macrun_exe.to_string_lossy().as_bytes()) else {
+            return DARWIN_EINVAL;
+        };
+        exec_path_c = c_exe.clone();
+        owned_cstrings.push(c_exe);
+        owned_cstrings.push(CString::new("run").unwrap());
+        if let Some(macos_root) = vfs::get_prefix_macos_root() {
+            let prefix_root = macos_root
+                .strip_suffix("/macos")
+                .unwrap_or(&macos_root)
+                .to_string();
+            owned_cstrings.push(CString::new("--prefix").unwrap());
+            owned_cstrings.push(CString::new(prefix_root).unwrap());
+        }
+        owned_cstrings.push(CString::new("--").unwrap());
+        let Ok(c_target) = CString::new(resolved_host.as_str()) else {
+            return DARWIN_EINVAL;
+        };
+        owned_cstrings.push(c_target);
+        for s in &owned_cstrings {
+            exec_argv_ptrs.push(s.as_ptr());
+        }
+        // Append guest argv[1..]
+        let mut idx = 0usize;
+        loop {
+            let arg = unsafe { *argv.add(idx) };
+            if arg.is_null() {
+                break;
+            }
+            if idx > 0 {
+                exec_argv_ptrs.push(arg);
+            }
+            idx += 1;
+        }
+        exec_argv_ptrs.push(core::ptr::null());
+    } else {
+        let target_str = if use_execvp {
+            raw_path.as_str()
+        } else {
+            resolved_host.as_str()
+        };
+        let Ok(c_target) = CString::new(target_str) else {
+            return DARWIN_EINVAL;
+        };
+        exec_path_c = c_target;
+        let mut idx = 0usize;
+        loop {
+            let arg = unsafe { *argv.add(idx) };
+            exec_argv_ptrs.push(arg);
+            if arg.is_null() {
+                break;
+            }
+            idx += 1;
+        }
+    }
+
+    let mut env_ptrs: Vec<*const c_char> = Vec::new();
+    let exec_envp: *const *const c_char = if envp.is_null() {
+        unsafe { environ as *const *const c_char }
+    } else {
+        let mut idx = 0usize;
+        loop {
+            let ev = unsafe { *envp.add(idx) };
+            env_ptrs.push(ev);
+            if ev.is_null() {
+                break;
+            }
+            idx += 1;
+        }
+        env_ptrs.as_ptr()
+    };
+
+    let attr_ref: Option<&DarwinSpawnAttr> = if attrp.is_null() {
+        None
+    } else {
+        let ptr = unsafe { *attrp } as *const DarwinSpawnAttr;
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*ptr })
+        }
+    };
+
+    let actions_ref: Option<&[SpawnFileAction]> = if file_actions.is_null() {
+        None
+    } else {
+        let ptr = unsafe { *file_actions } as *const DarwinSpawnFileActions;
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &(*ptr).actions })
+        }
+    };
+
+    let child = unsafe { fork() };
+    if child < 0 {
+        return linux_to_darwin_errno(unsafe { *__errno_location() });
+    }
+    if child == 0 {
+        if let Some(attr) = attr_ref {
+            if (attr.flags & DARWIN_POSIX_SPAWN_SETPGROUP) != 0 {
+                unsafe {
+                    let _ = setpgid(0, attr.pgroup);
+                }
+            }
+        }
+        if let Some(actions) = actions_ref {
+            for act in actions {
+                match act {
+                    SpawnFileAction::Close(fd) => unsafe {
+                        let _ = close(*fd);
+                    },
+                    SpawnFileAction::Dup2(fd, newfd) => unsafe {
+                        if *fd == *newfd {
+                            let _ = fcntl(*fd, LINUX_F_SETFD, 0);
+                        } else {
+                            let _ = dup2(*fd, *newfd);
+                        }
+                    },
+                    SpawnFileAction::Open {
+                        fd,
+                        path,
+                        linux_oflag,
+                        mode,
+                    } => unsafe {
+                        let nfd = open(path.as_ptr(), *linux_oflag, *mode);
+                        if nfd >= 0 && nfd != *fd {
+                            let _ = dup2(nfd, *fd);
+                            let _ = close(nfd);
+                        }
+                    },
+                    SpawnFileAction::Chdir(path) => unsafe {
+                        let _ = chdir(path.as_ptr());
+                    },
+                    SpawnFileAction::Inherit(fd) => unsafe {
+                        let _ = fcntl(*fd, LINUX_F_SETFD, 0);
+                    },
+                }
+            }
+        }
+        unsafe {
+            if use_execvp {
+                execvp(exec_path_c.as_ptr(), exec_argv_ptrs.as_ptr());
+            } else {
+                execve(exec_path_c.as_ptr(), exec_argv_ptrs.as_ptr(), exec_envp);
+            }
+            _exit(127);
+        }
+    }
+
+    if !pid_out.is_null() {
+        unsafe { *pid_out = child };
+    }
+    0
+}
+
+extern "C" fn darwin_posix_spawn(
+    pid: *mut c_int,
+    path: *const c_char,
+    file_actions: *const *mut c_void,
+    attrp: *const *mut c_void,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    darwin_posix_spawn_common(pid, path, file_actions, attrp, argv, envp, false)
+}
+
+extern "C" fn darwin_posix_spawnp(
+    pid: *mut c_int,
+    file: *const c_char,
+    file_actions: *const *mut c_void,
+    attrp: *const *mut c_void,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    darwin_posix_spawn_common(pid, file, file_actions, attrp, argv, envp, true)
+}
+
+extern "C" fn darwin_cc_sha256(data: *const u8, len: u32, md: *mut u8) -> *mut u8 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let input: &[u8] = if data.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(data, len as usize) }
+    };
+    let bit_len = (input.len() as u64) * 8;
+    let rem = (input.len() + 1) % 64;
+    let pad_zeros = if rem <= 56 { 56 - rem } else { 64 - rem + 56 };
+    let total_len = input.len() + 1 + pad_zeros + 8;
+
+    let mut padded = Vec::with_capacity(total_len);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    padded.resize(input.len() + 1 + pad_zeros, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    static mut FALLBACK_SHA256: [u8; 32] = [0u8; 32];
+    let out = if md.is_null() {
+        (&raw mut FALLBACK_SHA256) as *mut u8
+    } else {
+        md
+    };
+    for (i, word) in h.iter().enumerate() {
+        let bytes = word.to_be_bytes();
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(i * 4), 4);
+        }
+    }
+    out
 }
 
 extern "C" fn darwin_sec_static_code_create(
@@ -2257,6 +3485,408 @@ extern "C" fn darwin_proc_name(pid: c_int, buffer: *mut c_char, buffersize: u32)
         *buffer.add(copy_len) = 0;
     }
     copy_len as c_int
+}
+
+extern "C" fn darwin_proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int {
+    if buffer.is_null() {
+        set_darwin_errno(darwin_abi::errno::DARWIN_EFAULT);
+        return 0;
+    }
+    if buffersize == 0 {
+        set_darwin_errno(darwin_abi::errno::DARWIN_ENOMEM);
+        return 0;
+    }
+    if pid <= 0 {
+        set_darwin_errno(darwin_abi::errno::DARWIN_ESRCH);
+        return 0;
+    }
+
+    let path = if pid == unsafe { getpid() } {
+        let exe = get_executable_path();
+        if !exe.is_empty() {
+            exe
+        } else {
+            match std::fs::read_link("/proc/self/exe") {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    set_darwin_errno(linux_to_darwin_errno(e.raw_os_error().unwrap_or(5)));
+                    return 0;
+                }
+            }
+        }
+    } else {
+        match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(e) => {
+                if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    set_darwin_errno(darwin_abi::errno::DARWIN_ESRCH);
+                } else {
+                    set_darwin_errno(linux_to_darwin_errno(e.raw_os_error().unwrap_or(5)));
+                }
+                return 0;
+            }
+        }
+    };
+
+    let bytes = path.as_bytes();
+    if bytes.len() + 1 > buffersize as usize {
+        set_darwin_errno(darwin_abi::errno::DARWIN_ENOMEM);
+        return 0;
+    }
+
+    let dst = buffer as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        *dst.add(bytes.len()) = 0;
+    }
+    bytes.len() as c_int
+}
+
+fn fill_proc_bsdinfo(pid: c_int, dst: *mut u8) {
+    unsafe { core::ptr::write_bytes(dst, 0, 136) };
+    let self_pid = unsafe { getpid() };
+    let ppid = if pid == self_pid {
+        unsafe { getppid() }
+    } else {
+        1
+    };
+    let uid = unsafe { getuid() };
+    let gid = unsafe { getgid() };
+    let comm = if pid == self_pid {
+        let exe = get_executable_path();
+        std::path::Path::new(&exe)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("macrun")
+            .to_string()
+    } else {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|s| s.trim_end().to_string())
+            .unwrap_or_default()
+    };
+    unsafe {
+        core::ptr::write_unaligned(dst.add(4) as *mut u32, 2); // SRUN
+        core::ptr::write_unaligned(dst.add(12) as *mut u32, pid as u32);
+        core::ptr::write_unaligned(dst.add(16) as *mut u32, ppid as u32);
+        core::ptr::write_unaligned(dst.add(20) as *mut u32, uid);
+        core::ptr::write_unaligned(dst.add(24) as *mut u32, gid);
+        core::ptr::write_unaligned(dst.add(28) as *mut u32, uid);
+        core::ptr::write_unaligned(dst.add(32) as *mut u32, gid);
+        core::ptr::write_unaligned(dst.add(36) as *mut u32, uid);
+        core::ptr::write_unaligned(dst.add(40) as *mut u32, gid);
+        let cb = comm.as_bytes();
+        let c16 = cb.len().min(15);
+        core::ptr::copy_nonoverlapping(cb.as_ptr(), dst.add(48), c16);
+        let c32 = cb.len().min(31);
+        core::ptr::copy_nonoverlapping(cb.as_ptr(), dst.add(64), c32);
+    }
+}
+
+fn fill_proc_taskinfo(dst: *mut u8) {
+    unsafe { core::ptr::write_bytes(dst, 0, 96) };
+    if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
+        let mut it = s.split_whitespace();
+        let vsize = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024) * 4096;
+        let rss = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) * 4096;
+        unsafe {
+            core::ptr::write_unaligned(dst.add(0) as *mut u64, vsize);
+            core::ptr::write_unaligned(dst.add(8) as *mut u64, rss);
+        }
+    }
+}
+
+extern "C" fn darwin_proc_pidinfo(
+    pid: c_int,
+    flavor: c_int,
+    _arg: u64,
+    buffer: *mut c_void,
+    buffersize: c_int,
+) -> c_int {
+    if buffer.is_null() || buffersize <= 0 {
+        set_darwin_errno(darwin_abi::errno::DARWIN_EINVAL);
+        return 0;
+    }
+    let self_pid = unsafe { getpid() };
+    let effective_pid = if pid <= 0 { self_pid } else { pid };
+    if effective_pid != self_pid && !std::path::Path::new(&format!("/proc/{effective_pid}")).exists()
+    {
+        set_darwin_errno(darwin_abi::errno::DARWIN_ESRCH);
+        return 0;
+    }
+
+    let dst = buffer as *mut u8;
+    match flavor {
+        // PROC_PIDLISTFDS = 1
+        1 => 0,
+        // PROC_PIDTASKALLINFO = 2 (232 bytes)
+        2 => {
+            if buffersize < 232 {
+                set_darwin_errno(darwin_abi::errno::DARWIN_ENOMEM);
+                return 0;
+            }
+            fill_proc_bsdinfo(effective_pid, dst);
+            fill_proc_taskinfo(unsafe { dst.add(136) });
+            232
+        }
+        // PROC_PIDTBSDINFO = 3 (136 bytes)
+        3 => {
+            if buffersize < 136 {
+                set_darwin_errno(darwin_abi::errno::DARWIN_ENOMEM);
+                return 0;
+            }
+            fill_proc_bsdinfo(effective_pid, dst);
+            136
+        }
+        // PROC_PIDTASKINFO = 4 (96 bytes)
+        4 => {
+            if buffersize < 96 {
+                set_darwin_errno(darwin_abi::errno::DARWIN_ENOMEM);
+                return 0;
+            }
+            fill_proc_taskinfo(dst);
+            96
+        }
+        // PROC_PIDTHREADINFO = 5 (104 bytes)
+        5 => {
+            if buffersize < 104 {
+                set_darwin_errno(darwin_abi::errno::DARWIN_ENOMEM);
+                return 0;
+            }
+            unsafe {
+                core::ptr::write_bytes(dst, 0, 104);
+                core::ptr::write_unaligned(dst.add(40) as *mut i32, 31); // pth_curpri
+                core::ptr::write_unaligned(dst.add(52) as *mut i32, 1); // TH_STATE_RUNNING
+            }
+            104
+        }
+        // PROC_PIDVNODEPATHINFO = 9 (2352 bytes)
+        9 => {
+            if buffersize < 2352 {
+                set_darwin_errno(darwin_abi::errno::DARWIN_ENOMEM);
+                return 0;
+            }
+            unsafe { core::ptr::write_bytes(dst, 0, 2352) };
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/".to_string());
+            let cwd_b = cwd.as_bytes();
+            let cpy = cwd_b.len().min(1023);
+            unsafe {
+                core::ptr::copy_nonoverlapping(cwd_b.as_ptr(), dst.add(152), cpy);
+                *dst.add(1176 + 152) = b'/';
+            }
+            2352
+        }
+        _ => {
+            set_darwin_errno(darwin_abi::errno::DARWIN_EINVAL);
+            0
+        }
+    }
+}
+
+extern "C" fn darwin_proc_regionfilename(
+    pid: c_int,
+    address: u64,
+    buffer: *mut c_void,
+    buffersize: u32,
+) -> c_int {
+    if buffer.is_null() || buffersize == 0 {
+        return 0;
+    }
+    let self_pid = unsafe { getpid() };
+    let path = if pid <= 0 || pid == self_pid {
+        mach::region_path_for_address(address)
+    } else {
+        std::fs::read_to_string(format!("/proc/{pid}/maps"))
+            .ok()
+            .and_then(|maps| {
+                for line in maps.lines() {
+                    let mut parts = line.split_whitespace();
+                    let range = parts.next()?;
+                    let _perms = parts.next()?;
+                    let _off = parts.next()?;
+                    let _dev = parts.next();
+                    let _inode = parts.next();
+                    let p = parts.collect::<Vec<_>>().join(" ");
+                    let (s, e) = range.split_once('-')?;
+                    let start = u64::from_str_radix(s, 16).ok()?;
+                    let end = u64::from_str_radix(e, 16).ok()?;
+                    if address >= start && address < end && !p.is_empty() && !p.starts_with('[') {
+                        return Some(p);
+                    }
+                }
+                None
+            })
+    };
+    let Some(p) = path else {
+        return 0;
+    };
+    let bytes = p.as_bytes();
+    let copy_len = bytes.len().min((buffersize as usize).saturating_sub(1));
+    let dst = buffer as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, copy_len);
+        *dst.add(copy_len) = 0;
+    }
+    copy_len as c_int
+}
+
+extern "C" fn darwin_proc_listpids(
+    _proc_type: u32,
+    _typeinfo: u32,
+    buffer: *mut c_void,
+    buffersize: c_int,
+) -> c_int {
+    if !buffer.is_null() && buffersize >= 4 {
+        unsafe { *(buffer as *mut c_int) = getpid() };
+    }
+    4
+}
+
+extern "C" fn darwin_proc_get_wakemon_params(
+    _pid: c_int,
+    rate_hz: *mut c_int,
+    flags: *mut c_int,
+) -> c_int {
+    if !rate_hz.is_null() {
+        unsafe { *rate_hz = -1 };
+    }
+    if !flags.is_null() {
+        unsafe { *flags = 0 };
+    }
+    0
+}
+
+extern "C" fn darwin_proc_rlimit_control(
+    _pid: c_int,
+    _flavor: c_int,
+    _arg: *mut c_void,
+) -> c_int {
+    0
+}
+
+extern "C" fn darwin_ns_get_environ() -> *mut *mut *mut c_char {
+    &raw mut environ
+}
+
+extern "C" fn darwin_getpagesize() -> c_int {
+    4096
+}
+
+#[repr(transparent)]
+struct SyncCStr(*const c_char);
+unsafe impl Sync for SyncCStr {}
+
+static APP_SANDBOX_READ: SyncCStr = SyncCStr(c"com.apple.app-sandbox.read".as_ptr());
+static APP_SANDBOX_READ_WRITE: SyncCStr = SyncCStr(c"com.apple.app-sandbox.read-write".as_ptr());
+static K_SBX_PROFILE_PURE_COMP: SyncCStr = SyncCStr(c"pure-computation".as_ptr());
+
+extern "C" fn darwin_sandbox_init(
+    _profile: *const c_char,
+    _flags: u64,
+    errorbuf: *mut *mut c_char,
+) -> c_int {
+    if !errorbuf.is_null() {
+        unsafe { *errorbuf = core::ptr::null_mut() };
+    }
+    0
+}
+
+extern "C" fn darwin_sandbox_init_with_parameters(
+    _profile: *const c_char,
+    _flags: u64,
+    _params: *const *const c_char,
+    errorbuf: *mut *mut c_char,
+) -> c_int {
+    if !errorbuf.is_null() {
+        unsafe { *errorbuf = core::ptr::null_mut() };
+    }
+    0
+}
+
+extern "C" fn darwin_sandbox_check(_pid: c_int, _op: *const c_char, _stype: c_int) -> c_int {
+    0
+}
+
+extern "C" fn darwin_sandbox_free_error(_errorbuf: *mut c_char) {}
+
+extern "C" fn darwin_sandbox_extension_consume(_token: *const c_char) -> i64 {
+    1
+}
+
+extern "C" fn darwin_sandbox_extension_release(_handle: i64) -> c_int {
+    0
+}
+
+extern "C" fn darwin_sandbox_extension_issue_file(
+    _ext_class: *const c_char,
+    _path: *const c_char,
+    _flags: u32,
+) -> *mut c_char {
+    unsafe { strdup(c"macrun-sandbox-token".as_ptr()) }
+}
+
+extern "C" fn darwin_sandbox_ms(_policy: *const c_char, _call: c_int) -> c_int {
+    0
+}
+
+#[repr(C)]
+struct DarwinSandboxParams {
+    _reserved: usize,
+}
+
+#[repr(C)]
+struct DarwinSandboxProfile {
+    builtin: *const c_char,
+    data: *const u8,
+    size: usize,
+}
+
+extern "C" fn darwin_sandbox_create_params() -> *mut c_void {
+    Box::into_raw(Box::new(DarwinSandboxParams { _reserved: 0 })) as *mut c_void
+}
+
+extern "C" fn darwin_sandbox_set_param(
+    _params: *mut c_void,
+    _key: *const c_char,
+    _value: *const c_char,
+) -> c_int {
+    0
+}
+
+extern "C" fn darwin_sandbox_free_params(params: *mut c_void) {
+    if !params.is_null() {
+        unsafe {
+            drop(Box::from_raw(params as *mut DarwinSandboxParams));
+        }
+    }
+}
+
+extern "C" fn darwin_sandbox_compile_string(
+    _data: *const c_char,
+    _params: *mut c_void,
+    errorbuf: *mut *mut c_char,
+) -> *mut c_void {
+    if !errorbuf.is_null() {
+        unsafe { *errorbuf = core::ptr::null_mut() };
+    }
+    Box::into_raw(Box::new(DarwinSandboxProfile {
+        builtin: core::ptr::null(),
+        data: b"macrun-sandbox\0".as_ptr(),
+        size: 14,
+    })) as *mut c_void
+}
+
+extern "C" fn darwin_sandbox_apply(_profile: *mut c_void) -> c_int {
+    0
+}
+
+extern "C" fn darwin_sandbox_free_profile(profile: *mut c_void) {
+    if !profile.is_null() {
+        unsafe {
+            drop(Box::from_raw(profile as *mut DarwinSandboxProfile));
+        }
+    }
 }
 
 // ============================================================================
@@ -2863,6 +4493,278 @@ extern "C" fn darwin_copyfile_state_free(state: *mut c_void) -> c_int {
     0
 }
 
+static ATOMIC_FALLBACK_LOCK: Mutex<()> = Mutex::new(());
+
+extern "C" fn darwin_atomic_load(size: usize, src: *const u8, dest: *mut u8, _model: c_int) {
+    if src.is_null() || dest.is_null() || size == 0 {
+        return;
+    }
+    let addr = src as usize;
+    unsafe {
+        match size {
+            1 => {
+                let v = (&*(src as *const std::sync::atomic::AtomicU8)).load(Ordering::SeqCst);
+                *dest = v;
+                return;
+            }
+            2 if (addr & 1) == 0 => {
+                let v = (&*(src as *const std::sync::atomic::AtomicU16)).load(Ordering::SeqCst);
+                core::ptr::write_unaligned(dest as *mut u16, v);
+                return;
+            }
+            4 if (addr & 3) == 0 => {
+                let v = (&*(src as *const AtomicU32)).load(Ordering::SeqCst);
+                core::ptr::write_unaligned(dest as *mut u32, v);
+                return;
+            }
+            8 if (addr & 7) == 0 => {
+                let v = (&*(src as *const std::sync::atomic::AtomicU64)).load(Ordering::SeqCst);
+                core::ptr::write_unaligned(dest as *mut u64, v);
+                return;
+            }
+            _ => {}
+        }
+        let _guard = ATOMIC_FALLBACK_LOCK.lock().unwrap();
+        core::ptr::copy_nonoverlapping(src, dest, size);
+    }
+}
+
+extern "C" fn darwin_atomic_store(size: usize, dest: *mut u8, src: *const u8, _model: c_int) {
+    if src.is_null() || dest.is_null() || size == 0 {
+        return;
+    }
+    let addr = dest as usize;
+    unsafe {
+        match size {
+            1 => {
+                let v = *src;
+                (&*(dest as *const std::sync::atomic::AtomicU8)).store(v, Ordering::SeqCst);
+                return;
+            }
+            2 if (addr & 1) == 0 => {
+                let v = core::ptr::read_unaligned(src as *const u16);
+                (&*(dest as *const std::sync::atomic::AtomicU16)).store(v, Ordering::SeqCst);
+                return;
+            }
+            4 if (addr & 3) == 0 => {
+                let v = core::ptr::read_unaligned(src as *const u32);
+                (&*(dest as *const AtomicU32)).store(v, Ordering::SeqCst);
+                return;
+            }
+            8 if (addr & 7) == 0 => {
+                let v = core::ptr::read_unaligned(src as *const u64);
+                (&*(dest as *const std::sync::atomic::AtomicU64)).store(v, Ordering::SeqCst);
+                return;
+            }
+            _ => {}
+        }
+        let _guard = ATOMIC_FALLBACK_LOCK.lock().unwrap();
+        core::ptr::copy_nonoverlapping(src, dest, size);
+    }
+}
+
+extern "C" fn darwin_uuid_generate(out: *mut u8) {
+    if out.is_null() {
+        return;
+    }
+    let mut bytes = [0u8; 16];
+    let n = unsafe { raw_syscall3(NR_GETRANDOM, bytes.as_mut_ptr() as u64, 16, 0) };
+    if decode_linux_ret(n).is_err() {
+        static FALLBACK_UUID_CTR: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let ctr = FALLBACK_UUID_CTR.fetch_add(1, Ordering::Relaxed);
+        bytes[0..8].copy_from_slice(&ctr.to_le_bytes());
+        bytes[8..16].copy_from_slice(&(ctr.wrapping_mul(0x9e37_79b9_7f4a_7c15)).to_le_bytes());
+    }
+    // RFC 4122 version 4 & variant 1
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, 16) };
+}
+
+extern "C" fn darwin_devname(_dev: i32, _ftype: u16) -> *const c_char {
+    c"null".as_ptr()
+}
+
+thread_local! {
+    static FGETLN_BUF: Cell<(*mut c_char, usize)> = const { Cell::new((core::ptr::null_mut(), 0)) };
+}
+
+extern "C" fn darwin_fgetln(stream: *mut c_void, len: *mut usize) -> *mut c_char {
+    if stream.is_null() {
+        if !len.is_null() {
+            unsafe { *len = 0 };
+        }
+        return core::ptr::null_mut();
+    }
+    FGETLN_BUF.with(|cell| {
+        let (mut buf, mut cap) = cell.get();
+        let nread = unsafe { getline(&raw mut buf, &raw mut cap, stream) };
+        cell.set((buf, cap));
+        if nread < 0 {
+            if !len.is_null() {
+                unsafe { *len = 0 };
+            }
+            return core::ptr::null_mut();
+        }
+        if !len.is_null() {
+            unsafe { *len = nread as usize };
+        }
+        buf
+    })
+}
+
+extern "C" fn darwin_fsctl(
+    _path: *const c_char,
+    _request: c_ulong,
+    _data: *mut c_void,
+    _options: c_uint,
+) -> c_int {
+    set_darwin_errno(darwin_abi::errno::DARWIN_ENOTSUP);
+    -1
+}
+
+#[repr(C)]
+pub struct MachHeader64 {
+    pub magic: u32,
+    pub cputype: i32,
+    pub cpusubtype: i32,
+    pub filetype: u32,
+    pub ncmds: u32,
+    pub sizeofcmds: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+struct MachLoadCommand {
+    cmd: u32,
+    cmdsize: u32,
+}
+
+#[repr(C)]
+struct MachSegmentCommand64 {
+    cmd: u32,
+    cmdsize: u32,
+    segname: [u8; 16],
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: i32,
+    initprot: i32,
+    nsects: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+pub struct MachSection64 {
+    pub sectname: [u8; 16],
+    pub segname: [u8; 16],
+    pub addr: u64,
+    pub size: u64,
+    pub offset: u32,
+    pub align: u32,
+    pub reloff: u32,
+    pub nreloc: u32,
+    pub flags: u32,
+    pub reserved1: u32,
+    pub reserved2: u32,
+    pub reserved3: u32,
+}
+
+fn fixed_name_eq(field: &[u8; 16], target: *const c_char) -> bool {
+    if target.is_null() {
+        return false;
+    }
+    let rhs = unsafe { CStr::from_ptr(target) }.to_bytes();
+    let end = field.iter().position(|&b| b == 0).unwrap_or(16);
+    let lhs = &field[..end];
+    lhs == rhs || (rhs.len() > 16 && lhs == &rhs[..16])
+}
+
+unsafe fn find_sect_64(
+    mhp: *const MachHeader64,
+    segname: *const c_char,
+    sectname: *const c_char,
+) -> Option<(*const MachSection64, isize)> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_SEGMENT_64: u32 = 0x19;
+
+    if mhp.is_null() || segname.is_null() || sectname.is_null() {
+        return None;
+    }
+    let hdr = unsafe { &*mhp };
+    if hdr.magic != MH_MAGIC_64 {
+        return None;
+    }
+    let mut cmd_ptr = unsafe { (mhp as *const u8).add(core::mem::size_of::<MachHeader64>()) };
+    let mut slide: isize = 0;
+    let mut have_slide = false;
+    let mut found: *const MachSection64 = core::ptr::null();
+
+    for _ in 0..hdr.ncmds {
+        let lc = unsafe { &*(cmd_ptr as *const MachLoadCommand) };
+        if lc.cmdsize < core::mem::size_of::<MachLoadCommand>() as u32 {
+            break;
+        }
+        if lc.cmd == LC_SEGMENT_64 && lc.cmdsize as usize >= core::mem::size_of::<MachSegmentCommand64>() {
+            let seg = unsafe { &*(cmd_ptr as *const MachSegmentCommand64) };
+            if !have_slide && seg.fileoff == 0 && seg.filesize > 0 {
+                slide = (mhp as isize).wrapping_sub(seg.vmaddr as isize);
+                have_slide = true;
+            }
+            if found.is_null() && fixed_name_eq(&seg.segname, segname) {
+                let sects_ptr = unsafe { cmd_ptr.add(core::mem::size_of::<MachSegmentCommand64>()) }
+                    as *const MachSection64;
+                for i in 0..seg.nsects as usize {
+                    let sect = unsafe { &*sects_ptr.add(i) };
+                    if fixed_name_eq(&sect.sectname, sectname) {
+                        found = sect as *const MachSection64;
+                        break;
+                    }
+                }
+            }
+        }
+        cmd_ptr = unsafe { cmd_ptr.add(lc.cmdsize as usize) };
+    }
+    if found.is_null() {
+        None
+    } else {
+        Some((found, slide))
+    }
+}
+
+extern "C" fn darwin_getsectbynamefromheader_64(
+    mhp: *const MachHeader64,
+    segname: *const c_char,
+    sectname: *const c_char,
+) -> *const MachSection64 {
+    unsafe { find_sect_64(mhp, segname, sectname) }
+        .map(|(s, _)| s)
+        .unwrap_or(core::ptr::null())
+}
+
+extern "C" fn darwin_getsectiondata(
+    mhp: *const MachHeader64,
+    segname: *const c_char,
+    sectname: *const c_char,
+    size: *mut usize,
+) -> *const u8 {
+    if let Some((sect_ptr, slide)) = unsafe { find_sect_64(mhp, segname, sectname) } {
+        let sect = unsafe { &*sect_ptr };
+        if !size.is_null() {
+            unsafe { *size = sect.size as usize };
+        }
+        (sect.addr as isize).wrapping_add(slide) as *const u8
+    } else {
+        if !size.is_null() {
+            unsafe { *size = 0 };
+        }
+        core::ptr::null()
+    }
+}
+
 // ============================================================================
 // Symbol Resolver Table
 // ============================================================================
@@ -2970,7 +4872,6 @@ impl LibSystemResolver {
         reg!("___stack_chk_guard", &raw const DARWIN_STACK_CHK_GUARD);
         reg!("___stack_chk_fail", darwin_stack_chk_fail);
         reg!("____chkstk_darwin", darwin_chkstk);
-        reg!("_mach_task_self_", &raw mut DARWIN_MACH_TASK_SELF);
         reg!("___error", darwin_error);
         reg!("dyld_stub_binder", darwin_dyld_stub_binder);
 
@@ -3108,7 +5009,7 @@ impl LibSystemResolver {
 
         // POSIX IO & VM
         reg!("_open", darwin_open);
-        reg!("_close", close);
+        reg!("_close", darwin_close);
         reg!("_read", read);
         reg!("_write", write);
         reg!("_pread", pread);
@@ -3150,6 +5051,8 @@ impl LibSystemResolver {
         reg!("_readdir", darwin_readdir);
         reg!("_readdir_r$INODE64", darwin_readdir_r);
         reg!("_readdir_r", darwin_readdir_r);
+        reg!("_rewinddir$INODE64", darwin_rewinddir);
+        reg!("_rewinddir", darwin_rewinddir);
         reg!("_closedir", darwin_closedir);
         reg!("_nl_langinfo", darwin_nl_langinfo);
         reg!("_setlocale", setlocale);
@@ -3173,11 +5076,10 @@ impl LibSystemResolver {
         // Darwin / Mach / dyld
         reg!("_sysctl", darwin_sysctl);
         reg!("_sysctlbyname", darwin_sysctlbyname);
-        reg!("_mach_absolute_time", darwin_mach_absolute_time);
-        reg!("_mach_timebase_info", darwin_mach_timebase_info);
-        reg!("_mach_host_self", darwin_mach_host_self);
-        reg!("_mach_thread_self", darwin_mach_thread_self);
         reg!("__NSGetExecutablePath", darwin_ns_get_executable_path);
+        reg!("__NSGetEnviron", darwin_ns_get_environ);
+        reg!("_environ", &raw mut environ);
+        reg!("_getpagesize", darwin_getpagesize);
         reg!("__dyld_get_image_header", darwin_dyld_get_image_header);
         reg!("__dyld_image_count", darwin_dyld_image_count);
         reg!("__dyld_get_image_name", darwin_dyld_get_image_name);
@@ -3334,6 +5236,104 @@ impl LibSystemResolver {
         reg!("_memset_s", darwin_memset_s);
         reg!("___swbuf", darwin_swbuf);
         reg!("_proc_name", darwin_proc_name);
+        reg!("_proc_pidpath", darwin_proc_pidpath);
+        reg!("_proc_pidinfo", darwin_proc_pidinfo);
+        reg!("_proc_regionfilename", darwin_proc_regionfilename);
+        reg!("_proc_listpids", darwin_proc_listpids);
+        reg!("_proc_get_wakemon_params", darwin_proc_get_wakemon_params);
+        reg!("_proc_rlimit_control", darwin_proc_rlimit_control);
+        reg!("_APP_SANDBOX_READ", &raw const APP_SANDBOX_READ);
+        reg!("_APP_SANDBOX_READ_WRITE", &raw const APP_SANDBOX_READ_WRITE);
+        reg!("_kSBXProfilePureComputation", &raw const K_SBX_PROFILE_PURE_COMP);
+        reg!("_sandbox_init", darwin_sandbox_init);
+        reg!("_sandbox_init_with_parameters", darwin_sandbox_init_with_parameters);
+        reg!("_sandbox_check", darwin_sandbox_check);
+        reg!("_sandbox_free_error", darwin_sandbox_free_error);
+        reg!("_sandbox_extension_consume", darwin_sandbox_extension_consume);
+        reg!("_sandbox_extension_release", darwin_sandbox_extension_release);
+        reg!("_sandbox_extension_issue_file", darwin_sandbox_extension_issue_file);
+        reg!("___sandbox_ms", darwin_sandbox_ms);
+        reg!("_sandbox_create_params", darwin_sandbox_create_params);
+        reg!("_sandbox_set_param", darwin_sandbox_set_param);
+        reg!("_sandbox_free_params", darwin_sandbox_free_params);
+        reg!("_sandbox_compile_string", darwin_sandbox_compile_string);
+        reg!("_sandbox_apply", darwin_sandbox_apply);
+        reg!("_sandbox_free_profile", darwin_sandbox_free_profile);
+        reg!("_pthread_set_qos_class_self_np", darwin_pthread_set_qos_class_self_np);
+        reg!("_pthread_get_qos_class_np", darwin_pthread_get_qos_class_np);
+        reg!("_pthread_attr_set_qos_class_np", darwin_pthread_noop_ok);
+        reg!("_pthread_attr_get_qos_class_np", darwin_pthread_get_qos_class_np);
+        reg!("_pthread_override_qos_class_start_np", darwin_pthread_override_qos_class_start_np);
+        reg!("_pthread_override_qos_class_end_np", darwin_pthread_noop_ok);
+        reg!("_pthread_mutexattr_setpolicy_np", darwin_pthread_noop_ok);
+        reg!("_pthread_mutexattr_setprotocol", darwin_pthread_noop_ok);
+        reg!("_pthread_attr_getstacksize", darwin_pthread_attr_getstacksize);
+        reg!("_pthread_attr_getschedpolicy", darwin_pthread_attr_getschedpolicy);
+        reg!("_pthread_get_stackaddr_np", darwin_pthread_get_stackaddr_np);
+        reg!("_pthread_get_stacksize_np", darwin_pthread_get_stacksize_np);
+        reg!("_pthread_stack_frame_decode_np", darwin_pthread_stack_frame_decode_np);
+        reg!("_pthread_getname_np", pthread_getname_np);
+        reg!("_malloc_default_zone", darwin_malloc_default_zone);
+        reg!("_malloc_default_purgeable_zone", darwin_malloc_default_zone);
+        reg!("_malloc_create_zone", darwin_malloc_create_zone);
+        reg!("_malloc_set_zone_name", darwin_malloc_set_zone_name);
+        reg!("_malloc_size", darwin_malloc_size);
+        reg!("_malloc_zone_malloc", darwin_malloc_zone_malloc);
+        reg!("_malloc_zone_calloc", darwin_malloc_zone_calloc);
+        reg!("_malloc_zone_valloc", darwin_malloc_zone_valloc);
+        reg!("_malloc_zone_realloc", darwin_malloc_zone_realloc);
+        reg!("_malloc_zone_free", darwin_malloc_zone_free);
+        reg!("_malloc_zone_memalign", darwin_malloc_zone_memalign);
+        reg!("_malloc_zone_statistics", darwin_malloc_zone_statistics);
+        reg!("_malloc_get_all_zones", darwin_malloc_get_all_zones);
+        reg!("_notify_register_dispatch", darwin_notify_register_dispatch);
+        reg!("_notify_register_file_descriptor", darwin_notify_register_fd);
+        reg!("_notify_register_check", darwin_notify_register_check);
+        reg!("_notify_check", darwin_notify_check);
+        reg!("_notify_get_state", darwin_notify_get_state);
+        reg!("_notify_set_state", darwin_notify_ok_u32);
+        reg!("_notify_post", darwin_notify_ok_u32);
+        reg!("_notify_cancel", darwin_notify_ok_u32);
+        reg!("_change_fdguard_np", darwin_change_fdguard_np);
+        reg!("_guarded_close_np", darwin_guarded_close_np);
+        reg!("_csr_get_active_config", darwin_csr_get_active_config);
+        reg!("_gethostuuid", darwin_gethostuuid);
+        reg!("_getpeereid", darwin_getpeereid);
+        reg!("_responsibility_get_pid_responsible_for_pid", darwin_responsibility_get_pid_responsible_for_pid);
+        reg!("_responsibility_spawnattrs_setdisclaim", darwin_pthread_noop_ok);
+        reg!("_posix_spawn", darwin_posix_spawn);
+        reg!("_posix_spawnp", darwin_posix_spawnp);
+        reg!("_posix_spawnattr_init", darwin_posix_spawnattr_init);
+        reg!("_posix_spawnattr_destroy", darwin_posix_spawnattr_destroy);
+        reg!("_posix_spawnattr_setflags", darwin_posix_spawnattr_setflags);
+        reg!("_posix_spawnattr_getflags", darwin_posix_spawnattr_getflags);
+        reg!("_posix_spawnattr_setpgroup", darwin_posix_spawnattr_setpgroup);
+        reg!("_posix_spawnattr_getpgroup", darwin_posix_spawnattr_getpgroup);
+        reg!("_posix_spawnattr_setsigdefault", darwin_pthread_noop_ok);
+        reg!("_posix_spawnattr_setsigmask", darwin_pthread_noop_ok);
+        reg!("_posix_spawnattr_setbinpref_np", darwin_pthread_noop_ok);
+        reg!("_posix_spawnattr_setspecialport_np", darwin_pthread_noop_ok);
+        reg!("_posix_spawnattr_setexceptionports_np", darwin_pthread_noop_ok);
+        reg!("_posix_spawnattr_set_csm_np", darwin_pthread_noop_ok);
+        reg!("_posix_spawn_file_actions_init", darwin_posix_spawn_file_actions_init);
+        reg!("_posix_spawn_file_actions_destroy", darwin_posix_spawn_file_actions_destroy);
+        reg!("_posix_spawn_file_actions_addclose", darwin_posix_spawn_file_actions_addclose);
+        reg!("_posix_spawn_file_actions_adddup2", darwin_posix_spawn_file_actions_adddup2);
+        reg!("_posix_spawn_file_actions_addopen", darwin_posix_spawn_file_actions_addopen);
+        reg!("_posix_spawn_file_actions_addchdir_np", darwin_posix_spawn_file_actions_addchdir_np);
+        reg!("_posix_spawn_file_actions_addinherit_np", darwin_posix_spawn_file_actions_addinherit_np);
+        reg!("_close$NOCANCEL", close);
+        reg!("_fopen$DARWIN_EXTSN", darwin_fopen);
+        reg!("_fdopen$DARWIN_EXTSN", fdopen);
+        reg!("_select$1050", net::darwin_select);
+        reg!("___strlcpy_chk", darwin_strlcpy_chk);
+        reg!("___strlcat_chk", darwin_strlcat_chk);
+        reg!("___strncat_chk", darwin_strncat_chk);
+        reg!("___exp10f", darwin_exp10f);
+        reg!("_srandomdev", darwin_srandomdev);
+        reg!("___assert_rtn", darwin_assert_rtn);
+        reg!("_abort_report_np", darwin_abort_report_np);
+        reg!("_CC_SHA256", darwin_cc_sha256);
         reg!("_statfs$INODE64", darwin_statfs_inode64);
         reg!("_statfs", darwin_statfs_inode64);
         reg!("_fstatfs$INODE64", darwin_fstatfs_inode64);
@@ -3366,6 +5366,14 @@ impl LibSystemResolver {
         reg!("_copyfile", darwin_copyfile);
         reg!("_copyfile_state_alloc", darwin_copyfile_state_alloc);
         reg!("_copyfile_state_free", darwin_copyfile_state_free);
+        reg!("___atomic_load", darwin_atomic_load);
+        reg!("___atomic_store", darwin_atomic_store);
+        reg!("_uuid_generate", darwin_uuid_generate);
+        reg!("_devname", darwin_devname);
+        reg!("_fgetln", darwin_fgetln);
+        reg!("_fsctl", darwin_fsctl);
+        reg!("_getsectbynamefromheader_64", darwin_getsectbynamefromheader_64);
+        reg!("_getsectiondata", darwin_getsectiondata);
 
         // Security.framework, OSAtomic, & Accelerate.framework stubs
         reg!("_OSAtomicIncrement32", darwin_os_atomic_inc32);
@@ -3383,9 +5391,16 @@ impl LibSystemResolver {
         reg!("_vImageConvert_ARGB8888To422CrYpCbYpCbYpCbYpCrYpCrYp10", darwin_pthread_noop_ok);
         reg!("_vImageConvert_ARGB8888ToRGBA1010102", darwin_pthread_noop_ok);
 
-        // Register ObjC, CoreFoundation, libdispatch, Bonjour mDNS, networking, CommonCrypto, C++ ABI, and GUI shims
+        // Register Mach, kqueue, ObjC, CoreFoundation, libdispatch, Bonjour mDNS, networking, CommonCrypto, C++ ABI, and GUI shims
+        mach::register_symbols(&mut s);
+        kqueue::register_symbols(&mut s);
         objc::register_symbols(&mut s);
+        objc_extra::register_symbols(&mut s);
         cf::register_symbols(&mut s);
+        framework_keys::register_symbols(&mut s);
+        launchd::register_symbols(&mut s);
+        vdsp::register_symbols(&mut s);
+        media::register_symbols(&mut s);
         dispatch::register_symbols(&mut s);
         mdns::register_symbols(&mut s);
         net::register_symbols(&mut s);
@@ -3481,8 +5496,8 @@ impl SymbolResolver for LibSystemResolver {
                 return Some(addr);
             }
         }
-        // Bridge Darwin libunwind exports (often imported under libSystem.B.dylib) to host libgcc_s.so.1
-        if symbol.starts_with("__Unwind_") {
+        // Bridge Darwin libunwind & compiler-rt exports (often imported under libSystem.B.dylib) to host libgcc_s.so.1
+        if symbol.starts_with("__Unwind_") || symbol.starts_with("___") {
             if let Some(addr) = try_dlsym(self.host_libgcc_s, symbol) {
                 return Some(addr);
             }
@@ -3499,7 +5514,12 @@ impl SymbolResolver for LibSystemResolver {
                 {
                     return Some(addr);
                 }
-            } else if hint.contains("libSystem") || hint.contains("libsystem_m") {
+            } else if hint.contains("libSystem")
+                || hint.contains("libsystem_m")
+                || hint.contains("CoreServices")
+                || hint.contains("Accelerate")
+                || hint.contains("vecLib")
+            {
                 if let Some(addr) = try_dlsym(self.host_libm, symbol) {
                     return Some(addr);
                 }
@@ -3786,5 +5806,459 @@ mod tests {
             close(fds[0]);
             close(fds[1]);
         }
+    }
+
+    #[test]
+    fn darwin_proc_pidpath_returns_exe_path_and_errors() {
+        let prev_path = get_executable_path();
+        let prev_header = MAIN_IMAGE_HEADER.load(Ordering::Relaxed);
+        let sample = "/Applications/Test.app/Contents/MacOS/Test";
+        set_process_metadata(sample, 0);
+
+        let pid = unsafe { getpid() };
+        let mut buf = [0u8; 256];
+        let len = darwin_proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32);
+        assert_eq!(len, sample.len() as c_int);
+        assert_eq!(&buf[..sample.len()], sample.as_bytes());
+        assert_eq!(buf[sample.len()], 0);
+
+        set_darwin_errno(0);
+        assert_eq!(darwin_proc_pidpath(pid, core::ptr::null_mut(), 256), 0);
+        assert_eq!(
+            DARWIN_ERRNO.with(|e| e.get()),
+            darwin_abi::errno::DARWIN_EFAULT
+        );
+
+        set_darwin_errno(0);
+        assert_eq!(
+            darwin_proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, 0),
+            0
+        );
+        assert_eq!(
+            DARWIN_ERRNO.with(|e| e.get()),
+            darwin_abi::errno::DARWIN_ENOMEM
+        );
+
+        set_darwin_errno(0);
+        assert_eq!(
+            darwin_proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, 4),
+            0
+        );
+        assert_eq!(
+            DARWIN_ERRNO.with(|e| e.get()),
+            darwin_abi::errno::DARWIN_ENOMEM
+        );
+
+        set_darwin_errno(0);
+        assert_eq!(
+            darwin_proc_pidpath(0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32),
+            0
+        );
+        assert_eq!(
+            DARWIN_ERRNO.with(|e| e.get()),
+            darwin_abi::errno::DARWIN_ESRCH
+        );
+
+        set_darwin_errno(0);
+        assert_eq!(
+            darwin_proc_pidpath(-1, buf.as_mut_ptr() as *mut c_void, buf.len() as u32),
+            0
+        );
+        assert_eq!(
+            DARWIN_ERRNO.with(|e| e.get()),
+            darwin_abi::errno::DARWIN_ESRCH
+        );
+
+        set_darwin_errno(0);
+        assert_eq!(
+            darwin_proc_pidpath(i32::MAX, buf.as_mut_ptr() as *mut c_void, buf.len() as u32),
+            0
+        );
+        assert_eq!(
+            DARWIN_ERRNO.with(|e| e.get()),
+            darwin_abi::errno::DARWIN_ESRCH
+        );
+
+        assert!(LibSystemResolver::new().resolve(None, "_proc_pidpath").is_some());
+
+        set_process_metadata(&prev_path, prev_header);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn darwin_pthread_tsd_gs_sync_and_destructor() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut key: usize = 0;
+        assert_eq!(darwin_pthread_key_create(&raw mut key, core::ptr::null()), 0);
+        assert!(
+            (DARWIN_TSD_USER_BASE..512).contains(&key),
+            "expected dynamic key in 256..512, got {key}"
+        );
+
+        let sentinel: usize = 0x1122_3344_5566_7788;
+        assert_eq!(
+            darwin_pthread_setspecific(key, sentinel as *const c_void),
+            0
+        );
+        assert_eq!(darwin_pthread_getspecific(key) as usize, sentinel);
+
+        let gs_slot: u64;
+        let gs_self: u64;
+        unsafe {
+            core::arch::asm!(
+                "mov {slot}, gs:[{k}*8]",
+                "mov {self_slot}, gs:[0]",
+                slot = out(reg) gs_slot,
+                self_slot = out(reg) gs_self,
+                k = in(reg) key,
+            );
+        }
+        assert_eq!(gs_slot as usize, sentinel);
+        assert_eq!(gs_self, unsafe { pthread_self() } as u64);
+        assert_eq!(darwin_pthread_key_delete(key), 0);
+
+        struct DtorCheck {
+            key: usize,
+            called: AtomicBool,
+            received: AtomicUsize,
+            gs_during_dtor: AtomicU64,
+        }
+
+        extern "C" fn tsd_dtor(raw: *mut c_void) {
+            let chk = unsafe { Arc::from_raw(raw as *const DtorCheck) };
+            chk.received.store(raw as usize, Ordering::SeqCst);
+            let slot_now: u64;
+            unsafe {
+                core::arch::asm!(
+                    "mov {slot}, gs:[{k}*8]",
+                    slot = out(reg) slot_now,
+                    k = in(reg) chk.key,
+                );
+            }
+            chk.gs_during_dtor.store(slot_now, Ordering::SeqCst);
+            chk.called.store(true, Ordering::SeqCst);
+        }
+
+        let mut dtor_key: usize = 0;
+        assert_eq!(
+            darwin_pthread_key_create(&raw mut dtor_key, tsd_dtor as *const c_void),
+            0
+        );
+        let check = Arc::new(DtorCheck {
+            key: dtor_key,
+            called: AtomicBool::new(false),
+            received: AtomicUsize::new(0),
+            gs_during_dtor: AtomicU64::new(u64::MAX),
+        });
+        let raw_ptr = Arc::into_raw(Arc::clone(&check)) as usize;
+
+        let handle = std::thread::spawn(move || {
+            assert_eq!(
+                darwin_pthread_setspecific(dtor_key, raw_ptr as *const c_void),
+                0
+            );
+            assert_eq!(darwin_pthread_getspecific(dtor_key) as usize, raw_ptr);
+        });
+        handle.join().unwrap();
+
+        assert!(check.called.load(Ordering::SeqCst));
+        assert_eq!(check.received.load(Ordering::SeqCst), raw_ptr);
+        assert_eq!(check.gs_during_dtor.load(Ordering::SeqCst), 0);
+        assert_eq!(darwin_pthread_key_delete(dtor_key), 0);
+    }
+
+    #[test]
+    fn darwin_qos_stack_malloc_zone_and_sha256() {
+        assert_eq!(darwin_pthread_set_qos_class_self_np(0x21, -2), 0);
+        let mut qos: c_uint = 0;
+        let mut relprio: c_int = 0;
+        assert_eq!(
+            darwin_pthread_get_qos_class_np(0, &raw mut qos, &raw mut relprio),
+            0
+        );
+        assert_eq!(qos, 0x21);
+        assert_eq!(relprio, -2);
+
+        let self_tid = unsafe { pthread_self() };
+        let stack_top = darwin_pthread_get_stackaddr_np(self_tid);
+        let stack_sz = darwin_pthread_get_stacksize_np(self_tid);
+        assert!(!stack_top.is_null());
+        assert!(stack_sz >= 64 * 1024);
+
+        let zone = darwin_malloc_default_zone();
+        assert!(!zone.is_null());
+        let ptr = darwin_malloc_zone_malloc(zone, 128);
+        assert!(!ptr.is_null());
+        assert!(darwin_malloc_size(ptr) >= 128);
+        darwin_malloc_zone_free(zone, ptr);
+
+        let mut digest = [0u8; 32];
+        let ret = darwin_cc_sha256(b"abc".as_ptr(), 3, digest.as_mut_ptr());
+        assert_eq!(ret, digest.as_mut_ptr());
+        let expected: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(digest, expected);
+
+        let resolver = LibSystemResolver::new();
+        assert!(
+            resolver
+                .resolve(
+                    Some("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
+                    "_exp2"
+                )
+                .is_some()
+        );
+        assert!(
+            resolver
+                .resolve(
+                    Some("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
+                    "_log2"
+                )
+                .is_some()
+        );
+
+        let sb_params = darwin_sandbox_create_params();
+        assert!(!sb_params.is_null());
+        let mut sb_err: *mut c_char = 1usize as *mut c_char;
+        let sb_prof = darwin_sandbox_compile_string(c"(version 1)".as_ptr(), sb_params, &raw mut sb_err);
+        assert!(sb_err.is_null());
+        assert!(!sb_prof.is_null());
+        unsafe {
+            let prof = &*(sb_prof as *const DarwinSandboxProfile);
+            assert!(!prof.data.is_null());
+            assert_eq!(prof.size, 14);
+        }
+        assert_eq!(darwin_sandbox_apply(sb_prof), 0);
+        darwin_sandbox_free_profile(sb_prof);
+        darwin_sandbox_free_params(sb_params);
+    }
+
+    #[test]
+    fn darwin_posix_spawn_structs_fit_8_bytes_and_spawn_child() {
+        #[link(name = "c")]
+        unsafe extern "C" {
+            fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        }
+
+        // Surround 8-byte Darwin posix_spawnattr_t and posix_spawn_file_actions_t slots
+        // with stack sentinels to guarantee zero stack overflow.
+        let mut attr_slots = [0xdead_beef_cafe_babe_u64; 3];
+        let mut fa_slots = [0xdead_beef_cafe_babe_u64; 3];
+        let attr_ptr = (&raw mut attr_slots[1]) as *mut *mut c_void;
+        let fa_ptr = (&raw mut fa_slots[1]) as *mut *mut c_void;
+
+        assert_eq!(darwin_posix_spawnattr_init(attr_ptr), 0);
+        assert_eq!(attr_slots[0], 0xdead_beef_cafe_babe);
+        assert_eq!(attr_slots[2], 0xdead_beef_cafe_babe);
+        assert_eq!(darwin_posix_spawnattr_setflags(attr_ptr, 0x0040), 0);
+        let mut got_flags: i16 = 0;
+        assert_eq!(darwin_posix_spawnattr_getflags(attr_ptr, &raw mut got_flags), 0);
+        assert_eq!(got_flags, 0x0040);
+
+        assert_eq!(darwin_posix_spawn_file_actions_init(fa_ptr), 0);
+        assert_eq!(fa_slots[0], 0xdead_beef_cafe_babe);
+        assert_eq!(fa_slots[2], 0xdead_beef_cafe_babe);
+        assert_eq!(darwin_posix_spawn_file_actions_adddup2(fa_ptr, 1, 1), 0);
+        assert_eq!(
+            darwin_posix_spawn_file_actions_addopen(fa_ptr, 2, c"/dev/null".as_ptr(), 2, 0),
+            0
+        );
+
+        let mut pid: c_int = 0;
+        let argv = [c"/bin/true".as_ptr(), core::ptr::null()];
+        let envp = [core::ptr::null()];
+        let rc = darwin_posix_spawn(
+            &raw mut pid,
+            c"/bin/true".as_ptr(),
+            fa_ptr,
+            attr_ptr,
+            argv.as_ptr(),
+            envp.as_ptr(),
+        );
+        assert_eq!(rc, 0);
+        assert!(pid > 0);
+
+        let mut status: c_int = -1;
+        assert_eq!(unsafe { waitpid(pid, &raw mut status, 0) }, pid);
+        assert_eq!(status, 0);
+
+        assert_eq!(darwin_posix_spawn_file_actions_destroy(fa_ptr), 0);
+        assert_eq!(darwin_posix_spawnattr_destroy(attr_ptr), 0);
+        assert_eq!(attr_slots, [0xdead_beef_cafe_babe, 0, 0xdead_beef_cafe_babe]);
+        assert_eq!(fa_slots, [0xdead_beef_cafe_babe, 0, 0xdead_beef_cafe_babe]);
+    }
+
+    #[test]
+    fn darwin_rewinddir_gss_and_atem_symbols_resolve() {
+        let dir = darwin_opendir(c"/tmp".as_ptr());
+        assert!(!dir.is_null());
+        let first = darwin_readdir(dir);
+        assert!(!first.is_null());
+        darwin_rewinddir(dir);
+        let after_rewind = darwin_readdir(dir);
+        assert!(!after_rewind.is_null());
+        assert_eq!(darwin_closedir(dir), 0);
+
+        let mut minor = 1u32;
+        let mut msg_ctx = 1u32;
+        let mut buf = net::GssBufferDesc {
+            length: 0,
+            value: core::ptr::null_mut(),
+        };
+        assert_eq!(
+            net::darwin_gss_display_status(
+                &raw mut minor,
+                0,
+                1,
+                core::ptr::null(),
+                &raw mut msg_ctx,
+                &raw mut buf,
+            ),
+            net::GSS_S_COMPLETE
+        );
+        assert_eq!(minor, 0);
+        assert_eq!(msg_ctx, 0);
+        assert!(buf.length > 0 && !buf.value.is_null());
+        assert_eq!(
+            net::darwin_gss_release_buffer(&raw mut minor, &raw mut buf),
+            net::GSS_S_COMPLETE
+        );
+        assert_eq!(buf.length, 0);
+        assert!(buf.value.is_null());
+
+        let resolver = LibSystemResolver::new();
+        for sym in [
+            "_rewinddir$INODE64",
+            "_rewinddir",
+            "__res",
+            "_NSFontWeightRegular",
+            "_NSAppearanceNameAqua",
+            "_OBJC_CLASS_$_NSData",
+            "_OBJC_CLASS_$_MTLCaptureManager",
+            "_IOPMAssertionDeclareUserActivity",
+            "_MIDIPacketListInit",
+            "_kMIDIPropertyName",
+            "_gss_init_sec_context",
+            "___gss_c_nt_hostbased_service_oid_desc",
+        ] {
+            let addr = resolver.resolve(None, sym).unwrap_or_else(|| panic!("missing {sym}"));
+            assert_ne!(addr, 0);
+        }
+
+        let oid_ptr = resolver
+            .resolve(None, "___gss_c_nt_hostbased_service_oid_desc")
+            .unwrap() as *const net::GssOidDesc;
+        unsafe {
+            assert_eq!((*oid_ptr).length, 10);
+            assert!(!(*oid_ptr).elements.is_null());
+        }
+    }
+
+    #[test]
+    fn darwin_atomic_uuid_fgetln_and_getsectiondata() {
+        let src: u64 = 0x1122_3344_5566_7788;
+        let mut dst: u64 = 0;
+        darwin_atomic_load(8, (&raw const src) as *const u8, (&raw mut dst) as *mut u8, 5);
+        assert_eq!(dst, src);
+        let new_val: u64 = 0x8877_6655_4433_2211;
+        darwin_atomic_store(8, (&raw mut dst) as *mut u8, (&raw const new_val) as *const u8, 5);
+        assert_eq!(dst, new_val);
+
+        let mut u = [0u8; 16];
+        darwin_uuid_generate(u.as_mut_ptr());
+        assert_eq!(u[6] & 0xf0, 0x40);
+        assert_eq!(u[8] & 0xc0, 0x80);
+
+        assert_eq!(darwin_fsctl(core::ptr::null(), 0, core::ptr::null_mut(), 0), -1);
+        assert_ne!(unsafe { CStr::from_ptr(darwin_devname(0, 0)) }.to_bytes().len(), 0);
+
+        // fgetln over a real temp file
+        let tmp_path = format!("/tmp/macrun_fgetln_test_{}.txt", std::process::id());
+        std::fs::write(&tmp_path, b"alpha\nbeta").unwrap();
+        let c_path = CString::new(tmp_path.as_str()).unwrap();
+        let fp = darwin_fopen(c_path.as_ptr(), c"r".as_ptr());
+        assert!(!fp.is_null());
+        let mut line_len = 0usize;
+        let l1 = darwin_fgetln(fp, &raw mut line_len);
+        assert!(!l1.is_null());
+        assert_eq!(unsafe { core::slice::from_raw_parts(l1 as *const u8, line_len) }, b"alpha\n");
+        let l2 = darwin_fgetln(fp, &raw mut line_len);
+        assert!(!l2.is_null());
+        assert_eq!(unsafe { core::slice::from_raw_parts(l2 as *const u8, line_len) }, b"beta");
+        assert!(darwin_fgetln(fp, &raw mut line_len).is_null());
+        assert_eq!(line_len, 0);
+        unsafe { fclose(fp) };
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Mach-O 64 section lookup & slide resolution
+        #[repr(C)]
+        struct SyntheticMachO {
+            hdr: MachHeader64,
+            seg: MachSegmentCommand64,
+            sect: MachSection64,
+            payload: [u8; 4],
+        }
+        let mut img = SyntheticMachO {
+            hdr: MachHeader64 {
+                magic: 0xfeed_facf,
+                cputype: 0x0100_0007,
+                cpusubtype: 3,
+                filetype: 6,
+                ncmds: 1,
+                sizeofcmds: (core::mem::size_of::<MachSegmentCommand64>()
+                    + core::mem::size_of::<MachSection64>()) as u32,
+                flags: 0,
+                reserved: 0,
+            },
+            seg: MachSegmentCommand64 {
+                cmd: 0x19,
+                cmdsize: (core::mem::size_of::<MachSegmentCommand64>()
+                    + core::mem::size_of::<MachSection64>()) as u32,
+                segname: *b"__TEXT\0\0\0\0\0\0\0\0\0\0",
+                vmaddr: 0x1000,
+                vmsize: 0x1000,
+                fileoff: 0,
+                filesize: core::mem::size_of::<SyntheticMachO>() as u64,
+                maxprot: 5,
+                initprot: 5,
+                nsects: 1,
+                flags: 0,
+            },
+            sect: MachSection64 {
+                sectname: *b"__custom\0\0\0\0\0\0\0\0",
+                segname: *b"__TEXT\0\0\0\0\0\0\0\0\0\0",
+                addr: 0x1000 + core::mem::offset_of!(SyntheticMachO, payload) as u64,
+                size: 4,
+                offset: core::mem::offset_of!(SyntheticMachO, payload) as u32,
+                align: 0,
+                reloff: 0,
+                nreloc: 0,
+                flags: 0,
+                reserved1: 0,
+                reserved2: 0,
+                reserved3: 0,
+            },
+            payload: [0xde, 0xad, 0xbe, 0xef],
+        };
+        let sref = darwin_getsectbynamefromheader_64(
+            &raw const img.hdr,
+            c"__TEXT".as_ptr(),
+            c"__custom".as_ptr(),
+        );
+        assert_eq!(sref as usize, (&raw const img.sect) as usize);
+        let mut sec_sz = 0usize;
+        let data = darwin_getsectiondata(
+            &raw const img.hdr,
+            c"__TEXT".as_ptr(),
+            c"__custom".as_ptr(),
+            &raw mut sec_sz,
+        );
+        assert_eq!(sec_sz, 4);
+        assert_eq!(unsafe { core::slice::from_raw_parts(data, 4) }, &[0xde, 0xad, 0xbe, 0xef]);
+        let _ = &mut img;
     }
 }

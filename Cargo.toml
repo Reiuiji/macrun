@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/darwin-macho",
     "crates/darwin-abi",
@@ -10,6 +10,7 @@ members = [
     "crates/darwin-exec",
     "crates/darwin-prefix",
     "crates/macrun",
+    "crates/macrun-ui",
 ]
 
 [workspace.package]
@@ -26,3 +27,12 @@ darwin-gui = { path = "crates/darwin-gui" }
 darwin-libs = { path = "crates/darwin-libs" }
 darwin-exec = { path = "crates/darwin-exec" }
 darwin-prefix = { path = "crates/darwin-prefix" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "63b38b70ee0b63b57111a73a427815b394d5e358" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "63b38b70ee0b63b57111a73a427815b394d5e358", default-features = false }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "63b38b70ee0b63b57111a73a427815b394d5e358" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "63b38b70ee0b63b57111a73a427815b394d5e358" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "63b38b70ee0b63b57111a73a427815b394d5e358" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "63b38b70ee0b63b57111a73a427815b394d5e358" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "63b38b70ee0b63b57111a73a427815b394d5e358" }

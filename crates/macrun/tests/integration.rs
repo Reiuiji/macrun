@@ -887,7 +887,7 @@ fn test_bottles_lutris_runner_prefix_and_shortcut_launch() {
         .unwrap();
     assert!(st.success());
     assert!(prefix_dir.join("system.reg").is_file());
-    assert!(prefix_dir.join("macos").join("Applications").is_dir());
+    assert!(prefix_dir.join("Applications").is_dir());
 
     // 3. Install `.app` into the bottle prefix
     let st = Command::new(macrun_bin())
@@ -915,6 +915,18 @@ fn test_bottles_lutris_runner_prefix_and_shortcut_launch() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "stdout={stdout:?} stderr={stderr:?}");
     assert_eq!(stdout, "Launched via Bottles/Lutris macrun runner!\n");
+
+    let settings_out = Command::new(macrun_bin())
+        .args(["settings", "--prefix"])
+        .arg(&prefix_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(settings_out.status.success());
+    let settings_json = String::from_utf8_lossy(&settings_out.stdout);
+    assert!(settings_json.contains("\"layout\": \"native-macos\""));
+    assert!(settings_json.contains("\"wine_compat\": true"));
+    assert!(settings_json.contains("\"BottleApp\""));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1200,14 +1212,14 @@ fn test_independent_macos_versions_and_linked_abstract_libs() {
     );
 
     // Verify abstract frameworks and /usr/lib dylibs are symlinked into independent version roots
-    let fw_a = fs::read_link(prefix_a.join("macos/System/Library/Frameworks/AppKit.framework"))
+    let fw_a = fs::read_link(prefix_a.join("System/Library/Frameworks/AppKit.framework"))
         .expect("AppKit.framework symlink missing in prefix A");
-    let fw_b = fs::read_link(prefix_b.join("macos/System/Library/Frameworks/AppKit.framework"))
+    let fw_b = fs::read_link(prefix_b.join("System/Library/Frameworks/AppKit.framework"))
         .expect("AppKit.framework symlink missing in prefix B");
     assert!(fw_a.starts_with(versions_dir.join("macos-13.6")));
     assert!(fw_b.starts_with(versions_dir.join("macos-15.2")));
 
-    let sys_a = fs::read_link(prefix_a.join("macos/usr/lib/libSystem.B.dylib"))
+    let sys_a = fs::read_link(prefix_a.join("usr/lib/libSystem.B.dylib"))
         .expect("libSystem.B.dylib symlink missing in prefix A");
     assert!(sys_a.starts_with(versions_dir.join("macos-13.6")));
 
@@ -1348,6 +1360,147 @@ fn test_independent_macos_versions_and_linked_abstract_libs() {
     let txt_a2 = String::from_utf8_lossy(&out_a2.stdout);
     assert!(txt_a2.contains("15.2.0"), "switched prefix A missing 15.2.0: {txt_a2}");
     assert!(txt_a2.contains("24C101"), "switched prefix A plist missing 24C101: {txt_a2}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Test 8: Bottles 67.11 workflow (`wineboot -i /nogui`, `start /wait /d /unix`, `.lnk`, `WineBridge.exe runExe`)
+// ============================================================================
+
+#[test]
+fn test_bottles_67_11_start_zip_install_lnk_and_winebridge() {
+    let asm = r#"
+    _main:
+        .set got_puts, _main + 0x1000
+        .set msg_str,  _main + 0x1020
+        push rbp
+        mov rbp, rsp
+        lea rdi, [rip + msg_str]
+        lea r10, [rip + got_puts]
+        call qword ptr [r10]
+        xor eax, eax
+        leave
+        ret
+    "#;
+    let code = assemble_x86_64(asm);
+
+    let mut data = vec![0u8; 0x80];
+    let msg = b"Hello from Bottles 67.11 WineBridge!\0";
+    data[0x20..0x20 + msg.len()].copy_from_slice(msg);
+
+    let mut binds = Vec::new();
+    binds.push(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | 1);
+    binds.push(BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER);
+    binds.push(BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 2);
+    encode_uleb128(0x00, &mut binds);
+    binds.push(BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM);
+    binds.extend_from_slice(b"_puts\0");
+    binds.push(BIND_OPCODE_DO_BIND);
+    binds.push(BIND_OPCODE_DONE);
+
+    let mut builder = MachOBuilder::new();
+    builder.text_code = code;
+    builder.data_bytes = data;
+    builder.dylibs.push("/usr/lib/libSystem.B.dylib".to_string());
+    builder.bind_opcodes = binds;
+    let macho_bytes = builder.build();
+
+    let dir = temp_dir("bottles_67_11");
+    let runner_dir = dir.join("runner").join("macrun-0.1");
+    let prefix_dir = dir.join("bottle");
+    let stage_dir = dir.join("stage");
+    let src_app = stage_dir.join("TestApp.app");
+    fs::create_dir_all(src_app.join("Contents").join("MacOS")).unwrap();
+    fs::write(
+        src_app.join("Contents").join("Info.plist"),
+        "<plist><dict><key>CFBundleExecutable</key><string>TestApp</string><key>CFBundleName</key><string>TestApp</string></dict></plist>",
+    )
+    .unwrap();
+    fs::write(src_app.join("Contents").join("MacOS").join("TestApp"), &macho_bytes).unwrap();
+
+    let zip_path = dir.join("TestApp.zip");
+    let py_st = Command::new("python3")
+        .arg("-c")
+        .arg("import os, sys, zipfile\nsrc, dst = sys.argv[1], sys.argv[2]\nwith zipfile.ZipFile(dst, 'w') as z:\n    for root, _, files in os.walk(src):\n        for f in files:\n            p = os.path.join(root, f)\n            z.write(p, os.path.relpath(p, os.path.dirname(src)))\n")
+        .arg(&src_app)
+        .arg(&zip_path)
+        .status()
+        .expect("python3 zipfile creation failed");
+    assert!(py_st.success());
+
+    let st = Command::new(macrun_bin())
+        .args(["integrate", "--target"])
+        .arg(&runner_dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let wine64 = runner_dir.join("bin").join("wine64");
+    let wineboot = runner_dir.join("bin").join("wineboot");
+    let winepath = runner_dir.join("bin").join("winepath");
+
+    // 1. Bottles `WineBoot.init()` invokes `wineboot -i /nogui`
+    let st = Command::new(&wineboot)
+        .args(["-i", "/nogui"])
+        .env("WINEPREFIX", &prefix_dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(prefix_dir.join("Applications").is_dir());
+    assert!(prefix_dir.join("Library").is_dir());
+    assert!(prefix_dir.join("System").is_dir());
+    assert!(prefix_dir.join("drive_c").is_dir());
+    assert!(prefix_dir.join("drive_c/windows/system32/kernel32.dll").is_file());
+    assert!(prefix_dir.join("system.reg").is_file());
+
+    // 2. Verify `winepath -w $WINEPREFIX/drive_c` prints `C:\`
+    let wp_out = Command::new(&winepath)
+        .args(["-w", &prefix_dir.join("drive_c").to_string_lossy()])
+        .env("WINEPREFIX", &prefix_dir)
+        .output()
+        .unwrap();
+    assert!(wp_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&wp_out.stdout).trim(), r"C:\");
+
+    // 3. Install `.zip` via Bottles `Start.run()` invocation (`start /wait /d Z:\tmp /unix <zip>`)
+    let st = Command::new(&wine64)
+        .args(["start", "/wait", "/d", r"Z:\tmp", "/unix"])
+        .arg(&zip_path)
+        .env("WINEPREFIX", &prefix_dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    assert!(prefix_dir.join("drive_c/macrun-apps/TestApp.macrun.exe").is_file());
+    assert!(
+        prefix_dir
+            .join("drive_c/users/user/Start Menu/Programs/macrun/TestApp.lnk")
+            .is_file()
+    );
+
+    // 4. Launch via Bottles `WineBridge.exe runExe "C:\macrun-apps\TestApp.macrun.exe"`
+    let out = Command::new(&wine64)
+        .args([
+            "/app/share/bottles/winebridge/WineBridge.exe",
+            "runExe",
+            r"C:\macrun-apps\TestApp.macrun.exe",
+        ])
+        .env("WINEPREFIX", &prefix_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, "Hello from Bottles 67.11 WineBridge!\n");
+
+    // 5. Bottles `wineboot -k /nogui` should cleanly no-op
+    let st = Command::new(&wineboot)
+        .args(["-k", "/nogui"])
+        .env("WINEPREFIX", &prefix_dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
 
     let _ = fs::remove_dir_all(&dir);
 }

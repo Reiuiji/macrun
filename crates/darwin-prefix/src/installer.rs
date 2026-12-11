@@ -362,14 +362,25 @@ fn stream_extract_payload(
     src.read_exact(&mut magic)
         .map_err(|e| format!("failed reading payload header for {payload_entry}: {e}"))?;
 
-    let mut cpio = Command::new("cpio")
+    let mut cpio = match Command::new("cpio")
         .args(["-idmu", "--quiet"])
         .current_dir(target_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("failed to spawn cpio: {e}"))?;
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Command::new("bsdtar")
+            .args(["-xf", "-"])
+            .current_dir(target_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e2| format!("failed to spawn cpio ({e}) or bsdtar ({e2})"))?,
+        Err(e) => return Err(format!("failed to spawn cpio: {e}")),
+    };
     let mut cpio_in = cpio.stdin.take().ok_or("failed to open cpio stdin")?;
 
     let pipe_res: io::Result<()> = (|| {

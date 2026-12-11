@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use darwin_abi::syscalls::DarwinSyscall;
 use darwin_dyld::ExecRange;
 use darwin_macho::CPU_TYPE_X86_64;
-use darwin_sys::linux::{raw_syscall2, raw_syscall4, raw_syscall6};
+use darwin_sys::linux::{raw_syscall4, raw_syscall6};
 use darwin_sys::{SyscallResult, dispatch_darwin_syscall};
 
 use crate::{ExecutionBackend, LaunchPlan};
@@ -28,6 +28,9 @@ use crate::{ExecutionBackend, LaunchPlan};
 const NR_RT_SIGACTION: u64 = 13;
 const NR_PRCTL: u64 = 157;
 
+const SIGILL: u64 = 4;
+const SIGTRAP: u64 = 5;
+const SIGBUS: u64 = 7;
 const SIGSEGV: u64 = 11;
 const SIGSYS: u64 = 31;
 const SYS_USER_DISPATCH: i32 = 2;
@@ -78,7 +81,6 @@ unsafe extern "C" {
         act: *const GlibcSigaction,
         oldact: *mut GlibcSigaction,
     ) -> c_int;
-    fn pthread_self() -> std::ffi::c_ulong;
 }
 
 // Fixed lock-free table of mapped Mach-O executable ranges (async-signal-safe readers!).
@@ -162,11 +164,18 @@ fn is_guest_address(addr: usize) -> bool {
 }
 
 unsafe extern "C" fn sigsegv_diagnostic_handler(
-    _sig: c_int,
+    sig: c_int,
     info: *const u8,
     ucontext: *mut u8,
 ) {
     SUD_SELECTOR.store(SYSCALL_DISPATCH_FILTER_ALLOW, Ordering::SeqCst);
+    let sig_name = match sig as u64 {
+        SIGILL => "SIGILL",
+        SIGTRAP => "SIGTRAP",
+        SIGBUS => "SIGBUS",
+        SIGSEGV => "SIGSEGV",
+        _ => "SIG",
+    };
     let fault_addr = if !info.is_null() {
         unsafe { *(info.add(16) as *const usize) }
     } else {
@@ -180,10 +189,10 @@ unsafe extern "C" fn sigsegv_diagnostic_handler(
         let rsi = unsafe { *gregs.add(REG_RSI) };
         let rax = unsafe { *gregs.add(REG_RAX) };
         eprintln!(
-            "\n[macrun-crash] SIGSEGV at fault_addr=0x{fault_addr:x} rip=0x{rip:x} rax=0x{rax:x} rdi=0x{rdi:x} rsi=0x{rsi:x}"
+            "\n[macrun-crash] {sig_name}({sig}) at fault_addr=0x{fault_addr:x} rip=0x{rip:x} rax=0x{rax:x} rdi=0x{rdi:x} rsi=0x{rsi:x}"
         );
         print_macho_frame(0, rip);
-        for depth in 1..=8 {
+        for depth in 1..=12 {
             if rbp == 0 || (rbp & 0x7) != 0 || rbp < 0x10000 {
                 break;
             }
@@ -199,7 +208,7 @@ unsafe extern "C" fn sigsegv_diagnostic_handler(
             rbp = next_rbp;
         }
     }
-    unsafe { darwin_sys::linux::raw_syscall1(darwin_sys::linux::NR_EXIT_GROUP, 139) };
+    unsafe { darwin_sys::linux::raw_syscall1(darwin_sys::linux::NR_EXIT_GROUP, 128 + sig as u64) };
 }
 
 fn print_macho_frame(depth: usize, addr: usize) {
@@ -354,6 +363,9 @@ impl SudGuard {
                 sa_restorer: 0,
             };
             let _ = unsafe { glibc_sigaction(SIGSEGV as c_int, &sa_segv, core::ptr::null_mut()) };
+            let _ = unsafe { glibc_sigaction(SIGTRAP as c_int, &sa_segv, core::ptr::null_mut()) };
+            let _ = unsafe { glibc_sigaction(SIGILL as c_int, &sa_segv, core::ptr::null_mut()) };
+            let _ = unsafe { glibc_sigaction(SIGBUS as c_int, &sa_segv, core::ptr::null_mut()) };
             (start, len)
         } else {
             let sa = KernelSigaction {
@@ -529,16 +541,7 @@ impl ExecutionBackend for X86_64NativeBackend {
 
         setup_darwin_comm_page();
 
-        let mut tsd_page = vec![0u64; 512];
-        let tsd_base = tsd_page.as_mut_ptr() as u64;
-        tsd_page[0] = unsafe { pthread_self() } as u64;
-        unsafe {
-            let _ = raw_syscall2(
-                darwin_sys::linux::NR_ARCH_PRCTL,
-                darwin_sys::linux::ARCH_SET_GS,
-                tsd_base,
-            );
-        }
+        let _ = darwin_libs::init_thread_tsd();
 
         darwin_libs::set_process_metadata(&plan.main_path.to_string_lossy(), plan.main_base);
 
@@ -617,7 +620,6 @@ impl ExecutionBackend for X86_64NativeBackend {
                 eprintln!("[macrun-life] main() returned {exit_code}");
             }
 
-            drop(tsd_page);
             Ok(exit_code)
         }
     }

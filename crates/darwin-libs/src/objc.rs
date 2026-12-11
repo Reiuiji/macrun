@@ -19,7 +19,7 @@ pub struct ObjcClass {
 unsafe impl Sync for ObjcClass {}
 unsafe impl Send for ObjcClass {}
 
-const OBJC_CLASS_MAGIC: usize = 0x4d41_4352_4f43_4c53; // "MACROCLS"
+pub(crate) const OBJC_CLASS_MAGIC: usize = 0x4d41_4352_4f43_4c53; // "MACROCLS"
 
 #[unsafe(no_mangle)]
 pub static OBJC_EMPTY_CACHE: [usize; 2] = [0, 0];
@@ -101,9 +101,50 @@ define_objc_class!(OBJC_CLASS_NSWORKSPACE, OBJC_META_NSWORKSPACE, c"NSWorkspace"
 define_objc_class!(OBJC_CLASS_NSPASTEBOARD, OBJC_META_NSPASTEBOARD, c"NSPasteboard");
 define_objc_class!(OBJC_CLASS_NSEVENT, OBJC_META_NSEVENT, c"NSEvent");
 define_objc_class!(OBJC_CLASS_CALAYER, OBJC_META_CALAYER, c"CALayer");
+define_objc_class!(OBJC_CLASS_CACONTEXT, OBJC_META_CACONTEXT, c"CAContext");
+define_objc_class!(OBJC_CLASS_CAEDRMETADATA, OBJC_META_CAEDRMETADATA, c"CAEDRMetadata");
+define_objc_class!(OBJC_CLASS_CALAYERHOST, OBJC_META_CALAYERHOST, c"CALayerHost");
+define_objc_class!(OBJC_CLASS_CAOPENGLLAYER, OBJC_META_CAOPENGLLAYER, c"CAOpenGLLayer");
 define_objc_class!(OBJC_CLASS_CATRANSACTION, OBJC_META_CATRANSACTION, c"CATransaction");
+define_objc_class!(OBJC_CLASS_CATRANSFORMLAYER, OBJC_META_CATRANSFORMLAYER, c"CATransformLayer");
 define_objc_class!(OBJC_CLASS_CAMETALLAYER, OBJC_META_CAMETALLAYER, c"CAMetalLayer");
 define_objc_class!(OBJC_CLASS_CASHAPELAYER, OBJC_META_CASHAPELAYER, c"CAShapeLayer");
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CATransform3D {
+    pub m: [f64; 16],
+}
+
+#[unsafe(no_mangle)]
+pub static CATRANSFORM3D_IDENTITY: CATransform3D = CATransform3D {
+    m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ],
+};
+
+pub extern "C" fn ca_transform_3d_make_translation(tx: f64, ty: f64, tz: f64) -> CATransform3D {
+    let mut t = CATRANSFORM3D_IDENTITY;
+    t.m[12] = tx;
+    t.m[13] = ty;
+    t.m[14] = tz;
+    t
+}
+
+pub extern "C" fn ca_transform_3d_make_scale(sx: f64, sy: f64, sz: f64) -> CATransform3D {
+    let mut t = CATRANSFORM3D_IDENTITY;
+    t.m[0] = sx;
+    t.m[5] = sy;
+    t.m[10] = sz;
+    t
+}
+
+pub extern "C" fn ca_transform_3d_is_identity(t: CATransform3D) -> u8 {
+    u8::from(t.m == CATRANSFORM3D_IDENTITY.m)
+}
 define_objc_class!(OBJC_CLASS_NSCOLORSPACE, OBJC_META_NSCOLORSPACE, c"NSColorSpace");
 define_objc_class!(OBJC_CLASS_NSDATE, OBJC_META_NSDATE, c"NSDate");
 define_objc_class!(OBJC_CLASS_NSRUNNINGAPPLICATION, OBJC_META_NSRUNNINGAPPLICATION, c"NSRunningApplication");
@@ -140,6 +181,47 @@ define_objc_class!(OBJC_CLASS_NSTEXTINPUTCONTEXT, OBJC_META_NSTEXTINPUTCONTEXT, 
 define_objc_class!(OBJC_CLASS_NSTEXTVIEW, OBJC_META_NSTEXTVIEW, c"NSTextView");
 define_objc_class!(OBJC_CLASS_NSUSERNOTIFICATION, OBJC_META_NSUSERNOTIFICATION, c"NSUserNotification");
 define_objc_class!(OBJC_CLASS_NSUSERNOTIFICATIONCENTER, OBJC_META_NSUSERNOTIFICATIONCENTER, c"NSUserNotificationCenter");
+define_objc_class!(OBJC_CLASS_NSBITMAPIMAGEREP, OBJC_META_NSBITMAPIMAGEREP, c"NSBitmapImageRep");
+define_objc_class!(OBJC_CLASS_NSGRAPHICSCONTEXT, OBJC_META_NSGRAPHICSCONTEXT, c"NSGraphicsContext");
+pub static OBJC_META_NSCONSTANTARRAY: ObjcClass = ObjcClass {
+    isa: &raw const OBJC_METACLASS_NSOBJECT,
+    superclass: &raw const OBJC_META_NSARRAY,
+    cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
+    vtable: OBJC_CLASS_MAGIC as *const c_void,
+    name: c"NSConstantArray".as_ptr(),
+};
+pub static OBJC_CLASS_NSCONSTANTARRAY: ObjcClass = ObjcClass {
+    isa: &raw const OBJC_META_NSCONSTANTARRAY,
+    superclass: &raw const OBJC_CLASS_NSARRAY,
+    cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
+    vtable: OBJC_CLASS_MAGIC as *const c_void,
+    name: c"NSConstantArray".as_ptr(),
+};
+define_objc_class!(OBJC_CLASS_NSDATA, OBJC_META_NSDATA, c"NSData");
+define_objc_class!(OBJC_CLASS_NSTIMEZONE, OBJC_META_NSTIMEZONE, c"NSTimeZone");
+define_objc_class!(OBJC_CLASS_NSHOST, OBJC_META_NSHOST, c"NSHost");
+define_objc_class!(OBJC_CLASS_NSUUID, OBJC_META_NSUUID, c"NSUUID");
+define_objc_class!(OBJC_CLASS_MTLCAPTUREMANAGER, OBJC_META_MTLCAPTUREMANAGER, c"MTLCaptureManager");
+define_objc_class!(OBJC_CLASS_MTLCOMPILEOPTIONS, OBJC_META_MTLCOMPILEOPTIONS, c"MTLCompileOptions");
+define_objc_class!(OBJC_CLASS_MTLCOMPUTEPIPELINEDESCRIPTOR, OBJC_META_MTLCOMPUTEPIPELINEDESCRIPTOR, c"MTLComputePipelineDescriptor");
+define_objc_class!(OBJC_CLASS_MTLDEPTHSTENCILDESCRIPTOR, OBJC_META_MTLDEPTHSTENCILDESCRIPTOR, c"MTLDepthStencilDescriptor");
+define_objc_class!(OBJC_CLASS_MTLRENDERPASSDESCRIPTOR, OBJC_META_MTLRENDERPASSDESCRIPTOR, c"MTLRenderPassDescriptor");
+define_objc_class!(OBJC_CLASS_MTLRENDERPIPELINEDESCRIPTOR, OBJC_META_MTLRENDERPIPELINEDESCRIPTOR, c"MTLRenderPipelineDescriptor");
+define_objc_class!(OBJC_CLASS_MTLSAMPLERDESCRIPTOR, OBJC_META_MTLSAMPLERDESCRIPTOR, c"MTLSamplerDescriptor");
+define_objc_class!(OBJC_CLASS_MTLSTAGEINPUTOUTPUTDESCRIPTOR, OBJC_META_MTLSTAGEINPUTOUTPUTDESCRIPTOR, c"MTLStageInputOutputDescriptor");
+define_objc_class!(OBJC_CLASS_MTLSTENCILDESCRIPTOR, OBJC_META_MTLSTENCILDESCRIPTOR, c"MTLStencilDescriptor");
+define_objc_class!(OBJC_CLASS_MTLTEXTUREDESCRIPTOR, OBJC_META_MTLTEXTUREDESCRIPTOR, c"MTLTextureDescriptor");
+define_objc_class!(OBJC_CLASS_MTLVERTEXDESCRIPTOR, OBJC_META_MTLVERTEXDESCRIPTOR, c"MTLVertexDescriptor");
+
+static NS_FONT_WEIGHT_ULTRA_LIGHT: f64 = -0.8;
+static NS_FONT_WEIGHT_THIN: f64 = -0.6;
+static NS_FONT_WEIGHT_LIGHT: f64 = -0.4;
+static NS_FONT_WEIGHT_REGULAR: f64 = 0.0;
+static NS_FONT_WEIGHT_MEDIUM: f64 = 0.23;
+static NS_FONT_WEIGHT_SEMIBOLD: f64 = 0.3;
+static NS_FONT_WEIGHT_BOLD: f64 = 0.4;
+static NS_FONT_WEIGHT_HEAVY: f64 = 0.56;
+static NS_FONT_WEIGHT_BLACK: f64 = 0.62;
 
 static NSAPP_SINGLETON: SingletonInstance = SingletonInstance {
     isa: &raw const OBJC_CLASS_NSAPPLICATION,
@@ -204,7 +286,7 @@ pub struct NsOperatingSystemVersion {
 
 static SELECTORS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 static CLASSES: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
-static DYNAMIC_METHODS: Mutex<Option<HashMap<(usize, String), usize>>> = Mutex::new(None);
+pub(crate) static DYNAMIC_METHODS: Mutex<Option<HashMap<(usize, String), usize>>> = Mutex::new(None);
 static ASSOC_OBJECTS: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(None);
 static WINDOW_IDS: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
 static WINDOW_FRAMES: Mutex<Option<HashMap<usize, darwin_gui::coregraphics::CGRect>>> =
@@ -4358,9 +4440,13 @@ pub extern "C" fn objc_msg_send_builtin(
                         let mut cmd = std::process::Command::new(exe);
                         cmd.arg("run");
                         if let Some(macos_root) = darwin_sys::vfs::get_prefix_macos_root() {
-                            if let Some(prefix_root) = std::path::Path::new(&macos_root).parent() {
-                                cmd.arg("--prefix").arg(prefix_root);
-                            }
+                            let mr = std::path::Path::new(&macos_root);
+                            let prefix_root = if mr.file_name().and_then(|s| s.to_str()) == Some("macos") {
+                                mr.parent().unwrap_or(mr)
+                            } else {
+                                mr
+                            };
+                            cmd.arg("--prefix").arg(prefix_root);
                         }
                         cmd.arg(target);
                         cmd.spawn().is_ok()
@@ -4652,7 +4738,29 @@ pub extern "C" fn objc_look_up_class(name: *const c_char) -> *const c_void {
         "NSView" => return (&raw const OBJC_CLASS_NSVIEW) as *const c_void,
         "CALayer" => return (&raw const OBJC_CLASS_CALAYER) as *const c_void,
         "CATransaction" => return (&raw const OBJC_CLASS_CATRANSACTION) as *const c_void,
+        "NSBitmapImageRep" => return (&raw const OBJC_CLASS_NSBITMAPIMAGEREP) as *const c_void,
+        "NSGraphicsContext" => return (&raw const OBJC_CLASS_NSGRAPHICSCONTEXT) as *const c_void,
+        "NSArray" => return (&raw const OBJC_CLASS_NSARRAY) as *const c_void,
+        "NSConstantArray" => return (&raw const OBJC_CLASS_NSCONSTANTARRAY) as *const c_void,
+        "NSData" => return (&raw const OBJC_CLASS_NSDATA) as *const c_void,
+        "NSTimeZone" => return (&raw const OBJC_CLASS_NSTIMEZONE) as *const c_void,
+        "NSHost" => return (&raw const OBJC_CLASS_NSHOST) as *const c_void,
+        "NSUUID" => return (&raw const OBJC_CLASS_NSUUID) as *const c_void,
+        "MTLCaptureManager" => return (&raw const OBJC_CLASS_MTLCAPTUREMANAGER) as *const c_void,
+        "MTLCompileOptions" => return (&raw const OBJC_CLASS_MTLCOMPILEOPTIONS) as *const c_void,
+        "MTLComputePipelineDescriptor" => return (&raw const OBJC_CLASS_MTLCOMPUTEPIPELINEDESCRIPTOR) as *const c_void,
+        "MTLDepthStencilDescriptor" => return (&raw const OBJC_CLASS_MTLDEPTHSTENCILDESCRIPTOR) as *const c_void,
+        "MTLRenderPassDescriptor" => return (&raw const OBJC_CLASS_MTLRENDERPASSDESCRIPTOR) as *const c_void,
+        "MTLRenderPipelineDescriptor" => return (&raw const OBJC_CLASS_MTLRENDERPIPELINEDESCRIPTOR) as *const c_void,
+        "MTLSamplerDescriptor" => return (&raw const OBJC_CLASS_MTLSAMPLERDESCRIPTOR) as *const c_void,
+        "MTLStageInputOutputDescriptor" => return (&raw const OBJC_CLASS_MTLSTAGEINPUTOUTPUTDESCRIPTOR) as *const c_void,
+        "MTLStencilDescriptor" => return (&raw const OBJC_CLASS_MTLSTENCILDESCRIPTOR) as *const c_void,
+        "MTLTextureDescriptor" => return (&raw const OBJC_CLASS_MTLTEXTUREDESCRIPTOR) as *const c_void,
+        "MTLVertexDescriptor" => return (&raw const OBJC_CLASS_MTLVERTEXDESCRIPTOR) as *const c_void,
         _ => {}
+    }
+    if let Some(p) = crate::objc_extra::lookup_extra_class(s.as_ref()) {
+        return p;
     }
     let guard = CLASSES.lock().unwrap();
     guard
@@ -4886,6 +4994,128 @@ pub extern "C" fn ns_string_from_selector(sel: *const c_char) -> *mut c_void {
     cf::create_cf_string_from_str(sel_str(sel))
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NsPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NsSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NsRect {
+    pub origin: NsPoint,
+    pub size: NsSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NsRange {
+    pub location: usize,
+    pub length: usize,
+}
+
+pub extern "C" fn ns_class_from_string(name: *const c_void) -> *const c_void {
+    let Some(s) = cf::read_cf_string(name) else {
+        return core::ptr::null();
+    };
+    let Ok(cstr) = CString::new(s) else {
+        return core::ptr::null();
+    };
+    objc_look_up_class(cstr.as_ptr())
+}
+
+pub extern "C" fn ns_selector_from_string(name: *const c_void) -> *const c_char {
+    let Some(s) = cf::read_cf_string(name) else {
+        return core::ptr::null();
+    };
+    let Ok(cstr) = CString::new(s) else {
+        return core::ptr::null();
+    };
+    sel_register_name(cstr.as_ptr())
+}
+
+pub extern "C" fn ns_home_directory() -> *mut c_void {
+    cf::create_cf_string_from_str("/Users/user")
+}
+
+pub extern "C" fn ns_user_name() -> *mut c_void {
+    cf::create_cf_string_from_str("user")
+}
+
+pub extern "C" fn ns_log(fmt: *const c_void) {
+    if let Some(s) = cf::read_cf_string(fmt) {
+        eprintln!("[NSLog] {s}");
+    }
+}
+
+pub extern "C" fn ns_mouse_in_rect(pt: NsPoint, rect: NsRect, flipped: u8) -> u8 {
+    let min_x = rect.origin.x;
+    let max_x = rect.origin.x + rect.size.width;
+    let min_y = rect.origin.y;
+    let max_y = rect.origin.y + rect.size.height;
+    let in_x = pt.x >= min_x && pt.x < max_x;
+    let in_y = if flipped != 0 {
+        pt.y >= min_y && pt.y < max_y
+    } else {
+        pt.y > min_y && pt.y <= max_y
+    };
+    u8::from(rect.size.width > 0.0 && rect.size.height > 0.0 && in_x && in_y)
+}
+
+pub extern "C" fn ns_point_in_rect(pt: NsPoint, rect: NsRect) -> u8 {
+    ns_mouse_in_rect(pt, rect, 0)
+}
+
+pub extern "C" fn ns_inset_rect(rect: NsRect, dx: f64, dy: f64) -> NsRect {
+    NsRect {
+        origin: NsPoint {
+            x: rect.origin.x + dx,
+            y: rect.origin.y + dy,
+        },
+        size: NsSize {
+            width: rect.size.width - 2.0 * dx,
+            height: rect.size.height - 2.0 * dy,
+        },
+    }
+}
+
+pub extern "C" fn ns_offset_rect(rect: NsRect, dx: f64, dy: f64) -> NsRect {
+    NsRect {
+        origin: NsPoint {
+            x: rect.origin.x + dx,
+            y: rect.origin.y + dy,
+        },
+        size: rect.size,
+    }
+}
+
+pub extern "C" fn ns_string_from_rect(rect: NsRect) -> *mut c_void {
+    cf::create_cf_string_from_str(&format!(
+        "{{{{{}, {}}}, {{{}, {}}}}}",
+        rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
+    ))
+}
+
+pub extern "C" fn ns_string_from_point(pt: NsPoint) -> *mut c_void {
+    cf::create_cf_string_from_str(&format!("{{{}, {}}}", pt.x, pt.y))
+}
+
+pub extern "C" fn ns_string_from_size(sz: NsSize) -> *mut c_void {
+    cf::create_cf_string_from_str(&format!("{{{}, {}}}", sz.width, sz.height))
+}
+
+pub extern "C" fn ns_string_from_range(r: NsRange) -> *mut c_void {
+    cf::create_cf_string_from_str(&format!("{{{}, {}}}", r.location, r.length))
+}
+
 pub extern "C" fn ns_temporary_directory() -> *mut c_void {
     if darwin_sys::vfs::get_prefix_macos_root().is_some() {
         let host_tmp = darwin_sys::vfs::translate_path_str("/private/tmp");
@@ -4959,9 +5189,20 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSPasteboard", &raw const OBJC_CLASS_NSPASTEBOARD);
     reg!("_OBJC_CLASS_$_NSEvent", &raw const OBJC_CLASS_NSEVENT);
     reg!("_OBJC_CLASS_$_CALayer", &raw const OBJC_CLASS_CALAYER);
+    reg!("_OBJC_CLASS_$_CAContext", &raw const OBJC_CLASS_CACONTEXT);
+    reg!("_OBJC_CLASS_$_CAEDRMetadata", &raw const OBJC_CLASS_CAEDRMETADATA);
+    reg!("_OBJC_CLASS_$_CALayerHost", &raw const OBJC_CLASS_CALAYERHOST);
+    reg!("_OBJC_CLASS_$_CAOpenGLLayer", &raw const OBJC_CLASS_CAOPENGLLAYER);
+    reg!("_OBJC_METACLASS_$_CAOpenGLLayer", &raw const OBJC_META_CAOPENGLLAYER);
     reg!("_OBJC_CLASS_$_CATransaction", &raw const OBJC_CLASS_CATRANSACTION);
+    reg!("_OBJC_CLASS_$_CATransformLayer", &raw const OBJC_CLASS_CATRANSFORMLAYER);
     reg!("_OBJC_CLASS_$_CAMetalLayer", &raw const OBJC_CLASS_CAMETALLAYER);
+    reg!("_OBJC_METACLASS_$_CAMetalLayer", &raw const OBJC_META_CAMETALLAYER);
     reg!("_OBJC_CLASS_$_CAShapeLayer", &raw const OBJC_CLASS_CASHAPELAYER);
+    reg!("_CATransform3DIdentity", &raw const CATRANSFORM3D_IDENTITY);
+    reg!("_CATransform3DMakeTranslation", ca_transform_3d_make_translation);
+    reg!("_CATransform3DMakeScale", ca_transform_3d_make_scale);
+    reg!("_CATransform3DIsIdentity", ca_transform_3d_is_identity);
     reg!("_OBJC_CLASS_$_NSColorSpace", &raw const OBJC_CLASS_NSCOLORSPACE);
     reg!("_OBJC_CLASS_$_NSDate", &raw const OBJC_CLASS_NSDATE);
     reg!("_OBJC_CLASS_$_NSRunningApplication", &raw const OBJC_CLASS_NSRUNNINGAPPLICATION);
@@ -4998,6 +5239,33 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSTextView", &raw const OBJC_CLASS_NSTEXTVIEW);
     reg!("_OBJC_CLASS_$_NSUserNotification", &raw const OBJC_CLASS_NSUSERNOTIFICATION);
     reg!("_OBJC_CLASS_$_NSUserNotificationCenter", &raw const OBJC_CLASS_NSUSERNOTIFICATIONCENTER);
+    reg!("_OBJC_CLASS_$_NSBitmapImageRep", &raw const OBJC_CLASS_NSBITMAPIMAGEREP);
+    reg!("_OBJC_CLASS_$_NSGraphicsContext", &raw const OBJC_CLASS_NSGRAPHICSCONTEXT);
+    reg!("_OBJC_CLASS_$_NSConstantArray", &raw const OBJC_CLASS_NSCONSTANTARRAY);
+    reg!("_OBJC_CLASS_$_NSData", &raw const OBJC_CLASS_NSDATA);
+    reg!("_OBJC_CLASS_$_NSTimeZone", &raw const OBJC_CLASS_NSTIMEZONE);
+    reg!("_OBJC_CLASS_$_NSHost", &raw const OBJC_CLASS_NSHOST);
+    reg!("_OBJC_CLASS_$_NSUUID", &raw const OBJC_CLASS_NSUUID);
+    reg!("_OBJC_CLASS_$_MTLCaptureManager", &raw const OBJC_CLASS_MTLCAPTUREMANAGER);
+    reg!("_OBJC_CLASS_$_MTLCompileOptions", &raw const OBJC_CLASS_MTLCOMPILEOPTIONS);
+    reg!("_OBJC_CLASS_$_MTLComputePipelineDescriptor", &raw const OBJC_CLASS_MTLCOMPUTEPIPELINEDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLDepthStencilDescriptor", &raw const OBJC_CLASS_MTLDEPTHSTENCILDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLRenderPassDescriptor", &raw const OBJC_CLASS_MTLRENDERPASSDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLRenderPipelineDescriptor", &raw const OBJC_CLASS_MTLRENDERPIPELINEDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLSamplerDescriptor", &raw const OBJC_CLASS_MTLSAMPLERDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLStageInputOutputDescriptor", &raw const OBJC_CLASS_MTLSTAGEINPUTOUTPUTDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLStencilDescriptor", &raw const OBJC_CLASS_MTLSTENCILDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLTextureDescriptor", &raw const OBJC_CLASS_MTLTEXTUREDESCRIPTOR);
+    reg!("_OBJC_CLASS_$_MTLVertexDescriptor", &raw const OBJC_CLASS_MTLVERTEXDESCRIPTOR);
+    reg!("_NSFontWeightUltraLight", &raw const NS_FONT_WEIGHT_ULTRA_LIGHT);
+    reg!("_NSFontWeightThin", &raw const NS_FONT_WEIGHT_THIN);
+    reg!("_NSFontWeightLight", &raw const NS_FONT_WEIGHT_LIGHT);
+    reg!("_NSFontWeightRegular", &raw const NS_FONT_WEIGHT_REGULAR);
+    reg!("_NSFontWeightMedium", &raw const NS_FONT_WEIGHT_MEDIUM);
+    reg!("_NSFontWeightSemibold", &raw const NS_FONT_WEIGHT_SEMIBOLD);
+    reg!("_NSFontWeightBold", &raw const NS_FONT_WEIGHT_BOLD);
+    reg!("_NSFontWeightHeavy", &raw const NS_FONT_WEIGHT_HEAVY);
+    reg!("_NSFontWeightBlack", &raw const NS_FONT_WEIGHT_BLACK);
     reg!("_NSApp", &raw mut DARWIN_NSAPP);
     reg!("__NSConcreteGlobalBlock", &raw const NS_CONCRETE_GLOBAL_BLOCK);
     reg!("__NSConcreteStackBlock", &raw const NS_CONCRETE_STACK_BLOCK);
@@ -5048,6 +5316,19 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_objc_setProperty_nonatomic_copy", objc_set_property_simple);
     reg!("_NSSearchPathForDirectoriesInDomains", ns_search_path_for_directories_in_domains);
     reg!("_NSStringFromSelector", ns_string_from_selector);
+    reg!("_NSClassFromString", ns_class_from_string);
+    reg!("_NSSelectorFromString", ns_selector_from_string);
+    reg!("_NSHomeDirectory", ns_home_directory);
+    reg!("_NSUserName", ns_user_name);
+    reg!("_NSLog", ns_log);
+    reg!("_NSPointInRect", ns_point_in_rect);
+    reg!("_NSMouseInRect", ns_mouse_in_rect);
+    reg!("_NSInsetRect", ns_inset_rect);
+    reg!("_NSOffsetRect", ns_offset_rect);
+    reg!("_NSStringFromRect", ns_string_from_rect);
+    reg!("_NSStringFromPoint", ns_string_from_point);
+    reg!("_NSStringFromSize", ns_string_from_size);
+    reg!("_NSStringFromRange", ns_string_from_range);
     reg!("_NSTemporaryDirectory", ns_temporary_directory);
     reg!("_NSBitsPerPixelFromDepth", ns_bits_per_pixel_from_depth);
     reg!("_NSBitsPerSampleFromDepth", ns_bits_per_sample_from_depth);

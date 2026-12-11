@@ -1,0 +1,1129 @@
+use std::path::{Path, PathBuf};
+
+use darwin_prefix::{InstalledApp, PrefixSummary};
+use darwin_sys::mounts::UserDirsMode;
+use darwin_sys::os_version::MacOsVersionProfile;
+use darwin_sys::security::{CodeSigningMode, KeychainMode, TrustCertsMode};
+use rune::tok::{self, radius, space, type_};
+use rune::{Color, ColorScheme, Cursor, Cx, El, FileDialogOptions, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, TextInput};
+
+use crate::state::{ActiveTab, AppState};
+
+const SPACE_4: f32 = 16.0;
+const SPACE_5: f32 = 20.0;
+const CAPTION_FONT: TextStyle = TextStyle::new(11.5, 400.0);
+const MONO_FONT: TextStyle = TextStyle::new(12.0, 400.0).mono();
+
+fn shorten_home_path(path: &Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            if let Ok(rest) = path.strip_prefix(&home) {
+                if rest.as_os_str().is_empty() {
+                    return "~".to_string();
+                }
+                return format!("~/{}", rest.display());
+            }
+        }
+    }
+    path.display().to_string()
+}
+
+fn virtual_app_path(summary: &PrefixSummary, bundle_path: &Path) -> String {
+    let macos_root = if summary.is_legacy_nested {
+        summary.root.join("macos")
+    } else {
+        summary.root.clone()
+    };
+    if let Ok(rel) = bundle_path.strip_prefix(&macos_root) {
+        return format!("/{}", rel.display());
+    }
+    shorten_home_path(bundle_path)
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    t: tok::Theme,
+    accent: Color,
+    hair: f32,
+    dark: bool,
+}
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let dark = match s.appearance {
+        ColorScheme::System => cx.system_dark(),
+        ColorScheme::Light => false,
+        ColorScheme::Dark => true,
+    };
+    let t = tok::theme(dark);
+    let accent = tok::accent(4, dark); // macOS blue-indigo accent
+    let mut kit = Kit::neutral(dark);
+    kit.c.bg_accent = accent;
+    kit.c.border_focus = accent;
+
+    let pal = Palette {
+        t,
+        accent,
+        hair: 1.0 / cx.env().scale.max(1.0),
+        dark,
+    };
+
+    let body = row()
+        .key("root-split")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(sidebar(s, &kit, pal))
+        .child(detail_pane(s, &kit, pal));
+
+    let mut root = el().key("root-stack").w_full().h_full().child(body);
+    if s.creating_mac {
+        root = root.child(new_mac_modal(s, &kit, pal));
+    }
+    root
+}
+
+fn sidebar(s: &AppState, kit: &Kit, pal: Palette) -> El {
+    let header = col()
+        .w_full()
+        .gap(space::S2)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(text("macrun").font(type_::TITLE).color(pal.t.text))
+                        .child(
+                            text("Native macOS Manager")
+                                .font(CAPTION_FONT)
+                                .color(pal.t.text_secondary),
+                        ),
+                )
+                .child(
+                    Button::new("+ New")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut AppState| s.open_create_modal())
+                        .build(kit)
+                        .key("new-mac-btn"),
+                ),
+        )
+        .child(Divider::horizontal().build(kit));
+
+    let mut list = col().key("prefix-list").w_full().gap(space::S1);
+    if s.prefixes.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .padding(space::S3)
+                .radius(radius::MD)
+                .fill(pal.t.card)
+                .border(pal.hair, pal.t.card_border)
+                .gap(4.0)
+                .child(text("No Macs yet").font(type_::LABEL).color(pal.t.text))
+                .child(
+                    text("Click + New to create a pure native macOS environment.")
+                        .w_full()
+                        .wrap()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
+        );
+    } else {
+        for (idx, p) in s.prefixes.iter().enumerate() {
+            let selected = idx == s.selected;
+            let legacy = p.is_legacy_nested || p.has_wine_compat;
+            let meta = format!(
+                "macOS {} {} · {} app{}",
+                p.profile.product_version(),
+                p.profile.marketing_name,
+                p.apps.len(),
+                if p.apps.len() == 1 { "" } else { "s" }
+            );
+            let mut top_row = row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(space::S1)
+                .child(
+                    text(p.name.clone())
+                        .grow(1.0)
+                        .truncate()
+                        .font(type_::LABEL)
+                        .color(pal.t.text),
+                );
+            if legacy {
+                top_row = top_row.child(
+                    Badge::new("Legacy")
+                        .variant(BadgeVariant::Warning)
+                        .build(kit),
+                );
+            }
+
+            let card = col()
+                .key(format!("mac-item-{idx}"))
+                .role("button")
+                .label(format!("Select {}", p.name))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(space::S3)
+                .py(space::S2)
+                .gap(3.0)
+                .radius(radius::MD)
+                .fill(if selected {
+                    pal.accent.alpha(if pal.dark { 0.22 } else { 0.14 })
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    pal.hair,
+                    if selected {
+                        pal.accent.alpha(0.65)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover(pal.t.hover)
+                .press(pal.t.press)
+                .child(top_row)
+                .child(
+                    text(meta)
+                        .w_full()
+                        .truncate()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                )
+                .on_press(move |s: &mut AppState| s.select_prefix(idx));
+
+            list = list.child(card);
+        }
+    }
+
+    let scheme_idx = match s.appearance {
+        ColorScheme::System => 0,
+        ColorScheme::Light => 1,
+        ColorScheme::Dark => 2,
+    };
+    let footer = col()
+        .w_full()
+        .gap(space::S2)
+        .child(Divider::horizontal().build(kit))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    SegmentedControl::new(&["Auto", "Light", "Dark"], Some(scheme_idx))
+                        .fit()
+                        .on_pick(|s: &mut AppState, idx, tx| {
+                            s.appearance = match idx {
+                                1 => ColorScheme::Light,
+                                2 => ColorScheme::Dark,
+                                _ => ColorScheme::System,
+                            };
+                            tx.set_color_scheme(s.appearance);
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Refresh")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut AppState| s.refresh_prefixes())
+                        .build(kit),
+                ),
+        );
+
+    col()
+        .key("sidebar")
+        .w(276.0)
+        .h_full()
+        .padding(SPACE_4)
+        .gap(space::S3)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border)
+        .child(header)
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(footer)
+}
+
+fn detail_pane(s: &AppState, kit: &Kit, pal: Palette) -> El {
+    let Some(summary) = s.current().cloned() else {
+        return empty_state(s, kit, pal);
+    };
+
+    let tab_idx = match s.tab {
+        ActiveTab::Apps => 0,
+        ActiveTab::Settings => 1,
+        ActiveTab::Console => 2,
+    };
+
+    let tabs = SegmentedControl::new(
+        &["Applications", "System Settings", "Console"],
+        Some(tab_idx),
+    )
+    .fit()
+    .as_tabs()
+    .on_pick(|s: &mut AppState, idx, _| {
+        s.tab = match idx {
+            1 => ActiveTab::Settings,
+            2 => ActiveTab::Console,
+            _ => ActiveTab::Apps,
+        };
+    })
+    .build(kit)
+    .key("main-tabs");
+
+    let mut content = col()
+        .key("detail-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .padding(SPACE_5)
+        .gap(SPACE_4)
+        .child(prefix_header(&summary, kit, pal));
+
+    if let Some(ref busy) = s.busy_label {
+        content = content.child(banner(pal, false, busy));
+    } else if let Some((is_err, ref msg)) = s.status_banner {
+        content = content.child(banner(pal, is_err, msg));
+    }
+
+    content = content.child(row().w_full().justify_between().center_y().child(tabs));
+
+    let body = match s.tab {
+        ActiveTab::Apps => apps_tab(s, &summary, kit, pal),
+        ActiveTab::Settings => settings_tab(s, &summary, kit, pal),
+        ActiveTab::Console => console_tab(s, kit, pal),
+    };
+
+    content
+        .child(body.grow(1.0).min_h(0.0))
+        .on_drop_hover(|s: &mut AppState, over, _| s.drop_hover = over)
+        .on_drop_files(|s: &mut AppState, paths, _| {
+            s.drop_hover = false;
+            s.install_paths(paths.to_vec());
+        })
+}
+
+fn empty_state(s: &AppState, kit: &Kit, pal: Palette) -> El {
+    let mut box_col = col()
+        .w(440.0)
+        .padding(space::S6)
+        .gap(space::S3)
+        .center()
+        .radius(radius::LG)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border)
+        .child(text("No macOS Environment Selected").font(type_::TITLE).color(pal.t.text))
+        .child(
+            text("Create a standalone native Mac folder (Applications, Library, System, Users, Volumes) with zero Wine or drive_c files.")
+                .w_full()
+                .wrap()
+                .font(type_::BODY)
+                .color(pal.t.text_secondary),
+        )
+        .child(
+            Button::new("Create Native Mac")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Large)
+                .on_press(|s: &mut AppState| s.open_create_modal())
+                .build(kit),
+        );
+    if let Some((is_err, ref msg)) = s.status_banner {
+        box_col = box_col.child(banner(pal, is_err, msg));
+    }
+    col()
+        .key("empty-state")
+        .grow(1.0)
+        .h_full()
+        .center()
+        .padding(space::S6)
+        .child(box_col)
+}
+
+fn prefix_header(summary: &PrefixSummary, kit: &Kit, pal: Palette) -> El {
+    let layout_badge = if summary.has_wine_compat || summary.is_legacy_nested {
+        Badge::new("Legacy Wine-compat")
+            .variant(BadgeVariant::Warning)
+            .build(kit)
+    } else {
+        Badge::new("Native macOS")
+            .variant(BadgeVariant::Success)
+            .build(kit)
+    };
+
+    let os_subtitle = format!(
+        "macOS {} {} (Build {}, Darwin {})",
+        summary.profile.product_version(),
+        summary.profile.marketing_name,
+        summary.profile.build_version,
+        summary.profile.darwin_release,
+    );
+    let root_subtitle = shorten_home_path(&summary.root);
+
+    let apps_dir = summary.root.join(if summary.is_legacy_nested {
+        "macos/Applications"
+    } else {
+        "Applications"
+    });
+
+    let mut actions = row()
+        .gap(space::S2)
+        .center_y()
+        .child(
+            Button::new("Install Setup...")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|_: &mut AppState, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "Select macOS .pkg, .dmg, .zip, or .app".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(options, |s: &mut AppState, result, _| match result {
+                        Ok(Some(files)) => s.install_paths(files),
+                        Ok(None) => {}
+                        Err(e) => s.set_banner(true, format!("File dialog error: {e}")),
+                    });
+                })
+                .build(kit),
+        )
+        .child(
+            Button::new("Open Folder")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    let target = if apps_dir.exists() {
+                        apps_dir.clone()
+                    } else {
+                        s.current_root().unwrap_or_else(|| PathBuf::from("."))
+                    };
+                    if let Err(e) = tx.reveal_path(target) {
+                        s.set_banner(true, format!("Could not open folder: {e}"));
+                    }
+                })
+                .build(kit),
+        );
+
+    if summary.has_wine_compat || summary.is_legacy_nested {
+        actions = actions.child(
+            Button::new("Migrate to Native")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.migrate_selected_to_native())
+                .build(kit),
+        );
+    }
+
+    let top_row = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(space::S3)
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    text(summary.name.clone())
+                        .truncate()
+                        .font(type_::TITLE)
+                        .color(pal.t.text),
+                )
+                .child(layout_badge),
+        )
+        .child(actions);
+
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(top_row)
+        .child(
+            text(os_subtitle)
+                .w_full()
+                .truncate()
+                .font(CAPTION_FONT)
+                .color(pal.t.text_secondary),
+        )
+        .child(
+            text(root_subtitle)
+                .w_full()
+                .truncate_middle()
+                .font(CAPTION_FONT)
+                .color(pal.t.text_secondary),
+        )
+}
+
+fn banner(pal: Palette, is_err: bool, msg: &str) -> El {
+    let accent = if is_err {
+        Color { r: 0.92, g: 0.34, b: 0.34, a: 1.0 }
+    } else {
+        pal.accent
+    };
+    row()
+        .w_full()
+        .px(space::S3)
+        .py(space::S2)
+        .radius(radius::MD)
+        .fill(accent.alpha(0.14))
+        .border(pal.hair, accent.alpha(0.45))
+        .child(text(msg.to_string()).w_full().wrap().font(type_::LABEL).color(pal.t.text))
+}
+
+fn apps_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) -> El {
+    let drop_zone = row()
+        .key("drop-zone")
+        .w_full()
+        .px(SPACE_4)
+        .py(space::S3)
+        .radius(radius::MD)
+        .justify_between()
+        .center_y()
+        .fill(if s.drop_hover {
+            pal.accent.alpha(0.16)
+        } else {
+            pal.t.card
+        })
+        .border(
+            if s.drop_hover { 1.5 } else { pal.hair },
+            if s.drop_hover {
+                pal.accent
+            } else {
+                pal.t.card_border
+            },
+        )
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text(if s.drop_hover {
+                        "Drop installer to install into /Applications"
+                    } else {
+                        "Drop a .pkg, .dmg, .zip, or .app here — or click Install Setup..."
+                    })
+                    .font(type_::LABEL)
+                    .color(pal.t.text),
+                )
+                .child(
+                    text("Extracts directly into native Applications/ and Library/ with no Wine layer.")
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
+        );
+
+    let mut list = col().key("apps-list").w_full().gap(space::S2);
+    if summary.apps.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .padding(SPACE_5)
+                .gap(4.0)
+                .radius(radius::MD)
+                .fill(pal.t.card)
+                .border(pal.hair, pal.t.card_border)
+                .child(
+                    text("No applications installed yet")
+                        .font(type_::LABEL)
+                        .color(pal.t.text),
+                )
+                .child(
+                    text("Use 'Install Setup...' above or drop a macOS .pkg / .dmg / .zip archive onto this window.")
+                        .w_full()
+                        .wrap()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
+        );
+    } else {
+        for (idx, app) in summary.apps.iter().enumerate() {
+            list = list.child(app_card(idx, summary, app, kit, pal));
+        }
+    }
+
+    col()
+        .w_full()
+        .h_full()
+        .gap(space::S3)
+        .child(drop_zone)
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+fn app_card(
+    idx: usize,
+    summary: &PrefixSummary,
+    app: &InstalledApp,
+    kit: &Kit,
+    pal: Palette,
+) -> El {
+    let app_name_run = app.name.clone();
+    let app_path_run = app.bundle_path.clone();
+    let app_name_insp = app.name.clone();
+    let app_path_insp = app.bundle_path.clone();
+    let app_path_rev = app.bundle_path.clone();
+
+    let bid = app
+        .bundle_id
+        .as_deref()
+        .unwrap_or("unknown bundle id")
+        .to_string();
+    let path_str = virtual_app_path(summary, &app.bundle_path);
+
+    row()
+        .key(format!("app-card-{idx}"))
+        .w_full()
+        .px(SPACE_4)
+        .py(space::S3)
+        .gap(space::S3)
+        .radius(radius::MD)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border)
+        .justify_between()
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(app.name.clone())
+                        .w_full()
+                        .truncate()
+                        .font(type_::LABEL)
+                        .color(pal.t.text),
+                )
+                .child(
+                    text(bid)
+                        .w_full()
+                        .truncate()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                )
+                .child(
+                    text(path_str)
+                        .w_full()
+                        .truncate_middle()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    Button::new("Launch")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |s: &mut AppState| {
+                            s.launch_app(app_name_run.clone(), app_path_run.clone());
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Inspect")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |s: &mut AppState| {
+                            s.inspect_app(app_name_insp.clone(), app_path_insp.clone());
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Reveal")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            if let Err(e) = tx.reveal_path(app_path_rev.clone()) {
+                                s.set_banner(true, format!("Could not reveal app: {e}"));
+                            }
+                        })
+                        .build(kit),
+                ),
+        )
+}
+
+fn settings_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) -> El {
+    let presets = MacOsVersionProfile::presets();
+    let preset_labels: Vec<String> = presets
+        .iter()
+        .map(|p| format!("{} {}", p.marketing_name, p.major))
+        .collect();
+    let active_preset = presets.iter().position(|p| p.id == summary.profile.id);
+
+    let os_picker = SegmentedControl::new(&preset_labels, active_preset)
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _| s.set_macos_preset(idx))
+        .build(kit);
+
+    let fws_text = if summary.frameworks.is_empty() {
+        "None installed in /Library/Frameworks".to_string()
+    } else {
+        summary.frameworks.join(", ")
+    };
+
+    let delete_ctrl = if s.confirm_delete {
+        row()
+            .gap(space::S2)
+            .center_y()
+            .child(
+                Button::new("Confirm Delete")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState| s.delete_selected_mac())
+                    .build(kit),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState| s.confirm_delete = false)
+                    .build(kit),
+            )
+    } else {
+        row().child(
+            Button::new("Delete Mac...")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.confirm_delete = true)
+                .build(kit),
+        )
+    };
+
+    let general_card = settings_section(
+        pal,
+        "General -> About",
+        vec![
+            setting_row(
+                pal,
+                "macOS Version",
+                "Emulated OS identity in SystemVersion.plist, sysctl & uname",
+                os_picker,
+            ),
+            setting_row(
+                pal,
+                "macOS Root",
+                &shorten_home_path(&summary.root),
+                Badge::new(if summary.has_wine_compat || summary.is_legacy_nested {
+                    "Legacy"
+                } else {
+                    "Native Root"
+                })
+                .variant(BadgeVariant::Neutral)
+                .build(kit),
+            ),
+            setting_row(
+                pal,
+                "3rd-Party Frameworks",
+                &fws_text,
+                Badge::new(format!("{}", summary.frameworks.len()))
+                    .variant(BadgeVariant::Subtle)
+                    .build(kit),
+            ),
+            setting_row(
+                pal,
+                "Remove Environment",
+                "Deletes this Mac prefix directory permanently from disk",
+                delete_ctrl,
+            ),
+        ],
+    );
+
+    let user_dir_idx = match summary.filesystem.user_dirs {
+        UserDirsMode::Isolated => 0,
+        UserDirsMode::Host => 1,
+        UserDirsMode::HostRo => 2,
+    };
+    let user_dirs_ctrl = SegmentedControl::new(&["Isolated", "Host RW", "Host RO"], Some(user_dir_idx))
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _| {
+            let mode = match idx {
+                1 => UserDirsMode::Host,
+                2 => UserDirsMode::HostRo,
+                _ => UserDirsMode::Isolated,
+            };
+            s.set_user_dirs_mode(mode);
+        })
+        .build(kit);
+
+    let home_mounted = summary
+        .filesystem
+        .mounts
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case("Home"));
+    let host_mounted = summary
+        .filesystem
+        .mounts
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case("Host"));
+
+    let mount_toggles = row()
+        .gap(space::S2)
+        .center_y()
+        .child(
+            Button::new(if home_mounted {
+                "Unmount /Volumes/Home"
+            } else {
+                "Mount /Volumes/Home"
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .on_press(|s: &mut AppState| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                s.toggle_volume_mount("Home", &home, false);
+            })
+            .build(kit),
+        )
+        .child(
+            Button::new(if host_mounted {
+                "Unmount /Volumes/Host"
+            } else {
+                "Mount /Volumes/Host (RO)"
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .on_press(|s: &mut AppState| {
+                s.toggle_volume_mount("Host", "/", true);
+            })
+            .build(kit),
+        );
+
+    let mut storage_rows = vec![
+        setting_row(
+            pal,
+            "User Directories",
+            "How /Users/user/{Desktop,Documents,Downloads,...} map to your Linux home",
+            user_dirs_ctrl,
+        ),
+        setting_row(
+            pal,
+            "Quick Volume Mounts",
+            "Toggle Linux host folders exposed under /Volumes/",
+            mount_toggles,
+        ),
+    ];
+
+    for m in &summary.filesystem.mounts {
+        let m_name = m.name.clone();
+        let mode = if m.read_only { "read-only" } else { "read-write" };
+        storage_rows.push(setting_row(
+            pal,
+            &format!("/Volumes/{}", m.name),
+            &format!("{} ({mode})", m.host_path),
+            Button::new("Unmount")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut AppState| s.remove_mount(&m_name))
+                .build(kit),
+        ));
+    }
+
+    let storage_card = settings_section(pal, "Storage & Volumes", storage_rows);
+
+    let trust_idx = match summary.security.trust_certs {
+        TrustCertsMode::System => 0,
+        TrustCertsMode::Prefix => 1,
+        TrustCertsMode::None => 2,
+    };
+    let sign_idx = match summary.security.code_signing {
+        CodeSigningMode::Allow => 0,
+        CodeSigningMode::Strict => 1,
+    };
+    let kc_idx = match summary.security.keychain {
+        KeychainMode::Prefix => 0,
+        KeychainMode::Memory => 1,
+        KeychainMode::Disabled => 2,
+    };
+
+    let certs_dir = summary
+        .root
+        .join(if summary.is_legacy_nested {
+            "macos/Library/Keychains/certs"
+        } else {
+            "Library/Keychains/certs"
+        });
+
+    let security_card = settings_section(
+        pal,
+        "Privacy & Security",
+        vec![
+            setting_row(
+                pal,
+                "TLS Trust Roots",
+                "Source of trusted CA certificates for Security.framework",
+                SegmentedControl::new(&["System", "Prefix", "None"], Some(trust_idx))
+                    .fit()
+                    .on_pick(|s: &mut AppState, idx, _| {
+                        let mode = match idx {
+                            1 => TrustCertsMode::Prefix,
+                            2 => TrustCertsMode::None,
+                            _ => TrustCertsMode::System,
+                        };
+                        s.set_trust_certs(mode);
+                    })
+                    .build(kit),
+            ),
+            setting_row(
+                pal,
+                "Code Signing Policy",
+                "Allow unsigned/ad-hoc Mach-O binaries or require valid signatures",
+                SegmentedControl::new(&["Allow", "Strict"], Some(sign_idx))
+                    .fit()
+                    .on_pick(|s: &mut AppState, idx, _| {
+                        let mode = if idx == 1 {
+                            CodeSigningMode::Strict
+                        } else {
+                            CodeSigningMode::Allow
+                        };
+                        s.set_code_signing(mode);
+                    })
+                    .build(kit)
+                    .key("signing-seg"),
+            ),
+            setting_row(
+                pal,
+                "Keychain Storage",
+                "Where macOS keychain items are stored for apps in this Mac",
+                SegmentedControl::new(&["Prefix", "Memory", "Disabled"], Some(kc_idx))
+                    .fit()
+                    .on_pick(|s: &mut AppState, idx, _| {
+                        let mode = match idx {
+                            1 => KeychainMode::Memory,
+                            2 => KeychainMode::Disabled,
+                            _ => KeychainMode::Prefix,
+                        };
+                        s.set_keychain(mode);
+                    })
+                    .build(kit),
+            ),
+            setting_row(
+                pal,
+                "Custom Certificates",
+                &format!("{} custom cert file(s) in Keychains/certs", summary.custom_cert_count),
+                Button::new("Open Certs")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        let _ = std::fs::create_dir_all(&certs_dir);
+                        if let Err(e) = tx.reveal_path(certs_dir.clone()) {
+                            s.set_banner(true, format!("Could not open certs folder: {e}"));
+                        }
+                    })
+                    .build(kit),
+            ),
+        ],
+    );
+
+    col()
+        .key("settings-scroll")
+        .w_full()
+        .gap(SPACE_4)
+        .scroll(ScrollSpec::default())
+        .child(general_card)
+        .child(storage_card)
+        .child(security_card)
+}
+
+fn settings_section(pal: Palette, title: &str, rows: Vec<El>) -> El {
+    let mut inner = col()
+        .w_full()
+        .radius(radius::MD)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border);
+
+    let len = rows.len();
+    for (i, r) in rows.into_iter().enumerate() {
+        inner = inner.child(r);
+        if i + 1 < len {
+            inner = inner.child(
+                el().w_full()
+                    .h(pal.hair)
+                    .fill(pal.t.card_border),
+            );
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(space::S2)
+        .child(text(title.to_string()).font(type_::LABEL).color(pal.t.text_secondary))
+        .child(inner)
+}
+
+fn setting_row(pal: Palette, title: &str, subtitle: &str, control: El) -> El {
+    row()
+        .w_full()
+        .px(SPACE_4)
+        .py(space::S3)
+        .gap(space::S3)
+        .justify_between()
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title.to_string()).font(type_::LABEL).color(pal.t.text))
+                .child(
+                    text(subtitle.to_string())
+                        .w_full()
+                        .wrap_anywhere()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
+        )
+        .child(control)
+}
+
+fn console_tab(s: &AppState, kit: &Kit, pal: Palette) -> El {
+    let toolbar = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            text("Launch & installer output")
+                .font(type_::LABEL)
+                .color(pal.t.text_secondary),
+        )
+        .child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.console_lines.clear())
+                .build(kit),
+        );
+
+    let mut lines_col = col()
+        .key("console-lines")
+        .w_full()
+        .padding(space::S3)
+        .gap(4.0);
+    for line in &s.console_lines {
+        lines_col = lines_col.child(
+            text(line.clone())
+                .w_full()
+                .wrap()
+                .font(MONO_FONT)
+                .color(pal.t.text),
+        );
+    }
+
+    let log_box = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .radius(radius::MD)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border)
+        .child(lines_col.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0));
+
+    col()
+        .key("console-tab")
+        .w_full()
+        .h_full()
+        .gap(space::S3)
+        .child(toolbar)
+        .child(log_box)
+}
+
+fn new_mac_modal(s: &AppState, kit: &Kit, pal: Palette) -> El {
+    let presets = MacOsVersionProfile::presets();
+    let labels: Vec<String> = presets
+        .iter()
+        .map(|p| format!("{} {}", p.marketing_name, p.major))
+        .collect();
+
+    let name_input = TextInput::new(&s.new_mac_name)
+        .placeholder("e.g. Sonoma-Studio")
+        .label("Environment Name")
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.new_mac_name)
+        .build(kit);
+
+    let preset_picker = SegmentedControl::new(&labels, Some(s.new_mac_preset_idx))
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _| s.new_mac_preset_idx = idx)
+        .build(kit);
+
+    let actions = row()
+        .w_full()
+        .justify_end()
+        .gap(space::S2)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.creating_mac = false)
+                .build(kit),
+        )
+        .child(
+            Button::new("Create Mac")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.create_selected_mac())
+                .build(kit)
+                .key("create-mac-submit-btn"),
+        );
+
+    el().key("new-mac-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.45))
+        .child(
+            col()
+                .key("new-mac-dialog")
+                .role("dialog")
+                .label("Create Native macOS Environment")
+                .modal(true, |s: &mut AppState| s.creating_mac = false)
+                .w(560.0)
+                .padding(space::S6)
+                .gap(SPACE_4)
+                .fill(pal.t.card)
+                .radius(radius::LG)
+                .border(pal.hair, pal.t.card_border)
+                .shadow(8.0, 28.0, pal.t.shadow)
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            text("New Native Mac Environment")
+                                .font(type_::TITLE)
+                                .color(pal.t.text),
+                        )
+                        .child(
+                            text("Creates Applications/, Library/, System/, Users/, Volumes/ directly — no Wine or drive_c.")
+                                .w_full()
+                                .wrap()
+                                .font(CAPTION_FONT)
+                                .color(pal.t.text_secondary),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::S1)
+                        .child(text("Name").font(type_::LABEL).color(pal.t.text))
+                        .child(name_input),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::S1)
+                        .child(text("macOS Version").font(type_::LABEL).color(pal.t.text))
+                        .child(preset_picker),
+                )
+                .child(actions),
+        )
+}

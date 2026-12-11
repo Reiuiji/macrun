@@ -18,7 +18,37 @@ pub struct InstalledApp {
     pub bundle_id: Option<String>,
     pub bundle_path: PathBuf,
     pub executable_path: PathBuf,
-    pub shortcut_exe: PathBuf,
+    pub shortcut_exe: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefixSummary {
+    pub name: String,
+    pub root: PathBuf,
+    pub profile: MacOsVersionProfile,
+    pub is_legacy_nested: bool,
+    pub has_wine_compat: bool,
+    pub apps: Vec<InstalledApp>,
+    pub security: MacSecuritySettings,
+    pub filesystem: MacFilesystemSettings,
+    pub custom_cert_count: usize,
+    pub frameworks: Vec<String>,
+}
+
+/// Default directory containing standalone native macOS prefixes (`$MACRUN_PREFIXES_DIR` or
+/// `$HOME/.local/share/macrun/prefixes`).
+pub fn default_prefixes_dir() -> PathBuf {
+    if let Ok(p) = env::var("MACRUN_PREFIXES_DIR") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("macrun")
+        .join("prefixes")
 }
 
 #[derive(Debug, Clone)]
@@ -47,18 +77,25 @@ impl PrefixLayout {
             }
         }
         let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        Self::new(
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("macrun")
-                .join("prefixes")
-                .join("default"),
-        )
+        let _ = home;
+        Self::new(default_prefixes_dir().join("default"))
+    }
+
+    pub fn is_legacy_nested(&self) -> bool {
+        self.root.join("macos").is_dir() && !self.root.join("Applications").is_dir()
+    }
+
+    pub fn has_wine_compat(&self) -> bool {
+        self.drive_c().is_dir() || self.root.join("system.reg").is_file()
     }
 
     pub fn macos_root(&self) -> PathBuf {
-        self.root.join("macos")
+        let legacy = self.root.join("macos");
+        if legacy.is_dir() && !self.root.join("Applications").is_dir() {
+            legacy
+        } else {
+            self.root.clone()
+        }
     }
 
     pub fn applications_dir(&self) -> PathBuf {
@@ -77,10 +114,10 @@ impl PrefixLayout {
         self.drive_c().join("macrun-apps")
     }
 
-    /// Initialize both the macOS virtual rootfs AND minimal Wine-compatible prefix markers
-    /// so Bottles and Lutris accept this directory as a healthy 64-bit bottle/prefix.
+    /// Initialize the native macOS prefix directory layout directly under `self.root`
+    /// (`Applications`, `Library`, `System`, `Users`, `Volumes`, `private`, `usr`).
     pub fn init(&self) -> Result<(), String> {
-        self.init_with_version(None, None).map(|_| ())
+        self.init_with_options(None, None, false).map(|_| ())
     }
 
     /// Initialize this prefix, optionally linking against an independent macOS version environment
@@ -89,6 +126,16 @@ impl PrefixLayout {
         &self,
         version_dir: Option<&Path>,
         profile_override: Option<&MacOsVersionProfile>,
+    ) -> Result<MacOsVersionProfile, String> {
+        self.init_with_options(version_dir, profile_override, false)
+    }
+
+    /// Initialize this prefix with explicit `wine_compat` control (`drive_c`, `dosdevices`, `*.reg`).
+    pub fn init_with_options(
+        &self,
+        version_dir: Option<&Path>,
+        profile_override: Option<&MacOsVersionProfile>,
+        wine_compat: bool,
     ) -> Result<MacOsVersionProfile, String> {
         let macos = self.macos_root();
         let dirs = [
@@ -99,6 +146,7 @@ impl PrefixLayout {
             macos.join("Library").join("Frameworks"),
             macos.join("Library").join("Keychains").join("certs"),
             macos.join("Library").join("Preferences"),
+            macos.join("System").join("Applications"),
             macos.join("System").join("Library").join("Frameworks"),
             macos.join("System").join("Library").join("CoreServices"),
             macos.join("System").join("Library").join("Fonts"),
@@ -134,11 +182,6 @@ impl PrefixLayout {
             macos.join("private").join("var").join("tmp"),
             macos.join("private").join("etc"),
             macos.join("Volumes"),
-            self.drive_c().join("windows").join("system32"),
-            self.drive_c().join("windows").join("syswow64"),
-            self.drive_c().join("users").join("user"),
-            self.launchers_dir(),
-            self.root.join("dosdevices"),
         ];
 
         for d in &dirs {
@@ -146,46 +189,64 @@ impl PrefixLayout {
                 .map_err(|e| format!("failed to create {}: {e}", d.display()))?;
         }
 
-        // Symlinks bridging Wine drive_c <-> macOS rootfs
         ensure_symlink(
             Path::new(".."),
             &macos.join("Volumes").join("Macintosh HD"),
         );
-        ensure_symlink(
-            Path::new("../macos/Applications"),
-            &self.drive_c().join("Applications"),
-        );
-        ensure_symlink(
-            Path::new("../macos/Applications"),
-            &self.drive_c().join("Program Files"),
-        );
-        ensure_symlink(
-            Path::new("../macos/Library"),
-            &self.drive_c().join("Library"),
-        );
-        ensure_symlink(
-            Path::new("../drive_c"),
-            &self.root.join("dosdevices").join("c:"),
-        );
-        ensure_symlink(Path::new("/"), &self.root.join("dosdevices").join("z:"));
 
-        let user_reg = self.root.join("user.reg");
-        if !user_reg.exists() {
-            let _ = fs::write(
-                &user_reg,
-                "WINE REGISTRY Version 2\n;; macrun user registry\n#arch=win64\n",
+        let want_wine = wine_compat || self.has_wine_compat();
+        if want_wine {
+            let wine_dirs = [
+                self.drive_c().join("windows").join("system32"),
+                self.drive_c().join("windows").join("syswow64"),
+                self.drive_c().join("users").join("user"),
+                self.launchers_dir(),
+                self.root.join("dosdevices"),
+            ];
+            for d in &wine_dirs {
+                fs::create_dir_all(d)
+                    .map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+            }
+            let (apps_rel, lib_rel) = if self.is_legacy_nested() {
+                ("../macos/Applications", "../macos/Library")
+            } else {
+                ("../Applications", "../Library")
+            };
+            ensure_symlink(Path::new(apps_rel), &self.drive_c().join("Applications"));
+            ensure_symlink(Path::new(apps_rel), &self.drive_c().join("Program Files"));
+            ensure_symlink(Path::new(lib_rel), &self.drive_c().join("Library"));
+            ensure_symlink(
+                Path::new("../drive_c"),
+                &self.root.join("dosdevices").join("c:"),
             );
-        }
-        let userdef_reg = self.root.join("userdef.reg");
-        if !userdef_reg.exists() {
-            let _ = fs::write(
-                &userdef_reg,
-                "WINE REGISTRY Version 2\n;; macrun default user registry\n#arch=win64\n",
-            );
-        }
-        let marker = self.root.join(".update-timestamp");
-        if !marker.exists() {
-            let _ = fs::write(&marker, "disable\n");
+            ensure_symlink(Path::new("/"), &self.root.join("dosdevices").join("z:"));
+
+            let user_reg = self.root.join("user.reg");
+            if !user_reg.exists() {
+                let _ = fs::write(
+                    &user_reg,
+                    "WINE REGISTRY Version 2\n;; macrun user registry\n#arch=win64\n",
+                );
+            }
+            let userdef_reg = self.root.join("userdef.reg");
+            if !userdef_reg.exists() {
+                let _ = fs::write(
+                    &userdef_reg,
+                    "WINE REGISTRY Version 2\n;; macrun default user registry\n#arch=win64\n",
+                );
+            }
+            let marker = self.root.join(".update-timestamp");
+            if !marker.exists() {
+                let _ = fs::write(&marker, "disable\n");
+            }
+            let kernel32_stub = self
+                .drive_c()
+                .join("windows")
+                .join("system32")
+                .join("kernel32.dll");
+            if !kernel32_stub.exists() {
+                let _ = fs::write(&kernel32_stub, b"macrun wine-compat marker\n");
+            }
         }
 
         let env_vdir = env::var("MACRUN_VERSION_DIR")
@@ -201,7 +262,9 @@ impl PrefixLayout {
         let profile = profile_override
             .cloned()
             .unwrap_or_else(|| self.read_version_profile());
-        self.write_system_reg(&profile, profile_override.is_some());
+        if want_wine {
+            self.write_system_reg(&profile, profile_override.is_some());
+        }
 
         let plist_path = macos
             .join("System")
@@ -281,7 +344,9 @@ impl PrefixLayout {
         let security = self.read_security_settings();
         let fs_cfg = self.read_filesystem_settings();
         self.write_macrun_toml(&env_ver.profile, Some(&env_ver.root), &security, &fs_cfg)?;
-        self.write_system_reg(&env_ver.profile, true);
+        if self.has_wine_compat() {
+            self.write_system_reg(&env_ver.profile, true);
+        }
 
         Ok(env_ver.profile)
     }
@@ -308,7 +373,9 @@ impl PrefixLayout {
         let security = self.read_security_settings();
         let fs_cfg = self.read_filesystem_settings();
         self.write_macrun_toml(profile, None, &security, &fs_cfg)?;
-        self.write_system_reg(profile, true);
+        if self.has_wine_compat() {
+            self.write_system_reg(profile, true);
+        }
         Ok(())
     }
 
@@ -473,10 +540,86 @@ impl PrefixLayout {
         }
     }
 
-    /// Translate a Wine path (`C:\...`, `Z:\...`) or `#!macrun-shortcut` launcher file
+    /// Migrate a legacy `<prefix>/macos/` + Wine `drive_c`/`*.reg` prefix into the clean
+    /// native macOS root layout (`Applications`, `Library`, `System`, `Users`, `Volumes`, `private`, `usr`).
+    pub fn migrate_to_native(&self) -> Result<(), String> {
+        let legacy_macos = self.root.join("macos");
+        if legacy_macos.is_dir() {
+            let entries = fs::read_dir(&legacy_macos)
+                .map_err(|e| format!("read_dir {} failed: {e}", legacy_macos.display()))?;
+            for entry in entries.flatten() {
+                let src = entry.path();
+                let Some(name) = src.file_name() else {
+                    continue;
+                };
+                let dst = self.root.join(name);
+                if !dst.exists() && dst.symlink_metadata().is_err() {
+                    fs::rename(&src, &dst).map_err(|e| {
+                        format!(
+                            "failed moving {} -> {}: {e}",
+                            src.display(),
+                            dst.display()
+                        )
+                    })?;
+                }
+            }
+            let _ = fs::remove_dir(&legacy_macos);
+        }
+
+        let volumes_dir = self.macos_root().join("Volumes");
+        let _ = fs::create_dir_all(&volumes_dir);
+        let _ = replace_symlink(Path::new(".."), &volumes_dir.join("Macintosh HD"));
+
+        for wine_artifact in [
+            "drive_c",
+            "dosdevices",
+            "system.reg",
+            "user.reg",
+            "userdef.reg",
+            ".update-timestamp",
+        ] {
+            let p = self.root.join(wine_artifact);
+            if p.symlink_metadata().is_ok() {
+                remove_any(&p)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Translate a Wine path (`C:\...`, `Z:\...`), virtual macOS path (`/Applications/...`),
+    /// app name (`Blackmagic Streaming Setup`), or `#!macrun-shortcut` launcher file
     /// into the underlying host path to a `.app` bundle or Mach-O binary.
     pub fn resolve_launch_target(&self, raw: &str) -> Result<PathBuf, String> {
         let mut path = self.translate_wine_path(raw);
+
+        if raw.starts_with('/') && !path.exists() {
+            let candidate = self.macos_root().join(raw.trim_start_matches('/'));
+            if candidate.exists() {
+                path = candidate;
+            }
+        }
+
+        if !path.exists()
+            && !raw.contains('\\')
+            && !raw.starts_with("C:")
+            && !raw.starts_with("c:")
+            && !raw.starts_with("Z:")
+            && !raw.starts_with("z:")
+        {
+            if let Ok(apps) = self.sync_and_list_apps() {
+                if let Some(found) = apps.into_iter().find(|app| {
+                    app.name.eq_ignore_ascii_case(raw)
+                        || app
+                            .bundle_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(raw))
+                }) {
+                    path = found.bundle_path;
+                }
+            }
+        }
 
         // If Bottles/Lutris invoked a `.macrun.exe` shortcut stub, read the real `.app` path inside.
         if path.is_file() {
@@ -517,8 +660,9 @@ impl PrefixLayout {
         PathBuf::from(raw)
     }
 
-    /// Discover all `.app` bundles installed inside `<prefix>/macos/Applications` and ensure
-    /// Bottles/Lutris `.macrun.exe` launcher shortcuts exist in `<prefix>/drive_c/macrun-apps/`.
+    /// Discover all `.app` bundles installed inside `<macos_root>/Applications` and, when
+    /// Wine compatibility is enabled, ensure Bottles/Lutris `.macrun.exe` shortcuts exist in
+    /// `<prefix>/drive_c/macrun-apps/`.
     pub fn sync_and_list_apps(&self) -> Result<Vec<InstalledApp>, String> {
         let apps_dir = self.applications_dir();
         let mut apps = Vec::new();
@@ -526,11 +670,147 @@ impl PrefixLayout {
             return Ok(apps);
         }
 
-        let _ = fs::create_dir_all(self.launchers_dir());
-        scan_apps_recursive(&apps_dir, 0, 4, self, &mut apps);
+        let wine_compat = self.has_wine_compat();
+        if wine_compat {
+            let _ = fs::create_dir_all(self.launchers_dir());
+        }
+        scan_apps_recursive(&apps_dir, 0, 4, self, wine_compat, &mut apps);
         apps.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(apps)
     }
+}
+
+/// Inspect an existing macOS prefix directory and return its structured summary.
+pub fn inspect_prefix(root: &Path) -> PrefixSummary {
+    let layout = PrefixLayout::new(root.to_path_buf());
+    let name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Mac")
+        .to_string();
+    let profile = layout.read_version_profile();
+    let is_legacy_nested = layout.is_legacy_nested();
+    let has_wine_compat = layout.has_wine_compat();
+    let apps = layout.sync_and_list_apps().unwrap_or_default();
+    let security = layout.read_security_settings();
+    let filesystem = layout.read_filesystem_settings();
+
+    let custom_cert_count = fs::read_dir(layout.custom_certs_dir())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "pem" | "crt" | "cer" | "der"
+                            )
+                        })
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let mut frameworks = Vec::new();
+    if let Ok(rd) = fs::read_dir(layout.library_dir().join("Frameworks")) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.ends_with(".framework") {
+                frameworks.push(fname);
+            }
+        }
+        frameworks.sort();
+    }
+
+    PrefixSummary {
+        name,
+        root: root.to_path_buf(),
+        profile,
+        is_legacy_nested,
+        has_wine_compat,
+        apps,
+        security,
+        filesystem,
+        custom_cert_count,
+        frameworks,
+    }
+}
+
+/// List all standalone macOS prefixes under `prefixes_root` (default [`default_prefixes_dir`]).
+pub fn list_prefixes(prefixes_root: Option<&Path>) -> Result<Vec<PrefixSummary>, String> {
+    let base = prefixes_root
+        .map(PathBuf::from)
+        .unwrap_or_else(default_prefixes_dir);
+    if !base.is_dir() {
+        return Ok(Vec::new());
+    }
+    let rd = fs::read_dir(&base)
+        .map_err(|e| format!("failed to read {}: {e}", base.display()))?;
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let is_prefix = p.join("macrun.toml").is_file()
+            || p.join("Applications").is_dir()
+            || p.join("macos").join("Applications").is_dir();
+        if is_prefix {
+            out.push(inspect_prefix(&p));
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(out)
+}
+
+/// Create a clean, Wine-free native macOS prefix under `prefixes_root/<name>`.
+pub fn create_native_prefix(
+    name: &str,
+    profile: &MacOsVersionProfile,
+    prefixes_root: Option<&Path>,
+) -> Result<PrefixLayout, String> {
+    let clean = name.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.contains('\0')
+    {
+        return Err(format!("invalid Mac name '{name}'"));
+    }
+    let base = prefixes_root
+        .map(PathBuf::from)
+        .unwrap_or_else(default_prefixes_dir);
+    fs::create_dir_all(&base)
+        .map_err(|e| format!("failed to create {}: {e}", base.display()))?;
+    let root = base.join(clean);
+    if root.exists() || root.symlink_metadata().is_ok() {
+        return Err(format!("Mac environment '{clean}' already exists"));
+    }
+    let layout = PrefixLayout::new(root);
+    layout.init_with_options(None, Some(profile), false)?;
+    Ok(layout)
+}
+
+/// Safely delete an existing macOS prefix directory.
+pub fn delete_prefix(root: &Path) -> Result<(), String> {
+    if !root.is_dir() {
+        return Err(format!("prefix directory not found: {}", root.display()));
+    }
+    let looks_like_prefix = root.join("macrun.toml").is_file()
+        || root.join("Applications").is_dir()
+        || root.join("macos").is_dir();
+    if !looks_like_prefix {
+        return Err(format!(
+            "refusing to delete directory that does not look like a macrun prefix: {}",
+            root.display()
+        ));
+    }
+    fs::remove_dir_all(root).map_err(|e| format!("failed removing {}: {e}", root.display()))
 }
 
 fn scan_apps_recursive(
@@ -538,6 +818,7 @@ fn scan_apps_recursive(
     depth: usize,
     max_depth: usize,
     prefix: &PrefixLayout,
+    wine_compat: bool,
     out: &mut Vec<InstalledApp>,
 ) {
     if depth > max_depth {
@@ -567,18 +848,29 @@ fn scan_apps_recursive(
                     })
                     .unwrap_or_else(|| "MacApp".to_string());
 
-                // Create a `.exe`-named shortcut inside drive_c/macrun-apps so Bottles & Lutris
-                // file pickers and program scanners detect this macOS app automatically.
-                let rel_macos = path
-                    .strip_prefix(prefix.macos_root())
-                    .map(|p| format!("/{}", p.to_string_lossy()))
-                    .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-                let safe_name = display_name.replace('/', "_");
-                let shortcut_exe = prefix.launchers_dir().join(format!("{safe_name}.macrun.exe"));
-                let _ = fs::write(
-                    &shortcut_exe,
-                    format!("#!macrun-shortcut\n{rel_macos}\n"),
-                );
+                let shortcut_exe = if wine_compat {
+                    let rel_macos = path
+                        .strip_prefix(prefix.macos_root())
+                        .map(|p| format!("/{}", p.to_string_lossy()))
+                        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                    let safe_name = display_name.replace('/', "_");
+                    let exe = prefix.launchers_dir().join(format!("{safe_name}.macrun.exe"));
+                    let _ = fs::write(&exe, format!("#!macrun-shortcut\n{rel_macos}\n"));
+                    let start_menu_dir = prefix
+                        .drive_c()
+                        .join("users")
+                        .join("user")
+                        .join("Start Menu")
+                        .join("Programs")
+                        .join("macrun");
+                    let _ = fs::create_dir_all(&start_menu_dir);
+                    let lnk_path = start_menu_dir.join(format!("{safe_name}.lnk"));
+                    let win_target = format!("C:\\macrun-apps\\{safe_name}.macrun.exe");
+                    let _ = write_windows_lnk(&lnk_path, &win_target);
+                    Some(exe)
+                } else {
+                    None
+                };
 
                 out.push(InstalledApp {
                     name: display_name,
@@ -591,8 +883,59 @@ fn scan_apps_recursive(
             // Don't recurse inside an .app bundle unless needed
             continue;
         }
-        scan_apps_recursive(&path, depth + 1, max_depth, prefix, out);
+        scan_apps_recursive(&path, depth + 1, max_depth, prefix, wine_compat, out);
     }
+}
+
+fn write_windows_lnk(lnk_path: &Path, win_target_path: &str) -> std::io::Result<()> {
+    let path_bytes = win_target_path.as_bytes();
+    let local_base_offset: u32 = 0x2d; // 28-byte LinkInfo header + 17-byte VolumeID
+    let common_suffix_offset: u32 = local_base_offset + path_bytes.len() as u32 + 1;
+    let link_info_size: u32 = common_suffix_offset + 1; // +1 for CommonPathSuffix NUL
+
+    let mut out = Vec::with_capacity(0x50 + link_info_size as usize + 4);
+
+    // 1. ShellLinkHeader (76 bytes = 0x4c)
+    out.extend_from_slice(&0x0000_004cu32.to_le_bytes()); // HeaderSize
+    out.extend_from_slice(&[
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // LinkCLSID
+        0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    ]);
+    out.extend_from_slice(&0x0000_0003u32.to_le_bytes()); // HasLinkTargetIDList | HasLinkInfo
+    out.extend_from_slice(&[0u8; 36]); // FileAttributes .. HotKey offset
+    out.resize(0x3c, 0);
+    out.extend_from_slice(&1u32.to_le_bytes()); // ShowCommand = SW_SHOWNORMAL
+    out.resize(0x4c, 0);
+
+    // 2. Minimal LinkTargetIDList (IDListSize = 2, TerminalID = 0)
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    // 3. LinkInfo (starts at offset 0x50)
+    out.extend_from_slice(&link_info_size.to_le_bytes());
+    out.extend_from_slice(&0x0000_001cu32.to_le_bytes()); // LinkInfoHeaderSize
+    out.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+    out.extend_from_slice(&0x0000_001cu32.to_le_bytes()); // VolumeIDOffset
+    out.extend_from_slice(&local_base_offset.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // CommonNetworkRelativeLinkOffset
+    out.extend_from_slice(&common_suffix_offset.to_le_bytes());
+
+    // VolumeID (17 bytes)
+    out.extend_from_slice(&17u32.to_le_bytes()); // VolumeIDSize
+    out.extend_from_slice(&3u32.to_le_bytes()); // DRIVE_FIXED
+    out.extend_from_slice(&0u32.to_le_bytes()); // DriveSerialNumber
+    out.extend_from_slice(&16u32.to_le_bytes()); // VolumeLabelOffset
+    out.push(0); // empty NUL-terminated label
+
+    // LocalBasePath + CommonPathSuffix
+    out.extend_from_slice(path_bytes);
+    out.push(0);
+    out.push(0);
+
+    // ExtraData TerminalBlock
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    fs::write(lnk_path, out)
 }
 
 fn ensure_symlink(target: &Path, link_path: &Path) {
@@ -717,5 +1060,147 @@ mod tests {
         assert!(vols.join("Macintosh HD").symlink_metadata().is_ok());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_macos_layout_and_migration_from_legacy() {
+        let root = std::env::temp_dir().join(format!(
+            "macrun_native_layout_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // 1. Default init() uses pure native macOS root directly under prefix.root
+        let native_root = root.join("native");
+        let native = PrefixLayout::new(native_root.clone());
+        native.init().unwrap();
+        assert!(!native.is_legacy_nested());
+        assert!(!native.has_wine_compat());
+        assert_eq!(native.macos_root(), native_root);
+        for d in ["Applications", "Library", "System", "Users", "Volumes", "private", "usr"] {
+            assert!(native_root.join(d).is_dir(), "missing native dir {d}");
+        }
+        assert!(!native_root.join("drive_c").exists());
+        assert!(!native_root.join("dosdevices").exists());
+        assert!(!native_root.join("system.reg").exists());
+        assert!(!native_root.join("user.reg").exists());
+
+        // Native `/Applications/MyApp.app` lookup
+        let app_dir = native_root.join("Applications").join("MyApp.app").join("Contents");
+        fs::create_dir_all(app_dir.join("MacOS")).unwrap();
+        fs::write(app_dir.join("MacOS").join("MyApp"), b"bin").unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>MyApp</string></dict></plist>",
+        )
+        .unwrap();
+        let resolved = native.resolve_launch_target("/Applications/MyApp.app").unwrap();
+        assert_eq!(resolved, native_root.join("Applications").join("MyApp.app"));
+        let by_name = native.resolve_launch_target("MyApp").unwrap();
+        assert_eq!(by_name, native_root.join("Applications").join("MyApp.app"));
+
+        // 2. Legacy nested `macos/` + `drive_c/` + `system.reg` migrates cleanly to native
+        let leg_root = root.join("legacy");
+        let leg_macos = leg_root.join("macos");
+        fs::create_dir_all(leg_macos.join("Applications").join("Legacy.app")).unwrap();
+        fs::create_dir_all(leg_macos.join("Library")).unwrap();
+        fs::create_dir_all(leg_macos.join("Volumes")).unwrap();
+        fs::create_dir_all(leg_root.join("drive_c").join("macrun-apps")).unwrap();
+        fs::create_dir_all(leg_root.join("dosdevices")).unwrap();
+        fs::write(leg_root.join("system.reg"), "reg").unwrap();
+        fs::write(leg_root.join("user.reg"), "reg").unwrap();
+        fs::write(leg_root.join("userdef.reg"), "reg").unwrap();
+        fs::write(leg_root.join(".update-timestamp"), "disable").unwrap();
+
+        let leg = PrefixLayout::new(leg_root.clone());
+        assert!(leg.is_legacy_nested());
+        assert!(leg.has_wine_compat());
+        leg.migrate_to_native().unwrap();
+        assert!(!leg.is_legacy_nested());
+        assert!(!leg.has_wine_compat());
+        assert!(!leg_root.join("macos").exists());
+        assert!(!leg_root.join("drive_c").exists());
+        assert!(!leg_root.join("system.reg").exists());
+        assert!(leg_root.join("Applications").join("Legacy.app").is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_lnk_matches_bottles_parser_offsets() {
+        let root = std::env::temp_dir().join(format!(
+            "macrun_lnk_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let prefix = PrefixLayout::new(root.clone());
+        prefix.init_with_options(None, None, true).unwrap();
+
+        let app_dir = root.join("Applications").join("Demo.app").join("Contents");
+        fs::create_dir_all(app_dir.join("MacOS")).unwrap();
+        fs::write(app_dir.join("MacOS").join("Demo"), b"bin").unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>Demo</string></dict></plist>",
+        )
+        .unwrap();
+
+        let apps = prefix.sync_and_list_apps().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert!(root.join("drive_c/macrun-apps/Demo.macrun.exe").is_file());
+
+        let lnk = root.join("drive_c/users/user/Start Menu/Programs/macrun/Demo.lnk");
+        assert!(lnk.is_file());
+        let bytes = fs::read(&lnk).unwrap();
+
+        let lflags = u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap());
+        assert_eq!(lflags & 0x01, 1);
+        let id_size = u16::from_le_bytes(bytes[0x4c..0x4e].try_into().unwrap()) as usize;
+        let last_pos = 0x4e + id_size;
+        assert_eq!(last_pos, 0x50);
+        let info_len = u32::from_le_bytes(bytes[last_pos..last_pos + 4].try_into().unwrap()) as usize;
+        let lb_off =
+            u32::from_le_bytes(bytes[last_pos + 0x10..last_pos + 0x14].try_into().unwrap())
+                as usize;
+        let target_start = last_pos + lb_off;
+        let size = (info_len + last_pos) - target_start - 2;
+        assert_eq!(
+            &bytes[target_start..target_start + size],
+            b"C:\\macrun-apps\\Demo.macrun.exe"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_prefix_lifecycle_create_list_delete_has_no_wine_files() {
+        let base = std::env::temp_dir().join(format!(
+            "macrun_lifecycle_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let prof = MacOsVersionProfile::sequoia();
+        let layout = create_native_prefix("StudioMac", &prof, Some(&base)).unwrap();
+        assert!(!layout.has_wine_compat());
+        assert!(!layout.is_legacy_nested());
+        assert!(layout.root.join("Applications").is_dir());
+        assert!(!layout.root.join("drive_c").exists());
+        assert!(!layout.root.join("dosdevices").exists());
+        assert!(!layout.root.join("system.reg").exists());
+
+        assert!(create_native_prefix("../bad", &prof, Some(&base)).is_err());
+        assert!(create_native_prefix("StudioMac", &prof, Some(&base)).is_err());
+
+        let listed = list_prefixes(Some(&base)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "StudioMac");
+        assert_eq!(listed[0].profile.major, 15);
+        assert!(!listed[0].has_wine_compat);
+
+        delete_prefix(&layout.root).unwrap();
+        assert!(list_prefixes(Some(&base)).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

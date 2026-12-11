@@ -1,0 +1,11 @@
+[package]
+name = "macrun-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+darwin-prefix = { workspace = true }
+darwin-sys = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }

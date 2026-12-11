@@ -148,14 +148,38 @@ if [[ $# -eq 0 ]]; then
     exec "$MACRUN" doctor
 fi
 
-# Strip Wine-specific leading flags such as `start /unix` or `/wait`
+# Strip Wine-specific leading switches such as `start /wait /d <dir> /unix`
 if [[ "${{1:-}}" == "start" ]]; then
     shift
-    while [[ "${{1:-}}" == /* ]]; do shift; done
+    while [[ $# -gt 0 ]]; do
+        case "${{1,,}}" in
+            /d|/affinity|/node|/machine|/progidopen)
+                shift 2 2>/dev/null || shift
+                ;;
+            /unix|/wait|/b|/min|/max|/low|/normal|/high|/realtime|/abovenormal|/belownormal|/i|/separate|/shared)
+                shift
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
 fi
 
 TARGET="${{1:-}}"
 shift || true
+
+BASE_TARGET="$(basename "${{TARGET,,}}")"
+if [[ "$BASE_TARGET" == "winebridge.exe" ]]; then
+    BRIDGE_CMD="${{1:-}}"
+    shift || true
+    if [[ "${{BRIDGE_CMD,,}}" == "runexe" && $# -gt 0 ]]; then
+        TARGET="$1"
+        shift || true
+    else
+        exit 0
+    fi
+fi
 
 # Handle Wine bootstrap helpers cleanly so Bottles/Lutris prefix creation succeeds
 case "${{TARGET,,}}" in
@@ -200,14 +224,21 @@ esac
 
     let wineboot_script = r#"#!/usr/bin/env bash
 set -euo pipefail
+for arg in "$@"; do
+    case "${arg,,}" in
+        -k|--kill|-r|--restart|-s|--shutdown|-e|--end-session|force)
+            exit 0
+            ;;
+    esac
+done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MACRUN="$SCRIPT_DIR/macrun-bin"
 VERSION_DIR="$SCRIPT_DIR/../share/macrun"
 PREFIX="${WINEPREFIX:-${MACRUN_PREFIX:-}}"
 if [[ -n "$PREFIX" ]]; then
-    exec "$MACRUN" prefix init --prefix "$PREFIX" --version-dir "$VERSION_DIR"
+    exec "$MACRUN" prefix init --prefix "$PREFIX" --version-dir "$VERSION_DIR" --wine-compat
 else
-    exec "$MACRUN" prefix init --version-dir "$VERSION_DIR"
+    exec "$MACRUN" prefix init --version-dir "$VERSION_DIR" --wine-compat
 fi
 "#;
     write_exec_script(&bin_dir.join("wineboot"), wineboot_script)?;
@@ -230,7 +261,9 @@ for arg in "$@"; do
 done
 PREFIX="${WINEPREFIX:-${MACRUN_PREFIX:-}}"
 if [[ "$MODE" == "-w" || "$MODE" == "--windows" ]]; then
-    if [[ -n "$PREFIX" && "$TARGET" == "$PREFIX/drive_c/"* ]]; then
+    if [[ -n "$PREFIX" && "$TARGET" == "$PREFIX/drive_c" ]]; then
+        echo 'C:\'
+    elif [[ -n "$PREFIX" && "$TARGET" == "$PREFIX/drive_c/"* ]]; then
         REL="${TARGET#"$PREFIX/drive_c/"}"
         echo "C:\\${REL//\//\\}"
     else

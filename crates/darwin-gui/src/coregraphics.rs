@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::x11_backend;
@@ -611,6 +611,31 @@ pub extern "C" fn cg_context_concat_ctm(ctx: *mut c_void, t: CGAffineTransform) 
         c.ctm = cg_affine_concat(t, c.ctm);
     }
 }
+
+pub extern "C" fn cg_context_rotate_ctm(ctx: *mut c_void, angle: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.ctm = cg_affine_rotate(c.ctm, angle);
+    }
+}
+
+pub extern "C" fn cg_context_set_alpha(ctx: *mut c_void, alpha: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.fill_rgba[3] = alpha.clamp(0.0, 1.0);
+    }
+}
+
+pub extern "C" fn cg_context_clip_to_rects(_ctx: *mut c_void, _rects: *const CGRect, _count: usize) {}
+
+pub extern "C" fn cg_context_clip_to_rect(_ctx: *mut c_void, _rect: CGRect) {}
+
+pub extern "C" fn cg_context_begin_transparency_layer_with_rect(
+    _ctx: *mut c_void,
+    _rect: CGRect,
+    _aux_info: *const c_void,
+) {
+}
+
+pub extern "C" fn cg_context_set_bool_opt(_ctx: *mut c_void, _v: u8) {}
 
 pub extern "C" fn cg_context_save_gstate(ctx: *mut c_void) {
     if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
@@ -1262,6 +1287,153 @@ pub static CG_RECT_INFINITE: CGRect = CGRect {
     },
 };
 
+#[unsafe(no_mangle)]
+pub static CG_RECT_NULL: CGRect = CGRect {
+    origin: CGPoint {
+        x: f64::INFINITY,
+        y: f64::INFINITY,
+    },
+    size: CGSize {
+        width: 0.0,
+        height: 0.0,
+    },
+};
+
+pub extern "C" fn cg_rect_equal_to_rect(r1: CGRect, r2: CGRect) -> u8 {
+    u8::from(
+        r1.origin.x == r2.origin.x
+            && r1.origin.y == r2.origin.y
+            && r1.size.width == r2.size.width
+            && r1.size.height == r2.size.height,
+    )
+}
+
+pub extern "C" fn cg_rect_get_width(r: CGRect) -> f64 {
+    r.size.width.abs()
+}
+
+pub extern "C" fn cg_rect_get_height(r: CGRect) -> f64 {
+    r.size.height.abs()
+}
+
+pub extern "C" fn cg_rect_get_max_x(r: CGRect) -> f64 {
+    r.origin.x + r.size.width.abs()
+}
+
+pub extern "C" fn cg_rect_get_mid_x(r: CGRect) -> f64 {
+    r.origin.x + r.size.width.abs() * 0.5
+}
+
+pub extern "C" fn cg_rect_get_mid_y(r: CGRect) -> f64 {
+    r.origin.y + r.size.height.abs() * 0.5
+}
+
+pub extern "C" fn cg_rect_inset(r: CGRect, dx: f64, dy: f64) -> CGRect {
+    CGRect {
+        origin: CGPoint {
+            x: r.origin.x + dx,
+            y: r.origin.y + dy,
+        },
+        size: CGSize {
+            width: (r.size.width - 2.0 * dx).max(0.0),
+            height: (r.size.height - 2.0 * dy).max(0.0),
+        },
+    }
+}
+
+pub extern "C" fn cg_rect_make_with_dictionary_rep(
+    _dict: *const c_void,
+    rect: *mut CGRect,
+) -> u8 {
+    if !rect.is_null() {
+        unsafe { *rect = CG_RECT_ZERO };
+    }
+    0
+}
+
+pub extern "C" fn cg_color_get_type_id() -> u64 {
+    102
+}
+
+pub extern "C" fn cg_color_get_number_of_components(_color: *const c_void) -> usize {
+    4
+}
+
+pub extern "C" fn cg_color_create_copy_by_matching(
+    _space: *const c_void,
+    _intent: i32,
+    color: *const c_void,
+    _options: *const c_void,
+) -> *mut c_void {
+    if let Some(col) = unsafe { as_cg_color(color) } {
+        Box::into_raw(Box::new(CGColorObj {
+            magic: CG_COLOR_MAGIC,
+            rgba: col.rgba,
+        })) as *mut c_void
+    } else {
+        cg_color_create_generic_rgb(0.0, 0.0, 0.0, 1.0)
+    }
+}
+
+pub extern "C" fn cg_image_get_data_provider(image: *const c_void) -> *mut c_void {
+    let Some(img) = (unsafe { as_cg_image(image) }) else {
+        return core::ptr::null_mut();
+    };
+    cg_data_provider_create_with_data(
+        core::ptr::null_mut(),
+        img.pixels.as_ptr(),
+        img.pixels.len(),
+        core::ptr::null(),
+    )
+}
+
+pub extern "C" fn cg_font_get_units_per_em(_font: *const c_void) -> c_int {
+    1000
+}
+
+pub extern "C" fn cg_display_rotation(_display: u32) -> f64 {
+    0.0
+}
+
+pub extern "C" fn cg_event_get_location(_event: *const c_void) -> CGPoint {
+    CG_POINT_ZERO
+}
+
+pub extern "C" fn cg_event_source_seconds_since_last(_state_id: i32, _event_type: u32) -> f64 {
+    0.0
+}
+
+pub extern "C" fn cg_return_zero_u32() -> u32 {
+    0
+}
+
+pub extern "C" fn cg_return_zero_i32() -> c_int {
+    0
+}
+
+pub extern "C" fn cg_return_zero_i64() -> i64 {
+    0
+}
+
+pub extern "C" fn cg_return_one_i32() -> c_int {
+    1
+}
+
+pub extern "C" fn cg_return_zero_u8() -> u8 {
+    0
+}
+
+pub extern "C" fn cg_return_neg_one_i32() -> c_int {
+    -1
+}
+
+pub extern "C" fn cg_window_list_empty_array() -> *mut c_void {
+    if let Some(b) = cf_bridge() {
+        return (b.create_cf_array)(&[]);
+    }
+    core::ptr::null_mut()
+}
+
 #[repr(transparent)]
 pub(crate) struct SyncPtr(pub(crate) *const c_void);
 unsafe impl Sync for SyncPtr {}
@@ -1303,6 +1475,12 @@ pub extern "C" fn io_surface_is_in_use(_s: *const c_void) -> u8 {
 
 const IOSURFACE_MAGIC: u64 = 0x494f_5355_5246_315f;
 static NEXT_SURFACE_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_SURFACE_PORT: AtomicU32 = AtomicU32::new(0x5000_0003);
+static IOSURFACE_PORTS: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+
+fn iosurface_ports() -> &'static Mutex<HashMap<u32, usize>> {
+    IOSURFACE_PORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[repr(C)]
 struct IoSurfaceObjcClass {
@@ -1326,17 +1504,55 @@ static IOSURFACE_OBJC_CLASS: IoSurfaceObjcClass = IoSurfaceObjcClass {
 struct IoSurfaceObj {
     isa: *const IoSurfaceObjcClass,
     magic: u64,
+    refcount: AtomicUsize,
     id: u32,
     width: usize,
     height: usize,
     bytes_per_row: usize,
+    pixel_format: u32,
+    bytes_per_element: usize,
     pixels: Vec<u8>,
+}
+
+#[inline]
+unsafe fn as_iosurface<'a>(s: *const c_void) -> Option<&'a IoSurfaceObj> {
+    if !is_valid_ptr_addr(s) {
+        return None;
+    }
+    let obj = unsafe { &*(s as *const IoSurfaceObj) };
+    if obj.magic == IOSURFACE_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+pub fn retain_iosurface_if_valid(s: *mut c_void) -> bool {
+    if let Some(obj) = unsafe { as_iosurface(s) } {
+        obj.refcount.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn release_iosurface_if_valid(s: *mut c_void) -> bool {
+    if let Some(obj) = unsafe { as_iosurface(s) } {
+        if obj.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+            unsafe { drop(Box::from_raw(s as *mut IoSurfaceObj)) };
+        }
+        true
+    } else {
+        false
+    }
 }
 
 pub extern "C" fn io_surface_create(props: *const c_void) -> *mut c_void {
     let mut w = 1280usize;
     let mut h = 800usize;
     let mut bpr = 0usize;
+    let mut fmt = 0x4247_5241u32; // 'BGRA'
+    let mut bpe = 4usize;
     if !props.is_null() {
         if let Ok(g) = CF_DICT_INT_LOOKUP.read() {
             if let Some(lookup) = *g {
@@ -1349,19 +1565,28 @@ pub extern "C" fn io_surface_create(props: *const c_void) -> *mut c_void {
                 if let Some(vb) = lookup(props, K_IOSURFACE_KEY_PTRS[2].0) {
                     bpr = vb;
                 }
+                if let Some(vf) = lookup(props, K_IOSURFACE_KEY_PTRS[4].0) {
+                    fmt = vf as u32;
+                }
+                if let Some(ve) = lookup(props, K_IOSURFACE_KEY_PTRS[1].0) {
+                    bpe = ve.clamp(1, 16);
+                }
             }
         }
     }
-    if bpr < w * 4 {
-        bpr = (w * 4 + 63) & !63;
+    if bpr < w * bpe {
+        bpr = (w * bpe + 63) & !63;
     }
     Box::into_raw(Box::new(IoSurfaceObj {
         isa: &raw const IOSURFACE_OBJC_CLASS,
         magic: IOSURFACE_MAGIC,
+        refcount: AtomicUsize::new(1),
         id: NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed),
         width: w,
         height: h,
         bytes_per_row: bpr,
+        pixel_format: fmt,
+        bytes_per_element: bpe,
         pixels: vec![0u8; bpr.saturating_mul(h).max(4)],
     })) as *mut c_void
 }
@@ -1422,6 +1647,99 @@ pub extern "C" fn io_surface_ok() -> c_int {
     0
 }
 
+pub extern "C" fn io_surface_get_pixel_format(s: *const c_void) -> u32 {
+    unsafe { as_iosurface(s) }
+        .map(|o| o.pixel_format)
+        .unwrap_or(0)
+}
+
+pub extern "C" fn io_surface_get_bytes_per_element(s: *const c_void) -> usize {
+    unsafe { as_iosurface(s) }
+        .map(|o| o.bytes_per_element)
+        .unwrap_or(0)
+}
+
+pub extern "C" fn io_surface_get_plane_count(_s: *const c_void) -> usize {
+    0
+}
+
+pub extern "C" fn io_surface_get_width_of_plane(s: *const c_void, plane: usize) -> usize {
+    if plane == 0 {
+        io_surface_get_width(s)
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn io_surface_get_height_of_plane(s: *const c_void, plane: usize) -> usize {
+    if plane == 0 {
+        io_surface_get_height(s)
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn io_surface_get_bpr_of_plane(s: *const c_void, plane: usize) -> usize {
+    if plane == 0 {
+        io_surface_get_bpr(s)
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn io_surface_get_bpe_of_plane(s: *const c_void, plane: usize) -> usize {
+    if plane == 0 {
+        io_surface_get_bytes_per_element(s)
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn io_surface_get_base_addr_of_plane(
+    s: *mut c_void,
+    plane: usize,
+) -> *mut c_void {
+    if plane == 0 {
+        io_surface_get_base_addr(s)
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+pub extern "C" fn io_surface_set_purgeable(
+    _s: *mut c_void,
+    _new_state: u32,
+    old_state: *mut u32,
+) -> c_int {
+    if !old_state.is_null() {
+        unsafe { *old_state = 0 };
+    }
+    0
+}
+
+pub extern "C" fn io_surface_create_mach_port(s: *mut c_void) -> u32 {
+    if unsafe { as_iosurface(s) }.is_none() {
+        return 0;
+    }
+    retain_iosurface_if_valid(s);
+    let port = NEXT_SURFACE_PORT.fetch_add(0x100, Ordering::Relaxed);
+    iosurface_ports().lock().unwrap().insert(port, s as usize);
+    port
+}
+
+pub extern "C" fn io_surface_lookup_from_mach_port(port: u32) -> *mut c_void {
+    let ptr = iosurface_ports()
+        .lock()
+        .unwrap()
+        .get(&port)
+        .copied()
+        .unwrap_or(0) as *mut c_void;
+    if !ptr.is_null() {
+        retain_iosurface_if_valid(ptr);
+    }
+    ptr
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -1465,12 +1783,42 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGDisplayIsAsleep", cg_display_is_asleep);
     reg!("_CGDisplayIDToOpenGLDisplayMask", cg_display_id_to_opengl_mask);
     reg!("_CGDisplayCreateUUIDFromDisplayID", cg_return_null);
+    reg!("_CGDisplayCreateImage", cg_return_null);
     reg!("_CGDisplayCreateImageForRect", cg_return_null);
+    reg!("_CGDisplayIsBuiltin", cg_return_one_i32);
+    reg!("_CGDisplayRotation", cg_display_rotation);
+    reg!("_CGDisplayUsesForceToGray", cg_return_zero_u8);
+    reg!("_CGDisplayStreamCreate", cg_return_null);
+    reg!("_CGDisplayStreamGetRunLoopSource", cg_return_null);
+    reg!("_CGDisplayStreamStart", cg_return_neg_one_i32);
+    reg!("_CGDisplayStreamStop", cg_return_zero_i32);
+    reg!("_CGDisplayStreamUpdateGetRects", cg_return_null);
     reg!("_CGColorSpaceCopyPropertyList", cg_return_null);
+    reg!("_CGColorSpaceCopyICCData", cg_return_null);
+    reg!("_CGEventCreate", cg_return_null);
+    reg!("_CGEventCreateData", cg_return_null);
+    reg!("_CGEventCreateFromData", cg_return_null);
     reg!("_CGEventCreateMouseEvent", cg_return_null);
+    reg!("_CGEventGetIntegerValueField", cg_return_zero_i64);
+    reg!("_CGEventGetLocation", cg_event_get_location);
+    reg!("_CGEventSourceCounterForEventType", cg_return_zero_u32);
+    reg!("_CGEventSourceSecondsSinceLastEventType", cg_event_source_seconds_since_last);
     reg!("_CGEventPost", cg_noop_void);
+    reg!("_CGEventTapCreate", cg_return_null);
     reg!("_CGEventTapCreateForPid", cg_return_null);
     reg!("_CGEventTapEnable", cg_noop_void);
+    reg!("_CGPreflightScreenCaptureAccess", cg_return_one_u8);
+    reg!("_CGRequestScreenCaptureAccess", cg_return_one_u8);
+    reg!("_CGSMainConnectionID", cg_return_one_i32);
+    reg!("__CGSDefaultConnection", cg_return_one_i32);
+    reg!("_CGSSetDenyWindowServerConnections", cg_return_zero_i32);
+    reg!("_CGSSetWindowAlpha", cg_return_zero_i32);
+    reg!("_CGSSetWindowTransform", cg_return_zero_i32);
+    reg!("_CGSSetWindowWarp", cg_return_zero_i32);
+    reg!("_CGWindowListCopyWindowInfo", cg_window_list_empty_array);
+    reg!("_CGWindowListCreateDescriptionFromArray", cg_window_list_empty_array);
+    reg!("_CGWindowListCreateImage", cg_return_null);
+    reg!("_CGWindowListCreateImageFromArray", cg_return_null);
 
     reg!("_CGColorSpaceCreateDeviceRGB", cg_color_space_create_rgb);
     reg!("_CGColorSpaceCreateWithName", cg_color_space_create_rgb);
@@ -1483,11 +1831,13 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGBitmapContextGetWidth", cg_bitmap_context_get_width);
     reg!("_CGBitmapContextGetHeight", cg_bitmap_context_get_height);
     reg!("_CGBitmapContextGetBytesPerRow", cg_bitmap_context_get_bpr);
+    reg!("_CGBitmapContextGetColorSpace", cg_color_space_create_rgb);
     reg!("_CGContextRetain", cg_color_space_retain);
     reg!("_CGContextRelease", cg_context_release);
     reg!("_CGContextGetCTM", cg_context_get_ctm);
     reg!("_CGContextScaleCTM", cg_context_scale_ctm);
     reg!("_CGContextTranslateCTM", cg_context_translate_ctm);
+    reg!("_CGContextRotateCTM", cg_context_rotate_ctm);
     reg!("_CGContextConcatCTM", cg_context_concat_ctm);
     reg!("_CGContextSaveGState", cg_context_save_gstate);
     reg!("_CGContextRestoreGState", cg_context_restore_gstate);
@@ -1498,8 +1848,19 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGContextDrawImage", cg_context_draw_image);
     reg!("_CGBitmapContextCreateImage", cg_bitmap_context_create_image);
     reg!("_CGContextAddRect", cg_noop_void);
+    reg!("_CGContextAddPath", cg_noop_void);
     reg!("_CGContextBeginPath", cg_noop_void);
+    reg!("_CGContextFillPath", cg_noop_void);
     reg!("_CGContextClip", cg_noop_void);
+    reg!("_CGContextClipToRect", cg_context_clip_to_rect);
+    reg!("_CGContextClipToRects", cg_context_clip_to_rects);
+    reg!("_CGContextBeginTransparencyLayerWithRect", cg_context_begin_transparency_layer_with_rect);
+    reg!("_CGContextEndTransparencyLayer", cg_noop_void);
+    reg!("_CGContextSetAlpha", cg_context_set_alpha);
+    reg!("_CGContextSetAllowsFontSubpixelPositioning", cg_context_set_bool_opt);
+    reg!("_CGContextSetAllowsFontSubpixelQuantization", cg_context_set_bool_opt);
+    reg!("_CGContextSetShouldSubpixelPositionFonts", cg_context_set_bool_opt);
+    reg!("_CGContextSetShouldSubpixelQuantizeFonts", cg_context_set_bool_opt);
     reg!("_CGContextGetTextMatrix", cg_context_get_text_matrix);
     reg!("_CGContextSetTextMatrix", cg_context_set_text_matrix);
     reg!("_CGContextSetTextPosition", cg_context_set_text_position);
@@ -1516,6 +1877,9 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGColorCreateGenericRGB", cg_color_create_generic_rgb);
     reg!("_CGColorCreateSRGB", cg_color_create_generic_rgb);
     reg!("_CGColorRelease", cg_noop_void);
+    reg!("_CGColorGetTypeID", cg_color_get_type_id);
+    reg!("_CGColorGetNumberOfComponents", cg_color_get_number_of_components);
+    reg!("_CGColorCreateCopyByMatchingToColorSpace", cg_color_create_copy_by_matching);
     reg!("_CGColorGetColorSpace", cg_color_space_create_rgb);
     reg!("_CGColorGetComponents", cg_color_get_components);
     reg!("_CGColorGetConstantColor", cg_color_get_constant_color);
@@ -1530,12 +1894,25 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGImageRetain", cg_image_retain);
     reg!("_CGImageRelease", cg_image_release);
     reg!("_CGRectGetMaxY", cg_rect_get_max_y);
+    reg!("_CGRectGetMaxX", cg_rect_get_max_x);
+    reg!("_CGRectGetMidX", cg_rect_get_mid_x);
+    reg!("_CGRectGetMidY", cg_rect_get_mid_y);
+    reg!("_CGRectGetWidth", cg_rect_get_width);
+    reg!("_CGRectGetHeight", cg_rect_get_height);
+    reg!("_CGRectEqualToRect", cg_rect_equal_to_rect);
+    reg!("_CGRectInset", cg_rect_inset);
+    reg!("_CGRectMakeWithDictionaryRepresentation", cg_rect_make_with_dictionary_rep);
+    reg!("_CGRectNull", &raw const CG_RECT_NULL);
     reg!("_CGRectApplyAffineTransform", cg_rect_apply_affine_transform);
     reg!("_CGGetDisplaysWithRect", cg_get_displays_with_rect);
     reg!("_CGRectInfinite", &raw const CG_RECT_INFINITE);
     reg!("_kCGColorBlack", &raw const K_IOSURFACE_KEY_PTRS[8]);
     reg!("_kCGColorWhite", &raw const K_IOSURFACE_KEY_PTRS[9]);
     reg!("_CGImageGetColorSpace", cg_color_space_create_rgb);
+    reg!("_CGImageGetDataProvider", cg_image_get_data_provider);
+    reg!("_CGFontCopyTableForTag", cg_return_null);
+    reg!("_CGFontGetUnitsPerEm", cg_font_get_units_per_em);
+    reg!("_CGFontRenderingGetFontSmoothingDisabled", cg_return_zero_u8);
     reg!("_CGImageGetWidth", cg_image_get_width);
     reg!("_CGImageGetHeight", cg_image_get_height);
     reg!("_CGImageGetBitsPerComponent", cg_image_get_bits_per_component);
@@ -1549,6 +1926,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGImageSourceCreateImageAtIndex", cg_return_null);
     reg!("_CGImageSourceCreateWithData", cg_return_null);
     reg!("_CGPathCreateMutable", cg_return_null);
+    reg!("_CGPathCreateWithRoundedRect", cg_return_null);
+    reg!("_CGPathIsEmpty", cg_return_one_u8);
     reg!("_CGPathAddRect", cg_noop_void);
     reg!("_CGPathApply", cg_noop_void);
 
@@ -1560,6 +1939,17 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_IOSurfaceGetBytesPerRow", io_surface_get_bpr);
     reg!("_IOSurfaceGetBaseAddress", io_surface_get_base_addr);
     reg!("_IOSurfaceGetAllocSize", io_surface_get_alloc_size);
+    reg!("_IOSurfaceGetPixelFormat", io_surface_get_pixel_format);
+    reg!("_IOSurfaceGetBytesPerElement", io_surface_get_bytes_per_element);
+    reg!("_IOSurfaceGetPlaneCount", io_surface_get_plane_count);
+    reg!("_IOSurfaceGetWidthOfPlane", io_surface_get_width_of_plane);
+    reg!("_IOSurfaceGetHeightOfPlane", io_surface_get_height_of_plane);
+    reg!("_IOSurfaceGetBytesPerRowOfPlane", io_surface_get_bpr_of_plane);
+    reg!("_IOSurfaceGetBytesPerElementOfPlane", io_surface_get_bpe_of_plane);
+    reg!("_IOSurfaceGetBaseAddressOfPlane", io_surface_get_base_addr_of_plane);
+    reg!("_IOSurfaceSetPurgeable", io_surface_set_purgeable);
+    reg!("_IOSurfaceCreateMachPort", io_surface_create_mach_port);
+    reg!("_IOSurfaceLookupFromMachPort", io_surface_lookup_from_mach_port);
     reg!("_IOSurfaceAlignProperty", io_surface_align_property);
     reg!("_IOSurfaceLock", io_surface_ok);
     reg!("_IOSurfaceUnlock", io_surface_ok);
@@ -1688,5 +2078,41 @@ mod tests {
         cg_context_release(ctx);
         cg_image_release(img);
         cg_data_provider_release(dp);
+    }
+
+    #[test]
+    fn cg_geometry_ctm_and_iosurface_mach_port() {
+        let r = CGRect {
+            origin: CGPoint { x: 10.0, y: 20.0 },
+            size: CGSize {
+                width: 100.0,
+                height: 50.0,
+            },
+        };
+        assert_eq!(cg_rect_equal_to_rect(r, r), 1);
+        assert_eq!(cg_rect_get_max_x(r), 110.0);
+        assert_eq!(cg_rect_get_mid_x(r), 60.0);
+        assert_eq!(cg_rect_get_mid_y(r), 45.0);
+        let ins = cg_rect_inset(r, 5.0, 10.0);
+        assert_eq!(ins.origin.x, 15.0);
+        assert_eq!(ins.size.width, 90.0);
+        assert_eq!(ins.size.height, 30.0);
+
+        let ctx = cg_bitmap_context_create(core::ptr::null_mut(), 32, 32, 8, 0, core::ptr::null(), 0);
+        cg_context_rotate_ctm(ctx, core::f64::consts::FRAC_PI_2);
+        let ctm = cg_context_get_ctm(ctx);
+        assert!(ctm.a.abs() < 1e-9);
+        assert!((ctm.b - 1.0).abs() < 1e-9);
+        cg_context_release(ctx);
+
+        let surf = io_surface_create(core::ptr::null());
+        assert_eq!(io_surface_get_pixel_format(surf), 0x4247_5241);
+        assert_eq!(io_surface_get_bytes_per_element(surf), 4);
+        let port = io_surface_create_mach_port(surf);
+        assert_ne!(port, 0);
+        let looked = io_surface_lookup_from_mach_port(port);
+        assert_eq!(looked, surf);
+        assert!(release_iosurface_if_valid(looked));
+        assert!(release_iosurface_if_valid(surf));
     }
 }

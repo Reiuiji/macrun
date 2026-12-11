@@ -25,7 +25,7 @@ pub extern "C" fn sc_network_reachability_get_flags(_target: *const c_void, flag
 }
 
 #[inline]
-fn leak_cf_string_cell(val: &str) -> usize {
+pub(crate) fn leak_cf_string_cell(val: &str) -> usize {
     let cf_ref = create_cf_string_from_str(val) as usize;
     let cell = Box::leak(Box::new(cf_ref));
     (cell as *const usize) as usize
@@ -49,6 +49,10 @@ pub static K_CF_ALLOCATOR_DEFAULT: usize = 0;
 pub static K_CF_ALLOCATOR_SYSTEM_DEFAULT: usize = 0;
 #[unsafe(no_mangle)]
 pub static K_CF_ALLOCATOR_NULL: usize = 1;
+#[unsafe(no_mangle)]
+pub static K_CF_ALLOCATOR_MALLOC: usize = 0;
+#[unsafe(no_mangle)]
+pub static K_CF_ALLOCATOR_MALLOC_ZONE: usize = 0;
 
 static RUNLOOP_COMMON_STR: CfConstantString = CfConstantString {
     isa: (&raw const CF_CONSTANT_STRING_CLASS_REF) as *const c_void,
@@ -118,7 +122,9 @@ pub static K_CF_BUNDLE_VERSION_KEY: SyncPtr =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
 enum CfKind {
+    Null = 1,
     String = 7,
+    Set = 16,
     Data = 19,
     Array = 18,
     Dictionary = 17,
@@ -129,6 +135,8 @@ enum CfKind {
     Bundle = 30,
     RunLoop = 31,
     Date = 32,
+    Error = 33,
+    Bag = 35,
 }
 
 enum CfPayload {
@@ -271,7 +279,12 @@ pub fn read_cf_data_bytes(data: *const c_void) -> Option<Vec<u8>> {
 pub extern "C" fn cf_retain(cf: *mut c_void) -> *mut c_void {
     if let Some(obj) = unsafe { as_cf_obj(cf) } {
         obj.refcount.fetch_add(1, Ordering::Relaxed);
+        return cf;
     }
+    if crate::media::try_cf_retain(cf) {
+        return cf;
+    }
+    let _ = darwin_gui::coregraphics::retain_iosurface_if_valid(cf);
     cf
 }
 
@@ -282,12 +295,20 @@ pub extern "C" fn cf_release(cf: *mut c_void) {
                 drop(Box::from_raw(cf as *mut CfObject));
             }
         }
+        return;
     }
+    if crate::media::try_cf_release(cf) {
+        return;
+    }
+    let _ = darwin_gui::coregraphics::release_iosurface_if_valid(cf);
 }
 
 pub extern "C" fn cf_get_type_id(cf: *const c_void) -> u64 {
     if let Some(obj) = unsafe { as_cf_obj(cf) } {
         return obj.kind as u64;
+    }
+    if let Some(tid) = crate::media::try_cf_type_id(cf) {
+        return tid;
     }
     if !cf.is_null() {
         return CfKind::String as u64;
@@ -2462,6 +2483,355 @@ pub extern "C" fn cf_return_one_isize() -> isize {
     1
 }
 
+pub extern "C" fn cf_return_zero_isize() -> isize {
+    0
+}
+
+pub extern "C" fn cf_return_neg_one_isize() -> isize {
+    -1
+}
+
+pub extern "C" fn cf_return_param_err() -> c_int {
+    -50
+}
+
+pub extern "C" fn cf_copy_system_version_dictionary() -> *mut c_void {
+    let profile = darwin_sys::os_version::active_os_version();
+    let k_name = create_cf_string_from_str("ProductName");
+    let v_name = create_cf_string_from_str("macOS");
+    let k_ver = create_cf_string_from_str("ProductVersion");
+    let v_ver = create_cf_string_from_str(&profile.product_version());
+    let k_user_ver = create_cf_string_from_str("ProductUserVisibleVersion");
+    let v_user_ver = create_cf_string_from_str(&profile.product_version());
+    let k_build = create_cf_string_from_str("ProductBuildVersion");
+    let v_build = create_cf_string_from_str(&profile.build_version);
+    let keys = [
+        k_name as *const c_void,
+        k_ver as *const c_void,
+        k_user_ver as *const c_void,
+        k_build as *const c_void,
+    ];
+    let vals = [
+        v_name as *const c_void,
+        v_ver as *const c_void,
+        v_user_ver as *const c_void,
+        v_build as *const c_void,
+    ];
+    cf_dictionary_create(
+        core::ptr::null(),
+        keys.as_ptr(),
+        vals.as_ptr(),
+        keys.len() as isize,
+        core::ptr::null(),
+        core::ptr::null(),
+    )
+}
+
+pub extern "C" fn sc_dynamic_store_key_create_network_global_entity() -> *mut c_void {
+    create_cf_string_from_str("State:/Network/Global/IPv4")
+}
+
+pub extern "C" fn sc_dynamic_store_key_create_proxies() -> *mut c_void {
+    create_cf_string_from_str("State:/Network/Global/Proxies")
+}
+
+pub extern "C" fn sc_error_string(_status: c_int) -> *const c_char {
+    c"Success".as_ptr()
+}
+
+static CF_NOTIF_CENTER_OBJ: CfObject = CfObject {
+    isa: &raw const crate::objc::OBJC_CLASS_NSOBJECT,
+    magic: CF_HEAP_MAGIC,
+    kind: CfKind::RunLoop,
+    refcount: AtomicUsize::new(1 << 30),
+    payload: CfPayload::RunLoop,
+};
+
+pub extern "C" fn cf_notification_center_get() -> *mut c_void {
+    (&raw const CF_NOTIF_CENTER_OBJ) as *mut c_void
+}
+
+pub extern "C" fn cf_run_loop_copy_current_mode(_rl: *const c_void) -> *mut c_void {
+    create_cf_string_from_str("kCFRunLoopDefaultMode")
+}
+
+pub extern "C" fn cf_array_create_copy(_alloc: *const c_void, the_array: *const c_void) -> *mut c_void {
+    let cloned = unsafe { as_cf_obj(the_array) }
+        .and_then(|obj| match obj.payload {
+            CfPayload::Array(ref v) => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    alloc_cf(CfKind::Array, CfPayload::Array(cloned))
+}
+
+pub extern "C" fn cf_array_create_mutable_copy(
+    alloc: *const c_void,
+    _cap: isize,
+    the_array: *const c_void,
+) -> *mut c_void {
+    cf_array_create_copy(alloc, the_array)
+}
+
+pub extern "C" fn cf_array_insert_value_at_index(
+    arr: *mut c_void,
+    idx: isize,
+    val: *const c_void,
+) {
+    if let Some(obj) = unsafe { as_cf_obj(arr) } {
+        if let CfPayload::Array(ref mut v) = obj.payload {
+            if idx >= 0 && (idx as usize) <= v.len() {
+                v.insert(idx as usize, val as usize);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cf_array_remove_value_at_index(arr: *mut c_void, idx: isize) {
+    if let Some(obj) = unsafe { as_cf_obj(arr) } {
+        if let CfPayload::Array(ref mut v) = obj.payload {
+            if idx >= 0 && (idx as usize) < v.len() {
+                v.remove(idx as usize);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cf_array_remove_all_values(arr: *mut c_void) {
+    if let Some(obj) = unsafe { as_cf_obj(arr) } {
+        if let CfPayload::Array(ref mut v) = obj.payload {
+            v.clear();
+        }
+    }
+}
+
+pub extern "C" fn cf_array_replace_values(
+    arr: *mut c_void,
+    range: CfRange,
+    new_values: *const *const c_void,
+    new_count: isize,
+) {
+    if let Some(obj) = unsafe { as_cf_obj(arr) } {
+        if let CfPayload::Array(ref mut v) = obj.payload {
+            let start = (range.location.max(0) as usize).min(v.len());
+            let end = start.saturating_add(range.length.max(0) as usize).min(v.len());
+            let mut items = Vec::new();
+            if !new_values.is_null() && new_count > 0 {
+                for i in 0..new_count as usize {
+                    items.push(unsafe { *new_values.add(i) } as usize);
+                }
+            }
+            v.splice(start..end, items);
+        }
+    }
+}
+
+pub extern "C" fn cf_array_apply_function(
+    arr: *const c_void,
+    range: CfRange,
+    applier: Option<extern "C" fn(*const c_void, *mut c_void)>,
+    context: *mut c_void,
+) {
+    let Some(cb) = applier else {
+        return;
+    };
+    let snapshot: Vec<usize> = unsafe { as_cf_obj(arr) }
+        .and_then(|obj| match obj.payload {
+            CfPayload::Array(ref v) => {
+                let start = (range.location.max(0) as usize).min(v.len());
+                let end = start.saturating_add(range.length.max(0) as usize).min(v.len());
+                Some(v[start..end].to_vec())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    for item in snapshot {
+        cb(item as *const c_void, context);
+    }
+}
+
+pub static K_CF_TYPE_SET_CBS: [usize; 6] = [0; 6];
+
+pub extern "C" fn cf_set_get_type_id() -> u64 {
+    CfKind::Set as u64
+}
+
+pub extern "C" fn cf_set_create(
+    _alloc: *const c_void,
+    values: *const *const c_void,
+    num_values: isize,
+    _callbacks: *const c_void,
+) -> *mut c_void {
+    let mut vec = Vec::new();
+    if !values.is_null() && num_values > 0 {
+        for i in 0..num_values as usize {
+            let p = unsafe { *values.add(i) } as usize;
+            if !vec.contains(&p) {
+                vec.push(p);
+            }
+        }
+    }
+    alloc_cf(CfKind::Set, CfPayload::Array(vec))
+}
+
+pub extern "C" fn cf_set_create_mutable(
+    _alloc: *const c_void,
+    _cap: isize,
+    _callbacks: *const c_void,
+) -> *mut c_void {
+    alloc_cf(CfKind::Set, CfPayload::Array(Vec::new()))
+}
+
+pub extern "C" fn cf_set_add_value(set: *mut c_void, value: *const c_void) {
+    if let Some(obj) = unsafe { as_cf_obj(set) } {
+        if let CfPayload::Array(ref mut v) = obj.payload {
+            let p = value as usize;
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cf_set_get_count(set: *const c_void) -> isize {
+    cf_array_get_count(set)
+}
+
+pub extern "C" fn cf_set_get_values(set: *const c_void, values: *mut *const c_void) {
+    if values.is_null() {
+        return;
+    }
+    if let Some(obj) = unsafe { as_cf_obj(set) } {
+        if let CfPayload::Array(ref v) = obj.payload {
+            for (i, &p) in v.iter().enumerate() {
+                unsafe { *values.add(i) = p as *const c_void };
+            }
+        }
+    }
+}
+
+pub extern "C" fn cf_error_get_type_id() -> u64 {
+    CfKind::Error as u64
+}
+
+pub extern "C" fn cf_null_get_type_id() -> u64 {
+    CfKind::Null as u64
+}
+
+pub extern "C" fn cf_bag_get_type_id() -> u64 {
+    CfKind::Bag as u64
+}
+
+pub extern "C" fn cf_error_get_domain(_err: *const c_void) -> *mut c_void {
+    create_cf_string_from_str("NSCocoaErrorDomain")
+}
+
+pub extern "C" fn cf_error_copy_description(_err: *const c_void) -> *mut c_void {
+    create_cf_string_from_str("Error")
+}
+
+pub extern "C" fn cf_error_copy_user_info(_err: *const c_void) -> *mut c_void {
+    alloc_cf(CfKind::Dictionary, CfPayload::Dictionary(HashMap::new()))
+}
+
+pub extern "C" fn cf_string_get_character_at_index(s: *const c_void, idx: isize) -> u16 {
+    if idx < 0 {
+        return 0;
+    }
+    let text = read_cf_string(s).unwrap_or_default();
+    text.encode_utf16().nth(idx as usize).unwrap_or(0)
+}
+
+pub extern "C" fn cf_string_get_max_fs_rep_size(s: *const c_void) -> isize {
+    cf_string_get_length(s).max(0).saturating_mul(4).saturating_add(1)
+}
+
+pub extern "C" fn cf_string_find_with_options(
+    s: *const c_void,
+    sub: *const c_void,
+    range: CfRange,
+    options: usize,
+    result: *mut CfRange,
+) -> u8 {
+    let hay_u16: Vec<u16> = read_cf_string(s).unwrap_or_default().encode_utf16().collect();
+    let needle_u16: Vec<u16> = read_cf_string(sub).unwrap_or_default().encode_utf16().collect();
+    let start = (range.location.max(0) as usize).min(hay_u16.len());
+    let end = start
+        .saturating_add(range.length.max(0) as usize)
+        .min(hay_u16.len());
+    if needle_u16.is_empty() {
+        if !result.is_null() {
+            unsafe {
+                *result = CfRange {
+                    location: start as isize,
+                    length: 0,
+                };
+            }
+        }
+        return 1;
+    }
+    if end.saturating_sub(start) < needle_u16.len() {
+        return 0;
+    }
+    let case_insensitive = (options & 1) != 0;
+    let fold = |u: u16| -> u16 {
+        if case_insensitive && u < 128 {
+            (u as u8).to_ascii_lowercase() as u16
+        } else {
+            u
+        }
+    };
+    for pos in start..=end - needle_u16.len() {
+        let matched = (0..needle_u16.len())
+            .all(|j| fold(hay_u16[pos + j]) == fold(needle_u16[j]));
+        if matched {
+            if !result.is_null() {
+                unsafe {
+                    *result = CfRange {
+                        location: pos as isize,
+                        length: needle_u16.len() as isize,
+                    };
+                }
+            }
+            return 1;
+        }
+    }
+    0
+}
+
+pub extern "C" fn cf_url_create_with_bytes(
+    _alloc: *const c_void,
+    url_bytes: *const u8,
+    length: isize,
+    _encoding: u32,
+    _base_url: *const c_void,
+) -> *mut c_void {
+    if url_bytes.is_null() || length <= 0 {
+        return alloc_cf(CfKind::Url, CfPayload::Url(String::new()));
+    }
+    let slice = unsafe { core::slice::from_raw_parts(url_bytes, length as usize) };
+    let raw = String::from_utf8_lossy(slice).into_owned();
+    let path = raw.strip_prefix("file://").unwrap_or(&raw).to_string();
+    alloc_cf(CfKind::Url, CfPayload::Url(path))
+}
+
+pub extern "C" fn cf_bundle_get_package_info(
+    _bundle: *const c_void,
+    package_type: *mut u32,
+    package_creator: *mut u32,
+) {
+    if !package_type.is_null() {
+        unsafe { *package_type = 0x4150_504c }; // 'APPL'
+    }
+    if !package_creator.is_null() {
+        unsafe { *package_creator = 0x3f3f_3f3f }; // '????'
+    }
+}
+
+pub extern "C" fn cf_locale_create(_alloc: *const c_void, _ident: *const c_void) -> *mut c_void {
+    cf_locale_copy_current()
+}
+
 pub extern "C" fn cf_bundle_copy_builtin_plugins_url(bundle: *const c_void) -> *mut c_void {
     let root = bundle_path_of(bundle);
     alloc_cf(CfKind::Url, CfPayload::Url(format!("{root}/Contents/PlugIns")))
@@ -3223,6 +3593,238 @@ pub extern "C" fn sec_policy_copy_properties(_policy: *const c_void) -> *mut c_v
     )
 }
 
+#[repr(C)]
+struct CssmData {
+    length: usize,
+    data: *const u8,
+}
+
+unsafe impl Sync for CssmData {}
+
+static CSSM_OID_STUB: CssmData = CssmData {
+    length: 0,
+    data: core::ptr::null(),
+};
+
+pub extern "C" fn sec_return_success() -> i32 {
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_return_item_not_found() -> i32 {
+    ERR_SEC_ITEM_NOT_FOUND
+}
+
+pub extern "C" fn sec_keychain_get_user_interaction_allowed(state: *mut u8) -> i32 {
+    if !state.is_null() {
+        unsafe { *state = 0 };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_keychain_copy_search_list(list: *mut *mut c_void) -> i32 {
+    if !list.is_null() {
+        unsafe { *list = alloc_cf(CfKind::Array, CfPayload::Array(Vec::new())) };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_keychain_open(
+    _path: *const c_char,
+    out_kc: *mut *mut c_void,
+) -> i32 {
+    if !out_kc.is_null() {
+        unsafe { *out_kc = cf_run_loop_create_obj() };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_keychain_find_generic_password(
+    _keychain_or_array: *const c_void,
+    _service_name_length: u32,
+    _service_name: *const c_char,
+    _account_name_length: u32,
+    _account_name: *const c_char,
+    password_length: *mut u32,
+    password_data: *mut *mut c_void,
+    item_ref: *mut *mut c_void,
+) -> i32 {
+    if !password_length.is_null() {
+        unsafe { *password_length = 0 };
+    }
+    if !password_data.is_null() {
+        unsafe { *password_data = core::ptr::null_mut() };
+    }
+    if !item_ref.is_null() {
+        unsafe { *item_ref = core::ptr::null_mut() };
+    }
+    ERR_SEC_ITEM_NOT_FOUND
+}
+
+pub extern "C" fn sec_policy_get_type_id() -> u64 {
+    40
+}
+
+pub extern "C" fn sec_certificate_get_type_id() -> u64 {
+    41
+}
+
+pub extern "C" fn sec_access_control_get_type_id() -> u64 {
+    42
+}
+
+pub extern "C" fn sec_key_get_type_id() -> u64 {
+    43
+}
+
+pub extern "C" fn sec_trust_create_with_certificates(
+    certs: *const c_void,
+    _policies: *const c_void,
+    out_trust: *mut *mut c_void,
+) -> i32 {
+    let items = if let Some(obj) = unsafe { as_cf_obj(certs) } {
+        if let CfPayload::Array(ref v) = obj.payload {
+            v.clone()
+        } else {
+            vec![certs as usize]
+        }
+    } else if !certs.is_null() {
+        vec![certs as usize]
+    } else {
+        Vec::new()
+    };
+    let trust = alloc_cf(CfKind::Array, CfPayload::Array(items));
+    if !out_trust.is_null() {
+        unsafe { *out_trust = trust };
+    } else {
+        cf_release(trust);
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_trust_evaluate(_trust: *const c_void, result: *mut u32) -> i32 {
+    if !result.is_null() {
+        unsafe { *result = 1 }; // kSecTrustResultProceed
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_trust_evaluate_with_error(
+    _trust: *const c_void,
+    err: *mut *mut c_void,
+) -> u8 {
+    if !err.is_null() {
+        unsafe { *err = core::ptr::null_mut() };
+    }
+    1
+}
+
+pub extern "C" fn sec_trust_get_result(
+    _trust: *const c_void,
+    result: *mut u32,
+    cert_chain: *mut *mut c_void,
+    status_chain: *mut *mut c_void,
+) -> i32 {
+    if !result.is_null() {
+        unsafe { *result = 1 };
+    }
+    if !cert_chain.is_null() {
+        unsafe { *cert_chain = core::ptr::null_mut() };
+    }
+    if !status_chain.is_null() {
+        unsafe { *status_chain = core::ptr::null_mut() };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_trust_get_cssm_result_code(_trust: *const c_void, code: *mut i32) -> i32 {
+    if !code.is_null() {
+        unsafe { *code = 0 };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_trust_copy_certificate_chain(trust: *const c_void) -> *mut c_void {
+    let items = unsafe { as_cf_obj(trust) }
+        .and_then(|obj| match obj.payload {
+            CfPayload::Array(ref v) => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    alloc_cf(CfKind::Array, CfPayload::Array(items))
+}
+
+pub extern "C" fn sec_certificate_copy_normalized_issuer_sequence(_cert: *const c_void) -> *mut c_void {
+    cf_data_create(core::ptr::null(), core::ptr::null(), 0)
+}
+
+pub extern "C" fn sec_certificate_get_data(cert: *const c_void, data_out: *mut c_void) -> i32 {
+    if !data_out.is_null() {
+        let out = data_out as *mut CssmData;
+        if let Some(obj) = unsafe { as_cf_obj(cert) } {
+            if let CfPayload::Data(ref bytes) = obj.payload {
+                unsafe {
+                    (*out).length = bytes.len();
+                    (*out).data = bytes.as_ptr();
+                }
+                return ERR_SEC_SUCCESS;
+            }
+        }
+        unsafe {
+            (*out).length = 0;
+            (*out).data = core::ptr::null();
+        }
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_task_copy_signing_identifier(
+    _task: *const c_void,
+    err: *mut *mut c_void,
+) -> *mut c_void {
+    if !err.is_null() {
+        unsafe { *err = core::ptr::null_mut() };
+    }
+    create_cf_string_from_str("com.macrun.app")
+}
+
+pub extern "C" fn sec_clear_err_return_null_3(
+    _a: *const c_void,
+    _b: *const c_void,
+    err: *mut *mut c_void,
+) -> *mut c_void {
+    if !err.is_null() {
+        unsafe { *err = core::ptr::null_mut() };
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn sec_clear_err_return_null_2(_a: *const c_void, err: *mut *mut c_void) -> *mut c_void {
+    if !err.is_null() {
+        unsafe { *err = core::ptr::null_mut() };
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn sec_key_create_signature(
+    _key: *const c_void,
+    _alg: *const c_void,
+    _data: *const c_void,
+    err: *mut *mut c_void,
+) -> *mut c_void {
+    if !err.is_null() {
+        unsafe { *err = core::ptr::null_mut() };
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn sec_authorization_denied() -> i32 {
+    -60005 // errAuthorizationDenied
+}
+
+pub extern "C" fn cssm_cl_fail() -> i32 {
+    -2147415774_i32 // CSSMERR_CL_INVALID_DATA_ABORT / non-zero failure
+}
+
 pub extern "C" fn cf_network_copy_system_proxy_settings() -> *mut c_void {
     cf_dictionary_create_mutable(
         core::ptr::null(),
@@ -3242,6 +3844,12 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_kCFAllocatorDefault", &raw const K_CF_ALLOCATOR_DEFAULT);
     reg!("_kCFAllocatorSystemDefault", &raw const K_CF_ALLOCATOR_SYSTEM_DEFAULT);
     reg!("_kCFAllocatorNull", &raw const K_CF_ALLOCATOR_NULL);
+    reg!("_kCFAllocatorMalloc", &raw const K_CF_ALLOCATOR_MALLOC);
+    reg!("_kCFAllocatorMallocZone", &raw const K_CF_ALLOCATOR_MALLOC_ZONE);
+    reg!("_CFAllocatorCreate", cf_return_null);
+    reg!("__CFIsObjC", cf_return_zero_isize);
+    reg!("__CFCopySystemVersionDictionary", cf_copy_system_version_dictionary);
+    reg!("__CFCopyServerVersionDictionary", cf_copy_system_version_dictionary);
     reg!("_kCFRunLoopCommonModes", &raw const K_CF_RUN_LOOP_COMMON_MODES);
     reg!("_kCFRunLoopDefaultMode", &raw const K_CF_RUN_LOOP_DEFAULT_MODE);
     reg!("_kCFBundleNameKey", &raw const K_CF_BUNDLE_NAME_KEY);
@@ -3340,6 +3948,14 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFDateGetTypeID", cf_date_get_type_id);
     reg!("_CFDateCreate", cf_date_create);
     reg!("_CFDateGetAbsoluteTime", cf_date_get_absolute_time);
+    reg!("_CFNotificationCenterGetLocalCenter", cf_notification_center_get);
+    reg!("_CFNotificationCenterGetDistributedCenter", cf_notification_center_get);
+    reg!("_CFNotificationCenterAddObserver", cf_run_loop_noop);
+    reg!("_CFNotificationCenterRemoveEveryObserver", cf_run_loop_noop);
+    reg!("_CFRunLoopCopyCurrentMode", cf_run_loop_copy_current_mode);
+    reg!("_CFRunLoopRemoveObserver", cf_run_loop_noop);
+    reg!("_CFRunLoopTimerSetTolerance", cf_run_loop_noop);
+    reg!("_CFMachPortInvalidate", cf_run_loop_noop);
     reg!("_CFMachPortCreateRunLoopSource", cf_run_loop_create_obj);
     reg!("_CFPropertyListCreateData", cf_return_null);
     reg!("_CFPropertyListCreateWithData", cf_return_null);
@@ -3451,12 +4067,72 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 
     // FSEvents, SystemConfiguration, CFNetwork, LaunchServices & UTType shims
     reg!("_FSEventsGetCurrentEventId", fs_events_get_current_event_id);
+    reg!("_FSEventStreamGetLatestEventId", cf_return_zero_isize);
+    reg!("__CSCheckFixDisable", cf_run_loop_noop);
+    reg!("__LSSetApplicationLaunchServicesServerConnectionStatus", cf_return_zero_isize);
+    reg!("_LSOpenFromURLSpec", cf_return_zero_isize);
+    reg!("_LSSharedFileListCreate", cf_return_null);
+    reg!("_LSSharedFileListCopySnapshot", cf_return_null);
+    reg!("_LSSharedFileListInsertItemURL", cf_return_null);
+    reg!("_LSSharedFileListItemCopyProperty", cf_return_null);
+    reg!("_LSSharedFileListItemCopyResolvedURL", cf_return_param_err);
+    reg!("_LSSharedFileListItemRemove", cf_return_zero_isize);
+    reg!("_MDItemCreate", cf_return_null);
+    reg!("_UCGetCollationKey", cf_return_zero_isize);
+    reg!("_UCCompareCollationKeys", cf_return_zero_isize);
+    reg!("_SCDynamicStoreCreate", cf_run_loop_create_obj);
+    reg!("_SCDynamicStoreCreateRunLoopSource", cf_run_loop_create_obj);
+    reg!("_SCDynamicStoreSetNotificationKeys", cf_return_one_isize);
+    reg!("_SCDynamicStoreCopyProxies", cf_network_copy_system_proxy_settings);
+    reg!("_SCDynamicStoreKeyCreateNetworkGlobalEntity", sc_dynamic_store_key_create_network_global_entity);
+    reg!("_SCDynamicStoreKeyCreateProxies", sc_dynamic_store_key_create_proxies);
+    reg!("_SCError", cf_return_zero_isize);
+    reg!("_SCErrorString", sc_error_string);
     reg!("_SCNetworkReachabilityCreateWithAddress", cf_run_loop_create_obj);
     reg!("_SCNetworkReachabilityCreateWithAddressPair", cf_run_loop_create_obj);
     reg!("_SCNetworkReachabilityGetFlags", sc_network_reachability_get_flags);
     reg!("_SCNetworkReachabilitySetCallback", cf_return_one_isize);
     reg!("_SCNetworkReachabilitySetDispatchQueue", cf_return_one_isize);
+    reg!("_SCNetworkReachabilityScheduleWithRunLoop", cf_return_one_isize);
+    reg!("_SCNetworkReachabilityUnscheduleFromRunLoop", cf_return_one_isize);
+    reg!("_CFArrayCreateCopy", cf_array_create_copy);
+    reg!("_CFArrayCreateMutableCopy", cf_array_create_mutable_copy);
+    reg!("_CFArrayInsertValueAtIndex", cf_array_insert_value_at_index);
+    reg!("_CFArrayRemoveValueAtIndex", cf_array_remove_value_at_index);
+    reg!("_CFArrayRemoveAllValues", cf_array_remove_all_values);
+    reg!("_CFArrayReplaceValues", cf_array_replace_values);
+    reg!("_CFArrayApplyFunction", cf_array_apply_function);
+    reg!("_kCFTypeSetCallBacks", &raw const K_CF_TYPE_SET_CBS);
+    reg!("_CFSetGetTypeID", cf_set_get_type_id);
+    reg!("_CFSetCreate", cf_set_create);
+    reg!("_CFSetCreateMutable", cf_set_create_mutable);
+    reg!("_CFSetAddValue", cf_set_add_value);
+    reg!("_CFSetGetCount", cf_set_get_count);
+    reg!("_CFSetGetValues", cf_set_get_values);
+    reg!("_CFErrorGetTypeID", cf_error_get_type_id);
+    reg!("_CFNullGetTypeID", cf_null_get_type_id);
+    reg!("_CFBagGetTypeID", cf_bag_get_type_id);
+    reg!("_CFErrorGetCode", cf_return_zero_isize);
+    reg!("_CFErrorGetDomain", cf_error_get_domain);
+    reg!("_CFErrorCopyDescription", cf_error_copy_description);
+    reg!("_CFErrorCopyUserInfo", cf_error_copy_user_info);
+    reg!("_CFStringGetCharacterAtIndex", cf_string_get_character_at_index);
+    reg!("_CFStringGetMaximumSizeOfFileSystemRepresentation", cf_string_get_max_fs_rep_size);
+    reg!("_CFStringFindWithOptions", cf_string_find_with_options);
+    reg!("_CFStringIsHyphenationAvailableForLocale", cf_return_zero_u8);
+    reg!("_CFStringGetHyphenationLocationBeforeIndex", cf_return_neg_one_isize);
+    reg!("_CFURLCreateWithBytes", cf_url_create_with_bytes);
+    reg!("_CFBundleGetPackageInfo", cf_bundle_get_package_info);
+    reg!("_CFLocaleCreate", cf_locale_create);
+    reg!("_CFCharacterSetGetPredefined", cf_run_loop_create_obj);
+    reg!("_CFCharacterSetCreateMutable", cf_run_loop_create_obj);
+    reg!("_CFCharacterSetCreateBitmapRepresentation", cf_run_loop_create_obj);
+    reg!("_CFCharacterSetAddCharactersInRange", cf_run_loop_noop);
+    reg!("_CFCharacterSetAddCharactersInString", cf_run_loop_noop);
+    reg!("_CFCharacterSetUnion", cf_run_loop_noop);
+    reg!("_CFCharacterSetIsLongCharacterMember", cf_return_zero_u8);
     reg!("_CFNetworkCopySystemProxySettings", cf_network_copy_system_proxy_settings);
+    reg!("_CFNetworkCopyProxiesForURL", cf_plugin_find_factories);
     reg!("_CFNetworkExecuteProxyAutoConfigurationURL", cf_return_null);
     reg!("_LSCopyDefaultApplicationURLForURL", cf_return_null);
     reg!("_UTTypeCreatePreferredIdentifierForTag", cf_return_null);
@@ -3468,7 +4144,81 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_SecItemDelete", sec_item_delete);
     reg!("_SecCertificateCreateWithData", sec_certificate_create_with_data);
     reg!("_SecCertificateCopyData", sec_certificate_copy_data);
+    reg!("_SecCertificateGetTypeID", sec_certificate_get_type_id);
+    reg!("_SecCertificateGetCLHandle", cf_return_zero_isize);
+    reg!(
+        "_SecCertificateCopyNormalizedIssuerSequence",
+        sec_certificate_copy_normalized_issuer_sequence
+    );
+    reg!("_SecCertificateGetData", sec_certificate_get_data);
     reg!("_SecPolicyCopyProperties", sec_policy_copy_properties);
+    reg!("_SecPolicyGetTypeID", sec_policy_get_type_id);
+    reg!("_SecPolicyCreateBasicX509", cf_run_loop_create_obj);
+    reg!("_SecPolicyCreateSSL", cf_run_loop_create_obj);
+    reg!("_SecPolicyCreateRevocation", cf_run_loop_create_obj);
+    reg!("_SecTrustCreateWithCertificates", sec_trust_create_with_certificates);
+    reg!("_SecTrustSetAnchorCertificates", sec_return_success);
+    reg!("_SecTrustSetAnchorCertificatesOnly", sec_return_success);
+    reg!("_SecTrustSetKeychains", sec_return_success);
+    reg!("_SecTrustSetOCSPResponse", sec_return_success);
+    reg!("_SecTrustSetParameters", sec_return_success);
+    reg!("_SecTrustSetSignedCertificateTimestamps", sec_return_success);
+    reg!("_SecTrustEvaluate", sec_trust_evaluate);
+    reg!("_SecTrustEvaluateWithError", sec_trust_evaluate_with_error);
+    reg!("_SecTrustGetResult", sec_trust_get_result);
+    reg!("_SecTrustGetCssmResultCode", sec_trust_get_cssm_result_code);
+    reg!("_SecTrustCopyCertificateChain", sec_trust_copy_certificate_chain);
+    reg!("_SecKeychainAddCallback", sec_return_success);
+    reg!("_SecKeychainRemoveCallback", sec_return_success);
+    reg!("_SecKeychainSetUserInteractionAllowed", sec_return_success);
+    reg!(
+        "_SecKeychainGetUserInteractionAllowed",
+        sec_keychain_get_user_interaction_allowed
+    );
+    reg!("_SecKeychainCopySearchList", sec_keychain_copy_search_list);
+    reg!("_SecKeychainOpen", sec_keychain_open);
+    reg!("_SecKeychainFindGenericPassword", sec_keychain_find_generic_password);
+    reg!("_SecKeychainAddGenericPassword", sec_return_success);
+    reg!("_SecKeychainItemDelete", sec_return_success);
+    reg!("_SecKeychainItemFreeContent", cf_run_loop_noop);
+    reg!("_SecItemUpdate", sec_return_success);
+    reg!("_SecTaskCreateFromSelf", cf_run_loop_create_obj);
+    reg!("_SecTaskCopySigningIdentifier", sec_task_copy_signing_identifier);
+    reg!("_SecTaskCopyValueForEntitlement", sec_clear_err_return_null_3);
+    reg!("_SecTaskGetCodeSignStatus", cf_return_zero_isize);
+    reg!("_SecAccessControlGetTypeID", sec_access_control_get_type_id);
+    reg!("_SecAccessControlCreateWithFlags", cf_run_loop_create_obj);
+    reg!("_SecKeyGetTypeID", sec_key_get_type_id);
+    reg!("_SecKeyIsAlgorithmSupported", cf_return_zero_u8);
+    reg!("_SecKeyCreateRandomKey", sec_clear_err_return_null_3);
+    reg!("_SecKeyCopyPublicKey", cf_return_null);
+    reg!("_SecKeyCopyExternalRepresentation", sec_clear_err_return_null_2);
+    reg!("_SecKeyCreateSignature", sec_key_create_signature);
+    reg!("_SecIdentityCopyCertificate", sec_return_item_not_found);
+    reg!("_SecIdentityCopyPrivateKey", sec_return_item_not_found);
+    reg!("_SecIdentitySearchCreate", sec_return_item_not_found);
+    reg!("_SecIdentitySearchCopyNext", sec_return_item_not_found);
+    reg!("_SecIdentityCopyPreferred", cf_return_null);
+    reg!("_AuthorizationCreate", sec_authorization_denied);
+    reg!("_AuthorizationCopyRights", sec_authorization_denied);
+    reg!("_AuthorizationExecuteWithPrivileges", sec_authorization_denied);
+    reg!("_AuthorizationFree", sec_return_success);
+    reg!("_CSSM_CL_CertCache", sec_return_success);
+    reg!("_CSSM_CL_CertAbortCache", sec_return_success);
+    reg!("_CSSM_CL_CertAbortQuery", sec_return_success);
+    reg!("_CSSM_CL_CertGetFirstCachedFieldValue", cssm_cl_fail);
+    reg!("_CSSM_CL_FreeFieldValue", sec_return_success);
+    reg!("_CSSMOID_ECDSA_WithSHA1", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_MD2WithRSA", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_MD4WithRSA", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_MD5WithRSA", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_SHA1WithDSA", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_SHA1WithDSA_CMS", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_SHA1WithDSA_JDK", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_SHA1WithRSA", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_SHA1WithRSA_OIW", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_X509V1SerialNumber", &raw const CSSM_OID_STUB);
+    reg!("_CSSMOID_X509V1SignatureAlgorithm", &raw const CSSM_OID_STUB);
 
     const CF_STRING_KEYS: &[(&str, &str)] = &[
         ("_kCGColorSpaceSRGB", "kCGColorSpaceSRGB"),
@@ -3582,6 +4332,152 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         ("_kSecReturnAttributes", "r_Attributes"),
         ("_kSecReturnData", "r_Data"),
         ("_kSecValueData", "v_Data"),
+        ("_kCAFilterLinear", "linear"),
+        ("_kCAFilterNearest", "nearest"),
+        ("_kCAGravityTopLeft", "topLeft"),
+        ("_kCATransactionDisableActions", "disableActions"),
+        ("_kIOSurfacePlaneBytesPerElement", "IOSurfacePlaneBytesPerElement"),
+        ("_kIOSurfacePlaneBytesPerRow", "IOSurfacePlaneBytesPerRow"),
+        ("_kIOSurfacePlaneHeight", "IOSurfacePlaneHeight"),
+        ("_kIOSurfacePlaneInfo", "IOSurfacePlaneInfo"),
+        ("_kIOSurfacePlaneOffset", "IOSurfacePlaneOffset"),
+        ("_kIOSurfacePlaneSize", "IOSurfacePlaneSize"),
+        ("_kIOSurfacePlaneWidth", "IOSurfacePlaneWidth"),
+        ("_kCGColorSpaceDisplayP3", "kCGColorSpaceDisplayP3"),
+        ("_kCGColorSpaceExtendedSRGB", "kCGColorSpaceExtendedSRGB"),
+        ("_kCGColorSpaceGenericRGB", "kCGColorSpaceGenericRGB"),
+        ("_kCGColorSpaceITUR_2100_HLG", "kCGColorSpaceITUR_2100_HLG"),
+        ("_kCGColorSpaceITUR_2100_PQ", "kCGColorSpaceITUR_2100_PQ"),
+        ("_kCGDisplayStreamShowCursor", "kCGDisplayStreamShowCursor"),
+        ("_kCGWindowBounds", "kCGWindowBounds"),
+        ("_kCGWindowIsOnscreen", "kCGWindowIsOnscreen"),
+        ("_kCGWindowLayer", "kCGWindowLayer"),
+        ("_kCGWindowName", "kCGWindowName"),
+        ("_kCGWindowNumber", "kCGWindowNumber"),
+        ("_kCGWindowOwnerName", "kCGWindowOwnerName"),
+        ("_kCGWindowOwnerPID", "kCGWindowOwnerPID"),
+        ("_kSCDynamicStoreDomainState", "State:"),
+        ("_kSCEntNetIPv4", "IPv4"),
+        ("_kSCEntNetIPv6", "IPv6"),
+        ("_kSCEntNetInterface", "Interface"),
+        ("_kSCPropNetProxiesExceptionsList", "ExceptionsList"),
+        ("_kSCPropNetProxiesExcludeSimpleHostnames", "ExcludeSimpleHostnames"),
+        ("_kSCPropNetProxiesFTPEnable", "FTPEnable"),
+        ("_kSCPropNetProxiesFTPPort", "FTPPort"),
+        ("_kSCPropNetProxiesFTPProxy", "FTPProxy"),
+        ("_kSCPropNetProxiesHTTPEnable", "HTTPEnable"),
+        ("_kSCPropNetProxiesHTTPPort", "HTTPPort"),
+        ("_kSCPropNetProxiesHTTPProxy", "HTTPProxy"),
+        ("_kSCPropNetProxiesHTTPSEnable", "HTTPSEnable"),
+        ("_kSCPropNetProxiesHTTPSPort", "HTTPSPort"),
+        ("_kSCPropNetProxiesHTTPSProxy", "HTTPSProxy"),
+        ("_kSCPropNetProxiesProxyAutoConfigEnable", "ProxyAutoConfigEnable"),
+        ("_kSCPropNetProxiesProxyAutoConfigURLString", "ProxyAutoConfigURLString"),
+        ("_kSCPropNetProxiesProxyAutoDiscoveryEnable", "ProxyAutoDiscoveryEnable"),
+        ("_kSCPropNetProxiesSOCKSEnable", "SOCKSEnable"),
+        ("_kSCPropNetProxiesSOCKSPort", "SOCKSPort"),
+        ("_kSCPropNetProxiesSOCKSProxy", "SOCKSProxy"),
+        ("__kCFSystemVersionProductNameKey", "ProductName"),
+        ("__kCFSystemVersionProductVersionKey", "ProductVersion"),
+        ("__kCFSystemVersionBuildVersionKey", "ProductBuildVersion"),
+        ("__kCFSystemVersionProductVersionExtraKey", "ProductVersionExtra"),
+        ("_kCFErrorDescriptionKey", "NSLocalizedDescription"),
+        ("_NSDefaultRunLoopMode", "kCFRunLoopDefaultMode"),
+        ("_NSCalendarIdentifierGregorian", "gregorian"),
+        ("_NSLocaleCountryCode", "kCFLocaleCountryCodeKey"),
+        ("_NSLocaleLanguageCode", "kCFLocaleLanguageCodeKey"),
+        ("_NSCurrentLocaleDidChangeNotification", "kCFLocaleCurrentLocaleDidChangeNotification"),
+        ("_NSSystemTimeZoneDidChangeNotification", "NSSystemTimeZoneDidChangeNotification"),
+        ("_NSURLContentTypeKey", "NSURLContentTypeKey"),
+        ("_NSURLFileSizeKey", "NSURLFileSizeKey"),
+        ("_NSURLHasHiddenExtensionKey", "NSURLHasHiddenExtensionKey"),
+        ("_NSURLIsExcludedFromBackupKey", "NSURLIsExcludedFromBackupKey"),
+        ("_NSURLLocalizedNameKey", "NSURLLocalizedNameKey"),
+        ("_NSURLQuarantinePropertiesKey", "NSURLQuarantinePropertiesKey"),
+        ("_NSArgumentDomain", "NSArgumentDomain"),
+        ("_NSCocoaErrorDomain", "NSCocoaErrorDomain"),
+        ("_NSOSStatusErrorDomain", "NSOSStatusErrorDomain"),
+        ("_NSKeyValueChangeNewKey", "new"),
+        ("_NSLocalizedDescriptionKey", "NSLocalizedDescription"),
+        ("_NSProcessInfoThermalStateDidChangeNotification", "NSProcessInfoThermalStateDidChangeNotification"),
+        ("_kLSQuarantineDataURLKey", "LSQuarantineDataURL"),
+        ("_kLSQuarantineOriginURLKey", "LSQuarantineOriginURL"),
+        ("_kLSQuarantineTypeKey", "LSQuarantineType"),
+        ("_kLSQuarantineTypeOtherDownload", "LSQuarantineTypeOtherDownload"),
+        ("_kLSQuarantineTypeWebDownload", "LSQuarantineTypeWebDownload"),
+        ("_kMDItemWhereFroms", "kMDItemWhereFroms"),
+        ("_kLSSharedFileListLoginItemHidden", "com.apple.LSSharedFileList.LoginItemHidden"),
+        ("_kLSSharedFileListSessionLoginItems", "com.apple.LSSharedFileList.SessionLoginItems"),
+        ("_kLSSharedFileListItemLast", "kLSSharedFileListItemLast"),
+        ("_kTISPropertyInputSourceID", "TISPropertyInputSourceID"),
+        (
+            "_kMACaptionAppearanceSettingsChangedNotification",
+            "MACaptionAppearanceSettingsChangedNotification",
+        ),
+        ("_kCTFontCollectionRemoveDuplicatesOption", "NSCTFontCollectionRemoveDuplicatesOption"),
+        ("_kCTFontFamilyNameKey", "NSFontFamilyAttribute"),
+        ("_kCTFontFormatAttribute", "NSCTFontFormatAttribute"),
+        (
+            "_kCTFontManagerRegisteredFontsChangedNotification",
+            "CTFontManagerRegisteredFontsChangedNotification",
+        ),
+        ("_kCTFontVariationAttribute", "NSCTFontVariationAttribute"),
+        ("_kCTFontVariationAxisDefaultValueKey", "NSCTFontVariationAxisDefaultValue"),
+        ("_kCTFontVariationAxisIdentifierKey", "NSCTFontVariationAxisIdentifier"),
+        ("_kCTFontVariationAxisMaximumValueKey", "NSCTFontVariationAxisMaximumValue"),
+        ("_kCTFontVariationAxisMinimumValueKey", "NSCTFontVariationAxisMinimumValue"),
+        ("_kCTFontWidthTrait", "NSCTFontWidthTrait"),
+        ("_kSecAttrAccessControl", "accc"),
+        ("_kSecAttrAccessGroup", "agrp"),
+        ("_kSecAttrAccessibleWhenUnlockedThisDeviceOnly", "aku"),
+        ("_kSecAttrApplicationLabel", "klbl"),
+        ("_kSecAttrApplicationTag", "atag"),
+        ("_kSecAttrCanSign", "sign"),
+        ("_kSecAttrCreationDate", "cdat"),
+        ("_kSecAttrIsPermanent", "perm"),
+        ("_kSecAttrKeySizeInBits", "bsiz"),
+        ("_kSecAttrKeyType", "type"),
+        ("_kSecAttrKeyTypeECSECPrimeRandom", "73"),
+        ("_kSecAttrLabel", "labl"),
+        ("_kSecAttrSubject", "subj"),
+        ("_kSecAttrSynchronizable", "sync"),
+        ("_kSecAttrTokenID", "tkid"),
+        ("_kSecAttrTokenIDSecureEnclave", "com.apple.setoken"),
+        ("_kSecClassCertificate", "cert"),
+        ("_kSecClassIdentity", "idnt"),
+        ("_kSecClassKey", "keys"),
+        ("_kSecKeyAlgorithmECDSASignatureDigestX962SHA1", "algid:sign:ECDSA:digest-X962:SHA1"),
+        ("_kSecKeyAlgorithmECDSASignatureDigestX962SHA256", "algid:sign:ECDSA:digest-X962:SHA256"),
+        ("_kSecKeyAlgorithmECDSASignatureDigestX962SHA384", "algid:sign:ECDSA:digest-X962:SHA384"),
+        ("_kSecKeyAlgorithmECDSASignatureDigestX962SHA512", "algid:sign:ECDSA:digest-X962:SHA512"),
+        ("_kSecKeyAlgorithmECDSASignatureMessageX962SHA256", "algid:sign:ECDSA:message-X962:SHA256"),
+        ("_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1", "algid:sign:RSA:digest-PKCS1v15:SHA1"),
+        ("_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256", "algid:sign:RSA:digest-PKCS1v15:SHA256"),
+        ("_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384", "algid:sign:RSA:digest-PKCS1v15:SHA384"),
+        ("_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512", "algid:sign:RSA:digest-PKCS1v15:SHA512"),
+        ("_kSecKeyAlgorithmRSASignatureDigestPSSSHA256", "algid:sign:RSA:digest-PSS:SHA256"),
+        ("_kSecKeyAlgorithmRSASignatureDigestPSSSHA384", "algid:sign:RSA:digest-PSS:SHA384"),
+        ("_kSecKeyAlgorithmRSASignatureDigestPSSSHA512", "algid:sign:RSA:digest-PSS:SHA512"),
+        ("_kSecKeyAlgorithmRSASignatureRaw", "algid:sign:RSA:raw"),
+        ("_kSecMatchLimit", "m_Limit"),
+        ("_kSecMatchLimitAll", "m_LimitAll"),
+        ("_kSecMatchSearchList", "m_MatchSearchList"),
+        ("_kSecPrivateKeyAttrs", "private"),
+        ("_kSecReturnRef", "r_Ref"),
+        ("_kSecUseAuthenticationContext", "u_AuthCtx"),
+        ("_kSecValueRef", "v_Ref"),
+        // AppKit & CoreMIDI keys/notifications
+        ("_NSAppearanceNameAqua", "NSAppearanceNameAqua"),
+        ("_NSAppearanceNameDarkAqua", "NSAppearanceNameDarkAqua"),
+        ("_NSDocumentTypeDocumentAttribute", "DocumentType"),
+        ("_NSFontSetChangedNotification", "NSFontSetChangedNotification"),
+        ("_NSHTMLTextDocumentType", "NSHTML"),
+        ("_NSRTFTextDocumentType", "NSRTF"),
+        ("_NSWindowDidEndLiveResizeNotification", "NSWindowDidEndLiveResizeNotification"),
+        ("_NSWindowWillEnterFullScreenNotification", "NSWindowWillEnterFullScreenNotification"),
+        ("_NSWindowWillStartLiveResizeNotification", "NSWindowWillStartLiveResizeNotification"),
+        ("_kMIDIPropertyConnectionUniqueID", "connectionUniqueID"),
+        ("_kMIDIPropertyName", "name"),
     ];
     for &(sym, val) in CF_STRING_KEYS {
         s.insert(sym, leak_cf_string_cell(val));

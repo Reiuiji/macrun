@@ -6,8 +6,17 @@ use std::path::Path;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::linux::{NR_GETCWD, NR_READLINK, raw_syscall2, raw_syscall3};
+use crate::linux::{
+    NR_CLOSE, NR_GETCWD, NR_GETDENTS64, NR_LSTAT, NR_OPENAT, NR_READLINK, raw_syscall1,
+    raw_syscall2, raw_syscall3, raw_syscall4,
+};
 use crate::mounts::{MacFilesystemSettings, UserDirsMode};
+
+const AT_FDCWD: u64 = (-100i64) as u64;
+#[cfg(target_arch = "aarch64")]
+const O_RDONLY_DIR_CLOEXEC: u64 = 0o2040000;
+#[cfg(not(target_arch = "aarch64"))]
+const O_RDONLY_DIR_CLOEXEC: u64 = 0o2200000;
 
 static PREFIX_MACOS_ROOT: RwLock<Option<Vec<u8>>> = RwLock::new(None);
 static ACTIVE_MOUNTS: RwLock<VfsMountState> = RwLock::new(VfsMountState::empty());
@@ -203,6 +212,25 @@ fn join_host_str(host: &str, rest: &str) -> String {
 
 /// Translate a Rust path string (used by `darwin-dyld` and higher-level helpers).
 pub fn translate_path_str(darwin_path: &str) -> String {
+    let translated = translate_path_str_raw(darwin_path);
+    let tb = translated.as_bytes();
+    if tb.is_empty() || tb.len() >= 4095 {
+        return translated;
+    }
+    let mut check_buf = [0u8; 4096];
+    check_buf[..tb.len()].copy_from_slice(tb);
+    check_buf[tb.len()] = 0;
+    if path_exists_cstr(check_buf.as_ptr()) {
+        return translated;
+    }
+    let mut res_buf = [0u8; 4096];
+    if let Some(len) = resolve_case_insensitive_slow(tb, &mut res_buf) {
+        return String::from_utf8_lossy(&res_buf[..len]).into_owned();
+    }
+    translated
+}
+
+fn translate_path_str_raw(darwin_path: &str) -> String {
     let bytes = darwin_path.as_bytes();
     if let Some(rest) = strip_private_etc(bytes) {
         let rest_str = unsafe { std::str::from_utf8_unchecked(rest) };
@@ -250,6 +278,11 @@ pub fn translate_path_str(darwin_path: &str) -> String {
 
 /// Translate common macOS path prefixes into a stack buffer for async-signal-safe syscalls.
 pub fn translate_c_path(path_ptr: *const u8, buf: &mut [u8; 4096]) -> *const u8 {
+    let translated = translate_c_path_raw(path_ptr, buf);
+    resolve_case_insensitive_cpath(translated, buf)
+}
+
+fn translate_c_path_raw(path_ptr: *const u8, buf: &mut [u8; 4096]) -> *const u8 {
     if path_ptr.is_null() {
         return path_ptr;
     }
@@ -292,6 +325,226 @@ pub fn translate_c_path(path_ptr: *const u8, buf: &mut [u8; 4096]) -> *const u8 
     }
 
     path_ptr
+}
+
+#[inline]
+fn path_exists_cstr(cpath: *const u8) -> bool {
+    let mut st = [0u8; 160];
+    unsafe { raw_syscall2(NR_LSTAT, cpath as u64, st.as_mut_ptr() as u64) == 0 }
+}
+
+fn resolve_case_insensitive_cpath(translated_ptr: *const u8, buf: &mut [u8; 4096]) -> *const u8 {
+    if translated_ptr.is_null() || path_exists_cstr(translated_ptr) {
+        return translated_ptr;
+    }
+    let slice = unsafe { c_bytes(translated_ptr) };
+    let mut res_buf = [0u8; 4096];
+    if let Some(len) = resolve_case_insensitive_slow(slice, &mut res_buf) {
+        buf[..=len].copy_from_slice(&res_buf[..=len]);
+        buf.as_ptr()
+    } else {
+        translated_ptr
+    }
+}
+
+#[inline(never)]
+fn resolve_case_insensitive_slow(src: &[u8], out: &mut [u8; 4096]) -> Option<usize> {
+    if src.is_empty() || src.len() >= 4095 {
+        return None;
+    }
+    if matches_tree(src, b"/proc") || matches_tree(src, b"/sys") || matches_tree(src, b"/dev") {
+        return None;
+    }
+
+    let is_abs = src[0] == b'/';
+    let had_trailing_slash = src.len() > 1 && src.ends_with(b"/");
+
+    let (mut out_len, rest): (usize, &[u8]) = if is_abs {
+        let mut work = [0u8; 4096];
+        work[..src.len()].copy_from_slice(src);
+        let mut anc_len = src.len();
+        while anc_len > 1 && work[anc_len - 1] == b'/' {
+            anc_len -= 1;
+        }
+        loop {
+            work[anc_len] = 0;
+            if path_exists_cstr(work.as_ptr()) || anc_len == 1 {
+                break;
+            }
+            while anc_len > 1 && work[anc_len - 1] != b'/' {
+                anc_len -= 1;
+            }
+            while anc_len > 1 && work[anc_len - 1] == b'/' {
+                anc_len -= 1;
+            }
+        }
+        out[..anc_len].copy_from_slice(&work[..anc_len]);
+        out[anc_len] = 0;
+        (anc_len, &src[anc_len..])
+    } else {
+        if !path_exists_cstr(b".\0".as_ptr()) {
+            return None;
+        }
+        out[0] = 0;
+        (0, src)
+    };
+
+    let mut pos = 0usize;
+    let mut changed = false;
+
+    while pos < rest.len() {
+        while pos < rest.len() && rest[pos] == b'/' {
+            pos += 1;
+        }
+        if pos >= rest.len() {
+            break;
+        }
+        let comp_start = pos;
+        while pos < rest.len() && rest[pos] != b'/' {
+            pos += 1;
+        }
+        let comp = &rest[comp_start..pos];
+        if comp == b"." {
+            continue;
+        }
+
+        let need_sep = out_len > 0 && out[out_len - 1] != b'/';
+        let sep_len = usize::from(need_sep);
+
+        if comp == b".." {
+            if out_len + sep_len + 2 >= 4095 {
+                return None;
+            }
+            if need_sep {
+                out[out_len] = b'/';
+                out_len += 1;
+            }
+            out[out_len..out_len + 2].copy_from_slice(b"..");
+            out_len += 2;
+            out[out_len] = 0;
+            continue;
+        }
+
+        let prev_len = out_len;
+        if prev_len + sep_len + comp.len() >= 4095 {
+            return None;
+        }
+        if need_sep {
+            out[out_len] = b'/';
+            out_len += 1;
+        }
+        out[out_len..out_len + comp.len()].copy_from_slice(comp);
+        out_len += comp.len();
+        out[out_len] = 0;
+
+        if path_exists_cstr(out.as_ptr()) {
+            continue;
+        }
+
+        out_len = prev_len;
+        out[out_len] = 0;
+
+        let dir_ptr = if prev_len == 0 {
+            if is_abs {
+                b"/\0".as_ptr()
+            } else {
+                b".\0".as_ptr()
+            }
+        } else {
+            out.as_ptr()
+        };
+
+        let fd = unsafe {
+            raw_syscall4(NR_OPENAT, AT_FDCWD, dir_ptr as u64, O_RDONLY_DIR_CLOEXEC, 0)
+        };
+        if fd < 0 {
+            let tail = &rest[comp_start..];
+            if out_len + sep_len + tail.len() >= 4095 {
+                return None;
+            }
+            if need_sep {
+                out[out_len] = b'/';
+                out_len += 1;
+            }
+            out[out_len..out_len + tail.len()].copy_from_slice(tail);
+            out_len += tail.len();
+            break;
+        }
+
+        let mut dent_buf = [0u8; 2048];
+        let mut matched = false;
+        'scan: loop {
+            let n = unsafe {
+                raw_syscall3(
+                    NR_GETDENTS64,
+                    fd as u64,
+                    dent_buf.as_mut_ptr() as u64,
+                    dent_buf.len() as u64,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let n = n as usize;
+            let mut off = 0usize;
+            while off + 19 < n {
+                let reclen = u16::from_ne_bytes([dent_buf[off + 16], dent_buf[off + 17]]) as usize;
+                if reclen < 20 || off + reclen > n {
+                    break 'scan;
+                }
+                let name_start = off + 19;
+                let name_end = off + reclen;
+                let mut end = name_start;
+                while end < name_end && dent_buf[end] != 0 {
+                    end += 1;
+                }
+                let d_name = &dent_buf[name_start..end];
+                if d_name.len() == comp.len() && d_name.eq_ignore_ascii_case(comp) {
+                    if out_len + sep_len + d_name.len() >= 4095 {
+                        break 'scan;
+                    }
+                    if need_sep {
+                        out[out_len] = b'/';
+                        out_len += 1;
+                    }
+                    out[out_len..out_len + d_name.len()].copy_from_slice(d_name);
+                    out_len += d_name.len();
+                    out[out_len] = 0;
+                    matched = true;
+                    changed = true;
+                    break 'scan;
+                }
+                off += reclen;
+            }
+        }
+        unsafe { raw_syscall1(NR_CLOSE, fd as u64) };
+
+        if !matched {
+            let tail = &rest[comp_start..];
+            if out_len + sep_len + tail.len() >= 4095 {
+                return None;
+            }
+            if need_sep {
+                out[out_len] = b'/';
+                out_len += 1;
+            }
+            out[out_len..out_len + tail.len()].copy_from_slice(tail);
+            out_len += tail.len();
+            break;
+        }
+    }
+
+    if had_trailing_slash && out_len > 1 && out[out_len - 1] != b'/' && out_len + 1 < 4095 {
+        out[out_len] = b'/';
+        out_len += 1;
+    }
+
+    if changed {
+        out[out_len] = 0;
+        Some(out_len)
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -695,5 +948,65 @@ mod tests {
 
         set_filesystem_settings(&MacFilesystemSettings::default());
         set_prefix_macos_root(None);
+    }
+
+    #[test]
+    fn case_insensitive_fallback_resolves_mismatched_components() {
+        let _g = TEST_LOCK.lock().unwrap();
+        set_filesystem_settings(&MacFilesystemSettings::default());
+        set_prefix_macos_root(None);
+
+        let root = std::env::temp_dir().join(format!("macrun_case_vfs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let res_dir = root.join("Contents/Resources");
+        let plugins_dir = root.join("Contents/PlugIns");
+        std::fs::create_dir_all(&res_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let pak = res_dir.join("qtwebengine_resources.pak");
+        std::fs::write(&pak, b"pak").unwrap();
+        std::fs::write(plugins_dir.join("Test.dylib"), b"dylib").unwrap();
+
+        let root_s = root.to_string_lossy().into_owned();
+        let pak_s = pak.to_string_lossy().into_owned();
+        let res_dir_s = res_dir.to_string_lossy().into_owned();
+
+        let cases = [
+            (
+                format!("{root_s}/Contents/resources/qtwebengine_resources.pak"),
+                pak_s.clone(),
+            ),
+            (
+                format!("{root_s}/contents/RESOURCES/QTWEBENGINE_RESOURCES.PAK"),
+                pak_s.clone(),
+            ),
+            (
+                format!("{root_s}/Contents/resources"),
+                res_dir_s.clone(),
+            ),
+            (
+                format!("{root_s}/Contents/resources/"),
+                format!("{res_dir_s}/"),
+            ),
+            (
+                format!("{root_s}/Contents/resources/created_later.txt"),
+                format!("{res_dir_s}/created_later.txt"),
+            ),
+            (
+                format!("{root_s}/contents/plugins/test.dylib"),
+                format!("{root_s}/Contents/PlugIns/Test.dylib"),
+            ),
+            (pak_s.clone(), pak_s),
+            (
+                format!("{root_s}/nonexistent/missing.txt"),
+                format!("{root_s}/nonexistent/missing.txt"),
+            ),
+        ];
+
+        for (src, expected) in cases {
+            assert_eq!(translate_path_str(&src), expected, "str mismatch for {src}");
+            assert_eq!(translate_c(&src), expected, "c mismatch for {src}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

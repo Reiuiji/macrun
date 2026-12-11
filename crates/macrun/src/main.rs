@@ -40,10 +40,13 @@ fn usage() {
         "macrun — Pure-userspace macOS ABI translator & Bottles/Lutris runner for Linux\n\
          \n\
          USAGE:\n\
-         \tmacrun run [--prefix <dir>] [--macos <ver>] [--trace-syscalls] [--verbose] <macho|.app|.macrun.exe> [args...]\n\
-         \tmacrun inspect [--prefix <dir>] <macho|.app|.macrun.exe>\n\
+         \tmacrun run [--prefix <dir>] [--macos <ver>] [--trace-syscalls] [--verbose] <macho|.app|AppName|/Applications/...|.macrun.exe> [args...]\n\
+         \tmacrun inspect [--prefix <dir>] <macho|.app|AppName|/Applications/...|.macrun.exe>\n\
          \tmacrun install [--prefix <dir>] [--skip <substr>] [--verbose] <file.zip|file.dmg|file.pkg|App.app>\n\
-         \tmacrun prefix init [--prefix <dir>] [--macos <ver>] [--version-dir <dir>] [--trust-certs <system|prefix|none>] [--ca-bundle <path>] [--code-signing <allow|strict>] [--keychain <prefix|memory|disabled>]\n\
+         \tmacrun settings [--prefix <dir>] [--json]\n\
+         \tmacrun ui [args...]\n\
+         \tmacrun prefix init [--prefix <dir>] [--macos <ver>] [--version-dir <dir>] [--wine-compat] [--trust-certs <system|prefix|none>] [--ca-bundle <path>] [--code-signing <allow|strict>] [--keychain <prefix|memory|disabled>]\n\
+         \tmacrun prefix migrate [--prefix <dir>]\n\
          \tmacrun prefix set-version [--prefix <dir>] <ver>\n\
          \tmacrun prefix set-security [--prefix <dir>] [--trust-certs <system|prefix|none>] [--ca-bundle <path>] [--code-signing <allow|strict>] [--keychain <prefix|memory|disabled>]\n\
          \tmacrun prefix mount <list|add|remove|user|host> [--prefix <dir>] [args...] [--ro|--rw]\n\
@@ -288,6 +291,7 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
     let mut source_flag: Option<String> = None;
     let mut home_flag: Option<String> = None;
     let mut ro_flag: Option<bool> = None;
+    let mut wine_compat = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -336,6 +340,10 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
                 ro_flag = Some(false);
                 i += 1;
             }
+            "--wine-compat" => {
+                wine_compat = true;
+                i += 1;
+            }
             other => {
                 positional.push(other.to_string());
                 i += 1;
@@ -366,7 +374,7 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
             } else {
                 None
             };
-            match prefix.init_with_version(linked_dir.as_deref(), None) {
+            match prefix.init_with_options(linked_dir.as_deref(), None, wine_compat) {
                 Ok(prof) => {
                     let mut sec = prefix.read_security_settings();
                     match apply_security_flags(
@@ -401,7 +409,11 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
                     }
                     println!("  macOS root:       {}", prefix.macos_root().display());
                     println!("  Applications:     {}", prefix.applications_dir().display());
-                    println!("  Bottles/Lutris:   {}", prefix.launchers_dir().display());
+                    if prefix.has_wine_compat() {
+                        println!("  Bottles/Lutris:   {}", prefix.launchers_dir().display());
+                    } else {
+                        println!("  Layout:           native macOS");
+                    }
                     println!(
                         "  Security:         trust_certs={}, code_signing={}, keychain={}",
                         sec.trust_certs, sec.code_signing, sec.keychain
@@ -412,6 +424,20 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
                     eprintln!("macrun prefix init failed: {e}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        "migrate" => match prefix.migrate_to_native() {
+            Ok(()) => {
+                println!(
+                    "Migrated prefix {} to native macOS layout (macOS root: {})",
+                    prefix.root.display(),
+                    prefix.macos_root().display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("macrun prefix migrate failed: {e}");
+                ExitCode::FAILURE
             }
         }
         "set-security" | "security" => {
@@ -645,12 +671,14 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
                 );
                 for app in apps {
                     println!(
-                        "  - {} ({})\n      bundle:   {}\n      shortcut: {}",
+                        "  - {} ({})\n      bundle:   {}",
                         app.name,
                         app.bundle_id.as_deref().unwrap_or("unknown"),
-                        app.bundle_path.display(),
-                        app.shortcut_exe.display()
+                        app.bundle_path.display()
                     );
+                    if let Some(ref exe) = app.shortcut_exe {
+                        println!("      shortcut: {}", exe.display());
+                    }
                 }
                 ExitCode::SUCCESS
             }
@@ -904,7 +932,7 @@ fn cmd_version(mut args: Vec<String>) -> ExitCode {
 fn cmd_install(args: Vec<String>) -> ExitCode {
     let mut explicit_prefix: Option<PathBuf> = None;
     let mut opts = InstallOptions::default();
-    let mut source: Option<PathBuf> = None;
+    let mut source: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -922,17 +950,18 @@ fn cmd_install(args: Vec<String>) -> ExitCode {
                 i += 1;
             }
             other => {
-                source = Some(PathBuf::from(other));
+                source = Some(other.to_string());
                 i += 1;
             }
         }
     }
 
-    let Some(src) = source else {
+    let Some(raw_src) = source else {
         usage();
         return ExitCode::FAILURE;
     };
     let prefix = PrefixLayout::resolve(explicit_prefix.as_deref());
+    let src = prefix.translate_wine_path(&raw_src);
 
     match install_package(&prefix, &src, &opts) {
         Ok(report) => {
@@ -944,11 +973,13 @@ fn cmd_install(args: Vec<String>) -> ExitCode {
             println!("  Apps discovered:    {}", report.installed_apps.len());
             for app in &report.installed_apps {
                 println!(
-                    "    * {}\n      .app:     {}\n      shortcut: {}",
+                    "    * {}\n      .app:     {}",
                     app.name,
-                    app.bundle_path.display(),
-                    app.shortcut_exe.display()
+                    app.bundle_path.display()
                 );
+                if let Some(ref exe) = app.shortcut_exe {
+                    println!("      shortcut: {}", exe.display());
+                }
             }
             ExitCode::SUCCESS
         }
@@ -1539,6 +1570,277 @@ fn cmd_run(mut args: Vec<String>) -> ExitCode {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cmd_settings(args: Vec<String>) -> ExitCode {
+    let mut explicit_prefix: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix" if i + 1 < args.len() => {
+                explicit_prefix = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown settings option: {other}");
+                usage();
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let prefix = PrefixLayout::resolve(explicit_prefix.as_deref());
+    let prof = prefix.read_version_profile();
+    let linked = prefix.read_linked_version_dir();
+    let sec = prefix.read_security_settings();
+    let custom_cert_count = count_custom_certs(&prefix.custom_certs_dir());
+    let fs_cfg = prefix.read_filesystem_settings();
+    let apps = prefix.sync_and_list_apps().unwrap_or_default();
+    let layout_kind = if prefix.is_legacy_nested() {
+        "legacy-nested"
+    } else {
+        "native-macos"
+    };
+    let wine_compat = prefix.has_wine_compat();
+    let fw_dir = prefix.library_dir().join("Frameworks");
+    let mut frameworks = Vec::new();
+    if let Ok(rd) = fs::read_dir(&fw_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".framework") {
+                frameworks.push(name);
+            }
+        }
+        frameworks.sort();
+    }
+
+    let resolver = LibSystemResolver::new();
+    #[cfg(target_arch = "x86_64")]
+    let sud_ok = check_sud_support().is_ok();
+    #[cfg(not(target_arch = "x86_64"))]
+    let sud_ok = false;
+
+    if json_mode {
+        let linked_json = linked
+            .as_ref()
+            .map(|p| json_escape(&p.display().to_string()))
+            .unwrap_or_else(|| "null".to_string());
+        let ca_bundle_json = sec
+            .ca_bundle
+            .as_deref()
+            .map(json_escape)
+            .unwrap_or_else(|| "null".to_string());
+        let host_home_json = fs_cfg
+            .effective_host_home()
+            .as_deref()
+            .map(json_escape)
+            .unwrap_or_else(|| "null".to_string());
+        let mounts_json: Vec<String> = fs_cfg
+            .mounts
+            .iter()
+            .map(|m| {
+                format!(
+                    "{{\"name\":{},\"virtual_path\":{},\"host_path\":{},\"read_only\":{}}}",
+                    json_escape(&m.name),
+                    json_escape(&m.virtual_path()),
+                    json_escape(&m.host_path),
+                    m.read_only
+                )
+            })
+            .collect();
+        let apps_json: Vec<String> = apps
+            .iter()
+            .map(|a| {
+                let bid = a
+                    .bundle_id
+                    .as_deref()
+                    .map(json_escape)
+                    .unwrap_or_else(|| "null".to_string());
+                format!(
+                    "{{\"name\":{},\"bundle_id\":{},\"bundle_path\":{}}}",
+                    json_escape(&a.name),
+                    bid,
+                    json_escape(&a.bundle_path.display().to_string())
+                )
+            })
+            .collect();
+        let fws_json: Vec<String> = frameworks.iter().map(|f| json_escape(f)).collect();
+
+        println!(
+            "{{\n\
+             \x20 \"prefix_root\": {},\n\
+             \x20 \"macos_root\": {},\n\
+             \x20 \"layout\": {},\n\
+             \x20 \"wine_compat\": {},\n\
+             \x20 \"about\": {{\n\
+             \x20   \"product_version\": {},\n\
+             \x20   \"marketing_name\": {},\n\
+             \x20   \"darwin_release\": {},\n\
+             \x20   \"build_version\": {},\n\
+             \x20   \"linked_version_dir\": {}\n\
+             \x20 }},\n\
+             \x20 \"storage\": {{\n\
+             \x20   \"user_dirs\": {},\n\
+             \x20   \"host_home\": {},\n\
+             \x20   \"mounts\": [{}]\n\
+             \x20 }},\n\
+             \x20 \"security\": {{\n\
+             \x20   \"trust_certs\": {},\n\
+             \x20   \"ca_bundle\": {},\n\
+             \x20   \"code_signing\": {},\n\
+             \x20   \"keychain\": {},\n\
+             \x20   \"custom_cert_count\": {}\n\
+             \x20 }},\n\
+             \x20 \"applications\": [{}],\n\
+             \x20 \"frameworks\": [{}],\n\
+             \x20 \"runtime\": {{\n\
+             \x20   \"arch\": {},\n\
+             \x20   \"os\": {},\n\
+             \x20   \"sud_supported\": {},\n\
+             \x20   \"native_thunks\": {},\n\
+             \x20   \"host_libz\": {},\n\
+             \x20   \"host_libcxx\": {}\n\
+             \x20 }}\n\
+             }}",
+            json_escape(&prefix.root.display().to_string()),
+            json_escape(&prefix.macos_root().display().to_string()),
+            json_escape(layout_kind),
+            wine_compat,
+            json_escape(&prof.product_version()),
+            json_escape(&prof.marketing_name),
+            json_escape(&prof.darwin_release),
+            json_escape(&prof.build_version),
+            linked_json,
+            json_escape(&fs_cfg.user_dirs.to_string()),
+            host_home_json,
+            mounts_json.join(", "),
+            json_escape(&sec.trust_certs.to_string()),
+            ca_bundle_json,
+            json_escape(&sec.code_signing.to_string()),
+            json_escape(&sec.keychain.to_string()),
+            custom_cert_count,
+            apps_json.join(", "),
+            fws_json.join(", "),
+            json_escape(env::consts::ARCH),
+            json_escape(env::consts::OS),
+            sud_ok,
+            resolver.symbol_count(),
+            resolver.has_host_libz(),
+            resolver.has_host_libcxx(),
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    println!("macrun System Settings ({})", prefix.root.display());
+    println!("\nGeneral -> About");
+    println!(
+        "  macOS:          {} {} (Build {}, Darwin {})",
+        prof.marketing_name,
+        prof.product_version(),
+        prof.build_version,
+        prof.darwin_release
+    );
+    println!("  macOS Root:     {}", prefix.macos_root().display());
+    println!(
+        "  Layout:         {}{}",
+        layout_kind,
+        if wine_compat { " + wine-compat" } else { "" }
+    );
+    println!(
+        "  Linked Runtime: {}",
+        linked
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "standalone (embedded)".to_string())
+    );
+
+    println!("\nStorage & Volumes");
+    print_filesystem_summary(&fs_cfg);
+
+    println!("\nPrivacy & Security");
+    print_security_summary(&prefix, &sec);
+
+    println!("\nApplications ({})", apps.len());
+    if apps.is_empty() {
+        println!("  (none installed in {})", prefix.applications_dir().display());
+    } else {
+        for app in &apps {
+            println!(
+                "  - {} ({}) -> {}",
+                app.name,
+                app.bundle_id.as_deref().unwrap_or("unknown"),
+                app.bundle_path.display()
+            );
+        }
+    }
+
+    println!("\nRuntime & Frameworks");
+    println!(
+        "  Host:           {}/{} (SUD: {}, libz: {}, libc++: {})",
+        env::consts::ARCH,
+        env::consts::OS,
+        if sud_ok { "OK" } else { "unavailable" },
+        if resolver.has_host_libz() { "OK" } else { "missing" },
+        if resolver.has_host_libcxx() { "OK" } else { "missing" }
+    );
+    println!("  Native Thunks:  {} registered", resolver.symbol_count());
+    if frameworks.is_empty() {
+        println!("  3P Frameworks:  (none in /Library/Frameworks)");
+    } else {
+        println!("  3P Frameworks:  {}", frameworks.join(", "));
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn cmd_ui(args: Vec<String>) -> ExitCode {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("macrun-ui"));
+        }
+    }
+    candidates.push(PathBuf::from("macrun-ui"));
+
+    let program = candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("macrun-ui"));
+
+    match std::process::Command::new(&program).args(&args).status() {
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!(
+                "macrun ui: failed to launch {}: {e}\nHint: build the Rune desktop UI with `cargo build --release -p macrun-ui`.",
+                program.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -1549,6 +1851,8 @@ fn main() -> ExitCode {
     let sub = args.remove(0);
     match sub.as_str() {
         "doctor" => cmd_doctor(),
+        "settings" => cmd_settings(args),
+        "ui" => cmd_ui(args),
         "prefix" => cmd_prefix(args),
         "version" => cmd_version(args),
         "install" => cmd_install(args),

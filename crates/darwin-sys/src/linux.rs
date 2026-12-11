@@ -51,6 +51,7 @@ pub const NR_GETEGID: u64 = 108;
 pub const NR_GETPPID: u64 = 110;
 pub const NR_ARCH_PRCTL: u64 = 158;
 pub const NR_GETTID: u64 = 186;
+pub const NR_GETDENTS64: u64 = 217;
 pub const NR_CLOCK_GETTIME: u64 = 228;
 pub const NR_EXIT_GROUP: u64 = 231;
 pub const NR_OPENAT: u64 = 257;
