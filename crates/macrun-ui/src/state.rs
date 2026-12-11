@@ -1,5 +1,9 @@
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 
 use darwin_prefix::{
     InstallOptions, InstalledApp, PrefixLayout, PrefixSummary, create_native_prefix,
@@ -10,12 +14,84 @@ use darwin_sys::os_version::MacOsVersionProfile;
 use darwin_sys::security::{CodeSigningMode, KeychainMode, MacSecuritySettings, TrustCertsMode};
 use rune::{AppHandle, ColorScheme, TextEdit};
 
+use crate::capture::{CaptureInput, SessionMetadata, collect_debug_snapshot, format_system_time_utc};
+
+const MAX_CONSOLE_LINES: usize = 400;
+const MAX_SESSION_LOG_LINES: usize = 4000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     #[default]
     Apps,
     Settings,
     Console,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConsoleView {
+    #[default]
+    LiveLog,
+    Report,
+    DebugSnapshot,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveSession {
+    pub session_id: u64,
+    pub pid: u32,
+    pub app_name: String,
+    pub prefix_name: String,
+    pub prefix_root: PathBuf,
+    pub command: String,
+    pub started_at: String,
+    pub started_instant: Instant,
+}
+
+impl ActiveSession {
+    pub fn to_metadata(&self) -> SessionMetadata {
+        SessionMetadata {
+            session_id: self.session_id,
+            pid: self.pid,
+            app_name: self.app_name.clone(),
+            prefix_name: self.prefix_name.clone(),
+            prefix_root: self.prefix_root.clone(),
+            command: self.command.clone(),
+            started_at: self.started_at.clone(),
+            ended_at: None,
+            exit_status: None,
+            elapsed_secs: Some(self.started_instant.elapsed().as_secs()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LastSession {
+    pub session_id: u64,
+    pub pid: u32,
+    pub app_name: String,
+    pub prefix_name: String,
+    pub prefix_root: PathBuf,
+    pub command: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub exit_status: String,
+}
+
+impl LastSession {
+    pub fn to_metadata(&self) -> SessionMetadata {
+        SessionMetadata {
+            session_id: self.session_id,
+            pid: self.pid,
+            app_name: self.app_name.clone(),
+            prefix_name: self.prefix_name.clone(),
+            prefix_root: self.prefix_root.clone(),
+            command: self.command.clone(),
+            started_at: self.started_at.clone(),
+            ended_at: Some(self.ended_at.clone()),
+            exit_status: Some(self.exit_status.clone()),
+            elapsed_secs: None,
+        }
+    }
 }
 
 pub struct AppState {
@@ -33,6 +109,14 @@ pub struct AppState {
     pub status_banner: Option<(bool, String)>,
     pub drop_hover: bool,
     pub console_lines: Vec<String>,
+    pub last_report: Option<String>,
+    pub next_session_id: u64,
+    pub active_session: Option<ActiveSession>,
+    pub last_session: Option<LastSession>,
+    pub session_logs: VecDeque<String>,
+    pub last_debug_snapshot: Option<String>,
+    pub capturing_debug: bool,
+    pub console_view: ConsoleView,
 }
 
 impl Default for AppState {
@@ -57,6 +141,14 @@ impl Default for AppState {
             status_banner: None,
             drop_hover: false,
             console_lines: vec!["macrun native manager ready.".to_string()],
+            last_report: None,
+            next_session_id: 1,
+            active_session: None,
+            last_session: None,
+            session_logs: VecDeque::new(),
+            last_debug_snapshot: None,
+            capturing_debug: false,
+            console_view: ConsoleView::LiveLog,
         }
     }
 }
@@ -161,11 +253,146 @@ impl AppState {
     }
 
     pub fn log_line(&mut self, line: impl Into<String>) {
-        self.console_lines.push(line.into());
-        const MAX_LINES: usize = 400;
-        if self.console_lines.len() > MAX_LINES {
-            let drain = self.console_lines.len() - MAX_LINES;
+        let line = line.into();
+        self.console_lines.push(line.clone());
+        if self.console_lines.len() > MAX_CONSOLE_LINES {
+            let drain = self.console_lines.len() - MAX_CONSOLE_LINES;
             self.console_lines.drain(0..drain);
+        }
+        self.session_logs.push_back(line);
+        while self.session_logs.len() > MAX_SESSION_LOG_LINES {
+            self.session_logs.pop_front();
+        }
+    }
+
+    pub fn clear_console(&mut self) {
+        self.console_lines.clear();
+        self.session_logs.clear();
+    }
+
+    fn alloc_session_id(&mut self) -> u64 {
+        let id = self.next_session_id;
+        self.next_session_id = self.next_session_id.saturating_add(1);
+        id
+    }
+
+    pub fn capture_input(&self) -> CaptureInput {
+        let summary = self.current();
+        CaptureInput {
+            app_name: self
+                .active_session
+                .as_ref()
+                .map(|s| s.app_name.clone())
+                .or_else(|| self.last_session.as_ref().map(|s| s.app_name.clone()))
+                .or_else(|| summary.and_then(|p| p.apps.first().map(|a| a.name.clone()))),
+            prefix_name: summary.map(|p| p.name.clone()),
+            prefix_root: summary.map(|p| p.root.clone()),
+            active_session: self.active_session.as_ref().map(ActiveSession::to_metadata),
+            last_session: self.last_session.as_ref().map(LastSession::to_metadata),
+            session_logs: self.session_logs.iter().cloned().collect(),
+            last_report: self.last_report.clone(),
+        }
+    }
+
+    pub fn capture_debug_snapshot(&mut self) {
+        if self.capturing_debug {
+            return;
+        }
+        let input = self.capture_input();
+        let Some(handle) = self.app_handle.clone() else {
+            // Synchronous fallback when running under headless tests without AppHandle.
+            let snapshot = collect_debug_snapshot(&input);
+            let line_count = snapshot.lines().count();
+            self.last_debug_snapshot = Some(snapshot);
+            self.capturing_debug = false;
+            self.tab = ActiveTab::Console;
+            self.console_view = ConsoleView::DebugSnapshot;
+            self.set_banner(
+                false,
+                format!("Captured debug snapshot ({line_count} lines) — ready to copy or save."),
+            );
+            return;
+        };
+
+        self.capturing_debug = true;
+        self.status_banner = Some((false, "Capturing debug snapshot...".to_string()));
+        std::thread::spawn(move || {
+            let snapshot = collect_debug_snapshot(&input);
+            let line_count = snapshot.lines().count();
+            let _ = handle.update(move |s, tx| {
+                s.last_debug_snapshot = Some(snapshot);
+                s.capturing_debug = false;
+                s.tab = ActiveTab::Console;
+                s.console_view = ConsoleView::DebugSnapshot;
+                s.set_banner(
+                    false,
+                    format!("Captured debug snapshot ({line_count} lines) — ready to copy or save."),
+                );
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn copy_debug_snapshot(&mut self, tx: &mut rune::Tx) {
+        let Some(ref snapshot) = self.last_debug_snapshot else {
+            self.set_banner(true, "No debug snapshot captured yet.");
+            return;
+        };
+        tx.copy(snapshot.clone());
+        self.set_banner(false, "Copied debug snapshot to clipboard.");
+    }
+
+    pub fn write_snapshot_to_path(snapshot: &str, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed creating directory {}: {e}", parent.display())
+                })?;
+            }
+        }
+        std::fs::write(path, snapshot.as_bytes())
+            .map_err(|e| format!("Failed saving debug snapshot to {}: {e}", path.display()))
+    }
+
+    pub fn default_snapshot_filename(&self) -> String {
+        let raw_name = self
+            .active_session
+            .as_ref()
+            .map(|s| s.app_name.as_str())
+            .or_else(|| self.last_session.as_ref().map(|s| s.app_name.as_str()))
+            .or_else(|| self.current().map(|p| p.name.as_str()))
+            .unwrap_or("macrun");
+        let sanitized: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let trimmed = sanitized.trim_matches('-');
+        let base = if trimmed.is_empty() { "macrun" } else { trimmed };
+        let ts = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("macrun-debug-{base}-{ts}.txt")
+    }
+
+    pub fn save_debug_snapshot_to_path(&mut self, path: PathBuf) {
+        let Some(ref snapshot) = self.last_debug_snapshot else {
+            self.set_banner(true, "No debug snapshot captured yet.");
+            return;
+        };
+        match Self::write_snapshot_to_path(snapshot, &path) {
+            Ok(()) => {
+                self.set_banner(false, format!("Saved debug snapshot to {}.", path.display()));
+            }
+            Err(e) => {
+                self.set_banner(true, e);
+            }
         }
     }
 
@@ -492,11 +719,133 @@ impl AppState {
         self.run_macrun_subcommand("inspect", app_name, bundle_path);
     }
 
-    fn run_macrun_subcommand(&mut self, verb: &'static str, app_name: String, bundle_path: PathBuf) {
+    pub fn analyze_app(&mut self, app_name: String, bundle_path: PathBuf) {
         let Some(prefix_root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before analyzing an app.");
             return;
         };
         let macrun_exe = find_macrun_binary();
+        let args = vec![
+            "analyze".to_string(),
+            "--monitor".to_string(),
+            "--timeout".to_string(),
+            "15".to_string(),
+            "--prefix".to_string(),
+            prefix_root.display().to_string(),
+            bundle_path.display().to_string(),
+        ];
+        self.tab = ActiveTab::Console;
+        self.log_line(format!("[exec] {} {}", macrun_exe.display(), args.join(" ")));
+        let Some(handle) = self.app_handle.clone() else {
+            self.set_banner(
+                true,
+                "No live AppHandle available to spawn `macrun analyze`.",
+            );
+            return;
+        };
+
+        let task_id = self.alloc_session_id();
+        if self.active_session.is_none() {
+            self.busy_label = Some(format!("Analyzing '{app_name}' (15s crash monitor)..."));
+        }
+        let task_name = format!("macrun analyze {app_name}");
+        spawn_streaming_macrun(
+            handle,
+            task_id,
+            None,
+            task_name,
+            macrun_exe,
+            args,
+            move |s, exit_code, ok, report| {
+                s.last_report = report.clone();
+                if ok {
+                    let timed_out = report
+                        .as_deref()
+                        .is_some_and(|r| r.contains("Verdict:          TIMEOUT"));
+                    if timed_out {
+                        s.status_banner = Some((
+                            false,
+                            format!("`{app_name}` monitored cleanly with 0 crashes (see Console)."),
+                        ));
+                    } else {
+                        s.status_banner = Some((
+                            false,
+                            format!("`{app_name}` analysis finished cleanly (exit {exit_code})."),
+                        ));
+                    }
+                } else {
+                    s.status_banner = Some((
+                        true,
+                        format!("`{app_name}` crashed during monitor (exit {exit_code}) — click Copy Report."),
+                    ));
+                }
+            },
+        );
+    }
+
+    pub fn run_doctor(&mut self) {
+        let macrun_exe = find_macrun_binary();
+        let mut args = vec!["doctor".to_string(), "--latest".to_string()];
+        if let Some(root) = self.current_root() {
+            args.push("--prefix".to_string());
+            args.push(root.display().to_string());
+        }
+        self.tab = ActiveTab::Console;
+        self.log_line(format!("[exec] {} {}", macrun_exe.display(), args.join(" ")));
+        let Some(handle) = self.app_handle.clone() else {
+            self.set_banner(
+                true,
+                "No live AppHandle available to spawn `macrun doctor`.",
+            );
+            return;
+        };
+
+        let task_id = self.alloc_session_id();
+        if self.active_session.is_none() {
+            self.busy_label = Some("Running macrun doctor --latest...".to_string());
+        }
+        spawn_streaming_macrun(
+            handle,
+            task_id,
+            None,
+            "macrun doctor".to_string(),
+            macrun_exe,
+            args,
+            move |s, exit_code, ok, report| {
+                s.last_report = report;
+                if ok {
+                    s.status_banner = Some((false, "Doctor check completed — see Console.".to_string()));
+                } else {
+                    s.status_banner = Some((
+                        true,
+                        format!("Doctor check exited with status {exit_code} — see Console."),
+                    ));
+                }
+            },
+        );
+    }
+
+    fn run_macrun_subcommand(&mut self, verb: &'static str, app_name: String, bundle_path: PathBuf) {
+        let Some(summary) = self.current().cloned() else {
+            return;
+        };
+        let prefix_root = summary.root.clone();
+        let prefix_name = summary.name.clone();
+        let macrun_exe = find_macrun_binary();
+        let args = vec![
+            verb.to_string(),
+            "--prefix".to_string(),
+            prefix_root.display().to_string(),
+            bundle_path.display().to_string(),
+        ];
+        let command_line = format!("{} {}", macrun_exe.display(), args.join(" "));
+        if verb == "run" {
+            self.session_logs.clear();
+        }
+        if verb == "inspect" {
+            self.tab = ActiveTab::Console;
+        }
+        self.log_line(format!("[exec] {command_line}"));
         let Some(handle) = self.app_handle.clone() else {
             self.set_banner(
                 true,
@@ -505,66 +854,264 @@ impl AppState {
             return;
         };
 
-        self.busy_label = Some(format!(
-            "{} '{}'...",
-            if verb == "run" { "Running" } else { "Inspecting" },
-            app_name
-        ));
-        if verb == "inspect" {
-            self.tab = ActiveTab::Console;
+        let task_id = self.alloc_session_id();
+        let pending_session = if verb == "run" {
+            Some(PendingSessionInfo {
+                session_id: task_id,
+                app_name: app_name.clone(),
+                prefix_name,
+                prefix_root,
+                command: command_line,
+            })
+        } else {
+            None
+        };
+
+        if verb == "run" || self.active_session.is_none() {
+            self.busy_label = Some(format!(
+                "{} '{}'...",
+                if verb == "run" { "Running" } else { "Inspecting" },
+                app_name
+            ));
         }
-        self.log_line(format!(
-            "[exec] {} {verb} --prefix {} {}",
-            macrun_exe.display(),
-            prefix_root.display(),
-            bundle_path.display()
-        ));
 
-        let _ = rune::task::spawn(format!("macrun {verb}"), move || {
-            let output = Command::new(&macrun_exe)
-                .arg(verb)
-                .arg("--prefix")
-                .arg(&prefix_root)
-                .arg(&bundle_path)
-                .output();
-
-            let _ = handle.update(move |s, tx| {
-                s.busy_label = None;
-                match output {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        for line in stdout.lines() {
-                            s.log_line(line);
-                        }
-                        for line in stderr.lines() {
-                            s.log_line(format!("[stderr] {line}"));
-                        }
-                        let code = out.status.code().unwrap_or(-1);
-                        if out.status.success() {
-                            s.status_banner = Some((
-                                false,
-                                format!("`{app_name}` ({verb}) finished with exit code {code}."),
-                            ));
-                        } else {
-                            s.status_banner = Some((
-                                true,
-                                format!("`{app_name}` ({verb}) exited with status {code} — see Console."),
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        s.log_line(format!("[error] failed to spawn {}: {e}", macrun_exe.display()));
-                        s.status_banner = Some((
-                            true,
-                            format!("Could not run `macrun` ({}): {e}", macrun_exe.display()),
-                        ));
+        spawn_streaming_macrun(
+            handle,
+            task_id,
+            pending_session,
+            format!("macrun {verb}"),
+            macrun_exe,
+            args,
+            move |s, exit_code, ok, report| {
+                if let Some(r) = report {
+                    if r.contains("--- BEGIN MACRUN CRASH REPORT ---") {
+                        s.last_report = Some(r);
                     }
                 }
-                tx.instant();
-            });
-        });
+                if ok {
+                    s.status_banner = Some((
+                        false,
+                        format!("`{app_name}` ({verb}) finished with exit code {exit_code}."),
+                    ));
+                } else {
+                    s.status_banner = Some((
+                        true,
+                        format!("`{app_name}` ({verb}) exited with status {exit_code} — see Console."),
+                    ));
+                }
+            },
+        );
     }
+}
+
+struct PendingSessionInfo {
+    session_id: u64,
+    app_name: String,
+    prefix_name: String,
+    prefix_root: PathBuf,
+    command: String,
+}
+
+fn spawn_pipe_streamer<R: Read + Send + 'static>(
+    reader: R,
+    handle: rune::AppHandle<AppState>,
+    captured: Arc<Mutex<Vec<String>>>,
+    is_stderr: bool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut br = BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match br.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let raw = String::from_utf8_lossy(&buf)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
+                    if let Ok(mut g) = captured.lock() {
+                        g.push(raw.clone());
+                    }
+                    let display = if is_stderr {
+                        format!("[stderr] {raw}")
+                    } else {
+                        raw
+                    };
+                    let _ = handle.update(move |s, tx| {
+                        s.log_line(display);
+                        tx.instant();
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn find_marked_report_block(lines: &[String]) -> Option<String> {
+    let begin_idx = lines
+        .iter()
+        .rposition(|l| l.contains("--- BEGIN MACRUN CRASH REPORT ---"))?;
+    let end_idx = lines
+        .iter()
+        .rposition(|l| l.contains("--- END MACRUN CRASH REPORT ---"))?;
+    if begin_idx <= end_idx {
+        Some(lines[begin_idx..=end_idx].join("\n"))
+    } else {
+        None
+    }
+}
+
+fn extract_report_block(stdout_lines: &[String], stderr_lines: &[String]) -> Option<String> {
+    if let Some(block) = find_marked_report_block(stdout_lines) {
+        return Some(block);
+    }
+    if let Some(block) = find_marked_report_block(stderr_lines) {
+        return Some(block);
+    }
+    if !stdout_lines.is_empty() {
+        return Some(stdout_lines.join("\n"));
+    }
+    if !stderr_lines.is_empty() {
+        return Some(stderr_lines.join("\n"));
+    }
+    None
+}
+
+fn spawn_streaming_macrun<F>(
+    handle: rune::AppHandle<AppState>,
+    task_id: u64,
+    pending_session: Option<PendingSessionInfo>,
+    task_name: String,
+    macrun_exe: PathBuf,
+    args: Vec<String>,
+    on_done: F,
+) where
+    F: FnOnce(&mut AppState, i32, bool, Option<String>) + Send + 'static,
+{
+    let is_app_run = pending_session.is_some();
+    let _ = rune::task::spawn(task_name, move || {
+        let spawn_res = Command::new(&macrun_exe)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+
+        match spawn_res {
+            Ok(mut child) => {
+                let child_pid = child.id();
+                if let Some(info) = pending_session {
+                    let started_at = format_system_time_utc(SystemTime::now());
+                    let _ = handle.update(move |s, tx| {
+                        s.active_session = Some(ActiveSession {
+                            session_id: info.session_id,
+                            pid: child_pid,
+                            app_name: info.app_name,
+                            prefix_name: info.prefix_name,
+                            prefix_root: info.prefix_root,
+                            command: info.command,
+                            started_at,
+                            started_instant: Instant::now(),
+                        });
+                        tx.instant();
+                    });
+                }
+
+                let stdout_lines = Arc::new(Mutex::new(Vec::new()));
+                let stderr_lines = Arc::new(Mutex::new(Vec::new()));
+                let t_out = child.stdout.take().map(|out| {
+                    spawn_pipe_streamer(out, handle.clone(), Arc::clone(&stdout_lines), false)
+                });
+                let t_err = child.stderr.take().map(|err| {
+                    spawn_pipe_streamer(err, handle.clone(), Arc::clone(&stderr_lines), true)
+                });
+
+                let status_res = child.wait();
+                if let Some(t) = t_out {
+                    let _ = t.join();
+                }
+                if let Some(t) = t_err {
+                    let _ = t.join();
+                }
+
+                let collected_out: Vec<String> = stdout_lines
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let collected_err: Vec<String> = stderr_lines
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let report = extract_report_block(&collected_out, &collected_err);
+
+                let ended_at = format_system_time_utc(SystemTime::now());
+                let _ = handle.update(move |s, tx| {
+                    if is_app_run
+                        && s.active_session
+                            .as_ref()
+                            .is_some_and(|a| a.session_id == task_id)
+                    {
+                        if let Some(active) = s.active_session.take() {
+                            let exit_status = match &status_res {
+                                Ok(st) => match st.code() {
+                                    Some(c) => format!("exit code {c}"),
+                                    None => "terminated by signal".to_string(),
+                                },
+                                Err(e) => format!("wait error: {e}"),
+                            };
+                            s.last_session = Some(LastSession {
+                                session_id: active.session_id,
+                                pid: active.pid,
+                                app_name: active.app_name,
+                                prefix_name: active.prefix_name,
+                                prefix_root: active.prefix_root,
+                                command: active.command,
+                                started_at: active.started_at,
+                                ended_at,
+                                exit_status,
+                            });
+                        }
+                    }
+
+                    if let Some(ref active) = s.active_session {
+                        s.busy_label = Some(format!("Running '{}'...", active.app_name));
+                    } else {
+                        s.busy_label = None;
+                    }
+
+                    match status_res {
+                        Ok(st) => {
+                            let code = st.code().unwrap_or(-1);
+                            on_done(s, code, st.success(), report);
+                        }
+                        Err(e) => {
+                            s.log_line(format!("[error] failed waiting for {}: {e}", macrun_exe.display()));
+                            s.status_banner = Some((
+                                true,
+                                format!("Failed waiting for `macrun`: {e}"),
+                            ));
+                        }
+                    }
+                    tx.instant();
+                });
+            }
+            Err(e) => {
+                let _ = handle.update(move |s, tx| {
+                    if let Some(ref active) = s.active_session {
+                        s.busy_label = Some(format!("Running '{}'...", active.app_name));
+                    } else {
+                        s.busy_label = None;
+                    }
+                    s.log_line(format!("[error] failed to spawn {}: {e}", macrun_exe.display()));
+                    s.status_banner = Some((
+                        true,
+                        format!("Could not run `macrun` ({}): {e}", macrun_exe.display()),
+                    ));
+                    tx.instant();
+                });
+            }
+        }
+    });
 }
 
 fn find_macrun_binary() -> PathBuf {
@@ -582,4 +1129,134 @@ fn find_macrun_binary() -> PathBuf {
         }
     }
     Path::new("macrun").to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::view;
+    use rune::{Env, Runtime};
+
+    fn find_all_by_label(rt: &Runtime<AppState>, label: &str) -> Vec<(f32, f32)> {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some(label))
+            .filter_map(|(_, n)| {
+                n.bounds()
+                    .map(|r| (((r.x0 + r.x1) * 0.5) as f32, ((r.y0 + r.y1) * 0.5) as f32))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn capture_debug_button_unambiguous_enabled_and_banner_visible_while_busy() {
+        let mut child = Command::new("sleep").arg("3").spawn().expect("spawn sleep");
+        let child_pid = child.id();
+
+        let mut state = AppState::demo_state();
+        state.busy_label = Some("Running 'Blackmagic Streaming Setup'...".into());
+        state.active_session = Some(ActiveSession {
+            session_id: 42,
+            pid: child_pid,
+            app_name: "Blackmagic Streaming Setup".into(),
+            prefix_name: "Sonoma-Studio".into(),
+            prefix_root: PathBuf::from("/tmp/nonexistent_sonoma_studio"),
+            command: "macrun run Blackmagic".into(),
+            started_at: "2026-12-11T00:00:00Z".into(),
+            started_instant: Instant::now(),
+        });
+        state.log_line("[stdout] connecting to WebPresenter4K");
+
+        let mut rt = Runtime::new(state, view, (1080.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let matches = find_all_by_label(&rt, "Capture / Debug");
+        assert_eq!(matches.len(), 1, "expected exactly one Capture / Debug button");
+        let (cx, cy) = matches[0];
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.tab, ActiveTab::Console);
+        assert_eq!(rt.state.console_view, ConsoleView::DebugSnapshot);
+        let snap = rt
+            .state
+            .last_debug_snapshot
+            .as_ref()
+            .expect("snapshot populated synchronously");
+        assert!(snap.contains(&format!("[PID {child_pid}]")));
+        assert!(snap.contains("[stdout] connecting to WebPresenter4K"));
+
+        // Both busy_label and status_banner must remain set and visible in the accessibility tree
+        assert!(rt.state.busy_label.is_some());
+        assert!(rt.state.status_banner.is_some());
+        let banner_msg = rt.state.status_banner.as_ref().unwrap().1.clone();
+        let tree_text = format!("{:?}", rt.accessibility_tree());
+        assert!(tree_text.contains("Running 'Blackmagic Streaming Setup'..."));
+        assert!(tree_text.contains(&banner_msg));
+
+        // Copy Snapshot button must now be visible and work while busy
+        let copy_btns = find_all_by_label(&rt, "Copy Snapshot");
+        assert_eq!(copy_btns.len(), 1);
+        let (bx, by) = copy_btns[0];
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.status_banner.as_ref().map(|(e, m)| (*e, m.as_str())),
+            Some((false, "Copied debug snapshot to clipboard."))
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn subcommands_do_not_clobber_active_session_or_session_logs() {
+        let mut state = AppState::demo_state();
+        state.busy_label = Some("Running 'Streaming Setup'...".into());
+        state.active_session = Some(ActiveSession {
+            session_id: 99,
+            pid: std::process::id(),
+            app_name: "Streaming Setup".into(),
+            prefix_name: "Sonoma-Studio".into(),
+            prefix_root: PathBuf::from("/tmp/prefix_iso"),
+            command: "macrun run Streaming".into(),
+            started_at: "2026-12-11T00:00:00Z".into(),
+            started_instant: Instant::now(),
+        });
+        state.log_line("important early app log");
+
+        state.run_doctor();
+        state.inspect_app("Dummy".into(), PathBuf::from("/tmp/Dummy.app"));
+        state.analyze_app("Dummy".into(), PathBuf::from("/tmp/Dummy.app"));
+
+        assert_eq!(state.active_session.as_ref().map(|a| a.session_id), Some(99));
+        assert_eq!(
+            state.busy_label.as_deref(),
+            Some("Running 'Streaming Setup'...")
+        );
+        assert!(state.session_logs.iter().any(|l| l == "important early app log"));
+    }
+
+    #[test]
+    fn write_snapshot_to_path_writes_exact_content_and_reports_errors() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macrun_ui_save_snap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let out_file = tmp.join("nested").join("snap.txt");
+        let payload = "line1\nline2\nfull untruncated snapshot\n";
+
+        AppState::write_snapshot_to_path(payload, &out_file).expect("should write snapshot");
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), payload);
+
+        // Attempting to write to an existing directory path must fail cleanly
+        let err = AppState::write_snapshot_to_path(payload, &tmp).unwrap_err();
+        assert!(err.contains("Failed saving debug snapshot"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

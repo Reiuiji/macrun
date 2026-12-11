@@ -8,7 +8,7 @@ use rune::tok::{self, radius, space, type_};
 use rune::{Color, ColorScheme, Cursor, Cx, El, FileDialogOptions, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, TextInput};
 
-use crate::state::{ActiveTab, AppState};
+use crate::state::{ActiveTab, AppState, ConsoleView};
 
 const SPACE_4: f32 = 16.0;
 const SPACE_5: f32 = 20.0;
@@ -291,11 +291,28 @@ fn detail_pane(s: &AppState, kit: &Kit, pal: Palette) -> El {
 
     if let Some(ref busy) = s.busy_label {
         content = content.child(banner(pal, false, busy));
-    } else if let Some((is_err, ref msg)) = s.status_banner {
+    }
+    if let Some((is_err, ref msg)) = s.status_banner {
         content = content.child(banner(pal, is_err, msg));
     }
 
-    content = content.child(row().w_full().justify_between().center_y().child(tabs));
+    let capture_btn = Button::new("Capture / Debug")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Regular)
+        .disabled(s.capturing_debug)
+        .on_press(|s: &mut AppState| s.capture_debug_snapshot())
+        .build(kit)
+        .key("capture-debug-btn");
+
+    content = content.child(
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .gap(space::S2)
+            .child(tabs)
+            .child(capture_btn),
+    );
 
     let body = match s.tab {
         ActiveTab::Apps => apps_tab(s, &summary, kit, pal),
@@ -568,6 +585,8 @@ fn app_card(
     let app_path_run = app.bundle_path.clone();
     let app_name_insp = app.name.clone();
     let app_path_insp = app.bundle_path.clone();
+    let app_name_analyze = app.name.clone();
+    let app_path_analyze = app.bundle_path.clone();
     let app_path_rev = app.bundle_path.clone();
 
     let bid = app
@@ -635,6 +654,15 @@ fn app_card(
                         .control_size(ControlSize::Regular)
                         .on_press(move |s: &mut AppState| {
                             s.inspect_app(app_name_insp.clone(), app_path_insp.clone());
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Analyze")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |s: &mut AppState| {
+                            s.analyze_app(app_name_analyze.clone(), app_path_analyze.clone());
                         })
                         .build(kit),
                 )
@@ -985,38 +1013,247 @@ fn setting_row(pal: Palette, title: &str, subtitle: &str, control: El) -> El {
         .child(control)
 }
 
-fn console_tab(s: &AppState, kit: &Kit, pal: Palette) -> El {
-    let toolbar = row()
-        .w_full()
-        .justify_between()
-        .center_y()
-        .child(
-            text("Launch & installer output")
-                .font(type_::LABEL)
-                .color(pal.t.text_secondary),
-        )
-        .child(
-            Button::new("Clear")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut AppState| s.console_lines.clear())
-                .build(kit),
-        );
+fn render_chunked_monospace(
+    key: &'static str,
+    content: &str,
+    max_lines: usize,
+    max_bytes: usize,
+    pal: Palette,
+) -> El {
+    const CHUNK_LINES: usize = 25;
+    let mut col_el = col().key(key).w_full().padding(space::S3).gap(4.0);
+    let mut chunk = Vec::with_capacity(CHUNK_LINES);
+    let mut total_lines = 0usize;
+    let mut shown_lines = 0usize;
+    let mut shown_bytes = 0usize;
+    let mut truncated = false;
 
-    let mut lines_col = col()
-        .key("console-lines")
-        .w_full()
-        .padding(space::S3)
-        .gap(4.0);
-    for line in &s.console_lines {
-        lines_col = lines_col.child(
-            text(line.clone())
+    for line in content.lines() {
+        total_lines += 1;
+        if !truncated {
+            let next_bytes = shown_bytes + line.len() + 1;
+            if shown_lines < max_lines && next_bytes <= max_bytes {
+                chunk.push(line);
+                shown_lines += 1;
+                shown_bytes = next_bytes;
+                if chunk.len() >= CHUNK_LINES {
+                    col_el = col_el.child(
+                        text(chunk.join("\n"))
+                            .w_full()
+                            .wrap()
+                            .font(MONO_FONT)
+                            .color(pal.t.text),
+                    );
+                    chunk.clear();
+                }
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    if !chunk.is_empty() {
+        col_el = col_el.child(
+            text(chunk.join("\n"))
                 .w_full()
                 .wrap()
                 .font(MONO_FONT)
                 .color(pal.t.text),
         );
     }
+
+    if truncated {
+        col_el = col_el.child(
+            text(format!(
+                "... [Preview capped at {shown_lines} of {total_lines} lines ({shown_bytes} bytes) — use 'Copy Snapshot' or 'Save Snapshot...' for the full untruncated output.]"
+            ))
+            .w_full()
+            .wrap()
+            .font(CAPTION_FONT)
+            .color(pal.t.text_secondary),
+        );
+    }
+
+    col_el
+}
+
+fn console_tab(s: &AppState, kit: &Kit, pal: Palette) -> El {
+    let view_idx = match s.console_view {
+        ConsoleView::LiveLog => 0,
+        ConsoleView::Report => 1,
+        ConsoleView::DebugSnapshot => 2,
+    };
+    let view_switcher = SegmentedControl::new(
+        &["Console Log", "Report", "Debug Snapshot"],
+        Some(view_idx),
+    )
+    .fit()
+    .on_pick(|s: &mut AppState, idx, _| {
+        s.console_view = match idx {
+            1 => ConsoleView::Report,
+            2 => ConsoleView::DebugSnapshot,
+            _ => ConsoleView::LiveLog,
+        };
+    })
+    .build(kit)
+    .key("console-view-switcher");
+
+    let view_caption = match s.console_view {
+        ConsoleView::LiveLog => format!(
+            "{} console line(s) ({} session log line(s))",
+            s.console_lines.len(),
+            s.session_logs.len()
+        ),
+        ConsoleView::Report => {
+            if s.last_report.is_some() {
+                "Diagnostic report".to_string()
+            } else {
+                "No report yet".to_string()
+            }
+        }
+        ConsoleView::DebugSnapshot => match &s.last_debug_snapshot {
+            Some(snap) => format!("Snapshot: {} lines", snap.lines().count()),
+            None => "No snapshot captured yet".to_string(),
+        },
+    };
+
+    let switcher_row = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(space::S2)
+        .child(view_switcher)
+        .child(
+            text(view_caption)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .font(CAPTION_FONT)
+                .color(pal.t.text_secondary),
+        );
+
+    let mut left_actions = row()
+        .gap(space::S2)
+        .center_y()
+        .child(
+            Button::new("Doctor")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.run_doctor())
+                .build(kit),
+        )
+        .child(
+            Button::new("Copy Report")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    let payload = s
+                        .last_report
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| s.console_lines.join("\n"));
+                    tx.copy(payload);
+                    s.status_banner = Some((
+                        false,
+                        "Copied diagnostic report to clipboard.".to_string(),
+                    ));
+                })
+                .build(kit),
+        );
+
+    if s.last_debug_snapshot.is_some() {
+        left_actions = left_actions
+            .child(
+                Button::new("Copy Snapshot")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.copy_debug_snapshot(tx);
+                    })
+                    .build(kit)
+                    .key("copy-snapshot-btn"),
+            )
+            .child(
+                Button::new("Save Snapshot...")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        if s.last_debug_snapshot.is_none() {
+                            s.set_banner(true, "No debug snapshot captured yet.");
+                            return;
+                        }
+                        let options = FileDialogOptions {
+                            title: "Save Debug Snapshot".into(),
+                            directory: s.current_root(),
+                            file_name: Some(s.default_snapshot_filename()),
+                            filters: vec![("Text / Log".into(), vec!["txt".into(), "log".into()])],
+                            ..Default::default()
+                        };
+                        tx.save_file(options, |s: &mut AppState, result, _| match result {
+                            Ok(Some(path)) => s.save_debug_snapshot_to_path(path),
+                            Ok(None) => {}
+                            Err(e) => s.set_banner(true, format!("Save dialog error: {e}")),
+                        });
+                    })
+                    .build(kit)
+                    .key("save-snapshot-btn"),
+            );
+    }
+
+    let toolbar = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(space::S2)
+        .child(left_actions)
+        .child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.clear_console())
+                .build(kit),
+        );
+
+    let content_inner = match s.console_view {
+        ConsoleView::LiveLog => {
+            let mut lines_col = col()
+                .key("console-lines")
+                .w_full()
+                .padding(space::S3)
+                .gap(4.0);
+            for line in &s.console_lines {
+                lines_col = lines_col.child(
+                    text(line.clone())
+                        .w_full()
+                        .wrap()
+                        .font(MONO_FONT)
+                        .color(pal.t.text),
+                );
+            }
+            lines_col
+                .scroll(ScrollSpec::stick_bottom())
+                .grow(1.0)
+                .min_h(0.0)
+        }
+        ConsoleView::Report => {
+            let body = s.last_report.as_deref().filter(|r| !r.trim().is_empty()).unwrap_or(
+                "No diagnostic report captured yet.\nClick Analyze on an app or Doctor above to generate one.",
+            );
+            render_chunked_monospace("console-report", body, 400, 64 * 1024, pal)
+                .scroll(ScrollSpec::default())
+                .grow(1.0)
+                .min_h(0.0)
+        }
+        ConsoleView::DebugSnapshot => {
+            let body = s.last_debug_snapshot.as_deref().unwrap_or(
+                "No debug snapshot captured yet.\nClick 'Capture / Debug' in the top tab bar to inspect the running or last app.",
+            );
+            render_chunked_monospace("console-debug-snapshot", body, 350, 32 * 1024, pal)
+                .scroll(ScrollSpec::default())
+                .grow(1.0)
+                .min_h(0.0)
+        }
+    };
 
     let log_box = col()
         .w_full()
@@ -1025,13 +1262,14 @@ fn console_tab(s: &AppState, kit: &Kit, pal: Palette) -> El {
         .radius(radius::MD)
         .fill(pal.t.card)
         .border(pal.hair, pal.t.card_border)
-        .child(lines_col.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0));
+        .child(content_inner);
 
     col()
         .key("console-tab")
         .w_full()
         .h_full()
-        .gap(space::S3)
+        .gap(space::S2)
+        .child(switcher_row)
         .child(toolbar)
         .child(log_box)
 }

@@ -65,7 +65,9 @@ thread_local! {
 }
 
 fn set_dlerror(msg: impl Into<String>) {
-    let c = CString::new(msg.into()).unwrap_or_else(|_| CString::new("dlopen error").unwrap());
+    let s = msg.into();
+    crate::crash::record_diag("dyld", &s);
+    let c = CString::new(s).unwrap_or_else(|_| CString::new("dlopen error").unwrap());
     LAST_DLERROR.with(|slot| *slot.borrow_mut() = Some(c));
 }
 
@@ -571,16 +573,12 @@ thread_local! {
     static LAST_RETURNED_DLERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
-/// Populate `Dl_info` for an address inside any loaded Mach-O image. Returns 1 on match, 0 otherwise.
-pub fn rt_dladdr(addr: usize, info: *mut DarwinDlInfo) -> c_int {
-    if info.is_null() || addr == 0 {
-        return 0;
-    }
-    let guard = RUNTIME.lock().unwrap();
-    let Some(ref rt) = *guard else {
-        return 0;
-    };
-
+fn dladdr_lookup_in_runtime(
+    rt: &DyldRuntime,
+    addr: usize,
+    info: *mut DarwinDlInfo,
+    slide_out: *mut isize,
+) -> c_int {
     for reg in &rt.images {
         let start = reg.image.base_addr;
         let end = start + reg.image.map_size;
@@ -599,11 +597,50 @@ pub fn rt_dladdr(addr: usize, info: *mut DarwinDlInfo) -> c_int {
                 (*info).dli_fbase = start as *mut c_void;
                 (*info).dli_sname = sname;
                 (*info).dli_saddr = saddr as *mut c_void;
+                if !slide_out.is_null() {
+                    *slide_out = reg.image.slide as isize;
+                }
             }
             return 1;
         }
     }
     0
+}
+
+/// Populate `Dl_info` for an address inside any loaded Mach-O image. Returns 1 on match, 0 otherwise.
+pub fn rt_dladdr(addr: usize, info: *mut DarwinDlInfo) -> c_int {
+    if info.is_null() || addr == 0 {
+        return 0;
+    }
+    let guard = RUNTIME.lock().unwrap();
+    let Some(ref rt) = *guard else {
+        return 0;
+    };
+    dladdr_lookup_in_runtime(rt, addr, info, core::ptr::null_mut())
+}
+
+/// Non-blocking `dladdr` safe for use inside signal handlers (`RUNTIME.try_lock()`).
+/// Never panics or blocks on a contended mutex.
+pub fn try_rt_dladdr(addr: usize, info: *mut DarwinDlInfo) -> c_int {
+    try_rt_dladdr_with_slide(addr, info, core::ptr::null_mut())
+}
+
+/// Non-blocking `dladdr` plus image `slide` safe for use inside signal handlers.
+pub fn try_rt_dladdr_with_slide(
+    addr: usize,
+    info: *mut DarwinDlInfo,
+    slide_out: *mut isize,
+) -> c_int {
+    if info.is_null() || addr == 0 {
+        return 0;
+    }
+    let Ok(guard) = RUNTIME.try_lock() else {
+        return 0;
+    };
+    let Some(ref rt) = *guard else {
+        return 0;
+    };
+    dladdr_lookup_in_runtime(rt, addr, info, slide_out)
 }
 
 // ============================================================================

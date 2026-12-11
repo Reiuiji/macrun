@@ -3,13 +3,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const MDNS_PORT: u16 = 5353;
+const MDNS_MAX_RETRIES: u8 = 5;
+const MDNS_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 const RR_TYPE_A: u16 = 1;
 const RR_TYPE_PTR: u16 = 12;
@@ -21,6 +23,26 @@ const K_DNS_SERVICE_ERR_NO_ERROR: c_int = 0;
 const K_DNS_SERVICE_ERR_UNKNOWN: c_int = -65537;
 const K_DNS_SERVICE_ERR_BAD_PARAM: c_int = -65540;
 const K_DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
+
+#[repr(C)]
+struct LinuxIfAddrs {
+    ifa_next: *mut LinuxIfAddrs,
+    ifa_name: *mut c_char,
+    ifa_flags: u32,
+    _pad0: u32,
+    ifa_addr: *mut u8,
+    ifa_netmask: *mut u8,
+    ifa_ifu: *mut u8,
+    ifa_data: *mut c_void,
+}
+
+#[repr(C)]
+struct LinuxSockAddrIn {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: u32,
+    sin_zero: [u8; 8],
+}
 
 unsafe extern "C" {
     fn socket(domain: c_int, sock_type: c_int, protocol: c_int) -> c_int;
@@ -37,6 +59,10 @@ unsafe extern "C" {
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
+    #[link_name = "getifaddrs"]
+    fn host_getifaddrs(ifap: *mut *mut LinuxIfAddrs) -> c_int;
+    #[link_name = "freeifaddrs"]
+    fn host_freeifaddrs(ifa: *mut LinuxIfAddrs);
 }
 
 #[derive(Clone)]
@@ -132,6 +158,8 @@ struct ServiceHandle {
     kind: HandleKind,
     queue: Mutex<VecDeque<PendingEvent>>,
     reported: Mutex<HashSet<String>>,
+    retry_state: Mutex<(u8, Instant)>,
+    resolved_with_txt: AtomicBool,
 }
 
 impl Drop for ServiceHandle {
@@ -182,6 +210,7 @@ struct MdnsEngine {
     sock: Option<UdpSocket>,
     cache: Mutex<MdnsCache>,
     handles: Mutex<Vec<Arc<ServiceHandle>>>,
+    send_lock: Mutex<()>,
 }
 
 static ENGINE: OnceLock<Arc<MdnsEngine>> = OnceLock::new();
@@ -201,6 +230,52 @@ fn create_nonblocking_pipe() -> Option<(c_int, c_int)> {
         }
     }
     Some((fds[0], fds[1]))
+}
+
+fn enumerate_multicast_ipv4_addrs() -> Vec<Ipv4Addr> {
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+    const IFF_MULTICAST: u32 = 0x1000;
+    const AF_INET: u16 = 2;
+
+    let mut head: *mut LinuxIfAddrs = core::ptr::null_mut();
+    if unsafe { host_getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+
+    let mut addrs = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        let node = unsafe { &*cur };
+        cur = node.ifa_next;
+
+        if node.ifa_addr.is_null() {
+            continue;
+        }
+        if (node.ifa_flags & IFF_UP) == 0
+            || (node.ifa_flags & IFF_LOOPBACK) != 0
+            || (node.ifa_flags & IFF_MULTICAST) == 0
+        {
+            continue;
+        }
+
+        let sa_family = unsafe { u16::from_ne_bytes([*node.ifa_addr, *node.ifa_addr.add(1)]) };
+        if sa_family != AF_INET {
+            continue;
+        }
+
+        let sin = unsafe { &*(node.ifa_addr as *const LinuxSockAddrIn) };
+        let ip = Ipv4Addr::from(sin.sin_addr.to_ne_bytes());
+        if ip.is_unspecified() || ip.is_loopback() {
+            continue;
+        }
+        if !addrs.contains(&ip) {
+            addrs.push(ip);
+        }
+    }
+
+    unsafe { host_freeifaddrs(head) };
+    addrs
 }
 
 fn open_mdns_udp_socket() -> Option<UdpSocket> {
@@ -232,14 +307,6 @@ fn open_mdns_udp_socket() -> Option<UdpSocket> {
         );
     }
 
-    #[repr(C)]
-    struct LinuxSockAddrIn {
-        sin_family: u16,
-        sin_port: u16,
-        sin_addr: u32,
-        sin_zero: [u8; 8],
-    }
-
     let mut sa = LinuxSockAddrIn {
         sin_family: AF_INET as u16,
         sin_port: MDNS_PORT.to_be(),
@@ -269,7 +336,14 @@ fn open_mdns_udp_socket() -> Option<UdpSocket> {
     }
 
     let sock = unsafe { UdpSocket::from_raw_fd(fd) };
-    let _ = sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED);
+    let ifaces = enumerate_multicast_ipv4_addrs();
+    if ifaces.is_empty() {
+        let _ = sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED);
+    } else {
+        for iface_ip in ifaces {
+            let _ = sock.join_multicast_v4(&MDNS_ADDR, &iface_ip);
+        }
+    }
     let _ = sock.set_multicast_loop_v4(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
     Some(sock)
@@ -282,6 +356,7 @@ fn engine() -> &'static Arc<MdnsEngine> {
             sock,
             cache: Mutex::new(MdnsCache::default()),
             handles: Mutex::new(Vec::new()),
+            send_lock: Mutex::new(()),
         });
         let bg = Arc::clone(&eng);
         let _ = std::thread::Builder::new()
@@ -296,24 +371,18 @@ fn mdns_recv_loop(eng: Arc<MdnsEngine>) {
         return;
     };
     let mut buf = [0u8; 4096];
-    let mut tick: u32 = 0;
     loop {
-        match sock.recv_from(&mut buf) {
-            Ok((n, _src)) if n >= 12 => {
+        if let Ok((n, _src)) = sock.recv_from(&mut buf) {
+            if n >= 12 {
                 process_mdns_packet(&eng, &buf[..n]);
             }
-            _ => {
-                // Re-query unresolved active handles briefly during initial discovery window
-                tick = tick.wrapping_add(1);
-                if tick <= 20 && (tick % 4) == 0 {
-                    requery_pending_handles(&eng);
-                }
-            }
         }
+        requery_pending_handles(&eng);
     }
 }
 
 fn requery_pending_handles(eng: &MdnsEngine) {
+    let now = Instant::now();
     let queries: Vec<(String, u16)> = {
         let handles = eng.handles.lock().unwrap();
         let mut out = Vec::new();
@@ -321,9 +390,22 @@ fn requery_pending_handles(eng: &MdnsEngine) {
             if h.closed.load(Ordering::Acquire) {
                 continue;
             }
-            let empty = h.reported.lock().unwrap().is_empty();
-            if !empty {
-                continue;
+            match &h.kind {
+                HandleKind::Noop => continue,
+                HandleKind::Resolve { .. } if h.resolved_with_txt.load(Ordering::Acquire) => {
+                    continue;
+                }
+                _ => {}
+            }
+            {
+                let mut rs = h.retry_state.lock().unwrap();
+                if rs.0 >= MDNS_MAX_RETRIES
+                    || now.saturating_duration_since(rs.1) < MDNS_RETRY_INTERVAL
+                {
+                    continue;
+                }
+                rs.0 = rs.0.saturating_add(1);
+                rs.1 = now;
             }
             match &h.kind {
                 HandleKind::Browse { query_name, .. } => out.push((query_name.clone(), RR_TYPE_PTR)),
@@ -409,14 +491,49 @@ fn build_mdns_query(name: &str, rrtype: u16, unicast_reply: bool) -> Vec<u8> {
 }
 
 fn send_mdns_query(eng: &MdnsEngine, name: &str, rrtype: u16) {
+    const IPPROTO_IP: c_int = 0;
+    const IP_MULTICAST_IF: c_int = 32;
+
     let Some(ref sock) = eng.sock else {
         return;
     };
     let target = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
     let qu = build_mdns_query(name, rrtype, true);
     let qm = build_mdns_query(name, rrtype, false);
-    let _ = sock.send_to(&qu, target);
-    let _ = sock.send_to(&qm, target);
+    let ifaces = enumerate_multicast_ipv4_addrs();
+
+    let _guard = eng.send_lock.lock().unwrap();
+    if ifaces.is_empty() {
+        let _ = sock.send_to(&qu, target);
+        let _ = sock.send_to(&qm, target);
+        return;
+    }
+
+    let fd = sock.as_raw_fd();
+    for iface_ip in ifaces {
+        let in_addr_be = u32::from(iface_ip).to_be();
+        unsafe {
+            setsockopt(
+                fd,
+                IPPROTO_IP,
+                IP_MULTICAST_IF,
+                (&raw const in_addr_be) as *const c_void,
+                4,
+            );
+        }
+        let _ = sock.send_to(&qu, target);
+        let _ = sock.send_to(&qm, target);
+    }
+    let zero: u32 = 0;
+    unsafe {
+        setsockopt(
+            fd,
+            IPPROTO_IP,
+            IP_MULTICAST_IF,
+            (&raw const zero) as *const c_void,
+            4,
+        );
+    }
 }
 
 /// Parse a DNS wire name starting at `offset`, returning `(labels, next_offset)`.
@@ -675,8 +792,11 @@ fn dispatch_cache_for_handle(h: &ServiceHandle, cache: &MdnsCache) {
                     .get(fullname_key)
                     .map(|t| t.data.clone())
                     .unwrap_or_default();
+                if !txt.is_empty() {
+                    h.resolved_with_txt.store(true, Ordering::Release);
+                }
                 h.push_event(
-                    format!("{fullname_key}:{}:{}", s.hosttarget_dot, s.port),
+                    format!("{fullname_key}:{}:{}:{:?}", s.hosttarget_dot, s.port, txt),
                     PendingEvent::Resolve {
                         fullname: s.fullname.clone(),
                         hosttarget: s.hosttarget_dot.clone(),
@@ -777,6 +897,11 @@ fn install_service_ref(sd_ref: *mut *mut c_void, kind: HandleKind) -> Result<Arc
     let Some((read_fd, write_fd)) = create_nonblocking_pipe() else {
         return Err(K_DNS_SERVICE_ERR_UNKNOWN);
     };
+    let initial_queries = if matches!(kind, HandleKind::Noop) {
+        u8::MAX
+    } else {
+        1
+    };
     let handle = Arc::new(ServiceHandle {
         read_fd,
         write_fd,
@@ -784,6 +909,8 @@ fn install_service_ref(sd_ref: *mut *mut c_void, kind: HandleKind) -> Result<Arc
         kind,
         queue: Mutex::new(VecDeque::new()),
         reported: Mutex::new(HashSet::new()),
+        retry_state: Mutex::new((initial_queries, Instant::now())),
+        resolved_with_txt: AtomicBool::new(false),
     });
     let boxed = Box::new(ServiceRefBox {
         handle: Arc::clone(&handle),
@@ -1141,6 +1268,102 @@ pub extern "C" fn dns_service_ref_deallocate(sd_ref: *mut c_void) {
     }
 }
 
+fn lookup_cached_addrs(cache: &MdnsCache, key: &str) -> (Vec<[u8; 4]>, Vec<[u8; 16]>) {
+    let mut v4 = Vec::new();
+    if let Some(list) = cache.addrs_v4.get(key) {
+        for a in list {
+            if let Ok(ip) = <[u8; 4]>::try_from(a.rdata.as_slice()) {
+                if !v4.contains(&ip) {
+                    v4.push(ip);
+                }
+            }
+        }
+    }
+    let mut v6 = Vec::new();
+    if let Some(list) = cache.addrs_v6.get(key) {
+        for a in list {
+            if let Ok(ip) = <[u8; 16]>::try_from(a.rdata.as_slice()) {
+                if !v6.contains(&ip) {
+                    v6.push(ip);
+                }
+            }
+        }
+    }
+    (v4, v6)
+}
+
+/// Resolve a `.local` hostname via the mDNS cache, issuing short-lived `A`/`AAAA` queries if uncached.
+pub fn resolve_local_hostname(hostname: &str, timeout_ms: u64) -> (Vec<[u8; 4]>, Vec<[u8; 16]>) {
+    let key = trim_dot_lower(hostname.trim());
+    if !key.ends_with(".local") || key.len() <= ".local".len() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let eng = engine();
+    {
+        let cache = eng.cache.lock().unwrap();
+        let (v4, v6) = lookup_cached_addrs(&cache, &key);
+        if !v4.is_empty() || !v6.is_empty() {
+            return (v4, v6);
+        }
+    }
+
+    if timeout_ms == 0 || eng.sock.is_none() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let qname = ensure_trailing_dot(&key);
+    send_mdns_query(eng, &qname, RR_TYPE_A);
+    send_mdns_query(eng, &qname, RR_TYPE_AAAA);
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut retried = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(15));
+        {
+            let cache = eng.cache.lock().unwrap();
+            let (v4, v6) = lookup_cached_addrs(&cache, &key);
+            if !v4.is_empty() || !v6.is_empty() {
+                return (v4, v6);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return (Vec::new(), Vec::new());
+        }
+        if !retried && deadline.saturating_duration_since(now) <= Duration::from_millis(timeout_ms / 2) {
+            retried = true;
+            send_mdns_query(eng, &qname, RR_TYPE_A);
+            send_mdns_query(eng, &qname, RR_TYPE_AAAA);
+        }
+    }
+}
+
+/// Look up a cached `.local` hostname for an IP address discovered via mDNS.
+pub fn reverse_lookup_local_ip(ip: std::net::IpAddr) -> Option<String> {
+    let eng = ENGINE.get()?;
+    let cache = eng.cache.lock().unwrap();
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            for (host, addrs) in &cache.addrs_v4 {
+                if addrs.iter().any(|a| a.rdata.as_slice() == octets) {
+                    return Some(host.clone());
+                }
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            for (host, addrs) in &cache.addrs_v6 {
+                if addrs.iter().any(|a| a.rdata.as_slice() == octets) {
+                    return Some(host.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -1276,5 +1499,172 @@ mod tests {
         assert_eq!(out_v4.len(), 1);
         assert_eq!(out_v4[0].0, "atem-mini-pro.local");
         assert_eq!(out_v4[0].1.rdata, vec![10, 165, 13, 244]);
+    }
+
+    #[test]
+    fn requery_retries_browse_and_resolve_until_txt_arrives() {
+        let aged = Instant::now() - Duration::from_secs(1);
+
+        let browse_handle = Arc::new(ServiceHandle {
+            read_fd: -1,
+            write_fd: -1,
+            closed: AtomicBool::new(false),
+            kind: HandleKind::Browse {
+                regtype_key: "_http._tcp.local".to_string(),
+                query_name: "_http._tcp.local.".to_string(),
+                cb: 0,
+                ctx: 0,
+            },
+            queue: Mutex::new(VecDeque::new()),
+            reported: Mutex::new(HashSet::from(["existing._http._tcp.local".to_string()])),
+            retry_state: Mutex::new((1, aged)),
+            resolved_with_txt: AtomicBool::new(false),
+        });
+
+        let resolve_no_txt = Arc::new(ServiceHandle {
+            read_fd: -1,
+            write_fd: -1,
+            closed: AtomicBool::new(false),
+            kind: HandleKind::Resolve {
+                fullname_key: "webpresenter4k._http._tcp.local".to_string(),
+                service_name: "WebPresenter4K".to_string(),
+                regtype_dot: "_http._tcp.".to_string(),
+                domain_dot: "local.".to_string(),
+                cb: 0,
+                ctx: 0,
+            },
+            queue: Mutex::new(VecDeque::new()),
+            reported: Mutex::new(HashSet::from([
+                "webpresenter4k._http._tcp.local:WebPresenter4K.local.:80:[]".to_string(),
+            ])),
+            retry_state: Mutex::new((1, aged)),
+            resolved_with_txt: AtomicBool::new(false),
+        });
+
+        let resolve_with_txt = Arc::new(ServiceHandle {
+            read_fd: -1,
+            write_fd: -1,
+            closed: AtomicBool::new(false),
+            kind: HandleKind::Resolve {
+                fullname_key: "done._http._tcp.local".to_string(),
+                service_name: "Done".to_string(),
+                regtype_dot: "_http._tcp.".to_string(),
+                domain_dot: "local.".to_string(),
+                cb: 0,
+                ctx: 0,
+            },
+            queue: Mutex::new(VecDeque::new()),
+            reported: Mutex::new(HashSet::new()),
+            retry_state: Mutex::new((1, aged)),
+            resolved_with_txt: AtomicBool::new(true),
+        });
+
+        let eng = MdnsEngine {
+            sock: None,
+            cache: Mutex::new(MdnsCache::default()),
+            handles: Mutex::new(vec![
+                Arc::clone(&browse_handle),
+                Arc::clone(&resolve_no_txt),
+                Arc::clone(&resolve_with_txt),
+            ]),
+            send_lock: Mutex::new(()),
+        };
+
+        requery_pending_handles(&eng);
+
+        assert_eq!(browse_handle.retry_state.lock().unwrap().0, 2);
+        assert_eq!(resolve_no_txt.retry_state.lock().unwrap().0, 2);
+        assert_eq!(resolve_with_txt.retry_state.lock().unwrap().0, 1);
+
+        // Immediate call before MDNS_RETRY_INTERVAL elapses must throttle.
+        requery_pending_handles(&eng);
+        assert_eq!(browse_handle.retry_state.lock().unwrap().0, 2);
+        assert_eq!(resolve_no_txt.retry_state.lock().unwrap().0, 2);
+
+        // Advance until MDNS_MAX_RETRIES is reached and verify it caps at MDNS_MAX_RETRIES.
+        for _ in 0..10 {
+            browse_handle.retry_state.lock().unwrap().1 = Instant::now() - Duration::from_secs(1);
+            requery_pending_handles(&eng);
+        }
+        assert_eq!(browse_handle.retry_state.lock().unwrap().0, MDNS_MAX_RETRIES);
+    }
+
+    #[test]
+    fn resolve_dedup_emits_updated_txt_after_srv_only() {
+        let fullname_key = "webpresenter4k._bmd_blockcfg._tcp.local".to_string();
+        let handle = ServiceHandle {
+            read_fd: -1,
+            write_fd: -1,
+            closed: AtomicBool::new(false),
+            kind: HandleKind::Resolve {
+                fullname_key: fullname_key.clone(),
+                service_name: "WebPresenter4K".to_string(),
+                regtype_dot: "_bmd_blockcfg._tcp.".to_string(),
+                domain_dot: "local.".to_string(),
+                cb: 0,
+                ctx: 0,
+            },
+            queue: Mutex::new(VecDeque::new()),
+            reported: Mutex::new(HashSet::new()),
+            retry_state: Mutex::new((1, Instant::now())),
+            resolved_with_txt: AtomicBool::new(false),
+        };
+
+        let mut cache = MdnsCache::default();
+        cache.srvs.insert(
+            fullname_key.clone(),
+            CachedSrv {
+                fullname: "WebPresenter4K._bmd_blockcfg._tcp.local.".to_string(),
+                hosttarget_dot: "WebPresenter4K.local.".to_string(),
+                port: 9977,
+            },
+        );
+
+        // 1. SRV arrives before TXT -> 1 event with empty TXT.
+        dispatch_cache_for_handle(&handle, &cache);
+        assert_eq!(handle.queue.lock().unwrap().len(), 1);
+        assert!(!handle.resolved_with_txt.load(Ordering::Acquire));
+
+        // 2. Companion TXT arrives -> 2nd event with populated TXT.
+        let mut txt_bytes = Vec::new();
+        for entry in [b"deprecated=1".as_slice(), b"product id=BE8B".as_slice()] {
+            txt_bytes.push(entry.len() as u8);
+            txt_bytes.extend_from_slice(entry);
+        }
+        cache
+            .txts
+            .insert(fullname_key, CachedTxt { data: txt_bytes.clone() });
+
+        dispatch_cache_for_handle(&handle, &cache);
+        {
+            let q = handle.queue.lock().unwrap();
+            assert_eq!(q.len(), 2);
+            match &q[1] {
+                PendingEvent::Resolve { txt, port, .. } => {
+                    assert_eq!(*port, 9977);
+                    assert_eq!(txt, &txt_bytes);
+                }
+                _ => panic!("expected Resolve event"),
+            }
+        }
+        assert!(handle.resolved_with_txt.load(Ordering::Acquire));
+
+        // 3. Repeating identical SRV + TXT emits 0 additional events.
+        dispatch_cache_for_handle(&handle, &cache);
+        assert_eq!(handle.queue.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn enumerate_multicast_ipv4_addrs_excludes_loopback_and_unspecified() {
+        let addrs = enumerate_multicast_ipv4_addrs();
+        let mut seen = HashSet::new();
+        for ip in addrs {
+            assert!(!ip.is_loopback(), "loopback address {ip} must be excluded");
+            assert!(
+                !ip.is_unspecified(),
+                "unspecified address {ip} must be excluded"
+            );
+            assert!(seen.insert(ip), "duplicate address {ip}");
+        }
     }
 }

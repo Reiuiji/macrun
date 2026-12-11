@@ -4,8 +4,9 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 // Seconds between Unix epoch (1970-01-01) and CoreFoundation epoch (2001-01-01)
 const CF_EPOCH_DELTA: f64 = 978_307_200.0;
@@ -137,6 +138,7 @@ enum CfKind {
     Date = 32,
     Error = 33,
     Bag = 35,
+    AttributedString = 36,
 }
 
 enum CfPayload {
@@ -155,6 +157,7 @@ enum CfPayload {
     RunLoopSource {
         info: usize,
         perform: usize,
+        order: isize,
         owner_rl: AtomicUsize,
         signaled: AtomicBool,
         valid: AtomicBool,
@@ -164,6 +167,17 @@ enum CfPayload {
         callout: usize,
         next_fire: Mutex<f64>,
         interval: f64,
+        owner_rl: AtomicUsize,
+        valid: AtomicBool,
+    },
+    RunLoopObserver {
+        activities: usize,
+        repeats: bool,
+        order: isize,
+        callout: usize,
+        info: usize,
+        release_fn: usize,
+        info_released: AtomicBool,
         owner_rl: AtomicUsize,
         valid: AtomicBool,
     },
@@ -182,6 +196,11 @@ enum CfPayload {
     UrlEnumerator {
         urls: Vec<String>,
         idx: AtomicUsize,
+    },
+    AttributedString {
+        text: String,
+        string_ref: usize,
+        attrs: HashMap<String, usize>,
     },
 }
 
@@ -284,6 +303,9 @@ pub extern "C" fn cf_retain(cf: *mut c_void) -> *mut c_void {
     if crate::media::try_cf_retain(cf) {
         return cf;
     }
+    if darwin_gui::coregraphics::retain_cg_path_if_valid(cf) {
+        return cf;
+    }
     let _ = darwin_gui::coregraphics::retain_iosurface_if_valid(cf);
     cf
 }
@@ -291,6 +313,42 @@ pub extern "C" fn cf_retain(cf: *mut c_void) -> *mut c_void {
 pub extern "C" fn cf_release(cf: *mut c_void) {
     if let Some(obj) = unsafe { as_cf_obj(cf) } {
         if obj.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+            match obj.payload {
+                CfPayload::RunLoop => {
+                    remove_runloop_state(cf as usize);
+                }
+                CfPayload::RunLoopSource { .. } => {
+                    RUNLOOP_SOURCES.lock().unwrap().retain(|&p| p != cf as usize);
+                }
+                CfPayload::RunLoopTimer { .. } => {
+                    RUNLOOP_TIMERS.lock().unwrap().retain(|&p| p != cf as usize);
+                }
+                CfPayload::RunLoopObserver {
+                    info,
+                    release_fn,
+                    ref info_released,
+                    ..
+                } => {
+                    RUNLOOP_OBSERVERS.lock().unwrap().retain(|&p| p != cf as usize);
+                    if release_fn != 0
+                        && info != 0
+                        && !info_released.swap(true, Ordering::AcqRel)
+                    {
+                        let rel: extern "C" fn(*const c_void) =
+                            unsafe { core::mem::transmute(release_fn) };
+                        rel(info as *const c_void);
+                    }
+                }
+                CfPayload::Socket { .. } => {
+                    RUNLOOP_SOCKETS.lock().unwrap().retain(|&p| p != cf as usize);
+                }
+                CfPayload::AttributedString { string_ref, .. } => {
+                    if string_ref != 0 {
+                        cf_release(string_ref as *mut c_void);
+                    }
+                }
+                _ => {}
+            }
             unsafe {
                 drop(Box::from_raw(cf as *mut CfObject));
             }
@@ -298,6 +356,9 @@ pub extern "C" fn cf_release(cf: *mut c_void) {
         return;
     }
     if crate::media::try_cf_release(cf) {
+        return;
+    }
+    if darwin_gui::coregraphics::release_cg_path_if_valid(cf) {
         return;
     }
     let _ = darwin_gui::coregraphics::release_iosurface_if_valid(cf);
@@ -741,6 +802,7 @@ pub extern "C" fn cf_copy_type_id_description(type_id: u64) -> *mut c_void {
         30 => "CFBundle",
         31 => "CFRunLoop",
         32 => "CFDate",
+        36 => "CFAttributedString",
         _ => "CFType",
     };
     create_cf_string_from_str(name)
@@ -760,11 +822,118 @@ pub extern "C" fn cf_copy_description(cf: *const c_void) -> *mut c_void {
             CfPayload::Dictionary(ref m) => format!("<CFDictionary len={}>", m.len()),
             CfPayload::Data(ref d) => format!("<CFData len={}>", d.len()),
             CfPayload::Date(t) => format!("<CFDate {t}>"),
+            CfPayload::AttributedString { ref text, .. } => {
+                format!("<CFAttributedString {:?}>", text)
+            }
             _ => "<CFObject>".to_string(),
         };
         return create_cf_string_from_str(&desc);
     }
     create_cf_string_from_str("<CFNull>")
+}
+
+pub extern "C" fn cf_show(obj: *const c_void) {
+    if obj.is_null() {
+        eprintln!("[CFShow] (null)");
+        return;
+    }
+    if let Some(s) = read_cf_string(obj) {
+        eprintln!("[CFShow] {s}");
+        return;
+    }
+    let desc = cf_copy_description(obj);
+    let text = read_cf_string(desc).unwrap_or_else(|| format!("{obj:p}"));
+    cf_release(desc);
+    eprintln!("[CFShow] {text}");
+}
+
+pub extern "C" fn cf_attributed_string_get_type_id() -> u64 {
+    CfKind::AttributedString as u64
+}
+
+pub extern "C" fn cf_attributed_string_create(
+    _alloc: *const c_void,
+    str_ref: *const c_void,
+    attributes: *const c_void,
+) -> *mut c_void {
+    let text = read_cf_string(str_ref).unwrap_or_default();
+    let string_ref = create_cf_string_from_str(&text) as usize;
+    let mut attrs = HashMap::new();
+    if let Some(dict_obj) = unsafe { as_cf_obj(attributes) } {
+        if let CfPayload::Dictionary(ref map) = dict_obj.payload {
+            for (&k, &v) in map {
+                if let Some(kname) = read_cf_string(k as *const c_void) {
+                    attrs.insert(kname, v);
+                }
+            }
+        }
+    }
+    alloc_cf(
+        CfKind::AttributedString,
+        CfPayload::AttributedString {
+            text,
+            string_ref,
+            attrs,
+        },
+    )
+}
+
+pub extern "C" fn cf_attributed_string_get_string(a_str: *const c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cf_obj(a_str) } {
+        if let CfPayload::AttributedString { string_ref, .. } = obj.payload {
+            return string_ref as *mut c_void;
+        }
+        if matches!(obj.payload, CfPayload::String(_)) {
+            return a_str as *mut c_void;
+        }
+    }
+    if read_cf_string(a_str).is_some() {
+        return a_str as *mut c_void;
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn cf_attributed_string_get_length(a_str: *const c_void) -> isize {
+    if let Some(obj) = unsafe { as_cf_obj(a_str) } {
+        if let CfPayload::AttributedString { ref text, .. } = obj.payload {
+            return text.encode_utf16().count() as isize;
+        }
+    }
+    cf_string_get_length(a_str)
+}
+
+pub(crate) fn read_cf_attributed_string_for_coretext(
+    ptr: *const c_void,
+) -> Option<(Option<String>, Option<*const c_void>, Option<[f64; 4]>)> {
+    if !is_valid_cf_ptr(ptr) {
+        return None;
+    }
+    if let Some(obj) = unsafe { as_cf_obj(ptr) } {
+        if let CfPayload::AttributedString {
+            ref text,
+            ref attrs,
+            ..
+        } = obj.payload
+        {
+            let font_ptr = ["NSFont", "kCTFontAttributeName", "NSFontAttributeName"]
+                .iter()
+                .find_map(|k| attrs.get(*k).copied())
+                .filter(|&p| p != 0)
+                .map(|p| p as *const c_void);
+            let fg_rgba = [
+                "CTForegroundColor",
+                "NSColor",
+                "kCTForegroundColorAttributeName",
+                "NSForegroundColorAttributeName",
+            ]
+            .iter()
+            .find_map(|k| attrs.get(*k).copied())
+            .filter(|&p| p != 0)
+            .and_then(|p| darwin_gui::coregraphics::read_cg_color_rgba(p as *const c_void));
+            return Some((Some(text.clone()), font_ptr, fg_rgba));
+        }
+    }
+    read_cf_string(ptr).map(|s| (Some(s), None, None))
 }
 
 pub extern "C" fn cf_string_create_mutable(_alloc: *const c_void, _max_len: isize) -> *mut c_void {
@@ -1323,8 +1492,25 @@ pub struct CfRunLoopTimerContext {
     pub copy_description: *const c_void,
 }
 
+#[repr(C)]
+pub struct CfRunLoopObserverContext {
+    pub version: isize,
+    pub info: *mut c_void,
+    pub retain: *const c_void,
+    pub release: *const c_void,
+    pub copy_description: *const c_void,
+}
+
+const K_CF_RUN_LOOP_ENTRY: usize = 1 << 0;
+const K_CF_RUN_LOOP_BEFORE_TIMERS: usize = 1 << 1;
+const K_CF_RUN_LOOP_BEFORE_SOURCES: usize = 1 << 2;
+const K_CF_RUN_LOOP_BEFORE_WAITING: usize = 1 << 5;
+const K_CF_RUN_LOOP_AFTER_WAITING: usize = 1 << 6;
+const K_CF_RUN_LOOP_EXIT: usize = 1 << 7;
+
 static RUNLOOP_SOURCES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static RUNLOOP_TIMERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static RUNLOOP_OBSERVERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static RUNLOOP_SOCKETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 #[repr(C)]
@@ -1350,7 +1536,7 @@ unsafe extern "C" {
 
 pub extern "C" fn cf_run_loop_source_create(
     _alloc: *const c_void,
-    _order: isize,
+    order: isize,
     ctx: *const CfRunLoopSourceContext,
 ) -> *mut c_void {
     let (info, perform) = if !ctx.is_null() {
@@ -1371,6 +1557,7 @@ pub extern "C" fn cf_run_loop_source_create(
         CfPayload::RunLoopSource {
             info,
             perform,
+            order,
             owner_rl: AtomicUsize::new(0),
             signaled: AtomicBool::new(false),
             valid: AtomicBool::new(true),
@@ -1386,20 +1573,26 @@ pub extern "C" fn cf_run_loop_add_source(rl: *mut c_void, src: *mut c_void, _mod
     if rl.is_null() {
         return;
     }
+    let mut should_wake = false;
     if let Some(obj) = unsafe { as_cf_obj(src) } {
         match obj.payload {
             CfPayload::RunLoopSource { ref owner_rl, .. } => {
                 owner_rl.store(rl as usize, Ordering::Release);
+                should_wake = true;
             }
             CfPayload::SocketSource { socket } => {
                 if let Some(sobj) = unsafe { as_cf_obj(socket as *const c_void) } {
                     if let CfPayload::Socket { ref owner_rl, .. } = sobj.payload {
                         owner_rl.store(rl as usize, Ordering::Release);
+                        should_wake = true;
                     }
                 }
             }
             _ => {}
         }
+    }
+    if should_wake {
+        cf_run_loop_wake_up(rl);
     }
 }
 
@@ -1432,10 +1625,20 @@ pub extern "C" fn cf_run_loop_remove_source(rl: *mut c_void, src: *mut c_void, _
 }
 
 pub extern "C" fn cf_run_loop_source_signal(src: *mut c_void) {
+    let mut owner = 0usize;
     if let Some(obj) = unsafe { as_cf_obj(src) } {
-        if let CfPayload::RunLoopSource { ref signaled, .. } = obj.payload {
+        if let CfPayload::RunLoopSource {
+            ref signaled,
+            ref owner_rl,
+            ..
+        } = obj.payload
+        {
             signaled.store(true, Ordering::Release);
+            owner = owner_rl.load(Ordering::Acquire);
         }
+    }
+    if owner != 0 {
+        cf_run_loop_wake_up(owner as *mut c_void);
     }
 }
 
@@ -1489,6 +1692,7 @@ pub extern "C" fn cf_run_loop_add_timer(rl: *mut c_void, timer: *mut c_void, _mo
             owner_rl.store(rl as usize, Ordering::Release);
         }
     }
+    cf_run_loop_wake_up(rl);
 }
 
 pub extern "C" fn cf_run_loop_remove_timer(
@@ -1533,12 +1737,288 @@ pub extern "C" fn cf_run_loop_timer_get_interval(timer: *const c_void) -> f64 {
     0.016
 }
 
-/// Fire signaled `CFRunLoopSource`s and due `CFRunLoopTimer`s owned by `rl`.
+pub extern "C" fn cf_run_loop_observer_create(
+    _alloc: *const c_void,
+    activities: usize,
+    repeats: u8,
+    order: isize,
+    callout: usize,
+    context: *const CfRunLoopObserverContext,
+) -> *mut c_void {
+    let (info, release_fn) = if !context.is_null() {
+        let c = unsafe { &*context };
+        if c.version == 0 {
+            let mut info_val = c.info as usize;
+            if !c.retain.is_null() && info_val != 0 {
+                let retain_fn: extern "C" fn(*const c_void) -> *const c_void =
+                    unsafe { core::mem::transmute(c.retain) };
+                info_val = retain_fn(c.info as *const c_void) as usize;
+            }
+            (info_val, c.release as usize)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    let ptr = alloc_cf(
+        CfKind::RunLoop,
+        CfPayload::RunLoopObserver {
+            activities,
+            repeats: repeats != 0,
+            order,
+            callout,
+            info,
+            release_fn,
+            info_released: AtomicBool::new(false),
+            owner_rl: AtomicUsize::new(0),
+            valid: AtomicBool::new(true),
+        },
+    );
+    RUNLOOP_OBSERVERS.lock().unwrap().push(ptr as usize);
+    ptr
+}
+
+pub extern "C" fn cf_run_loop_add_observer(
+    rl: *mut c_void,
+    observer: *mut c_void,
+    _mode: *const c_void,
+) {
+    if rl.is_null() {
+        return;
+    }
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver {
+            ref owner_rl,
+            ref valid,
+            ..
+        } = obj.payload
+        {
+            if valid.load(Ordering::Acquire) {
+                owner_rl.store(rl as usize, Ordering::Release);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cf_run_loop_remove_observer(
+    rl: *mut c_void,
+    observer: *mut c_void,
+    _mode: *const c_void,
+) {
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver { ref owner_rl, .. } = obj.payload {
+            let _ = owner_rl.compare_exchange(
+                rl as usize,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+pub extern "C" fn cf_run_loop_contains_observer(
+    rl: *const c_void,
+    observer: *const c_void,
+    _mode: *const c_void,
+) -> u8 {
+    if rl.is_null() {
+        return 0;
+    }
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver {
+            ref owner_rl,
+            ref valid,
+            ..
+        } = obj.payload
+        {
+            if valid.load(Ordering::Acquire) && owner_rl.load(Ordering::Acquire) == rl as usize {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+pub extern "C" fn cf_run_loop_observer_invalidate(observer: *mut c_void) {
+    let mut rel_pair: Option<(usize, usize)> = None;
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver {
+            ref valid,
+            ref owner_rl,
+            info,
+            release_fn,
+            ref info_released,
+            ..
+        } = obj.payload
+        {
+            valid.store(false, Ordering::Release);
+            owner_rl.store(0, Ordering::Release);
+            if release_fn != 0 && info != 0 && !info_released.swap(true, Ordering::AcqRel) {
+                rel_pair = Some((release_fn, info));
+            }
+        }
+    }
+    RUNLOOP_OBSERVERS
+        .lock()
+        .unwrap()
+        .retain(|&p| p != observer as usize);
+    if let Some((release_fn, info)) = rel_pair {
+        let rel: extern "C" fn(*const c_void) = unsafe { core::mem::transmute(release_fn) };
+        rel(info as *const c_void);
+    }
+}
+
+pub extern "C" fn cf_run_loop_observer_is_valid(observer: *const c_void) -> u8 {
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver { ref valid, .. } = obj.payload {
+            return if valid.load(Ordering::Acquire) { 1 } else { 0 };
+        }
+    }
+    0
+}
+
+pub extern "C" fn cf_run_loop_observer_get_activities(observer: *const c_void) -> usize {
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver { activities, .. } = obj.payload {
+            return activities;
+        }
+    }
+    0
+}
+
+pub extern "C" fn cf_run_loop_observer_get_order(observer: *const c_void) -> isize {
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver { order, .. } = obj.payload {
+            return order;
+        }
+    }
+    0
+}
+
+pub extern "C" fn cf_run_loop_observer_does_repeat(observer: *const c_void) -> u8 {
+    if let Some(obj) = unsafe { as_cf_obj(observer) } {
+        if let CfPayload::RunLoopObserver { repeats, .. } = obj.payload {
+            return if repeats { 1 } else { 0 };
+        }
+    }
+    0
+}
+
+fn fire_runloop_observers(rl: usize, activity: usize) {
+    let mut snapshot: Vec<(usize, isize)> = {
+        let guard = RUNLOOP_OBSERVERS.lock().unwrap();
+        let mut out = Vec::new();
+        for &ptr in guard.iter() {
+            if let Some(obj) = unsafe { as_cf_obj(ptr as *const c_void) } {
+                if let CfPayload::RunLoopObserver {
+                    activities,
+                    order,
+                    callout,
+                    ref owner_rl,
+                    ref valid,
+                    ..
+                } = obj.payload
+                {
+                    if valid.load(Ordering::Acquire)
+                        && callout != 0
+                        && owner_rl.load(Ordering::Acquire) == rl
+                        && (activities & activity) != 0
+                    {
+                        cf_retain(ptr as *mut c_void);
+                        out.push((ptr, order));
+                    }
+                }
+            }
+        }
+        out
+    };
+    if snapshot.is_empty() {
+        return;
+    }
+    snapshot.sort_by_key(|&(_, order)| order);
+    for (ptr, _) in snapshot {
+        let invoke_pair = if let Some(obj) = unsafe { as_cf_obj(ptr as *const c_void) } {
+            if let CfPayload::RunLoopObserver {
+                activities,
+                repeats,
+                callout,
+                info,
+                ref owner_rl,
+                ref valid,
+                ..
+            } = obj.payload
+            {
+                if valid.load(Ordering::Acquire)
+                    && callout != 0
+                    && owner_rl.load(Ordering::Acquire) == rl
+                    && (activities & activity) != 0
+                {
+                    if !repeats {
+                        valid.store(false, Ordering::Release);
+                    }
+                    Some((callout, info))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((callout, info)) = invoke_pair {
+            let f: extern "C" fn(*mut c_void, usize, *mut c_void) =
+                unsafe { core::mem::transmute(callout) };
+            f(ptr as *mut c_void, activity, info as *mut c_void);
+        }
+        cf_release(ptr as *mut c_void);
+    }
+}
+
+/// Fire `BeforeTimers`/`BeforeSources` observers, signaled `CFRunLoopSource`s, due `CFRunLoopTimer`s, and ready `CFSocket`s owned by `rl`.
 pub fn pump_runloop_for(rl: usize) -> usize {
+    fire_runloop_observers(rl, K_CF_RUN_LOOP_BEFORE_TIMERS);
+    fire_runloop_observers(rl, K_CF_RUN_LOOP_BEFORE_SOURCES);
+    pump_runloop_inner(rl)
+}
+
+/// Fire signaled `CFRunLoopSource`s, due `CFRunLoopTimer`s, and ready `CFSocket`s owned by `rl` without firing observers.
+fn pump_runloop_inner(rl: usize) -> usize {
     let mut fired = 0usize;
 
-    let src_snapshot: Vec<usize> = RUNLOOP_SOURCES.lock().unwrap().clone();
-    for ptr in src_snapshot {
+    if rl == cf_run_loop_get_main() as usize {
+        fired += crate::dispatch::drain_main_queue();
+    }
+
+    let mut src_snapshot: Vec<(usize, isize)> = {
+        let guard = RUNLOOP_SOURCES.lock().unwrap();
+        let mut out = Vec::new();
+        for &ptr in guard.iter() {
+            if let Some(obj) = unsafe { as_cf_obj(ptr as *const c_void) } {
+                if let CfPayload::RunLoopSource {
+                    perform,
+                    order,
+                    ref owner_rl,
+                    ref valid,
+                    ..
+                } = obj.payload
+                {
+                    if valid.load(Ordering::Acquire)
+                        && perform != 0
+                        && owner_rl.load(Ordering::Acquire) == rl
+                    {
+                        cf_retain(ptr as *mut c_void);
+                        out.push((ptr, order));
+                    }
+                }
+            }
+        }
+        out
+    };
+    src_snapshot.sort_by_key(|&(_, order)| order);
+    for (ptr, _) in src_snapshot {
         if let Some(obj) = unsafe { as_cf_obj(ptr as *const c_void) } {
             if let CfPayload::RunLoopSource {
                 info,
@@ -1546,6 +2026,7 @@ pub fn pump_runloop_for(rl: usize) -> usize {
                 ref owner_rl,
                 ref signaled,
                 ref valid,
+                ..
             } = obj.payload
             {
                 if valid.load(Ordering::Acquire)
@@ -1559,6 +2040,7 @@ pub fn pump_runloop_for(rl: usize) -> usize {
                 }
             }
         }
+        cf_release(ptr as *mut c_void);
     }
 
     let timer_snapshot: Vec<usize> = RUNLOOP_TIMERS.lock().unwrap().clone();
@@ -1602,114 +2084,177 @@ pub fn pump_runloop_for(rl: usize) -> usize {
         }
     }
 
-    let sock_snapshot: Vec<usize> = RUNLOOP_SOCKETS.lock().unwrap().clone();
-    if !sock_snapshot.is_empty() {
+    {
         const POLLIN: i16 = 0x0001;
         const POLLOUT: i16 = 0x0004;
         const POLLERR: i16 = 0x0008;
         const POLLHUP: i16 = 0x0010;
-        let mut active: Vec<usize> = Vec::new();
-        let mut pollfds: Vec<LinuxPollFd> = Vec::new();
-        for ptr in sock_snapshot {
-            if let Some(obj) = unsafe { as_cf_obj(ptr as *const c_void) } {
-                if let CfPayload::Socket {
-                    fd,
-                    ref cb_types,
-                    callout,
-                    ref owner_rl,
-                    ref valid,
-                    ..
-                } = obj.payload
-                {
-                    if fd >= 0
-                        && valid.load(Ordering::Acquire)
-                        && callout != 0
-                        && owner_rl.load(Ordering::Acquire) == rl
+        let (active, mut pollfds): (Vec<usize>, Vec<LinuxPollFd>) = {
+            let guard = RUNLOOP_SOCKETS.lock().unwrap();
+            let mut active = Vec::new();
+            let mut pollfds = Vec::new();
+            for &ptr in guard.iter() {
+                if let Some(obj) = unsafe { as_cf_obj(ptr as *const c_void) } {
+                    if let CfPayload::Socket {
+                        fd,
+                        ref cb_types,
+                        callout,
+                        ref owner_rl,
+                        ref valid,
+                        ..
+                    } = obj.payload
                     {
-                        let mask = cb_types.load(Ordering::Acquire);
-                        let mut ev: i16 = 0;
-                        if (mask & 1) != 0 {
-                            ev |= POLLIN;
-                        }
-                        if (mask & 8) != 0 {
-                            ev |= POLLOUT;
-                        }
-                        if ev != 0 {
-                            active.push(ptr);
-                            pollfds.push(LinuxPollFd {
-                                fd,
-                                events: ev,
-                                revents: 0,
-                            });
+                        if fd >= 0
+                            && valid.load(Ordering::Acquire)
+                            && callout != 0
+                            && owner_rl.load(Ordering::Acquire) == rl
+                        {
+                            let mask = cb_types.load(Ordering::Acquire);
+                            let mut ev: i16 = 0;
+                            if (mask & 1) != 0 {
+                                ev |= POLLIN;
+                            }
+                            if (mask & 8) != 0 {
+                                ev |= POLLOUT;
+                            }
+                            if ev != 0 {
+                                cf_retain(ptr as *mut c_void);
+                                active.push(ptr);
+                                pollfds.push(LinuxPollFd {
+                                    fd,
+                                    events: ev,
+                                    revents: 0,
+                                });
+                            }
                         }
                     }
                 }
             }
-        }
+            (active, pollfds)
+        };
         if !pollfds.is_empty() {
-            let ready = unsafe { poll(pollfds.as_mut_ptr() as *mut c_void, pollfds.len() as c_ulong, 0) };
+            let ready =
+                unsafe { poll(pollfds.as_mut_ptr() as *mut c_void, pollfds.len() as c_ulong, 0) };
             if ready > 0 {
                 for (idx, pfd) in pollfds.iter().enumerate() {
                     if pfd.revents == 0 {
                         continue;
                     }
                     let sock_ptr = active[idx] as *mut c_void;
-                    let Some(obj) = (unsafe { as_cf_obj(sock_ptr) }) else {
+                    let (callout, info, valid_and_ready) =
+                        if let Some(obj) = unsafe { as_cf_obj(sock_ptr) } {
+                            if let CfPayload::Socket {
+                                callout,
+                                info,
+                                ref owner_rl,
+                                ref valid,
+                                ..
+                            } = obj.payload
+                            {
+                                (
+                                    callout,
+                                    info,
+                                    valid.load(Ordering::Acquire)
+                                        && owner_rl.load(Ordering::Acquire) == rl
+                                        && callout != 0,
+                                )
+                            } else {
+                                (0, 0, false)
+                            }
+                        } else {
+                            (0, 0, false)
+                        };
+                    if !valid_and_ready {
                         continue;
+                    }
+                    let f: extern "C" fn(
+                        *mut c_void,
+                        usize,
+                        *const c_void,
+                        *const c_void,
+                        *mut c_void,
+                    ) = unsafe { core::mem::transmute(callout) };
+
+                    let do_read = if let Some(obj) = unsafe { as_cf_obj(sock_ptr) } {
+                        if let CfPayload::Socket {
+                            ref cb_types,
+                            ref flags,
+                            ref owner_rl,
+                            ref valid,
+                            ..
+                        } = obj.payload
+                        {
+                            if valid.load(Ordering::Acquire)
+                                && owner_rl.load(Ordering::Acquire) == rl
+                                && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0
+                                && (cb_types.load(Ordering::Acquire) & 1) != 0
+                            {
+                                if (flags.load(Ordering::Acquire) & 1) == 0 {
+                                    cb_types.fetch_and(!1, Ordering::AcqRel);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     };
-                    if let CfPayload::Socket {
-                        ref cb_types,
-                        ref flags,
-                        callout,
-                        info,
-                        ref valid,
-                        ..
-                    } = obj.payload
-                    {
-                        if !valid.load(Ordering::Acquire) || callout == 0 {
-                            continue;
-                        }
-                        let f: extern "C" fn(
-                            *mut c_void,
-                            usize,
-                            *const c_void,
-                            *const c_void,
-                            *mut c_void,
-                        ) = unsafe { core::mem::transmute(callout) };
-                        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0
-                            && (cb_types.load(Ordering::Acquire) & 1) != 0
+                    if do_read {
+                        f(
+                            sock_ptr,
+                            1, // kCFSocketReadCallBack
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            info as *mut c_void,
+                        );
+                        fired += 1;
+                    }
+
+                    let do_write = if let Some(obj) = unsafe { as_cf_obj(sock_ptr) } {
+                        if let CfPayload::Socket {
+                            ref cb_types,
+                            ref flags,
+                            ref owner_rl,
+                            ref valid,
+                            ..
+                        } = obj.payload
                         {
-                            if (flags.load(Ordering::Acquire) & 1) == 0 {
-                                cb_types.fetch_and(!1, Ordering::AcqRel);
+                            if valid.load(Ordering::Acquire)
+                                && owner_rl.load(Ordering::Acquire) == rl
+                                && (pfd.revents & (POLLOUT | POLLHUP | POLLERR)) != 0
+                                && (cb_types.load(Ordering::Acquire) & 8) != 0
+                            {
+                                if (flags.load(Ordering::Acquire) & 8) == 0 {
+                                    cb_types.fetch_and(!8, Ordering::AcqRel);
+                                }
+                                true
+                            } else {
+                                false
                             }
-                            f(
-                                sock_ptr,
-                                1, // kCFSocketReadCallBack
-                                core::ptr::null(),
-                                core::ptr::null(),
-                                info as *mut c_void,
-                            );
-                            fired += 1;
+                        } else {
+                            false
                         }
-                        if valid.load(Ordering::Acquire)
-                            && (pfd.revents & (POLLOUT | POLLHUP | POLLERR)) != 0
-                            && (cb_types.load(Ordering::Acquire) & 8) != 0
-                        {
-                            if (flags.load(Ordering::Acquire) & 8) == 0 {
-                                cb_types.fetch_and(!8, Ordering::AcqRel);
-                            }
-                            f(
-                                sock_ptr,
-                                8, // kCFSocketWriteCallBack
-                                core::ptr::null(),
-                                core::ptr::null(),
-                                info as *mut c_void,
-                            );
-                            fired += 1;
-                        }
+                    } else {
+                        false
+                    };
+                    if do_write {
+                        f(
+                            sock_ptr,
+                            8, // kCFSocketWriteCallBack
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            info as *mut c_void,
+                        );
+                        fired += 1;
                     }
                 }
             }
+        }
+        for ptr in active {
+            cf_release(ptr as *mut c_void);
         }
     }
 
@@ -1720,9 +2265,310 @@ pub fn pump_main_runloop() -> usize {
     pump_runloop_for(cf_run_loop_get_main() as usize)
 }
 
+pub(crate) fn wait_main_runloop(timeout_secs: f64) {
+    let main_rl = cf_run_loop_get_main() as usize;
+    let state = get_runloop_state(main_rl);
+    let clamped = if timeout_secs.is_nan() {
+        0.0
+    } else {
+        timeout_secs.clamp(0.0, 0.020)
+    };
+    let wait_dur = Duration::from_secs_f64(clamped).min(next_timer_wait_for(main_rl));
+    if wait_dur.is_zero() || state.stop_requested.load(Ordering::Acquire) {
+        return;
+    }
+
+    let skip_wait = {
+        let mut g = state.wake_flag.lock().unwrap();
+        if *g {
+            *g = false;
+            true
+        } else {
+            !state.pending_blocks.lock().unwrap().is_empty()
+        }
+    };
+    if skip_wait {
+        return;
+    }
+
+    fire_runloop_observers(main_rl, K_CF_RUN_LOOP_BEFORE_WAITING);
+    if state.stop_requested.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let mut g = state.wake_flag.lock().unwrap();
+        if *g {
+            *g = false;
+        } else if state.stop_requested.load(Ordering::Acquire) {
+            return;
+        } else if !state.pending_blocks.lock().unwrap().is_empty() {
+            // Drain pending blocks immediately without sleeping.
+        } else {
+            let (mut ng, _) = state.wake_cv.wait_timeout(g, wait_dur).unwrap();
+            *ng = false;
+        }
+    }
+    fire_runloop_observers(main_rl, K_CF_RUN_LOOP_AFTER_WAITING);
+}
+
+struct RunLoopState {
+    stop_requested: AtomicBool,
+    wake_flag: Mutex<bool>,
+    wake_cv: Condvar,
+    pending_blocks: Mutex<Vec<usize>>,
+}
+
+static RUNLOOP_STATES: Mutex<Option<HashMap<usize, Arc<RunLoopState>>>> = Mutex::new(None);
+
+fn get_runloop_state(rl: usize) -> Arc<RunLoopState> {
+    let mut guard = RUNLOOP_STATES.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    Arc::clone(map.entry(rl).or_insert_with(|| {
+        Arc::new(RunLoopState {
+            stop_requested: AtomicBool::new(false),
+            wake_flag: Mutex::new(false),
+            wake_cv: Condvar::new(),
+            pending_blocks: Mutex::new(Vec::new()),
+        })
+    }))
+}
+
+fn remove_runloop_state(rl: usize) {
+    let removed = {
+        let mut guard = RUNLOOP_STATES.lock().unwrap();
+        guard.as_mut().and_then(|map| map.remove(&rl))
+    };
+    if let Some(state) = removed {
+        let blocks = core::mem::take(&mut *state.pending_blocks.lock().unwrap());
+        for blk_ptr in blocks {
+            if blk_ptr != 0 {
+                crate::dispatch::block_release(blk_ptr as *mut c_void);
+            }
+        }
+    }
+}
+
+fn invoke_and_release_cf_block(blk_ptr: usize) {
+    #[repr(C)]
+    struct CfBlockLiteral {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut c_void),
+    }
+    if blk_ptr == 0 {
+        return;
+    }
+    let b = unsafe { &*(blk_ptr as *const CfBlockLiteral) };
+    (b.invoke)(blk_ptr as *mut c_void);
+    crate::dispatch::block_release(blk_ptr as *mut c_void);
+}
+
+fn drain_pending_blocks(state: &RunLoopState) -> usize {
+    let blocks: Vec<usize> = {
+        let mut pb = state.pending_blocks.lock().unwrap();
+        if pb.is_empty() {
+            return 0;
+        }
+        core::mem::take(&mut *pb)
+    };
+    let count = blocks.len();
+    for blk_ptr in blocks {
+        invoke_and_release_cf_block(blk_ptr);
+    }
+    count
+}
+
+fn next_timer_wait_for(rl: usize) -> Duration {
+    let timer_snapshot: Vec<usize> = RUNLOOP_TIMERS.lock().unwrap().clone();
+    if timer_snapshot.is_empty() {
+        return Duration::from_millis(16);
+    }
+    let now = cf_absolute_time_get_current();
+    let mut min_delta = 0.016_f64;
+    for ptr in timer_snapshot {
+        if let Some(obj) = unsafe { as_cf_obj(ptr as *const c_void) } {
+            if let CfPayload::RunLoopTimer {
+                ref next_fire,
+                ref owner_rl,
+                ref valid,
+                ..
+            } = obj.payload
+            {
+                if valid.load(Ordering::Acquire) && owner_rl.load(Ordering::Acquire) == rl {
+                    let nf = *next_fire.lock().unwrap();
+                    if nf.is_finite() {
+                        let delta = (nf - now).max(0.0);
+                        if delta < min_delta {
+                            min_delta = delta;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Duration::from_secs_f64(min_delta.clamp(0.0, 0.016))
+}
+
+pub extern "C" fn cf_run_loop_stop(rl: *mut c_void) {
+    if rl.is_null() {
+        return;
+    }
+    let state = get_runloop_state(rl as usize);
+    state.stop_requested.store(true, Ordering::Release);
+    let mut g = state.wake_flag.lock().unwrap();
+    *g = true;
+    state.wake_cv.notify_all();
+}
+
+pub extern "C" fn cf_run_loop_wake_up(rl: *mut c_void) {
+    if rl.is_null() {
+        return;
+    }
+    let state = get_runloop_state(rl as usize);
+    let mut g = state.wake_flag.lock().unwrap();
+    *g = true;
+    state.wake_cv.notify_all();
+}
+
+pub extern "C" fn cf_run_loop_perform_block(
+    rl: *mut c_void,
+    _mode: *const c_void,
+    block: *mut c_void,
+) {
+    if rl.is_null() || block.is_null() {
+        return;
+    }
+    let copied = crate::dispatch::block_copy(block);
+    if copied.is_null() {
+        return;
+    }
+    let state = get_runloop_state(rl as usize);
+    state.pending_blocks.lock().unwrap().push(copied as usize);
+    cf_run_loop_wake_up(rl);
+}
+
+pub extern "C" fn cf_run_loop_run_in_mode_abi(
+    _mode: *const c_void,
+    seconds: f64,
+    return_after_source_handled: u8,
+) -> c_int {
+    const K_CF_RUN_LOOP_RUN_STOPPED: c_int = 2;
+    const K_CF_RUN_LOOP_RUN_TIMED_OUT: c_int = 3;
+    const K_CF_RUN_LOOP_RUN_HANDLED_SOURCE: c_int = 4;
+
+    let cur_rl = cf_run_loop_get_current() as usize;
+    let is_main = cur_rl == cf_run_loop_get_main() as usize;
+    let state = get_runloop_state(cur_rl);
+    state.stop_requested.store(false, Ordering::Release);
+
+    let dur = if seconds.is_nan() || seconds <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64(seconds.min(86_400.0 * 365.0))
+    };
+    let deadline = Instant::now()
+        .checked_add(dur)
+        .unwrap_or_else(Instant::now);
+
+    struct RunLoopExitGuard {
+        rl: usize,
+    }
+    impl Drop for RunLoopExitGuard {
+        fn drop(&mut self) {
+            fire_runloop_observers(self.rl, K_CF_RUN_LOOP_EXIT);
+        }
+    }
+
+    fire_runloop_observers(cur_rl, K_CF_RUN_LOOP_ENTRY);
+    let _exit_guard = RunLoopExitGuard { rl: cur_rl };
+    if state.stop_requested.load(Ordering::Acquire) {
+        return K_CF_RUN_LOOP_RUN_STOPPED;
+    }
+
+    loop {
+        fire_runloop_observers(cur_rl, K_CF_RUN_LOOP_BEFORE_TIMERS);
+        fire_runloop_observers(cur_rl, K_CF_RUN_LOOP_BEFORE_SOURCES);
+
+        let blocks_ran = drain_pending_blocks(&state);
+        let xcnt = if is_main {
+            crate::objc::pump_x11_events()
+        } else {
+            0
+        };
+        let fired = pump_runloop_inner(cur_rl);
+        if is_main {
+            crate::objc::flush_dirty_layers();
+        }
+
+        if state.stop_requested.load(Ordering::Acquire) {
+            return K_CF_RUN_LOOP_RUN_STOPPED;
+        }
+        if return_after_source_handled != 0 && (fired > 0 || xcnt > 0 || blocks_ran > 0) {
+            return K_CF_RUN_LOOP_RUN_HANDLED_SOURCE;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return K_CF_RUN_LOOP_RUN_TIMED_OUT;
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        let next_timer_delta = next_timer_wait_for(cur_rl);
+        let wait_dur = remaining
+            .min(next_timer_delta)
+            .min(Duration::from_millis(16));
+
+        let skip_wait = {
+            let mut g = state.wake_flag.lock().unwrap();
+            if *g {
+                *g = false;
+                true
+            } else {
+                !state.pending_blocks.lock().unwrap().is_empty()
+            }
+        };
+
+        if !skip_wait && !wait_dur.is_zero() {
+            fire_runloop_observers(cur_rl, K_CF_RUN_LOOP_BEFORE_WAITING);
+            if state.stop_requested.load(Ordering::Acquire) {
+                return K_CF_RUN_LOOP_RUN_STOPPED;
+            }
+            {
+                let mut g = state.wake_flag.lock().unwrap();
+                if *g {
+                    *g = false;
+                } else if state.stop_requested.load(Ordering::Acquire) {
+                    return K_CF_RUN_LOOP_RUN_STOPPED;
+                } else if !state.pending_blocks.lock().unwrap().is_empty() {
+                    // Drain pending blocks immediately without sleeping.
+                } else {
+                    let (mut ng, _) = state.wake_cv.wait_timeout(g, wait_dur).unwrap();
+                    *ng = false;
+                }
+            }
+            fire_runloop_observers(cur_rl, K_CF_RUN_LOOP_AFTER_WAITING);
+        }
+
+        if state.stop_requested.load(Ordering::Acquire) {
+            return K_CF_RUN_LOOP_RUN_STOPPED;
+        }
+    }
+}
+
+pub extern "C" fn cf_run_loop_run() {
+    loop {
+        let res = cf_run_loop_run_in_mode_abi(core::ptr::null(), 1e10, 0);
+        if res == 1 || res == 2 {
+            break;
+        }
+    }
+}
+
 pub extern "C" fn cf_run_loop_run_in_mode() -> c_int {
     let cur_rl = cf_run_loop_get_current() as usize;
     let is_main = cur_rl == cf_run_loop_get_main() as usize;
+    let state = get_runloop_state(cur_rl);
+    let blocks_ran = drain_pending_blocks(&state);
     let xcnt = if is_main {
         crate::objc::pump_x11_events()
     } else {
@@ -1732,7 +2578,7 @@ pub extern "C" fn cf_run_loop_run_in_mode() -> c_int {
     if is_main {
         crate::objc::flush_dirty_layers();
     }
-    if xcnt == 0 && fired == 0 {
+    if xcnt == 0 && fired == 0 && blocks_ran == 0 {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     2 // kCFRunLoopRunStopped
@@ -1797,13 +2643,20 @@ pub extern "C" fn cf_socket_get_native(s: *const c_void) -> c_int {
 }
 
 pub extern "C" fn cf_socket_enable_callbacks(s: *mut c_void, cb_types: usize) {
+    let mut wake_rl = 0usize;
     if let Some(obj) = unsafe { as_cf_obj(s) } {
         if let CfPayload::Socket {
-            cb_types: ref cur, ..
+            cb_types: ref cur,
+            ref owner_rl,
+            ..
         } = obj.payload
         {
             cur.fetch_or(cb_types, Ordering::AcqRel);
+            wake_rl = owner_rl.load(Ordering::Acquire);
         }
+    }
+    if wake_rl != 0 {
+        cf_run_loop_wake_up(wake_rl as *mut c_void);
     }
 }
 
@@ -2837,7 +3690,34 @@ pub extern "C" fn cf_bundle_copy_builtin_plugins_url(bundle: *const c_void) -> *
     alloc_cf(CfKind::Url, CfPayload::Url(format!("{root}/Contents/PlugIns")))
 }
 
-pub extern "C" fn cf_bundle_get_identifier(_bundle: *const c_void) -> *mut c_void {
+pub extern "C" fn cf_bundle_get_bundle_with_identifier(bundle_id: *const c_void) -> *mut c_void {
+    let Some(id) = read_cf_string(bundle_id) else {
+        return core::ptr::null_mut();
+    };
+    if id == "com.apple.opengl" {
+        let handle = darwin_dyld::runtime::rt_dlopen(
+            Some("/System/Library/Frameworks/OpenGL.framework/OpenGL"),
+            0,
+        );
+        return alloc_cf(
+            CfKind::Bundle,
+            CfPayload::Bundle {
+                path: "/System/Library/Frameworks/OpenGL.framework".to_string(),
+                handle,
+            },
+        );
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn cf_bundle_get_identifier(bundle: *const c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cf_obj(bundle) } {
+        if let CfPayload::Bundle { ref path, .. } = obj.payload {
+            if path == "/System/Library/Frameworks/OpenGL.framework" {
+                return create_cf_string_from_str("com.apple.opengl");
+            }
+        }
+    }
     create_cf_string_from_str("com.blackmagic-design.switchers.softwarecontrol")
 }
 
@@ -3879,27 +4759,31 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFRunLoopGetCurrent", cf_run_loop_get_current);
     reg!("_CFRunLoopGetMain", cf_run_loop_get_main);
     reg!("_CFRunLoopAddCommonMode", cf_run_loop_noop);
-    reg!("_CFRunLoopAddObserver", cf_run_loop_noop);
+    reg!("_CFRunLoopAddObserver", cf_run_loop_add_observer);
     reg!("_CFRunLoopAddSource", cf_run_loop_add_source);
     reg!("_CFRunLoopAddTimer", cf_run_loop_add_timer);
     reg!("_CFRunLoopRemoveTimer", cf_run_loop_remove_timer);
-    reg!("_CFRunLoopContainsObserver", cf_return_zero_u8);
-    reg!("_CFRunLoopObserverCreate", cf_run_loop_create_obj);
-    reg!("_CFRunLoopObserverInvalidate", cf_run_loop_noop);
-    reg!("_CFRunLoopPerformBlock", cf_run_loop_noop);
+    reg!("_CFRunLoopContainsObserver", cf_run_loop_contains_observer);
+    reg!("_CFRunLoopObserverCreate", cf_run_loop_observer_create);
+    reg!("_CFRunLoopObserverInvalidate", cf_run_loop_observer_invalidate);
+    reg!("_CFRunLoopObserverIsValid", cf_run_loop_observer_is_valid);
+    reg!("_CFRunLoopObserverGetActivities", cf_run_loop_observer_get_activities);
+    reg!("_CFRunLoopObserverGetOrder", cf_run_loop_observer_get_order);
+    reg!("_CFRunLoopObserverDoesRepeat", cf_run_loop_observer_does_repeat);
+    reg!("_CFRunLoopPerformBlock", cf_run_loop_perform_block);
     reg!("_CFRunLoopRemoveSource", cf_run_loop_remove_source);
-    reg!("_CFRunLoopRun", cf_run_loop_noop);
-    reg!("_CFRunLoopRunInMode", cf_run_loop_run_in_mode);
+    reg!("_CFRunLoopRun", cf_run_loop_run);
+    reg!("_CFRunLoopRunInMode", cf_run_loop_run_in_mode_abi);
     reg!("_CFRunLoopSourceCreate", cf_run_loop_source_create);
     reg!("_CFRunLoopSourceInvalidate", cf_run_loop_source_invalidate);
     reg!("_CFRunLoopSourceSignal", cf_run_loop_source_signal);
-    reg!("_CFRunLoopStop", cf_run_loop_noop);
+    reg!("_CFRunLoopStop", cf_run_loop_stop);
     reg!("_CFRunLoopTimerCreate", cf_run_loop_timer_create);
     reg!("_CFRunLoopTimerCreateWithHandler", cf_run_loop_create_obj);
     reg!("_CFRunLoopTimerGetInterval", cf_run_loop_timer_get_interval);
     reg!("_CFRunLoopTimerInvalidate", cf_run_loop_timer_invalidate);
     reg!("_CFRunLoopTimerSetNextFireDate", cf_run_loop_timer_set_next_fire_date);
-    reg!("_CFRunLoopWakeUp", cf_run_loop_noop);
+    reg!("_CFRunLoopWakeUp", cf_run_loop_wake_up);
     reg!("_CFSocketCreateRunLoopSource", cf_socket_create_run_loop_source);
     reg!("_CFSocketCreateWithNative", cf_socket_create_with_native);
     reg!("_CFSocketDisableCallBacks", cf_socket_disable_callbacks);
@@ -3953,7 +4837,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFNotificationCenterAddObserver", cf_run_loop_noop);
     reg!("_CFNotificationCenterRemoveEveryObserver", cf_run_loop_noop);
     reg!("_CFRunLoopCopyCurrentMode", cf_run_loop_copy_current_mode);
-    reg!("_CFRunLoopRemoveObserver", cf_run_loop_noop);
+    reg!("_CFRunLoopRemoveObserver", cf_run_loop_remove_observer);
     reg!("_CFRunLoopTimerSetTolerance", cf_run_loop_noop);
     reg!("_CFMachPortInvalidate", cf_run_loop_noop);
     reg!("_CFMachPortCreateRunLoopSource", cf_run_loop_create_obj);
@@ -3987,7 +4871,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFBundleUnloadExecutable", cf_run_loop_noop);
     reg!("_CFBundleGetFunctionPointerForName", cf_bundle_get_function_pointer_for_name);
     reg!("_CFBundleGetDataPointerForName", cf_bundle_get_function_pointer_for_name);
-    reg!("_CFBundleGetBundleWithIdentifier", cf_return_null);
+    reg!("_CFBundleGetBundleWithIdentifier", cf_bundle_get_bundle_with_identifier);
     reg!("_CFBundleGetIdentifier", cf_bundle_get_identifier);
     reg!("_CFBundleGetPlugIn", cf_plugin_get_bundle);
     reg!("_CFPlugInCreate", cf_bundle_create);
@@ -4482,7 +5366,20 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     for &(sym, val) in CF_STRING_KEYS {
         s.insert(sym, leak_cf_string_cell(val));
     }
+
+    reg!("_CFShow", cf_show);
+    reg!("_CFAttributedStringGetTypeID", cf_attributed_string_get_type_id);
+    reg!("_CFAttributedStringCreate", cf_attributed_string_create);
+    reg!("_CFAttributedStringGetString", cf_attributed_string_get_string);
+    reg!("_CFAttributedStringGetLength", cf_attributed_string_get_length);
+
+    darwin_gui::coregraphics::set_cf_attr_bridge(darwin_gui::coregraphics::CfAttrBridge {
+        read_attr_string: read_cf_attributed_string_for_coretext,
+    });
 }
+
+#[cfg(test)]
+pub(crate) static MAIN_RL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -4490,6 +5387,7 @@ mod tests {
 
     #[test]
     fn runloop_sources_only_fire_on_owning_thread() {
+        let _main_rl_guard = MAIN_RL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_main_thread();
         let fired_tid: &'static Mutex<Option<ThreadId>> =
             Box::leak(Box::new(Mutex::new(None)));
@@ -4894,5 +5792,529 @@ mod tests {
         assert!(cf_locale_get_value(locale, script_key as *const c_void).is_null());
         cf_release(script_key);
         cf_release(locale);
+    }
+
+    #[test]
+    fn pump_main_runloop_fires_before_sources_observer_and_einprogress_cfsocket() {
+        let _main_rl_guard = MAIN_RL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[repr(C)]
+        struct SockaddrIn {
+            sin_family: u16,
+            sin_port: u16,
+            sin_addr: u32,
+            sin_zero: [u8; 8],
+        }
+        unsafe extern "C" {
+            fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn connect(fd: c_int, addr: *const u8, addrlen: u32) -> c_int;
+            fn close(fd: c_int) -> c_int;
+            fn __errno_location() -> *mut c_int;
+        }
+        const AF_INET: c_int = 2;
+        const SOCK_STREAM: c_int = 1;
+        const F_GETFL: c_int = 3;
+        const F_SETFL: c_int = 4;
+        const O_NONBLOCK: c_int = 0x800;
+        const EINPROGRESS: c_int = 115;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        let fl = unsafe { fcntl(fd, F_GETFL) };
+        assert!(fl >= 0);
+        assert_eq!(unsafe { fcntl(fd, F_SETFL, fl | O_NONBLOCK) }, 0);
+
+        let sa = SockaddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: port.to_be(),
+            sin_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            sin_zero: [0; 8],
+        };
+        let rc = unsafe {
+            connect(
+                fd,
+                (&raw const sa) as *const u8,
+                core::mem::size_of::<SockaddrIn>() as u32,
+            )
+        };
+        if rc != 0 {
+            let err = unsafe { *__errno_location() };
+            assert_eq!(err, EINPROGRESS, "unexpected connect errno {err}");
+        }
+
+        struct ObserverState {
+            sock: usize,
+            rl: usize,
+            src: AtomicUsize,
+            before_sources_hits: AtomicUsize,
+            write_cb_hits: AtomicUsize,
+        }
+        let state = Box::into_raw(Box::new(ObserverState {
+            sock: 0,
+            rl: cf_run_loop_get_main() as usize,
+            src: AtomicUsize::new(0),
+            before_sources_hits: AtomicUsize::new(0),
+            write_cb_hits: AtomicUsize::new(0),
+        }));
+
+        extern "C" fn on_sock(
+            _s: *mut c_void,
+            cb_type: usize,
+            _addr: *const c_void,
+            _data: *const c_void,
+            info: *mut c_void,
+        ) {
+            let st = unsafe { &*(info as *const ObserverState) };
+            if cb_type == 8 {
+                st.write_cb_hits.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        extern "C" fn on_before_sources(
+            _obs: *mut c_void,
+            activity: usize,
+            info: *mut c_void,
+        ) {
+            assert_eq!(activity, K_CF_RUN_LOOP_BEFORE_SOURCES);
+            let st = unsafe { &*(info as *const ObserverState) };
+            st.before_sources_hits.fetch_add(1, Ordering::AcqRel);
+            if st.src.load(Ordering::Acquire) == 0 {
+                let src = cf_socket_create_run_loop_source(
+                    core::ptr::null(),
+                    st.sock as *const c_void,
+                    0,
+                );
+                assert!(!src.is_null());
+                st.src.store(src as usize, Ordering::Release);
+                cf_run_loop_add_source(st.rl as *mut c_void, src, core::ptr::null());
+                cf_socket_enable_callbacks(st.sock as *mut c_void, 8);
+            }
+        }
+
+        let sock_ctx = CfSocketContext {
+            version: 0,
+            info: state as *mut c_void,
+            retain: core::ptr::null(),
+            release: core::ptr::null(),
+            copy_description: core::ptr::null(),
+        };
+        let sock = cf_socket_create_with_native(
+            core::ptr::null(),
+            fd,
+            1 | 4 | 8,
+            on_sock as *const c_void,
+            &raw const sock_ctx,
+        );
+        assert!(!sock.is_null());
+        unsafe { (*state).sock = sock as usize };
+        let old_flags = cf_socket_get_socket_flags(sock);
+        cf_socket_set_socket_flags(sock, old_flags & !0x89);
+
+        let obs_ctx = CfRunLoopObserverContext {
+            version: 0,
+            info: state as *mut c_void,
+            retain: core::ptr::null(),
+            release: core::ptr::null(),
+            copy_description: core::ptr::null(),
+        };
+        let obs = cf_run_loop_observer_create(
+            core::ptr::null(),
+            K_CF_RUN_LOOP_BEFORE_SOURCES,
+            1,
+            0,
+            on_before_sources as *const () as usize,
+            &raw const obs_ctx,
+        );
+        cf_run_loop_add_observer(cf_run_loop_get_main(), obs, core::ptr::null());
+
+        for _ in 0..50 {
+            let _ = pump_main_runloop();
+            if unsafe { (*state).write_cb_hits.load(Ordering::Acquire) } > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let st_ref = unsafe { &*state };
+        assert!(st_ref.before_sources_hits.load(Ordering::Acquire) >= 1);
+        assert!(st_ref.write_cb_hits.load(Ordering::Acquire) >= 1);
+        assert!(listener.accept().is_ok());
+
+        let src_ptr = st_ref.src.load(Ordering::Acquire) as *mut c_void;
+        if !src_ptr.is_null() {
+            cf_run_loop_remove_source(cf_run_loop_get_main(), src_ptr, core::ptr::null());
+            cf_run_loop_source_invalidate(src_ptr);
+            cf_release(src_ptr);
+        }
+        cf_run_loop_remove_observer(cf_run_loop_get_main(), obs, core::ptr::null());
+        cf_run_loop_observer_invalidate(obs);
+        cf_release(obs);
+        cf_socket_invalidate(sock);
+        cf_release(sock);
+        unsafe {
+            close(fd);
+            drop(Box::from_raw(state));
+        }
+    }
+
+    #[test]
+    fn cfsocket_self_invalidation_inside_callback_does_not_uaf_or_fire_second_callback() {
+        unsafe extern "C" {
+            fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            fn close(fd: c_int) -> c_int;
+        }
+        const AF_UNIX: c_int = 1;
+        const SOCK_STREAM: c_int = 1;
+
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        let byte = 0x55u8;
+        assert_eq!(unsafe { write(fds[1], (&raw const byte) as *const c_void, 1) }, 1);
+
+        struct CallbackCtx {
+            rl: usize,
+            src: usize,
+            hits: AtomicUsize,
+            last_cb_type: AtomicUsize,
+        }
+        let ctx_box = Box::into_raw(Box::new(CallbackCtx {
+            rl: 0,
+            src: 0,
+            hits: AtomicUsize::new(0),
+            last_cb_type: AtomicUsize::new(0),
+        }));
+
+        extern "C" fn on_sock_self_invalidate(
+            s: *mut c_void,
+            cb_type: usize,
+            _addr: *const c_void,
+            _data: *const c_void,
+            info: *mut c_void,
+        ) {
+            let ctx = unsafe { &*(info as *const CallbackCtx) };
+            ctx.hits.fetch_add(1, Ordering::AcqRel);
+            ctx.last_cb_type.store(cb_type, Ordering::Release);
+            cf_run_loop_remove_source(ctx.rl as *mut c_void, ctx.src as *mut c_void, core::ptr::null());
+            cf_run_loop_source_invalidate(ctx.src as *mut c_void);
+            cf_release(ctx.src as *mut c_void);
+            cf_socket_invalidate(s);
+            cf_release(s);
+        }
+
+        let sock_ctx = CfSocketContext {
+            version: 0,
+            info: ctx_box as *mut c_void,
+            retain: core::ptr::null(),
+            release: core::ptr::null(),
+            copy_description: core::ptr::null(),
+        };
+        let sock = cf_socket_create_with_native(
+            core::ptr::null(),
+            fds[0],
+            1 | 8,
+            on_sock_self_invalidate as *const c_void,
+            &raw const sock_ctx,
+        );
+        assert!(!sock.is_null());
+        let old_flags = cf_socket_get_socket_flags(sock);
+        cf_socket_set_socket_flags(sock, old_flags & !0x89);
+
+        let src = cf_socket_create_run_loop_source(core::ptr::null(), sock, 0);
+        let test_rl = cf_run_loop_create_obj();
+        unsafe {
+            (*ctx_box).rl = test_rl as usize;
+            (*ctx_box).src = src as usize;
+        }
+        cf_run_loop_add_source(test_rl, src, core::ptr::null());
+
+        let fired = pump_runloop_for(test_rl as usize);
+        assert_eq!(fired, 1);
+        unsafe {
+            assert_eq!((*ctx_box).hits.load(Ordering::Acquire), 1);
+            assert_eq!((*ctx_box).last_cb_type.load(Ordering::Acquire), 1);
+        }
+        assert!(
+            !RUNLOOP_SOCKETS
+                .lock()
+                .unwrap()
+                .contains(&(sock as usize))
+        );
+
+        // Also verify cf_release removes CFSocket from RUNLOOP_SOCKETS even without cf_socket_invalidate.
+        let sock2 = cf_socket_create_with_native(
+            core::ptr::null(),
+            fds[1],
+            1,
+            on_sock_self_invalidate as *const c_void,
+            core::ptr::null(),
+        );
+        assert!(
+            RUNLOOP_SOCKETS
+                .lock()
+                .unwrap()
+                .contains(&(sock2 as usize))
+        );
+        cf_release(sock2);
+        assert!(
+            !RUNLOOP_SOCKETS
+                .lock()
+                .unwrap()
+                .contains(&(sock2 as usize))
+        );
+
+        cf_release(test_rl);
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+            drop(Box::from_raw(ctx_box));
+        }
+    }
+
+    #[test]
+    fn run_in_mode_abi_does_not_double_fire_observers_and_enable_wakes_runloop() {
+        let _main_rl_guard = MAIN_RL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_main_thread();
+        let obs_hits = Box::leak(Box::new(AtomicUsize::new(0)));
+        extern "C" fn on_obs(_obs: *mut c_void, _act: usize, info: *mut c_void) {
+            let hits = unsafe { &*(info as *const AtomicUsize) };
+            hits.fetch_add(1, Ordering::AcqRel);
+        }
+        extern "C" fn on_src(_info: *mut c_void) {}
+
+        let (res, hits) = std::thread::spawn(move || {
+            let cur_rl = cf_run_loop_get_current();
+            let obs_ctx = CfRunLoopObserverContext {
+                version: 0,
+                info: (obs_hits as *const AtomicUsize) as *mut c_void,
+                retain: core::ptr::null(),
+                release: core::ptr::null(),
+                copy_description: core::ptr::null(),
+            };
+            let obs = cf_run_loop_observer_create(
+                core::ptr::null(),
+                K_CF_RUN_LOOP_BEFORE_SOURCES,
+                1,
+                0,
+                on_obs as *const () as usize,
+                &raw const obs_ctx,
+            );
+            cf_run_loop_add_observer(cur_rl, obs, core::ptr::null());
+
+            let src_ctx = CfRunLoopSourceContext {
+                version: 0,
+                info: core::ptr::null_mut(),
+                retain: core::ptr::null(),
+                release: core::ptr::null(),
+                copy_description: core::ptr::null(),
+                equal: core::ptr::null(),
+                hash: core::ptr::null(),
+                schedule: core::ptr::null(),
+                cancel: core::ptr::null(),
+                perform: Some(on_src),
+            };
+            let src = cf_run_loop_source_create(core::ptr::null(), 0, &raw const src_ctx);
+            cf_run_loop_add_source(cur_rl, src, core::ptr::null());
+            cf_run_loop_source_signal(src);
+
+            let res = cf_run_loop_run_in_mode_abi(core::ptr::null(), 0.5, 1);
+
+            cf_run_loop_remove_source(cur_rl, src, core::ptr::null());
+            cf_run_loop_source_invalidate(src);
+            cf_release(src);
+            cf_run_loop_remove_observer(cur_rl, obs, core::ptr::null());
+            cf_run_loop_observer_invalidate(obs);
+            cf_release(obs);
+
+            (res, obs_hits.load(Ordering::Acquire))
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(res, 4);
+        assert_eq!(hits, 1);
+
+        // Verify cf_socket_enable_callbacks wakes its owner_rl.
+        let test_rl = cf_run_loop_create_obj();
+        let state = get_runloop_state(test_rl as usize);
+        let sock = cf_socket_create_with_native(
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        );
+        let src = cf_socket_create_run_loop_source(core::ptr::null(), sock, 0);
+        cf_run_loop_add_source(test_rl, src, core::ptr::null());
+        {
+            let mut g = state.wake_flag.lock().unwrap();
+            *g = false;
+        }
+        cf_socket_enable_callbacks(sock, 8);
+        assert!(*state.wake_flag.lock().unwrap());
+        cf_run_loop_remove_source(test_rl, src, core::ptr::null());
+        cf_release(src);
+        cf_socket_invalidate(sock);
+        cf_release(sock);
+        cf_release(test_rl);
+    }
+
+    #[test]
+    fn cfsocket_batch_invalidation_of_peer_socket_does_not_uaf_or_fire_stale_revents() {
+        unsafe extern "C" {
+            fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+        const AF_UNIX: c_int = 1;
+        const SOCK_STREAM: c_int = 1;
+
+        let mut fds_a = [-1i32; 2];
+        let mut fds_b = [-1i32; 2];
+        assert_eq!(unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, fds_a.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, fds_b.as_mut_ptr()) }, 0);
+
+        struct BatchCtx {
+            rl: usize,
+            target_sock: usize,
+            target_src: usize,
+            hits_a: AtomicUsize,
+            hits_b: AtomicUsize,
+        }
+        let ctx_ptr = Box::into_raw(Box::new(BatchCtx {
+            rl: 0,
+            target_sock: 0,
+            target_src: 0,
+            hits_a: AtomicUsize::new(0),
+            hits_b: AtomicUsize::new(0),
+        }));
+
+        extern "C" fn on_sock_a(
+            _s: *mut c_void,
+            cb_type: usize,
+            _addr: *const c_void,
+            _data: *const c_void,
+            info: *mut c_void,
+        ) {
+            assert_eq!(cb_type, 8);
+            let ctx = unsafe { &*(info as *const BatchCtx) };
+            ctx.hits_a.fetch_add(1, Ordering::AcqRel);
+            cf_run_loop_remove_source(
+                ctx.rl as *mut c_void,
+                ctx.target_src as *mut c_void,
+                core::ptr::null(),
+            );
+            cf_run_loop_source_invalidate(ctx.target_src as *mut c_void);
+            cf_release(ctx.target_src as *mut c_void);
+            cf_socket_invalidate(ctx.target_sock as *mut c_void);
+            cf_release(ctx.target_sock as *mut c_void);
+        }
+
+        extern "C" fn on_sock_b(
+            _s: *mut c_void,
+            _cb_type: usize,
+            _addr: *const c_void,
+            _data: *const c_void,
+            info: *mut c_void,
+        ) {
+            let ctx = unsafe { &*(info as *const BatchCtx) };
+            ctx.hits_b.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let sock_ctx_a = CfSocketContext {
+            version: 0,
+            info: ctx_ptr as *mut c_void,
+            retain: core::ptr::null(),
+            release: core::ptr::null(),
+            copy_description: core::ptr::null(),
+        };
+        let sock_a = cf_socket_create_with_native(
+            core::ptr::null(),
+            fds_a[0],
+            8,
+            on_sock_a as *const c_void,
+            &raw const sock_ctx_a,
+        );
+        let sock_b = cf_socket_create_with_native(
+            core::ptr::null(),
+            fds_b[0],
+            8,
+            on_sock_b as *const c_void,
+            &raw const sock_ctx_a,
+        );
+        let src_a = cf_socket_create_run_loop_source(core::ptr::null(), sock_a, 0);
+        let src_b = cf_socket_create_run_loop_source(core::ptr::null(), sock_b, 0);
+        let test_rl = cf_run_loop_create_obj();
+        unsafe {
+            (*ctx_ptr).rl = test_rl as usize;
+            (*ctx_ptr).target_sock = sock_b as usize;
+            (*ctx_ptr).target_src = src_b as usize;
+        }
+        cf_run_loop_add_source(test_rl, src_a, core::ptr::null());
+        cf_run_loop_add_source(test_rl, src_b, core::ptr::null());
+
+        let fired = pump_runloop_for(test_rl as usize);
+        assert_eq!(fired, 1);
+        unsafe {
+            assert_eq!((*ctx_ptr).hits_a.load(Ordering::Acquire), 1);
+            assert_eq!((*ctx_ptr).hits_b.load(Ordering::Acquire), 0);
+        }
+        assert!(!RUNLOOP_SOCKETS.lock().unwrap().contains(&(sock_b as usize)));
+
+        cf_run_loop_remove_source(test_rl, src_a, core::ptr::null());
+        cf_run_loop_source_invalidate(src_a);
+        cf_release(src_a);
+        cf_socket_invalidate(sock_a);
+        cf_release(sock_a);
+        cf_release(test_rl);
+        unsafe {
+            close(fds_a[0]);
+            close(fds_a[1]);
+            close(fds_b[0]);
+            close(fds_b[1]);
+            drop(Box::from_raw(ctx_ptr));
+        }
+    }
+
+    #[test]
+    fn cf_attributed_string_and_cf_show_work() {
+        let txt = create_cf_string_from_str("Hello");
+        let k_font = create_cf_string_from_str("NSFont");
+        let v_font = darwin_gui::coretext::ct_font_create_with_name(
+            core::ptr::null(),
+            16.0,
+            core::ptr::null(),
+        );
+        let k_col = create_cf_string_from_str("CTForegroundColor");
+        let v_col = darwin_gui::coregraphics::cg_color_create_generic_rgb(1.0, 0.5, 0.25, 1.0);
+        let attrs = cf_dictionary_create(
+            core::ptr::null(),
+            [k_font as *const c_void, k_col as *const c_void].as_ptr(),
+            [v_font as *const c_void, v_col as *const c_void].as_ptr(),
+            2,
+            core::ptr::null(),
+            core::ptr::null(),
+        );
+        let attr_str = cf_attributed_string_create(core::ptr::null(), txt, attrs);
+        assert!(!attr_str.is_null());
+        assert_eq!(cf_attributed_string_get_length(attr_str), 5);
+        let inner = cf_attributed_string_get_string(attr_str);
+        assert_eq!(read_cf_string(inner).as_deref(), Some("Hello"));
+
+        let bridged = read_cf_attributed_string_for_coretext(attr_str).unwrap();
+        assert_eq!(bridged.0.as_deref(), Some("Hello"));
+        assert_eq!(bridged.1, Some(v_font as *const c_void));
+        assert_eq!(bridged.2, Some([1.0, 0.5, 0.25, 1.0]));
+
+        cf_show(attr_str);
+        cf_show(core::ptr::null());
+
+        cf_release(attr_str);
+        cf_release(attrs);
+        cf_release(k_font);
+        cf_release(k_col);
+        cf_release(txt);
     }
 }

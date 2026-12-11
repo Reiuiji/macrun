@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod capture;
 mod state;
 mod views;
 
@@ -138,5 +139,82 @@ mod tests {
         assert_eq!(reloaded.code_signing, CodeSigningMode::Strict);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_analyze_doctor_and_copy_report_buttons_and_state() {
+        let mut rt = Runtime::new(
+            AppState::demo_state(),
+            view,
+            (1080.0, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Existing keys must remain intact
+        assert!(rt.find("new-mac-btn").is_some());
+        assert!(rt.find("app-card-0").is_some());
+
+        // Clicking "Analyze" button on app-card-0 invokes analyze_app -> switches to Console & logs command
+        let (ax, ay) = find_by_label(&rt, "Analyze");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.tab, ActiveTab::Console);
+        assert!(rt.find("console-tab").is_some());
+        assert!(
+            rt.state
+                .console_lines
+                .iter()
+                .any(|l| l.contains("analyze") && l.contains("--monitor") && l.contains("--timeout 15")),
+            "expected analyze --monitor command in console_lines: {:?}",
+            rt.state.console_lines
+        );
+
+        // Clicking "Doctor" button on Console toolbar invokes run_doctor -> logs doctor --latest command
+        let (dx, dy) = find_by_label(&rt, "Doctor");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+
+        assert!(
+            rt.state
+                .console_lines
+                .iter()
+                .any(|l| l.contains("doctor") && l.contains("--latest")),
+            "expected doctor --latest command in console_lines: {:?}",
+            rt.state.console_lines
+        );
+
+        // Clicking "Copy Report" when last_report is populated copies cleanly and sets confirmation banner
+        rt.update(|s, _| {
+            s.last_report = Some(
+                "--- BEGIN MACRUN CRASH REPORT ---\nVerdict: CRASHED\n--- END MACRUN CRASH REPORT ---"
+                    .to_string(),
+            );
+        });
+        rt.frame(0.0);
+
+        let (cx, cy) = find_by_label(&rt, "Copy Report");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+
+        assert_eq!(
+            rt.state.status_banner.as_ref().map(|(err, msg)| (*err, msg.as_str())),
+            Some((false, "Copied diagnostic report to clipboard."))
+        );
+
+        // Direct AppState::analyze_app and run_doctor when no prefix is selected
+        let mut empty = AppState::default();
+        assert!(empty.last_report.is_none());
+        empty.analyze_app(
+            "Dummy".to_string(),
+            std::path::PathBuf::from("/tmp/Dummy.app"),
+        );
+        assert!(empty.status_banner.as_ref().is_some_and(|(is_err, _)| *is_err));
+        empty.run_doctor();
+        assert_eq!(empty.tab, ActiveTab::Console);
     }
 }

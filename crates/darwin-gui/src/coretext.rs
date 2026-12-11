@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::coregraphics::{
-    CGPoint, CGRect, CGSize, cf_bridge, data_provider_bytes, draw_glyph_bitmap_to_ctx,
+    CGPoint, CGRect, CGSize, advance_text_position, cf_attr_bridge, cf_bridge,
+    cg_context_restore_gstate, cg_context_save_gstate, cg_context_set_rgb_fill_color,
+    data_provider_bytes, draw_glyph_bitmap_to_ctx,
 };
 
 #[link(name = "dl")]
@@ -20,6 +22,31 @@ unsafe extern "C" {
 // ============================================================================
 
 const FT_LOAD_RENDER: i32 = 4;
+const FT_LOAD_NO_SCALE: i32 = 1;
+const FT_LOAD_NO_BITMAP: i32 = 8;
+const FT_SLOT_OFF_FORMAT: usize = 144; // u32
+const FT_SLOT_OFF_OUTLINE: usize = 200; // embedded FT_Outline
+const FT_GLYPH_FORMAT_OUTLINE: u32 = 0x6f75_746c; // 'outl'
+
+#[repr(C)]
+struct FtVector {
+    x: i64,
+    y: i64,
+}
+
+#[repr(C)]
+struct FtOutlineFuncs {
+    move_to: extern "C" fn(*const FtVector, *mut c_void) -> c_int,
+    line_to: extern "C" fn(*const FtVector, *mut c_void) -> c_int,
+    conic_to: extern "C" fn(*const FtVector, *const FtVector, *mut c_void) -> c_int,
+    cubic_to:
+        extern "C" fn(*const FtVector, *const FtVector, *const FtVector, *mut c_void) -> c_int,
+    shift: c_int,
+    delta: i64,
+}
+
+type FnFtOutlineDecompose =
+    unsafe extern "C" fn(*mut c_void, *const FtOutlineFuncs, *mut c_void) -> c_int;
 
 // FT_FaceRec offsets
 const FT_FACE_OFF_STYLE_FLAGS: usize = 24; // i64: bit 0=italic, bit 1=bold
@@ -69,6 +96,7 @@ struct FtApi {
     load_glyph: FnFtLoadGlyph,
     get_ps_name: FnFtGetPostscriptName,
     load_sfnt_table: FnFtLoadSfntTable,
+    outline_decompose: Option<FnFtOutlineDecompose>,
 }
 unsafe impl Send for FtApi {}
 unsafe impl Sync for FtApi {}
@@ -99,6 +127,8 @@ fn ft_api() -> Option<&'static FtApi> {
             let get_ps_name: FnFtGetPostscriptName = load_sym(handle, c"FT_Get_Postscript_Name")?;
             let load_sfnt_table: FnFtLoadSfntTable = load_sym(handle, c"FT_Load_Sfnt_Table")?;
             let mut lib: *mut c_void = core::ptr::null_mut();
+            let outline_decompose: Option<FnFtOutlineDecompose> =
+                load_sym(handle, c"FT_Outline_Decompose");
             if init(&raw mut lib) != 0 || lib.is_null() {
                 return None;
             }
@@ -110,6 +140,7 @@ fn ft_api() -> Option<&'static FtApi> {
                 load_glyph,
                 get_ps_name,
                 load_sfnt_table,
+                outline_decompose,
             })
         }
     })
@@ -372,14 +403,24 @@ struct CtDescObj {
     face_idx: Option<usize>,
 }
 
+static NSFONT_CLASS_PTR: OnceLock<usize> = OnceLock::new();
+
+pub fn set_nsfont_class(cls: *const c_void) {
+    if !cls.is_null() {
+        let _ = NSFONT_CLASS_PTR.set(cls as usize);
+    }
+}
+
+#[repr(C)]
 struct CtFontObj {
+    isa: usize,
     magic: u64,
     size: f64,
+    bold: bool,
+    italic: bool,
     family: String,
     style: String,
     ps_name: String,
-    bold: bool,
-    italic: bool,
     face_idx: Option<usize>,
 }
 
@@ -454,15 +495,34 @@ fn alloc_font_for(
         (fam.clone(), "Regular".to_string(), fam, want_bold, want_italic)
     };
     Box::into_raw(Box::new(CtFontObj {
+        isa: NSFONT_CLASS_PTR.get().copied().unwrap_or(0),
         magic: CT_FONT_MAGIC,
         size: sz,
+        bold,
+        italic,
         family,
         style,
         ps_name,
-        bold,
-        italic,
         face_idx: idx,
     })) as *mut c_void
+}
+
+pub fn create_nsfont(family: &str, size: f64, bold: bool, italic: bool) -> *mut c_void {
+    alloc_font_for(family, size, bold, italic, None)
+}
+
+pub fn nsfont_is_fixed_pitch(font: *const c_void) -> bool {
+    let Some(f) = (unsafe { as_ct_font(font) }) else {
+        return false;
+    };
+    if let Some(idx) = f.face_idx {
+        let reg = FONT_REGISTRY.lock().unwrap();
+        if let Some(e) = reg.faces.get(idx) {
+            return e.is_mono;
+        }
+    }
+    let low = f.family.to_ascii_lowercase();
+    low.contains("mono") || low.contains("courier") || low.contains("menlo")
 }
 
 fn alloc_desc_for(
@@ -1418,6 +1478,127 @@ pub fn draw_text_bgra(
     ((pen_x_64 + 32) >> 6) as i32
 }
 
+struct PathBuilder {
+    elems: Vec<(i32, [CGPoint; 3])>,
+    scale: f64,
+    t: Option<crate::coregraphics::CGAffineTransform>,
+    open: bool,
+}
+
+impl PathBuilder {
+    fn pt(&self, v: *const FtVector) -> CGPoint {
+        let (vx, vy) = unsafe { ((*v).x as f64 * self.scale, (*v).y as f64 * self.scale) };
+        match self.t {
+            Some(t) => CGPoint {
+                x: t.a * vx + t.c * vy + t.tx,
+                y: t.b * vx + t.d * vy + t.ty,
+            },
+            None => CGPoint { x: vx, y: vy },
+        }
+    }
+    fn close_if_open(&mut self) {
+        if self.open {
+            self.elems.push((4, [CGPoint::default(); 3]));
+            self.open = false;
+        }
+    }
+}
+
+extern "C" fn ft_outline_move_to(to: *const FtVector, user: *mut c_void) -> c_int {
+    let b = unsafe { &mut *(user as *mut PathBuilder) };
+    b.close_if_open();
+    let p = b.pt(to);
+    b.elems.push((0, [p, CGPoint::default(), CGPoint::default()]));
+    b.open = true;
+    0
+}
+
+extern "C" fn ft_outline_line_to(to: *const FtVector, user: *mut c_void) -> c_int {
+    let b = unsafe { &mut *(user as *mut PathBuilder) };
+    let p = b.pt(to);
+    b.elems.push((1, [p, CGPoint::default(), CGPoint::default()]));
+    0
+}
+
+extern "C" fn ft_outline_conic_to(
+    ctrl: *const FtVector,
+    to: *const FtVector,
+    user: *mut c_void,
+) -> c_int {
+    let b = unsafe { &mut *(user as *mut PathBuilder) };
+    let (c, p) = (b.pt(ctrl), b.pt(to));
+    b.elems.push((2, [c, p, CGPoint::default()]));
+    0
+}
+
+extern "C" fn ft_outline_cubic_to(
+    c1: *const FtVector,
+    c2: *const FtVector,
+    to: *const FtVector,
+    user: *mut c_void,
+) -> c_int {
+    let b = unsafe { &mut *(user as *mut PathBuilder) };
+    let (a, c, p) = (b.pt(c1), b.pt(c2), b.pt(to));
+    b.elems.push((3, [a, c, p]));
+    0
+}
+
+pub extern "C" fn ct_font_create_path_for_glyph(
+    font: *const c_void,
+    glyph: u16,
+    transform: *const crate::coregraphics::CGAffineTransform,
+) -> *mut c_void {
+    let sz = ct_font_get_size(font);
+    let reg = FONT_REGISTRY.lock().unwrap();
+    let Some(face) = unsafe { as_ct_font(font) }
+        .and_then(|f| f.face_idx)
+        .and_then(|i| reg.faces.get(i))
+        .map(|e| e.face)
+    else {
+        return core::ptr::null_mut();
+    };
+    let Some(ft) = ft_api() else {
+        return core::ptr::null_mut();
+    };
+    let Some(decompose) = ft.outline_decompose else {
+        return core::ptr::null_mut();
+    };
+    unsafe {
+        let upem = *((face as *const u8).add(FT_FACE_OFF_UNITS_PER_EM) as *const u16);
+        let scale = sz / f64::from(upem.max(1));
+        if (ft.load_glyph)(face, u32::from(glyph), FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP) != 0 {
+            return crate::coregraphics::cg_path_from_elements(Vec::new());
+        }
+        let slot = *((face as *const u8).add(FT_FACE_OFF_GLYPH) as *const *mut u8);
+        if slot.is_null()
+            || *(slot.add(FT_SLOT_OFF_FORMAT) as *const u32) != FT_GLYPH_FORMAT_OUTLINE
+        {
+            return crate::coregraphics::cg_path_from_elements(Vec::new());
+        }
+        let mut builder = PathBuilder {
+            elems: Vec::new(),
+            scale,
+            t: if transform.is_null() { None } else { Some(*transform) },
+            open: false,
+        };
+        let funcs = FtOutlineFuncs {
+            move_to: ft_outline_move_to,
+            line_to: ft_outline_line_to,
+            conic_to: ft_outline_conic_to,
+            cubic_to: ft_outline_cubic_to,
+            shift: 0,
+            delta: 0,
+        };
+        let _ = decompose(
+            slot.add(FT_SLOT_OFF_OUTLINE) as *mut c_void,
+            &raw const funcs,
+            (&raw mut builder) as *mut c_void,
+        );
+        builder.close_if_open();
+        crate::coregraphics::cg_path_from_elements(builder.elems)
+    }
+}
+
 pub extern "C" fn ct_return_null() -> *mut c_void {
     core::ptr::null_mut()
 }
@@ -1517,6 +1698,175 @@ pub extern "C" fn ct_font_create_for_string(
     ct_font_create_copy_with_attributes(current_font, 0.0, core::ptr::null(), core::ptr::null())
 }
 
+// ============================================================================
+// CTLine (`CFAttributedStringRef` shaping, metrics, and rasterization)
+// ============================================================================
+
+const CT_LINE_MAGIC: u64 = 0x4354_4c49_4e45_315f;
+
+struct CtLineObj {
+    magic: u64,
+    text: String,
+    glyphs: Vec<u16>,
+    positions: Vec<CGPoint>,
+    font: *mut c_void,
+    fg_rgba: Option<[f64; 4]>,
+    width: f64,
+    ascent: f64,
+    descent: f64,
+    leading: f64,
+}
+
+unsafe fn as_ct_line<'a>(p: *const c_void) -> Option<&'a CtLineObj> {
+    if !valid_ptr(p) {
+        return None;
+    }
+    let o = unsafe { &*(p as *const CtLineObj) };
+    if o.magic == CT_LINE_MAGIC {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+pub extern "C" fn ct_line_get_type_id() -> u64 {
+    0x4354_4c6e
+}
+
+pub extern "C" fn ct_line_create_with_attributed_string(attr_string: *const c_void) -> *mut c_void {
+    let (text_opt, font_opt, fg_rgba) = cf_attr_bridge()
+        .and_then(|b| (b.read_attr_string)(attr_string))
+        .unwrap_or((None, None, None));
+    let text = text_opt
+        .or_else(|| cf_bridge().and_then(|b| (b.read_cf_string)(attr_string)))
+        .unwrap_or_default();
+
+    let font = if let Some(f) = font_opt.and_then(|fp| unsafe { as_ct_font(fp) }) {
+        alloc_font_for(&f.family, f.size, f.bold, f.italic, f.face_idx)
+    } else {
+        alloc_font_for("Adwaita Sans", 13.0, false, false, None)
+    };
+
+    let (ascent, descent, leading) = face_vertical_metrics(font);
+    let chars: Vec<u16> = text.encode_utf16().collect();
+    let mut glyphs = Vec::new();
+    let mut positions = Vec::new();
+    let mut width = 0.0f64;
+
+    if !chars.is_empty() {
+        glyphs.resize(chars.len(), 0);
+        let _ = ct_font_get_glyphs_for_chars(
+            font,
+            chars.as_ptr(),
+            glyphs.as_mut_ptr(),
+            chars.len() as isize,
+        );
+        let mut advances = vec![CGSize::default(); chars.len()];
+        width = ct_font_get_advances_for_glyphs(
+            font,
+            0,
+            glyphs.as_ptr(),
+            advances.as_mut_ptr(),
+            chars.len() as isize,
+        );
+        positions.reserve(chars.len());
+        let mut pen_x = 0.0f64;
+        for adv in &advances {
+            positions.push(CGPoint { x: pen_x, y: 0.0 });
+            pen_x += adv.width;
+        }
+    }
+
+    Box::into_raw(Box::new(CtLineObj {
+        magic: CT_LINE_MAGIC,
+        text,
+        glyphs,
+        positions,
+        font,
+        fg_rgba,
+        width,
+        ascent,
+        descent,
+        leading,
+    })) as *mut c_void
+}
+
+pub extern "C" fn ct_line_draw(line: *const c_void, context: *mut c_void) {
+    let Some(l) = (unsafe { as_ct_line(line) }) else {
+        return;
+    };
+    if context.is_null() || l.glyphs.is_empty() {
+        return;
+    }
+    if let Some([r, g, b, a]) = l.fg_rgba {
+        cg_context_save_gstate(context);
+        cg_context_set_rgb_fill_color(context, r, g, b, a);
+    }
+    ct_font_draw_glyphs(
+        l.font,
+        l.glyphs.as_ptr(),
+        l.positions.as_ptr(),
+        l.glyphs.len(),
+        context,
+    );
+    if l.fg_rgba.is_some() {
+        cg_context_restore_gstate(context);
+    }
+    advance_text_position(context, l.width);
+}
+
+pub extern "C" fn ct_line_get_typographic_bounds(
+    line: *const c_void,
+    ascent: *mut f64,
+    descent: *mut f64,
+    leading: *mut f64,
+) -> f64 {
+    let Some(l) = (unsafe { as_ct_line(line) }) else {
+        if !ascent.is_null() {
+            unsafe { *ascent = 0.0 };
+        }
+        if !descent.is_null() {
+            unsafe { *descent = 0.0 };
+        }
+        if !leading.is_null() {
+            unsafe { *leading = 0.0 };
+        }
+        return 0.0;
+    };
+    if !ascent.is_null() {
+        unsafe { *ascent = l.ascent };
+    }
+    if !descent.is_null() {
+        unsafe { *descent = l.descent };
+    }
+    if !leading.is_null() {
+        unsafe { *leading = l.leading };
+    }
+    l.width
+}
+
+pub extern "C" fn ct_line_get_bounds_with_options(
+    line: *const c_void,
+    _options: usize,
+) -> CGRect {
+    let Some(l) = (unsafe { as_ct_line(line) }) else {
+        return CGRect::default();
+    };
+    if l.text.is_empty() {
+        return CGRect::default();
+    }
+    CGRect {
+        origin: CGPoint {
+            x: 0.0,
+            y: -l.descent,
+        },
+        size: CGSize {
+            width: l.width,
+            height: l.ascent + l.descent,
+        },
+    }
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -1555,7 +1905,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CTFontGetGlyphsForCharacters", ct_font_get_glyphs_for_chars);
     reg!("_CTFontGetAdvancesForGlyphs", ct_font_get_advances_for_glyphs);
     reg!("_CTFontDrawGlyphs", ct_font_draw_glyphs);
-    reg!("_CTFontCreatePathForGlyph", ct_return_null);
+    reg!("_CTFontCreatePathForGlyph", ct_font_create_path_for_glyph);
     reg!("_CTFontCopyFamilyName", ct_font_copy_family_name);
     reg!("_CTFontCopyFullName", ct_font_copy_full_name);
     reg!("_CTFontCopyName", ct_font_copy_family_name);
@@ -1600,6 +1950,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CTFontCreateCopyWithAttributes", ct_font_create_copy_with_attributes);
     reg!("_CTFontCreateCopyWithSymbolicTraits", ct_font_create_copy_with_symbolic_traits);
     reg!("_CTFontCreateForString", ct_font_create_for_string);
+    reg!("_CTLineGetTypeID", ct_line_get_type_id);
+    reg!("_CTLineCreateWithAttributedString", ct_line_create_with_attributed_string);
+    reg!("_CTLineDraw", ct_line_draw);
+    reg!("_CTLineGetTypographicBounds", ct_line_get_typographic_bounds);
+    reg!("_CTLineGetBoundsWithOptions", ct_line_get_bounds_with_options);
 }
 
 #[cfg(test)]
@@ -1611,6 +1966,70 @@ mod tests {
         cg_context_release, cg_context_set_fill_color_with_color,
         cg_context_set_rgb_fill_color, cg_context_set_text_position,
     };
+
+    #[test]
+    fn ct_font_create_path_for_glyph_yields_outline_for_qt_addtext() {
+        use crate::coregraphics::{
+            CGAffineTransform, CGPathElement, cg_path_apply, cg_path_is_empty, cg_path_release,
+        };
+        assert_eq!(cg_path_is_empty(core::ptr::null()), 1);
+        cg_path_apply(core::ptr::null(), core::ptr::null_mut(), None);
+
+        extern "C" fn collect(info: *mut c_void, el: *const CGPathElement) {
+            let v = unsafe { &mut *(info as *mut Vec<(i32, CGPoint)>) };
+            let e = unsafe { &*el };
+            let p = if e.ty == 4 {
+                CGPoint::default()
+            } else {
+                let n = match e.ty {
+                    2 => 1,
+                    3 => 2,
+                    _ => 0,
+                };
+                unsafe { *e.points.add(n) }
+            };
+            v.push((e.ty, p));
+        }
+
+        let font = ct_font_create_with_name(core::ptr::null(), 18.0, core::ptr::null());
+        let chars: [u16; 1] = [b'A' as u16];
+        let mut glyphs: [u16; 1] = [0];
+        let _ = ct_font_get_glyphs_for_chars(font, chars.as_ptr(), glyphs.as_mut_ptr(), 1);
+        if !ft_api().is_some_and(|f| f.outline_decompose.is_some()) || glyphs[0] == 0 {
+            return;
+        }
+
+        let path = ct_font_create_path_for_glyph(font, glyphs[0], core::ptr::null());
+        assert!(!path.is_null());
+        assert_eq!(cg_path_is_empty(path), 0);
+        let mut els: Vec<(i32, CGPoint)> = Vec::new();
+        cg_path_apply(path, (&raw mut els) as *mut c_void, Some(collect));
+        assert_eq!(els[0].0, 0);
+        assert!(els.iter().any(|e| e.0 == 4));
+        assert!(els.len() > 3);
+        for (_, p) in &els {
+            assert!(p.x >= -1.0 && p.x <= 19.0, "x out of range: {}", p.x);
+            assert!(p.y >= -6.0 && p.y <= 19.0, "y out of range: {}", p.y);
+        }
+        let max_y = els.iter().map(|e| e.1.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_y > 5.0, "expected y-up outline, max_y={max_y}");
+        cg_path_release(path);
+
+        let flip = CGAffineTransform {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: -1.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        let path2 = ct_font_create_path_for_glyph(font, glyphs[0], &raw const flip);
+        let mut els2: Vec<(i32, CGPoint)> = Vec::new();
+        cg_path_apply(path2, (&raw mut els2) as *mut c_void, Some(collect));
+        let max_y2 = els2.iter().map(|e| e.1.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_y2 < 1.0, "expected flipped outline, max_y={max_y2}");
+        cg_path_release(path2);
+    }
 
     #[test]
     fn freetype_maps_and_rasterizes_glyph_into_bitmap_context() {
@@ -1661,5 +2080,47 @@ mod tests {
             assert_eq!(qnon_zero, non_zero, "text_position + kCGColorWhite must match explicit white + pos");
         }
         cg_context_release(qt_ctx);
+    }
+
+    #[test]
+    fn ct_line_metrics_and_draw_with_attr_bridge() {
+        fn mock_attr_reader(
+            ptr: *const c_void,
+        ) -> Option<(Option<String>, Option<*const c_void>, Option<[f64; 4]>)> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some((Some("Hi".to_string()), None, Some([1.0, 1.0, 1.0, 1.0])))
+            }
+        }
+        crate::coregraphics::set_cf_attr_bridge(crate::coregraphics::CfAttrBridge {
+            read_attr_string: mock_attr_reader,
+        });
+
+        let sentinel = 0x1000_0000usize as *const c_void;
+        let line = ct_line_create_with_attributed_string(sentinel);
+        assert!(!line.is_null());
+
+        let mut asc = 0.0;
+        let mut desc = 0.0;
+        let mut lead = 0.0;
+        let w = ct_line_get_typographic_bounds(line, &raw mut asc, &raw mut desc, &raw mut lead);
+        assert!(w > 2.0);
+        assert!(asc > 5.0);
+        assert!(desc >= 0.0);
+
+        let bounds = ct_line_get_bounds_with_options(line, 0);
+        assert!((bounds.size.width - w).abs() < 1e-6);
+        assert!(bounds.size.height > 5.0);
+
+        let ctx = cg_bitmap_context_create(core::ptr::null_mut(), 48, 32, 8, 0, core::ptr::null(), 0);
+        cg_context_set_text_position(ctx, 4.0, 10.0);
+        ct_line_draw(line, ctx);
+        let data = cg_bitmap_context_get_data(ctx) as *const u8;
+        let slice = unsafe { core::slice::from_raw_parts(data, 48 * 32 * 4) };
+        if ft_api().is_some() {
+            assert!(slice.iter().filter(|&&b| b != 0).count() > 5);
+        }
+        cg_context_release(ctx);
     }
 }

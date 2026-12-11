@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 
-use crate::cf::create_cf_string_from_str;
+use crate::cf::{cf_array_create, cf_retain, create_cf_string_from_str, read_cf_string};
 use crate::dispatch::block_copy;
 use crate::objc::{
-    DYNAMIC_METHODS, OBJC_CLASS_MAGIC, OBJC_CLASS_NSARRAY, OBJC_CLASS_NSDICTIONARY,
-    OBJC_CLASS_NSOBJECT, OBJC_EMPTY_CACHE, OBJC_META_NSCURSOR, OBJC_META_NSTRACKINGAREA,
-    OBJC_METACLASS_NSOBJECT, ObjcClass, objc_autorelease, objc_msg_send, objc_retain,
+    DYNAMIC_METHODS, NsRange, OBJC_CLASS_MAGIC, OBJC_CLASS_NSARRAY, OBJC_CLASS_NSDICTIONARY,
+    OBJC_CLASS_NSOBJECT, OBJC_CLASS_NSVIEW, OBJC_EMPTY_CACHE, OBJC_META_NSCURSOR,
+    OBJC_META_NSTRACKINGAREA, OBJC_META_NSVIEW, OBJC_METACLASS_NSOBJECT, ObjcClass,
+    objc_autorelease, objc_msg_send, objc_retain,
 };
 
 /// Objective-C exception type descriptor (`_OBJC_EHTYPE_id`).
@@ -68,20 +69,49 @@ pub static UTTYPE_INTERNET_SHORTCUT_CELL: ExtraSingletonPtr =
 
 macro_rules! define_extra_objc_class {
     ($cls:ident, $meta:ident, $name:literal) => {
+        define_extra_objc_class!(
+            $cls,
+            $meta,
+            $name,
+            OBJC_CLASS_NSOBJECT,
+            OBJC_METACLASS_NSOBJECT
+        );
+    };
+    ($cls:ident, $meta:ident, $name:literal, $super_cls:ident, $super_meta:ident) => {
         pub static $meta: ObjcClass = ObjcClass {
             isa: &raw const OBJC_METACLASS_NSOBJECT,
-            superclass: &raw const OBJC_METACLASS_NSOBJECT,
+            superclass: &raw const $super_meta,
             cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
             vtable: OBJC_CLASS_MAGIC as *const c_void,
             name: $name.as_ptr(),
         };
         pub static $cls: ObjcClass = ObjcClass {
             isa: &raw const $meta,
-            superclass: &raw const OBJC_CLASS_NSOBJECT,
+            superclass: &raw const $super_cls,
             cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
             vtable: OBJC_CLASS_MAGIC as *const c_void,
             name: $name.as_ptr(),
         };
+    };
+}
+
+macro_rules! for_each_extra_subclass {
+    ($m:ident) => {
+        $m! {
+            (OBJC_CLASS_NSCONTROL, OBJC_META_NSCONTROL, "NSControl", c"NSControl", "_OBJC_CLASS_$_NSControl", "_OBJC_METACLASS_$_NSControl", OBJC_CLASS_NSVIEW, OBJC_META_NSVIEW),
+            (OBJC_CLASS_NSBOX, OBJC_META_NSBOX, "NSBox", c"NSBox", "_OBJC_CLASS_$_NSBox", "_OBJC_METACLASS_$_NSBox", OBJC_CLASS_NSVIEW, OBJC_META_NSVIEW),
+            (OBJC_CLASS_NSPROGRESSINDICATOR, OBJC_META_NSPROGRESSINDICATOR, "NSProgressIndicator", c"NSProgressIndicator", "_OBJC_CLASS_$_NSProgressIndicator", "_OBJC_METACLASS_$_NSProgressIndicator", OBJC_CLASS_NSVIEW, OBJC_META_NSVIEW),
+            (OBJC_CLASS_NSSPLITVIEW, OBJC_META_NSSPLITVIEW, "NSSplitView", c"NSSplitView", "_OBJC_CLASS_$_NSSplitView", "_OBJC_METACLASS_$_NSSplitView", OBJC_CLASS_NSVIEW, OBJC_META_NSVIEW),
+            (OBJC_CLASS_NSCOMBOBOX, OBJC_META_NSCOMBOBOX, "NSComboBox", c"NSComboBox", "_OBJC_CLASS_$_NSComboBox", "_OBJC_METACLASS_$_NSComboBox", OBJC_CLASS_NSCONTROL, OBJC_META_NSCONTROL),
+            (OBJC_CLASS_NSSLIDER, OBJC_META_NSSLIDER, "NSSlider", c"NSSlider", "_OBJC_CLASS_$_NSSlider", "_OBJC_METACLASS_$_NSSlider", OBJC_CLASS_NSCONTROL, OBJC_META_NSCONTROL),
+            (OBJC_CLASS_NSSCROLLER, OBJC_META_NSSCROLLER, "NSScroller", c"NSScroller", "_OBJC_CLASS_$_NSScroller", "_OBJC_METACLASS_$_NSScroller", OBJC_CLASS_NSCONTROL, OBJC_META_NSCONTROL),
+            (OBJC_CLASS_NSNEXTSTEPFRAME, OBJC_META_NSNEXTSTEPFRAME, "NSNextStepFrame", c"NSNextStepFrame", "_OBJC_CLASS_$_NSNextStepFrame", "_OBJC_METACLASS_$_NSNextStepFrame", OBJC_CLASS_NSVIEW, OBJC_META_NSVIEW),
+            (OBJC_CLASS_NSTHEMEFRAME, OBJC_META_NSTHEMEFRAME, "NSThemeFrame", c"NSThemeFrame", "_OBJC_CLASS_$_NSThemeFrame", "_OBJC_METACLASS_$_NSThemeFrame", OBJC_CLASS_NSVIEW, OBJC_META_NSVIEW),
+            (OBJC_CLASS_NSCELL, OBJC_META_NSCELL, "NSCell", c"NSCell", "_OBJC_CLASS_$_NSCell", "_OBJC_METACLASS_$_NSCell", OBJC_CLASS_NSOBJECT, OBJC_METACLASS_NSOBJECT),
+            (OBJC_CLASS_NSACTIONCELL, OBJC_META_NSACTIONCELL, "NSActionCell", c"NSActionCell", "_OBJC_CLASS_$_NSActionCell", "_OBJC_METACLASS_$_NSActionCell", OBJC_CLASS_NSCELL, OBJC_META_NSCELL),
+            (OBJC_CLASS_NSBUTTONCELL, OBJC_META_NSBUTTONCELL, "NSButtonCell", c"NSButtonCell", "_OBJC_CLASS_$_NSButtonCell", "_OBJC_METACLASS_$_NSButtonCell", OBJC_CLASS_NSACTIONCELL, OBJC_META_NSACTIONCELL),
+            (OBJC_CLASS_NSSTEPPERCELL, OBJC_META_NSSTEPPERCELL, "NSStepperCell", c"NSStepperCell", "_OBJC_CLASS_$_NSStepperCell", "_OBJC_METACLASS_$_NSStepperCell", OBJC_CLASS_NSACTIONCELL, OBJC_META_NSACTIONCELL),
+        }
     };
 }
 
@@ -94,13 +124,10 @@ macro_rules! for_each_extra_class {
             (OBJC_CLASS_NSANIMATIONCONTEXT, OBJC_META_NSANIMATIONCONTEXT, "NSAnimationContext", c"NSAnimationContext", "_OBJC_CLASS_$_NSAnimationContext"),
             (OBJC_CLASS_NSFONTDESCRIPTOR, OBJC_META_NSFONTDESCRIPTOR, "NSFontDescriptor", c"NSFontDescriptor", "_OBJC_CLASS_$_NSFontDescriptor"),
             (OBJC_CLASS_NSMUTABLEPARAGRAPHSTYLE, OBJC_META_NSMUTABLEPARAGRAPHSTYLE, "NSMutableParagraphStyle", c"NSMutableParagraphStyle", "_OBJC_CLASS_$_NSMutableParagraphStyle"),
-            (OBJC_CLASS_NSNEXTSTEPFRAME, OBJC_META_NSNEXTSTEPFRAME, "NSNextStepFrame", c"NSNextStepFrame", "_OBJC_CLASS_$_NSNextStepFrame"),
             (OBJC_CLASS_NSPARAGRAPHSTYLE, OBJC_META_NSPARAGRAPHSTYLE, "NSParagraphStyle", c"NSParagraphStyle", "_OBJC_CLASS_$_NSParagraphStyle"),
             (OBJC_CLASS_NSPASTEBOARDITEM, OBJC_META_NSPASTEBOARDITEM, "NSPasteboardItem", c"NSPasteboardItem", "_OBJC_CLASS_$_NSPasteboardItem"),
-            (OBJC_CLASS_NSSCROLLER, OBJC_META_NSSCROLLER, "NSScroller", c"NSScroller", "_OBJC_CLASS_$_NSScroller"),
             (OBJC_CLASS_NSSPEECHSYNTHESIZER, OBJC_META_NSSPEECHSYNTHESIZER, "NSSpeechSynthesizer", c"NSSpeechSynthesizer", "_OBJC_CLASS_$_NSSpeechSynthesizer"),
             (OBJC_CLASS_NSSPELLCHECKER, OBJC_META_NSSPELLCHECKER, "NSSpellChecker", c"NSSpellChecker", "_OBJC_CLASS_$_NSSpellChecker"),
-            (OBJC_CLASS_NSTHEMEFRAME, OBJC_META_NSTHEMEFRAME, "NSThemeFrame", c"NSThemeFrame", "_OBJC_CLASS_$_NSThemeFrame"),
             (OBJC_CLASS_NSTITLEBARACCESSORYVIEWCONTROLLER, OBJC_META_NSTITLEBARACCESSORYVIEWCONTROLLER, "NSTitlebarAccessoryViewController", c"NSTitlebarAccessoryViewController", "_OBJC_CLASS_$_NSTitlebarAccessoryViewController"),
             (OBJC_CLASS_NSTOOLBAR, OBJC_META_NSTOOLBAR, "NSToolbar", c"NSToolbar", "_OBJC_CLASS_$_NSToolbar"),
             (OBJC_CLASS_NSWORKSPACEOPENCONFIGURATION, OBJC_META_NSWORKSPACEOPENCONFIGURATION, "NSWorkspaceOpenConfiguration", c"NSWorkspaceOpenConfiguration", "_OBJC_CLASS_$_NSWorkspaceOpenConfiguration"),
@@ -186,10 +213,28 @@ macro_rules! define_all_extra_classes {
     };
 }
 
+macro_rules! define_all_extra_subclasses {
+    ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal, $msym:literal, $super_cls:ident, $super_meta:ident)),* $(,)?) => {
+        $(define_extra_objc_class!($cls, $meta, $name_cstr, $super_cls, $super_meta);)*
+    };
+}
+
 for_each_extra_class!(define_all_extra_classes);
+for_each_extra_subclass!(define_all_extra_subclasses);
 
 /// Look up an extra built-in Objective-C class by name for `objc_lookUpClass` / `NSClassFromString`.
 pub(crate) fn lookup_extra_class(name: &str) -> Option<*const c_void> {
+    macro_rules! match_extra_subclass {
+        ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal, $msym:literal, $super_cls:ident, $super_meta:ident)),* $(,)?) => {
+            match name {
+                $($name_str => Some((&raw const $cls) as *const c_void),)*
+                _ => None,
+            }
+        };
+    }
+    if let Some(p) = for_each_extra_subclass!(match_extra_subclass) {
+        return Some(p);
+    }
     macro_rules! match_extra_class {
         ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal)),* $(,)?) => {
             match name {
@@ -357,6 +402,122 @@ pub extern "C" fn ns_yank_from_kill_ring() -> *mut c_void {
     create_cf_string_from_str("")
 }
 
+pub extern "C" fn ns_accessibility_post_notification(
+    _element: *const c_void,
+    _notification: *const c_void,
+) {
+}
+
+pub extern "C" fn ns_accessibility_role_description(
+    role: *const c_void,
+    _subrole: *const c_void,
+) -> *mut c_void {
+    let role_str = read_cf_string(role).unwrap_or_default();
+    let desc = match role_str.as_str() {
+        "AXApplication" => "application",
+        "AXButton" => "button",
+        "AXCheckBox" => "check box",
+        "AXColorWell" => "color well",
+        "AXColumn" => "column",
+        "AXComboBox" => "combo box",
+        "AXGroup" => "group",
+        "AXGrowArea" => "grow area",
+        "AXImage" => "image",
+        "AXIncrementor" => "stepper",
+        "AXLink" => "link",
+        "AXList" => "list",
+        "AXMenu" => "menu",
+        "AXMenuBar" => "menu bar",
+        "AXMenuButton" => "menu button",
+        "AXMenuItem" => "menu item",
+        "AXOutline" => "outline",
+        "AXPopUpButton" => "pop up button",
+        "AXProgressIndicator" => "progress indicator",
+        "AXRadioButton" => "radio button",
+        "AXRow" => "row",
+        "AXScrollBar" => "scroll bar",
+        "AXSlider" => "slider",
+        "AXSplitGroup" => "split group",
+        "AXSplitter" => "splitter",
+        "AXStaticText" => "text",
+        "AXTable" => "table",
+        "AXTextArea" => "text area",
+        "AXTextField" => "text field",
+        "AXToolbar" => "toolbar",
+        "AXValueIndicator" => "value indicator",
+        "AXWindow" => "window",
+        other if !other.is_empty() => other.strip_prefix("AX").unwrap_or(other),
+        _ => "element",
+    };
+    create_cf_string_from_str(desc)
+}
+
+pub extern "C" fn ns_accessibility_unignored_ancestor(
+    element: *const c_void,
+) -> *const c_void {
+    element
+}
+
+pub extern "C" fn ns_accessibility_unignored_children(
+    original_children: *const c_void,
+) -> *mut c_void {
+    if original_children.is_null() {
+        return cf_array_create(
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+        );
+    }
+    cf_retain(original_children as *mut c_void)
+}
+
+pub extern "C" fn ns_accessibility_unignored_children_for_only_child(
+    original_child: *const c_void,
+) -> *mut c_void {
+    if original_child.is_null() {
+        return cf_array_create(
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+        );
+    }
+    let items = [original_child];
+    cf_array_create(core::ptr::null(), items.as_ptr(), 1, core::ptr::null())
+}
+
+pub extern "C" fn ns_file_type_for_hfs_type_code(hfs_file_type_code: u32) -> *mut c_void {
+    let bytes = hfs_file_type_code.to_be_bytes();
+    if bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        let s = format!(
+            "'{}{}{}{}'",
+            bytes[0] as char, bytes[1] as char, bytes[2] as char, bytes[3] as char
+        );
+        create_cf_string_from_str(&s)
+    } else {
+        create_cf_string_from_str("")
+    }
+}
+
+pub extern "C" fn ns_intersection_range(range1: NsRange, range2: NsRange) -> NsRange {
+    let end1 = range1.location.saturating_add(range1.length);
+    let end2 = range2.location.saturating_add(range2.length);
+    let start = range1.location.max(range2.location);
+    let end = end1.min(end2);
+    if end <= start {
+        NsRange {
+            location: 0,
+            length: 0,
+        }
+    } else {
+        NsRange {
+            location: start,
+            length: end - start,
+        }
+    }
+}
+
 /// Register all 113 extra `libobjc.A.dylib`, AppKit, singleton, and class/metaclass symbols.
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
@@ -394,6 +555,16 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("__NSNewKillRingSequence", ns_new_kill_ring_sequence);
     reg!("__NSSetKillRingToYankedState", ns_set_kill_ring_to_yanked_state);
     reg!("__NSYankFromKillRing", ns_yank_from_kill_ring);
+    reg!("_NSAccessibilityPostNotification", ns_accessibility_post_notification);
+    reg!("_NSAccessibilityRoleDescription", ns_accessibility_role_description);
+    reg!("_NSAccessibilityUnignoredAncestor", ns_accessibility_unignored_ancestor);
+    reg!("_NSAccessibilityUnignoredChildren", ns_accessibility_unignored_children);
+    reg!(
+        "_NSAccessibilityUnignoredChildrenForOnlyChild",
+        ns_accessibility_unignored_children_for_only_child
+    );
+    reg!("_NSFileTypeForHFSTypeCode", ns_file_type_for_hfs_type_code);
+    reg!("_NSIntersectionRange", ns_intersection_range);
 
     // 3. Singletons (4)
     reg!("___NSArray0__struct", &raw const NS_ARRAY0_STRUCT);
@@ -401,25 +572,33 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_UTTypeInternetLocation", &raw const UTTYPE_INTERNET_LOCATION_CELL);
     reg!("_UTTypeInternetShortcut", &raw const UTTYPE_INTERNET_SHORTCUT_CELL);
 
-    // 4. AppKit metaclasses (7)
+    // 4. AppKit metaclasses
     reg!("_OBJC_METACLASS_$_NSAnimation", &raw const OBJC_META_NSANIMATION);
     reg!("_OBJC_METACLASS_$_NSCursor", &raw const OBJC_META_NSCURSOR);
-    reg!("_OBJC_METACLASS_$_NSNextStepFrame", &raw const OBJC_META_NSNEXTSTEPFRAME);
     reg!("_OBJC_METACLASS_$_NSSpeechSynthesizer", &raw const OBJC_META_NSSPEECHSYNTHESIZER);
-    reg!("_OBJC_METACLASS_$_NSThemeFrame", &raw const OBJC_META_NSTHEMEFRAME);
     reg!(
         "_OBJC_METACLASS_$_NSTitlebarAccessoryViewController",
         &raw const OBJC_META_NSTITLEBARACCESSORYVIEWCONTROLLER
     );
     reg!("_OBJC_METACLASS_$_NSTrackingArea", &raw const OBJC_META_NSTRACKINGAREA);
 
-    // 5. All 76 _OBJC_CLASS_$_* classes
+    // 5. All _OBJC_CLASS_$_* and subclass _OBJC_METACLASS_$_*
     macro_rules! register_extra_classes {
         ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal)),* $(,)?) => {
             $(reg!($sym, &raw const $cls);)*
         };
     }
     for_each_extra_class!(register_extra_classes);
+
+    macro_rules! register_extra_subclasses {
+        ($(($cls:ident, $meta:ident, $name_str:literal, $name_cstr:literal, $sym:literal, $msym:literal, $super_cls:ident, $super_meta:ident)),* $(,)?) => {
+            $(
+                reg!($sym, &raw const $cls);
+                reg!($msym, &raw const $meta);
+            )*
+        };
+    }
+    for_each_extra_subclass!(register_extra_subclasses);
 }
 
 #[cfg(test)]
@@ -427,10 +606,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_symbols_inserts_all_113_symbols() {
+    fn register_symbols_inserts_all_symbols() {
         let mut map = HashMap::new();
         register_symbols(&mut map);
-        assert_eq!(map.len(), 113);
+        assert_eq!(map.len(), 141);
         for (&sym, &addr) in &map {
             assert_ne!(addr, 0, "symbol {sym} resolved to 0");
         }
@@ -603,5 +782,71 @@ mod tests {
         assert_eq!(objc_destruct_instance(ptr), ptr);
         assert!(object_dispose(ptr).is_null());
         assert!(!ns_yank_from_kill_ring().is_null());
+    }
+
+    #[test]
+    fn appkit_view_control_hierarchies_and_accessibility_helpers_work() {
+        let mut map = HashMap::new();
+        register_symbols(&mut map);
+
+        for sym in [
+            "_OBJC_CLASS_$_NSBox",
+            "_OBJC_METACLASS_$_NSBox",
+            "_OBJC_CLASS_$_NSControl",
+            "_OBJC_METACLASS_$_NSControl",
+            "_OBJC_CLASS_$_NSComboBox",
+            "_OBJC_METACLASS_$_NSComboBox",
+            "_OBJC_CLASS_$_NSProgressIndicator",
+            "_OBJC_METACLASS_$_NSProgressIndicator",
+            "_OBJC_CLASS_$_NSSlider",
+            "_OBJC_METACLASS_$_NSSlider",
+            "_OBJC_CLASS_$_NSSplitView",
+            "_OBJC_METACLASS_$_NSSplitView",
+            "_OBJC_CLASS_$_NSButtonCell",
+            "_OBJC_METACLASS_$_NSButtonCell",
+            "_OBJC_CLASS_$_NSStepperCell",
+            "_OBJC_METACLASS_$_NSStepperCell",
+            "_NSAccessibilityPostNotification",
+            "_NSAccessibilityRoleDescription",
+            "_NSAccessibilityUnignoredAncestor",
+            "_NSAccessibilityUnignoredChildren",
+            "_NSAccessibilityUnignoredChildrenForOnlyChild",
+            "_NSFileTypeForHFSTypeCode",
+            "_NSIntersectionRange",
+        ] {
+            assert_ne!(map.get(sym).copied().unwrap_or(0), 0, "missing {sym}");
+        }
+
+        assert_eq!(OBJC_CLASS_NSCONTROL.superclass, &raw const OBJC_CLASS_NSVIEW);
+        assert_eq!(OBJC_META_NSCONTROL.superclass, &raw const OBJC_META_NSVIEW);
+        assert_eq!(OBJC_CLASS_NSBOX.superclass, &raw const OBJC_CLASS_NSVIEW);
+        assert_eq!(OBJC_CLASS_NSPROGRESSINDICATOR.superclass, &raw const OBJC_CLASS_NSVIEW);
+        assert_eq!(OBJC_CLASS_NSSPLITVIEW.superclass, &raw const OBJC_CLASS_NSVIEW);
+        assert_eq!(OBJC_CLASS_NSCOMBOBOX.superclass, &raw const OBJC_CLASS_NSCONTROL);
+        assert_eq!(OBJC_CLASS_NSSLIDER.superclass, &raw const OBJC_CLASS_NSCONTROL);
+
+        ns_accessibility_post_notification(core::ptr::null(), core::ptr::null());
+        let ax_btn = create_cf_string_from_str("AXButton");
+        let desc = ns_accessibility_role_description(ax_btn, core::ptr::null());
+        assert_eq!(read_cf_string(desc).as_deref(), Some("button"));
+        assert_eq!(ns_accessibility_unignored_ancestor(ax_btn), ax_btn);
+        let only = ns_accessibility_unignored_children_for_only_child(ax_btn);
+        assert_eq!(crate::cf::cf_array_get_count(only), 1);
+        let empty = ns_accessibility_unignored_children(core::ptr::null());
+        assert_eq!(crate::cf::cf_array_get_count(empty), 0);
+
+        let hfs = ns_file_type_for_hfs_type_code(0x5445_5854); // 'TEXT'
+        assert_eq!(read_cf_string(hfs).as_deref(), Some("'TEXT'"));
+
+        let inter = ns_intersection_range(
+            NsRange { location: 2, length: 6 },
+            NsRange { location: 5, length: 10 },
+        );
+        assert_eq!((inter.location, inter.length), (5, 3));
+        let disjoint = ns_intersection_range(
+            NsRange { location: 0, length: 2 },
+            NsRange { location: 5, length: 2 },
+        );
+        assert_eq!((disjoint.location, disjoint.length), (0, 0));
     }
 }

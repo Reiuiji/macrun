@@ -34,6 +34,25 @@ pub(crate) fn cf_bridge() -> Option<&'static CfBridge> {
     CF_BRIDGE.get()
 }
 
+/// Host CoreFoundation attributed-string bridge callback supplied by `darwin-libs`
+/// so `coretext` can inspect `CFAttributedStringRef` text, font, and foreground color
+/// without circular crate dependencies.
+pub struct CfAttrBridge {
+    pub read_attr_string:
+        fn(*const c_void) -> Option<(Option<String>, Option<*const c_void>, Option<[f64; 4]>)>,
+}
+
+static CF_ATTR_BRIDGE: OnceLock<CfAttrBridge> = OnceLock::new();
+
+pub fn set_cf_attr_bridge(bridge: CfAttrBridge) {
+    let _ = CF_ATTR_BRIDGE.set(bridge);
+}
+
+#[inline]
+pub(crate) fn cf_attr_bridge() -> Option<&'static CfAttrBridge> {
+    CF_ATTR_BRIDGE.get()
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CGPoint {
@@ -363,6 +382,10 @@ unsafe fn as_cg_color<'a>(c: *const c_void) -> Option<&'a CGColorObj> {
     }
 }
 
+pub fn read_cg_color_rgba(c: *const c_void) -> Option<[f64; 4]> {
+    unsafe { as_cg_color(c) }.map(|col| col.rgba)
+}
+
 pub extern "C" fn cg_color_create(space: *const c_void, components: *const f64) -> *mut c_void {
     let rgba = if components.is_null() {
         [0.0, 0.0, 0.0, 1.0]
@@ -411,6 +434,105 @@ pub extern "C" fn cg_color_get_constant_color(name: *const c_void) -> *mut c_voi
         }
     }
     (&raw const BLACK_CG_COLOR) as *mut c_void
+}
+
+// ============================================================================
+// CGPath (immutable element list, produced by CTFontCreatePathForGlyph)
+// ============================================================================
+
+const CG_PATH_MAGIC: u64 = 0x4347_5041_5448_315f;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CGPathElement {
+    pub ty: i32,
+    pub points: *mut CGPoint,
+}
+
+#[repr(C)]
+struct CGPathObj {
+    magic: u64,
+    refcount: AtomicUsize,
+    elems: Vec<(i32, [CGPoint; 3])>,
+}
+
+pub fn cg_path_from_elements(elems: Vec<(i32, [CGPoint; 3])>) -> *mut c_void {
+    Box::into_raw(Box::new(CGPathObj {
+        magic: CG_PATH_MAGIC,
+        refcount: AtomicUsize::new(1),
+        elems,
+    })) as *mut c_void
+}
+
+unsafe fn as_cg_path<'a>(p: *const c_void) -> Option<&'a CGPathObj> {
+    if !is_valid_ptr_addr(p) {
+        return None;
+    }
+    let obj = unsafe { &*(p as *const CGPathObj) };
+    if obj.magic == CG_PATH_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+pub type CGPathApplierFunction = extern "C" fn(*mut c_void, *const CGPathElement);
+
+pub extern "C" fn cg_path_apply(
+    path: *const c_void,
+    info: *mut c_void,
+    func: Option<CGPathApplierFunction>,
+) {
+    let (Some(p), Some(f)) = (unsafe { as_cg_path(path) }, func) else {
+        return;
+    };
+    for (ty, pts) in &p.elems {
+        let mut local = *pts;
+        let el = CGPathElement {
+            ty: *ty,
+            points: local.as_mut_ptr(),
+        };
+        f(info, &el);
+    }
+}
+
+pub extern "C" fn cg_path_is_empty(path: *const c_void) -> u8 {
+    match unsafe { as_cg_path(path) } {
+        Some(p) if !p.elems.is_empty() => 0,
+        _ => 1,
+    }
+}
+
+pub fn retain_cg_path_if_valid(p: *mut c_void) -> bool {
+    match unsafe { as_cg_path(p) } {
+        Some(obj) => {
+            obj.refcount.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn release_cg_path_if_valid(p: *mut c_void) -> bool {
+    match unsafe { as_cg_path(p) } {
+        Some(obj) => {
+            if obj.refcount.fetch_sub(1, Ordering::Release) == 1 {
+                core::sync::atomic::fence(Ordering::Acquire);
+                unsafe { drop(Box::from_raw(p as *mut CGPathObj)) };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+pub extern "C" fn cg_path_retain(path: *mut c_void) -> *mut c_void {
+    retain_cg_path_if_valid(path);
+    path
+}
+
+pub extern "C" fn cg_path_release(path: *mut c_void) {
+    release_cg_path_if_valid(path);
 }
 
 const CG_DP_MAGIC: u64 = 0x4347_4450_524f_5631;
@@ -511,6 +633,17 @@ unsafe fn as_bitmap_ctx<'a>(ctx: *mut c_void) -> Option<&'a mut CGBitmapCtx> {
         Some(c)
     } else {
         None
+    }
+}
+
+pub(crate) fn is_valid_bitmap_ctx(ctx: *const c_void) -> bool {
+    unsafe { as_bitmap_ctx(ctx as *mut c_void) }.is_some_and(|c| !c.data_ptr.is_null() && c.width > 0 && c.height > 0)
+}
+
+pub(crate) fn advance_text_position(ctx: *mut c_void, dx: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.text_matrix.tx += dx;
+        c.text_pos.x += dx;
     }
 }
 
@@ -1927,9 +2060,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGImageSourceCreateWithData", cg_return_null);
     reg!("_CGPathCreateMutable", cg_return_null);
     reg!("_CGPathCreateWithRoundedRect", cg_return_null);
-    reg!("_CGPathIsEmpty", cg_return_one_u8);
+    reg!("_CGPathIsEmpty", cg_path_is_empty);
     reg!("_CGPathAddRect", cg_noop_void);
-    reg!("_CGPathApply", cg_noop_void);
+    reg!("_CGPathApply", cg_path_apply);
+    reg!("_CGPathRetain", cg_path_retain);
+    reg!("_CGPathRelease", cg_path_release);
 
     // IOSurface
     reg!("_IOSurfaceCreate", io_surface_create);
@@ -2017,6 +2152,9 @@ mod tests {
         // row 1 (bottom): Blue,  White
         let src: [u8; 16] = [
             0, 0, 255, 255, 0, 255, 0, 255, // top-left Red, top-right Green
+}
+
+pub extern "C" fn cg_bitmap_context_get_bpr(ctx: *const c_void) -> usiz
             255, 0, 0, 255, 255, 255, 255, 255, // bottom-left Blue, bottom-right White
         ];
         let dp = cg_data_provider_create_with_data(

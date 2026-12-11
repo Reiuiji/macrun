@@ -1,6 +1,7 @@
 //! Userspace Mach-O dynamic linker, runtime `dlopen`/`dlsym`/`dladdr`, and `.app` bundle resolver.
 
 pub mod bundle;
+pub mod crash;
 pub mod loader;
 pub mod runtime;
 pub mod unwind;
@@ -14,5 +15,5 @@ pub use loader::{
 pub use runtime::{
     DarwinDlInfo, init_runtime, rt_dladdr, rt_dlclose, rt_dlerror, rt_dlopen, rt_dlsym,
     rt_dyld_get_image_header, rt_dyld_get_image_name, rt_dyld_get_image_vmaddr_slide,
-    rt_dyld_image_count,
+    rt_dyld_image_count, try_rt_dladdr, try_rt_dladdr_with_slide,
 };

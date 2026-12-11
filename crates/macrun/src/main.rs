@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+mod monitor;
+
 use darwin_dyld::{
     SymbolResolver, audit_transitive_symbols, init_runtime, is_system_dylib,
     load_macho_process_with_prefix, resolve_app_bundle,
@@ -40,8 +42,9 @@ fn usage() {
         "macrun — Pure-userspace macOS ABI translator & Bottles/Lutris runner for Linux\n\
          \n\
          USAGE:\n\
-         \tmacrun run [--prefix <dir>] [--macos <ver>] [--trace-syscalls] [--verbose] <macho|.app|AppName|/Applications/...|.macrun.exe> [args...]\n\
+         \tmacrun run [--prefix <dir>] [--macos <ver>] [--trace-syscalls] [--verbose] [--monitor] [--timeout <secs>] [--out <file>] [--json] <macho|.app|AppName|/Applications/...|.macrun.exe> [args...]\n\
          \tmacrun inspect [--prefix <dir>] <macho|.app|AppName|/Applications/...|.macrun.exe>\n\
+         \tmacrun analyze [--prefix <dir>] [--macos <ver>] [--monitor] [--timeout <secs>] [--out <file>] [--json] <macho|.app|AppName|/Applications/...|.macrun.exe> [args...]\n\
          \tmacrun install [--prefix <dir>] [--skip <substr>] [--verbose] <file.zip|file.dmg|file.pkg|App.app>\n\
          \tmacrun settings [--prefix <dir>] [--json]\n\
          \tmacrun ui [args...]\n\
@@ -56,7 +59,7 @@ fn usage() {
          \tmacrun version <presets|list|create|info|delete> [args...]\n\
          \tmacrun integrate [--target <dir>] [--version <ver> | --all-versions]\n\
          \tmacrun lutris-yaml <app-name> <slug> [installer-hint]\n\
-         \tmacrun doctor\n"
+         \tmacrun doctor [--prefix <dir>] [--target <app>] [--monitor] [--latest] [--timeout <secs>] [--out <file>] [--json]\n"
     );
 }
 
@@ -101,83 +104,164 @@ fn resolve_target_binary(prefix: &PrefixLayout, raw_arg: &str) -> Result<PathBuf
     }
 }
 
-fn cmd_doctor() -> ExitCode {
-    println!("macrun host environment check:");
-    println!("  Host arch:      {}", env::consts::ARCH);
-    println!("  Host OS:        {}", env::consts::OS);
+fn cmd_doctor(args: Vec<String>) -> ExitCode {
+    let mut explicit_prefix: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut monitor_mode = false;
+    let mut latest_mode = false;
+    let mut timeout_secs: Option<u64> = None;
+    let mut out_file: Option<PathBuf> = None;
+    let mut json_mode = false;
 
-    let resolver = LibSystemResolver::new();
-    println!(
-        "  Native thunks:  {} registered (libSystem, libobjc, CoreFoundation, libdispatch, C++ ABI)",
-        resolver.symbol_count()
-    );
-    println!(
-        "  Host libz:      {}",
-        if resolver.has_host_libz() {
-            "OK (libz.so.1 bridged)"
-        } else {
-            "not found"
-        }
-    );
-    println!(
-        "  Host libc++:    {}",
-        if resolver.has_host_libcxx() {
-            "OK (libc++.so.1 bridged)"
-        } else {
-            "not installed (optional: install libcxx/libc++ for native C++ std::__1 bridging)"
-        }
-    );
-
-    let targets = detect_runner_targets();
-    if targets.is_empty() {
-        println!("  Runners found:  none detected (pass --target to `macrun integrate`)");
-    } else {
-        println!("  Runner targets:");
-        for (label, dir) in &targets {
-            let installed = dir.join("bin").join("macrun-bin").is_file();
-            println!(
-                "    - {:<18} {} [{}]",
-                label,
-                dir.display(),
-                if installed { "installed" } else { "available" }
-            );
-        }
-    }
-
-    if let Ok(versions) = MacOsVersionEnv::list(None) {
-        if !versions.is_empty() {
-            println!("  macOS versions ({}):", default_versions_dir().display());
-            for v in &versions {
-                println!(
-                    "    - {:<14} macOS {} ({}, Darwin {}, Build {})",
-                    v.id,
-                    v.profile.product_version(),
-                    v.profile.marketing_name,
-                    v.profile.darwin_release,
-                    v.profile.build_version
-                );
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix" if i + 1 < args.len() => {
+                explicit_prefix = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--target" if i + 1 < args.len() => {
+                target = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--monitor" => {
+                monitor_mode = true;
+                i += 1;
+            }
+            "--latest" => {
+                latest_mode = true;
+                i += 1;
+            }
+            "--timeout" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) => timeout_secs = Some(v),
+                    Err(_) => {
+                        eprintln!("macrun doctor: invalid --timeout value '{}'", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown doctor option: {other}");
+                usage();
+                return ExitCode::FAILURE;
             }
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    match check_sud_support() {
-        Ok(()) => {
-            println!("  Linux SUD:      OK (PR_SET_SYSCALL_USER_DISPATCH supported)");
-            println!("  x86_64 backend: READY");
-            println!("  arm64 backend:  seam ready (CPU translator not yet attached)");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("  Linux SUD:      FAILED ({e})");
-            ExitCode::FAILURE
+    monitor::run_doctor_extended(
+        explicit_prefix,
+        target,
+        monitor_mode,
+        latest_mode,
+        timeout_secs,
+        out_file,
+        json_mode,
+    )
+}
+
+fn cmd_analyze(args: Vec<String>) -> ExitCode {
+    let mut explicit_prefix: Option<PathBuf> = None;
+    let mut macos_spec: Option<String> = None;
+    let mut monitor_mode = false;
+    let mut timeout_secs: Option<u64> = None;
+    let mut out_file: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut target: Option<String> = None;
+    let mut target_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix" if i + 1 < args.len() => {
+                explicit_prefix = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--macos" if i + 1 < args.len() => {
+                macos_spec = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--monitor" => {
+                monitor_mode = true;
+                i += 1;
+            }
+            "--timeout" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) => timeout_secs = Some(v),
+                    Err(_) => {
+                        eprintln!("macrun analyze: invalid --timeout value '{}'", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--" => {
+                i += 1;
+                if i < args.len() {
+                    target = Some(args[i].clone());
+                    target_args.extend(args[i + 1..].iter().cloned());
+                }
+                break;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("unknown analyze option: {other}");
+                usage();
+                return ExitCode::FAILURE;
+            }
+            other => {
+                target = Some(other.to_string());
+                target_args.extend(args[i + 1..].iter().cloned());
+                break;
+            }
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        eprintln!("  x86_64 native backend requires an x86_64 Linux host.");
-        ExitCode::FAILURE
+    let Some(raw_target) = target else {
+        usage();
+        return ExitCode::FAILURE;
+    };
+
+    if monitor_mode {
+        monitor::run_monitored_session(monitor::MonitorOptions {
+            explicit_prefix,
+            macos_spec,
+            target: raw_target,
+            target_args,
+            timeout_secs,
+            out_file,
+            json_mode,
+            trace_syscalls: false,
+            verbose: false,
+        })
+    } else {
+        monitor::run_analyze(
+            explicit_prefix,
+            macos_spec,
+            &raw_target,
+            out_file,
+            json_mode,
+        )
     }
 }
 
@@ -1342,6 +1426,10 @@ fn cmd_run(mut args: Vec<String>) -> ExitCode {
     let mut verbose = false;
     let mut explicit_prefix: Option<PathBuf> = None;
     let mut explicit_macos: Option<String> = None;
+    let mut monitor_mode = false;
+    let mut timeout_secs: Option<u64> = None;
+    let mut out_file: Option<PathBuf> = None;
+    let mut json_mode = false;
 
     while !args.is_empty() {
         match args[0].as_str() {
@@ -1361,6 +1449,29 @@ fn cmd_run(mut args: Vec<String>) -> ExitCode {
                 args.remove(0);
                 explicit_macos = Some(args.remove(0));
             }
+            "--monitor" => {
+                monitor_mode = true;
+                args.remove(0);
+            }
+            "--timeout" if args.len() >= 2 => {
+                args.remove(0);
+                let raw = args.remove(0);
+                match raw.parse::<u64>() {
+                    Ok(v) => timeout_secs = Some(v),
+                    Err(_) => {
+                        eprintln!("macrun run: invalid --timeout value '{raw}'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--out" if args.len() >= 2 => {
+                args.remove(0);
+                out_file = Some(PathBuf::from(args.remove(0)));
+            }
+            "--json" => {
+                json_mode = true;
+                args.remove(0);
+            }
             "--" => {
                 args.remove(0);
                 break;
@@ -1372,6 +1483,21 @@ fn cmd_run(mut args: Vec<String>) -> ExitCode {
     if args.is_empty() {
         usage();
         return ExitCode::FAILURE;
+    }
+
+    if monitor_mode {
+        let target = args.remove(0);
+        return monitor::run_monitored_session(monitor::MonitorOptions {
+            explicit_prefix,
+            macos_spec: explicit_macos,
+            target,
+            target_args: args,
+            timeout_secs,
+            out_file,
+            json_mode,
+            trace_syscalls,
+            verbose,
+        });
     }
 
     darwin_sys::set_syscall_tracing(trace_syscalls);
@@ -1546,6 +1672,24 @@ fn cmd_run(mut args: Vec<String>) -> ExitCode {
     let mut guest_argv = Vec::with_capacity(args.len());
     guest_argv.push(target.to_string_lossy().into_owned());
     guest_argv.extend(args.into_iter().skip(1));
+
+    // Ensure MACRUN_CRASH_DIR defaults to <prefix>/crashes (or default_crash_dir(None)) and is
+    // exported to both host env and guest_env so spawned child processes (e.g. QtWebEngineProcess)
+    // write crash reports into the active crash directory.
+    let crash_dir_unset = env::var("MACRUN_CRASH_DIR")
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    if crash_dir_unset {
+        let crash_dir = if prefix_opt.is_some() || explicit_prefix.is_some() {
+            darwin_dyld::crash::default_crash_dir(Some(&prefix.root))
+        } else {
+            darwin_dyld::crash::default_crash_dir(None)
+        };
+        let _ = fs::create_dir_all(&crash_dir);
+        unsafe {
+            env::set_var("MACRUN_CRASH_DIR", crash_dir.as_os_str());
+        }
+    }
 
     let guest_env: Vec<String> = if prefix_opt.is_some() {
         let mut envs: Vec<String> = env::vars()
@@ -1850,7 +1994,8 @@ fn main() -> ExitCode {
 
     let sub = args.remove(0);
     match sub.as_str() {
-        "doctor" => cmd_doctor(),
+        "doctor" => cmd_doctor(args),
+        "analyze" => cmd_analyze(args),
         "settings" => cmd_settings(args),
         "ui" => cmd_ui(args),
         "prefix" => cmd_prefix(args),

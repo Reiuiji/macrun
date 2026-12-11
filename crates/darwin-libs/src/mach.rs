@@ -24,6 +24,120 @@ const NR_CLOSE: u64 = 3;
 const NR_SCHED_YIELD: u64 = 24;
 const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 
+// Linux socket / epoll / eventfd FFI & constants for cross-process Mach IPC
+const AF_UNIX: c_int = 1;
+const SOCK_STREAM_OR_SEQPACKET: c_int = 5; // SOCK_SEQPACKET
+const SOCK_NONBLOCK: c_int = 0o4000;
+const SOCK_CLOEXEC: c_int = 0o2000000;
+const SOL_SOCKET: c_int = 1;
+const SCM_RIGHTS: c_int = 1;
+const MSG_PEEK: c_int = 0x2;
+const MSG_TRUNC: c_int = 0x20;
+const MSG_DONTWAIT: c_int = 0x40;
+const MSG_NOSIGNAL: c_int = 0x4000;
+const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+
+const EPOLLIN: u32 = 0x001;
+const EPOLLERR: u32 = 0x008;
+const EPOLLHUP: u32 = 0x010;
+const EPOLL_CTL_ADD: c_int = 1;
+const EPOLL_CTL_DEL: c_int = 2;
+const EPOLL_CLOEXEC: c_int = 0o2000000;
+const EFD_CLOEXEC: c_int = 0o2000000;
+const EFD_NONBLOCK: c_int = 0o4000;
+
+const LINUX_EINTR: c_int = 4;
+const LINUX_EAGAIN: c_int = 11;
+const LINUX_EPIPE: c_int = 32;
+const LINUX_ECONNRESET: c_int = 104;
+const LINUX_ENOTCONN: c_int = 107;
+const POLLOUT: i16 = 0x004;
+
+// Complex mach_msg descriptor constants (#pragma pack(4))
+pub const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
+const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
+const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
+const MACH_MSG_OOL_PORTS_DESCRIPTOR: u8 = 2;
+const MACH_MSG_OOL_VOLATILE_DESCRIPTOR: u8 = 3;
+
+const WIRE_MAGIC: u32 = 0x4d41_4348; // "MACH"
+const WIRE_VERSION: u16 = 1;
+const WIRE_INLINE_OOL_LIMIT: usize = 32 * 1024;
+
+const TRANSFER_KIND_SEND: u8 = 0;
+const TRANSFER_KIND_RECEIVE: u8 = 1;
+const TRANSFER_KIND_MEMORY_ENTRY: u8 = 2;
+const TRANSFER_KIND_FILE_PORT: u8 = 3;
+const TRANSFER_KIND_NULL_OR_DEAD: u8 = 4;
+
+#[repr(C)]
+struct SockAddrUn {
+    sun_family: u16,
+    sun_path: [u8; 108],
+}
+
+#[repr(C)]
+struct Iovec {
+    iov_base: *mut c_void,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct Msghdr {
+    msg_name: *mut c_void,
+    msg_namelen: u32,
+    msg_iov: *mut Iovec,
+    msg_iovlen: usize,
+    msg_control: *mut c_void,
+    msg_controllen: usize,
+    msg_flags: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Cmsghdr {
+    cmsg_len: usize,
+    cmsg_level: c_int,
+    cmsg_type: c_int,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+#[derive(Clone, Copy, Default)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[link(name = "c")]
+unsafe extern "C" {
+    fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+    fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+    fn bind(sockfd: c_int, addr: *const u8, addrlen: u32) -> c_int;
+    fn listen(sockfd: c_int, backlog: c_int) -> c_int;
+    fn accept4(sockfd: c_int, addr: *mut c_void, addrlen: *mut u32, flags: c_int) -> c_int;
+    fn connect(sockfd: c_int, addr: *const u8, addrlen: u32) -> c_int;
+    fn sendmsg(sockfd: c_int, msg: *const Msghdr, flags: c_int) -> isize;
+    fn recvmsg(sockfd: c_int, msg: *mut Msghdr, flags: c_int) -> isize;
+    fn poll(fds: *mut c_void, nfds: std::ffi::c_ulong, timeout: c_int) -> c_int;
+    fn epoll_create1(flags: c_int) -> c_int;
+    fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
+    fn epoll_wait(epfd: c_int, events: *mut EpollEvent, maxevents: c_int, timeout: c_int) -> c_int;
+    fn eventfd(initval: u32, flags: c_int) -> c_int;
+    fn getenv(name: *const c_char) -> *mut c_char;
+    fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
+    fn chmod(pathname: *const c_char, mode: u32) -> c_int;
+    fn unlink(pathname: *const c_char) -> c_int;
+    fn __errno_location() -> *mut c_int;
+}
+
 // ============================================================================
 // Mach Constants & Static Symbols
 // ============================================================================
@@ -123,6 +237,7 @@ const VM_FLAGS_FIXED: i32 = 0x0000;
 const VM_FLAGS_ANYWHERE: i32 = 0x0001;
 const VM_FLAGS_OVERWRITE: i32 = 0x4000;
 const MAP_MEM_NAMED_CREATE: u32 = 0x0002_0000;
+const MAP_MEM_VM_COPY: u32 = 0x0004_0000;
 
 #[unsafe(no_mangle)]
 static mut DARWIN_MACH_TASK_SELF: u32 = MACH_TASK_SELF_PORT;
@@ -175,14 +290,27 @@ pub struct AuditToken {
 enum PortKind {
     Normal,
     PortSet(Vec<u32>),
-    MemoryEntry { fd: c_int, max_prot: u32 },
+    MemoryEntry {
+        fd: c_int,
+        max_prot: u32,
+        base_offset: u64,
+    },
     FilePort(c_int),
     ThreadPort(usize),
+    RemoteSend { send_fd: c_int },
+}
+
+#[derive(Debug, Clone)]
+enum StoredOol {
+    Empty { desc_index: usize },
+    Bytes { desc_index: usize, data: Vec<u8> },
+    Ports { desc_index: usize, ports: Vec<u32> },
 }
 
 #[derive(Debug, Clone)]
 struct StoredMachMsg {
     bytes: Vec<u8>,
+    ools: Vec<StoredOol>,
     seqno: u32,
     sender_remote_disp: u32,
     sender_local_disp: u32,
@@ -202,6 +330,8 @@ struct MachPortEntry {
     urefs_send: u32,
     urefs_send_once: u32,
     urefs_dead_name: u32,
+    remote_recv_fds: usize,
+    forwarding_queued: bool,
     qlimit: u32,
     context: u64,
     guarded: bool,
@@ -221,6 +351,8 @@ impl MachPortEntry {
             urefs_send: 0,
             urefs_send_once: 0,
             urefs_dead_name: 0,
+            remote_recv_fds: 0,
+            forwarding_queued: false,
             qlimit: 5,
             context: 0,
             guarded: false,
@@ -238,6 +370,7 @@ impl MachPortEntry {
             || self.urefs_send > 0
             || self.urefs_send_once > 0
             || self.urefs_dead_name > 0
+            || self.remote_recv_fds > 0
             || matches!(self.kind, PortKind::PortSet(_))
     }
 
@@ -269,6 +402,7 @@ struct MachPortSpace {
     next_port: u32,
     ports: HashMap<u32, MachPortEntry>,
     bootstrap_services: HashMap<String, u32>,
+    service_sockets: HashMap<u32, String>,
     thread_ports: HashMap<usize, u32>,
 }
 
@@ -290,6 +424,7 @@ impl MachPortSpace {
             next_port: 0x0603,
             ports,
             bootstrap_services: HashMap::new(),
+            service_sockets: HashMap::new(),
             thread_ports: HashMap::new(),
         }
     }
@@ -307,7 +442,7 @@ impl MachPortSpace {
         }
     }
 
-    fn cleanup_if_empty(&mut self, name: u32) {
+    fn cleanup_if_empty(&mut self, name: u32) -> (bool, Option<String>) {
         if matches!(
             name,
             MACH_PORT_NULL
@@ -317,14 +452,17 @@ impl MachPortSpace {
                 | MACH_BOOTSTRAP_PORT
                 | MACH_CLOCK_SYSTEM_PORT
         ) {
-            return;
+            return (false, None);
         }
+        let has_listener = self.service_sockets.contains_key(&name);
         let remove = self
             .ports
             .get(&name)
-            .is_some_and(|e| !e.has_any_right());
+            .is_some_and(|e| !e.has_any_right() && !has_listener);
         if remove {
             if let Some(entry) = self.ports.remove(&name) {
+                self.bootstrap_services.retain(|_, &mut p| p != name);
+                let sock_path = self.service_sockets.remove(&name);
                 for set_name in &entry.member_of_sets {
                     if let Some(set_entry) = self.ports.get_mut(set_name) {
                         if let PortKind::PortSet(ref mut members) = set_entry.kind {
@@ -333,16 +471,24 @@ impl MachPortSpace {
                     }
                 }
                 match entry.kind {
-                    PortKind::MemoryEntry { fd, .. } | PortKind::FilePort(fd) if fd >= 0 => unsafe {
-                        raw_syscall1(NR_CLOSE, fd as u64);
-                    },
+                    PortKind::MemoryEntry { fd, .. }
+                    | PortKind::FilePort(fd)
+                    | PortKind::RemoteSend { send_fd: fd }
+                        if fd >= 0 =>
+                    {
+                        unsafe {
+                            raw_syscall1(NR_CLOSE, fd as u64);
+                        }
+                    }
                     PortKind::ThreadPort(tid) => {
                         self.thread_ports.remove(&tid);
                     }
                     _ => {}
                 }
+                return (true, sock_path);
             }
         }
+        (false, None)
     }
 
     fn wake_port_waiters(&self, port: u32) {
@@ -423,8 +569,1939 @@ fn current_pthread_id() -> usize {
 }
 
 // ============================================================================
-// Helpers for `kqueue.rs` EVFILT_MACHPORT integration
+// Cross-Process Mach Directory, Bounded `sun_path`, Reactor & Wire Protocol
 // ============================================================================
+
+static MACH_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_env_nonempty(name: &CStr) -> Option<String> {
+    let ptr = unsafe { getenv(name.as_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+pub fn ensure_mach_dir() -> String {
+    let _guard = MACH_DIR_LOCK.lock().unwrap();
+    if let Some(existing) = read_env_nonempty(c"MACRUN_MACH_DIR") {
+        let _ = std::fs::create_dir_all(&existing);
+        return existing;
+    }
+    let pid = unsafe { raw_syscall0(NR_GETPID) } as u32;
+    let uid = unsafe { raw_syscall0(NR_GETUID) } as u32;
+
+    let mut chosen = None;
+    if let Some(xdg) = read_env_nonempty(c"XDG_RUNTIME_DIR") {
+        let cand = format!("{}/macrun-mach-{}", xdg.trim_end_matches('/'), pid);
+        if cand.len() <= 59 && std::fs::create_dir_all(&cand).is_ok() {
+            if let Ok(c_cand) = std::ffi::CString::new(cand.as_str()) {
+                unsafe { chmod(c_cand.as_ptr(), 0o700) };
+                chosen = Some(cand);
+            }
+        }
+    }
+
+    let dir = chosen.unwrap_or_else(|| {
+        let fallback = format!("/tmp/macrun-mach-{}-{}", uid, pid);
+        let _ = std::fs::create_dir_all(&fallback);
+        if let Ok(c_fb) = std::ffi::CString::new(fallback.as_str()) {
+            unsafe { chmod(c_fb.as_ptr(), 0o700) };
+        }
+        fallback
+    });
+
+    if let Ok(c_dir) = std::ffi::CString::new(dir.as_str()) {
+        unsafe { setenv(c"MACRUN_MACH_DIR".as_ptr(), c_dir.as_ptr(), 1) };
+    }
+    dir
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn service_socket_path(mach_dir: &str, service_name: &str) -> Result<String, c_int> {
+    let mut prefix = String::with_capacity(24);
+    for b in service_name.bytes() {
+        if prefix.len() >= 24 {
+            break;
+        }
+        let ch = match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => b as char,
+            _ => '_',
+        };
+        if (prefix.is_empty() && ch == '.') || (ch == '.' && prefix.ends_with('.')) {
+            prefix.push('_');
+        } else {
+            prefix.push(ch);
+        }
+    }
+    if prefix.is_empty() {
+        prefix.push_str("svc");
+    }
+    let hash = fnv1a_64(service_name.as_bytes());
+    let fname = format!("{prefix}_{hash:016x}.sock");
+    let base = mach_dir.trim_end_matches('/');
+    let full = if base.is_empty() {
+        format!("/{fname}")
+    } else {
+        format!("{base}/{fname}")
+    };
+    if full.len() >= 107 {
+        return Err(BOOTSTRAP_NO_MEMORY);
+    }
+    Ok(full)
+}
+
+fn make_sockaddr_un(path: &str) -> Result<(SockAddrUn, u32), c_int> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() >= 107 {
+        return Err(BOOTSTRAP_NO_MEMORY);
+    }
+    let mut addr = SockAddrUn {
+        sun_family: AF_UNIX as u16,
+        sun_path: [0u8; 108],
+    };
+    addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+    let len = (2 + bytes.len() + 1) as u32;
+    Ok((addr, len))
+}
+
+fn close_fd(fd: c_int) {
+    if fd >= 0 {
+        unsafe { raw_syscall1(NR_CLOSE, fd as u64) };
+    }
+}
+
+fn dup_cloexec(fd: c_int) -> Result<c_int, c_int> {
+    let ret = unsafe { raw_syscall3(NR_FCNTL, fd as u64, LINUX_F_DUPFD_CLOEXEC, 0) };
+    decode_linux_ret(ret).map(|f| f as c_int)
+}
+
+fn write_all_fd(fd: c_int, mut data: &[u8]) -> Result<(), c_int> {
+    while !data.is_empty() {
+        let ret = unsafe {
+            darwin_sys::linux::raw_syscall3(
+                darwin_sys::linux::NR_WRITE,
+                fd as u64,
+                data.as_ptr() as u64,
+                data.len() as u64,
+            )
+        };
+        match decode_linux_ret(ret) {
+            Ok(0) => return Err(LINUX_EPIPE),
+            Ok(n) => data = &data[n as usize..],
+            Err(e) if e == LINUX_EINTR => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_fd(fd: c_int, mut buf: &mut [u8]) -> Result<(), c_int> {
+    while !buf.is_empty() {
+        let ret = unsafe {
+            darwin_sys::linux::raw_syscall3(
+                darwin_sys::linux::NR_READ,
+                fd as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+            )
+        };
+        match decode_linux_ret(ret) {
+            Ok(0) => return Err(LINUX_ECONNRESET),
+            Ok(n) => buf = &mut buf[n as usize..],
+            Err(e) if e == LINUX_EINTR => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn create_memfd_with_bytes(data: &[u8]) -> Result<c_int, c_int> {
+    let fd_ret =
+        unsafe { raw_syscall2(NR_MEMFD_CREATE, c"mach_ool".as_ptr() as u64, MFD_CLOEXEC) };
+    let fd = decode_linux_ret(fd_ret)? as c_int;
+    let trunc = unsafe { raw_syscall2(NR_FTRUNCATE, fd as u64, data.len() as u64) };
+    if let Err(e) = decode_linux_ret(trunc) {
+        close_fd(fd);
+        return Err(e);
+    }
+    if let Err(e) = write_all_fd(fd, data) {
+        close_fd(fd);
+        return Err(e);
+    }
+    unsafe { raw_syscall3(darwin_sys::linux::NR_LSEEK, fd as u64, 0, 0) };
+    Ok(fd)
+}
+
+const fn cmsg_align(len: usize) -> usize {
+    (len + 7) & !7
+}
+
+const fn cmsg_space(len: usize) -> usize {
+    cmsg_align(len) + cmsg_align(core::mem::size_of::<Cmsghdr>())
+}
+
+const fn cmsg_len(len: usize) -> usize {
+    cmsg_align(core::mem::size_of::<Cmsghdr>()) + len
+}
+
+fn send_seqpacket_with_fds(
+    fd: c_int,
+    data: &[u8],
+    fds: &[c_int],
+    timeout_ms: Option<u32>,
+) -> Result<(), c_int> {
+    let mut iov = Iovec {
+        iov_base: data.as_ptr() as *mut c_void,
+        iov_len: data.len(),
+    };
+    let mut ctrl_buf: Vec<usize> = Vec::new();
+    let (ctrl_ptr, ctrl_len) = if fds.is_empty() {
+        (core::ptr::null_mut(), 0)
+    } else {
+        let data_bytes = fds.len() * core::mem::size_of::<c_int>();
+        let space = cmsg_space(data_bytes);
+        ctrl_buf.resize(space.div_ceil(core::mem::size_of::<usize>()), 0);
+        let base = ctrl_buf.as_mut_ptr() as *mut u8;
+        let hdr = Cmsghdr {
+            cmsg_len: cmsg_len(data_bytes),
+            cmsg_level: SOL_SOCKET,
+            cmsg_type: SCM_RIGHTS,
+        };
+        unsafe {
+            core::ptr::write_unaligned(base as *mut Cmsghdr, hdr);
+            let data_ptr = base.add(cmsg_align(core::mem::size_of::<Cmsghdr>()));
+            core::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, data_ptr, data_bytes);
+        }
+        (base as *mut c_void, space)
+    };
+
+    let msg = Msghdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: ctrl_ptr,
+        msg_controllen: ctrl_len,
+        msg_flags: 0,
+    };
+
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms as u64));
+    let flags = if timeout_ms.is_some() {
+        MSG_NOSIGNAL | MSG_DONTWAIT
+    } else {
+        MSG_NOSIGNAL
+    };
+
+    loop {
+        let ret = unsafe { sendmsg(fd, &raw const msg, flags) };
+        if ret >= 0 {
+            return Ok(());
+        }
+        let err = unsafe { *__errno_location() };
+        if err == LINUX_EINTR {
+            continue;
+        }
+        if err == LINUX_EAGAIN {
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(MACH_SEND_TIMED_OUT);
+                }
+                let rem_ms = dl.duration_since(now).as_millis().min(i32::MAX as u128) as c_int;
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLOUT,
+                    revents: 0,
+                };
+                let _ = unsafe { poll((&raw mut pfd) as *mut c_void, 1, rem_ms) };
+                continue;
+            }
+        }
+        if matches!(err, LINUX_EPIPE | LINUX_ECONNRESET | LINUX_ENOTCONN) {
+            return Err(MACH_SEND_INVALID_DEST);
+        }
+        return Err(MACH_SEND_INVALID_DEST);
+    }
+}
+
+struct ReactorState {
+    epfd: c_int,
+    wake_fd: c_int,
+    listeners: HashMap<c_int, u32>,
+    recv_fds: HashMap<c_int, u32>,
+    retired_fds: Vec<c_int>,
+}
+
+struct ReactorHandle {
+    state: Mutex<ReactorState>,
+}
+
+static REACTOR: OnceLock<ReactorHandle> = OnceLock::new();
+
+fn wake_reactor(wake_fd: c_int) {
+    let val: u64 = 1;
+    unsafe {
+        darwin_sys::linux::raw_syscall3(
+            darwin_sys::linux::NR_WRITE,
+            wake_fd as u64,
+            (&raw const val) as u64,
+            8,
+        );
+    }
+}
+
+fn mach_reactor() -> &'static ReactorHandle {
+    REACTOR.get_or_init(|| {
+        let epfd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+        let wake_fd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+        assert!(epfd >= 0 && wake_fd >= 0, "failed to create Mach IPC epoll/eventfd");
+        let mut ev = EpollEvent {
+            events: EPOLLIN,
+            data: wake_fd as u64,
+        };
+        let rc = unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &raw mut ev) };
+        assert_eq!(rc, 0, "failed to add wake_fd to Mach IPC epoll");
+
+        let _ = std::thread::Builder::new()
+            .name("macrun-mach-ipc".to_string())
+            .spawn(move || reactor_thread_loop(epfd, wake_fd));
+
+        ReactorHandle {
+            state: Mutex::new(ReactorState {
+                epfd,
+                wake_fd,
+                listeners: HashMap::new(),
+                recv_fds: HashMap::new(),
+                retired_fds: Vec::new(),
+            }),
+        }
+    })
+}
+
+fn reactor_register_listener(lfd: c_int, port: u32) {
+    let r = mach_reactor();
+    let mut st = r.state.lock().unwrap();
+    let mut ev = EpollEvent {
+        events: EPOLLIN,
+        data: lfd as u64,
+    };
+    if unsafe { epoll_ctl(st.epfd, EPOLL_CTL_ADD, lfd, &raw mut ev) } == 0 {
+        st.listeners.insert(lfd, port);
+        wake_reactor(st.wake_fd);
+    } else {
+        close_fd(lfd);
+    }
+}
+
+fn reactor_register_recv_fd(rfd: c_int, port: u32) {
+    let r = mach_reactor();
+    let mut st = r.state.lock().unwrap();
+    let mut ev = EpollEvent {
+        events: EPOLLIN | EPOLLHUP,
+        data: rfd as u64,
+    };
+    if unsafe { epoll_ctl(st.epfd, EPOLL_CTL_ADD, rfd, &raw mut ev) } == 0 {
+        st.recv_fds.insert(rfd, port);
+        wake_reactor(st.wake_fd);
+    } else {
+        close_fd(rfd);
+    }
+}
+
+fn reactor_unregister_port(port: u32) {
+    let Some(r) = REACTOR.get() else {
+        return;
+    };
+    let mut st = r.state.lock().unwrap();
+    let epfd = st.epfd;
+    let lfds: Vec<c_int> = st
+        .listeners
+        .iter()
+        .filter_map(|(&fd, &p)| if p == port { Some(fd) } else { None })
+        .collect();
+    for fd in lfds {
+        st.listeners.remove(&fd);
+        unsafe { epoll_ctl(epfd, EPOLL_CTL_DEL, fd, core::ptr::null_mut()) };
+        st.retired_fds.push(fd);
+    }
+    let rfds: Vec<c_int> = st
+        .recv_fds
+        .iter()
+        .filter_map(|(&fd, &p)| if p == port { Some(fd) } else { None })
+        .collect();
+    for fd in rfds {
+        st.recv_fds.remove(&fd);
+        unsafe { epoll_ctl(epfd, EPOLL_CTL_DEL, fd, core::ptr::null_mut()) };
+        st.retired_fds.push(fd);
+    }
+    wake_reactor(st.wake_fd);
+}
+
+fn reactor_retire_fd(fd: c_int, is_listener: bool) {
+    let retired_recv_port = {
+        let r = mach_reactor();
+        let mut st = r.state.lock().unwrap();
+        if is_listener {
+            if st.listeners.remove(&fd).is_some() {
+                unsafe { epoll_ctl(st.epfd, EPOLL_CTL_DEL, fd, core::ptr::null_mut()) };
+                close_fd(fd);
+            }
+            None
+        } else if let Some(port) = st.recv_fds.remove(&fd) {
+            unsafe { epoll_ctl(st.epfd, EPOLL_CTL_DEL, fd, core::ptr::null_mut()) };
+            close_fd(fd);
+            Some(port)
+        } else {
+            None
+        }
+    };
+    if let Some(port) = retired_recv_port {
+        let g = mach_global();
+        let mut space = g.space.lock().unwrap();
+        if let Some(entry) = space.ports.get_mut(&port) {
+            entry.remote_recv_fds = entry.remote_recv_fds.saturating_sub(1);
+            let _ = space.cleanup_if_empty(port);
+            g.cvar.notify_all();
+        }
+    }
+}
+
+fn reactor_thread_loop(epfd: c_int, wake_fd: c_int) {
+    let mut events = [EpollEvent::default(); 64];
+    let mut ctrl_buf = [0usize; cmsg_space(256 * 4) / core::mem::size_of::<usize>() + 4];
+    let mut data_buf = vec![0u8; 64 * 1024];
+
+    loop {
+        let n = unsafe { epoll_wait(epfd, events.as_mut_ptr(), events.len() as c_int, -1) };
+        if n < 0 {
+            let err = unsafe { *__errno_location() };
+            if err == LINUX_EINTR {
+                continue;
+            }
+            break;
+        }
+
+        for ev in &events[..n as usize] {
+            let fd = ev.data as c_int;
+            let ev_flags = ev.events;
+            if fd == wake_fd {
+                let mut sink = [0u8; 64];
+                loop {
+                    let r = unsafe {
+                        darwin_sys::linux::raw_syscall3(
+                            darwin_sys::linux::NR_READ,
+                            wake_fd as u64,
+                            sink.as_mut_ptr() as u64,
+                            sink.len() as u64,
+                        )
+                    };
+                    if r <= 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let (listener_port, recv_port) = {
+                let r = mach_reactor();
+                let st = r.state.lock().unwrap();
+                (st.listeners.get(&fd).copied(), st.recv_fds.get(&fd).copied())
+            };
+
+            if let Some(port) = listener_port {
+                loop {
+                    let conn = unsafe {
+                        accept4(
+                            fd,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            SOCK_NONBLOCK | SOCK_CLOEXEC,
+                        )
+                    };
+                    if conn < 0 {
+                        let err = unsafe { *__errno_location() };
+                        if err == LINUX_EINTR {
+                            continue;
+                        }
+                        break;
+                    }
+                    let accepted = {
+                        let g = mach_global();
+                        let mut space = g.space.lock().unwrap();
+                        if let Some(entry) = space.ports.get_mut(&port) {
+                            entry.remote_recv_fds += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if accepted {
+                        reactor_register_recv_fd(conn, port);
+                    } else {
+                        close_fd(conn);
+                    }
+                }
+                if (ev_flags & (EPOLLERR | EPOLLHUP)) != 0 {
+                    reactor_retire_fd(fd, true);
+                }
+                continue;
+            }
+
+            if let Some(port) = recv_port {
+                let mut eof = false;
+                loop {
+                    // Peek packet size so large inline messages never truncate
+                    let mut peek_byte = [0u8; 1];
+                    let mut peek_iov = Iovec {
+                        iov_base: peek_byte.as_mut_ptr() as *mut c_void,
+                        iov_len: peek_byte.len(),
+                    };
+                    let mut peek_hdr = Msghdr {
+                        msg_name: core::ptr::null_mut(),
+                        msg_namelen: 0,
+                        msg_iov: &raw mut peek_iov,
+                        msg_iovlen: 1,
+                        msg_control: core::ptr::null_mut(),
+                        msg_controllen: 0,
+                        msg_flags: 0,
+                    };
+                    let peek_len = unsafe {
+                        recvmsg(fd, &raw mut peek_hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)
+                    };
+                    if peek_len < 0 {
+                        let err = unsafe { *__errno_location() };
+                        if err == LINUX_EINTR {
+                            continue;
+                        }
+                        if err == LINUX_EAGAIN {
+                            break;
+                        }
+                        eof = true;
+                        break;
+                    }
+                    if peek_len == 0 {
+                        eof = true;
+                        break;
+                    }
+                    let need = peek_len as usize;
+                    if need > data_buf.len() {
+                        data_buf.resize(need, 0);
+                    }
+
+                    let mut iov = Iovec {
+                        iov_base: data_buf.as_mut_ptr() as *mut c_void,
+                        iov_len: data_buf.len(),
+                    };
+                    let mut msg = Msghdr {
+                        msg_name: core::ptr::null_mut(),
+                        msg_namelen: 0,
+                        msg_iov: &raw mut iov,
+                        msg_iovlen: 1,
+                        msg_control: ctrl_buf.as_mut_ptr() as *mut c_void,
+                        msg_controllen: ctrl_buf.len() * core::mem::size_of::<usize>(),
+                        msg_flags: 0,
+                    };
+                    let ret = unsafe { recvmsg(fd, &raw mut msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) };
+                    if ret < 0 {
+                        let err = unsafe { *__errno_location() };
+                        if err == LINUX_EINTR {
+                            continue;
+                        }
+                        if err == LINUX_EAGAIN {
+                            break;
+                        }
+                        eof = true;
+                        break;
+                    }
+                    if ret == 0 {
+                        eof = true;
+                        break;
+                    }
+
+                    let mut scm_fds = Vec::new();
+                    let ctrl_base = ctrl_buf.as_ptr() as *const u8;
+                    let mut off = 0usize;
+                    let c_hdr_size = cmsg_align(core::mem::size_of::<Cmsghdr>());
+                    while off + c_hdr_size <= msg.msg_controllen {
+                        let chdr =
+                            unsafe { core::ptr::read_unaligned(ctrl_base.add(off) as *const Cmsghdr) };
+                        if chdr.cmsg_len < c_hdr_size || off + chdr.cmsg_len > msg.msg_controllen {
+                            break;
+                        }
+                        if chdr.cmsg_level == SOL_SOCKET && chdr.cmsg_type == SCM_RIGHTS {
+                            let n_fds = (chdr.cmsg_len - c_hdr_size) / core::mem::size_of::<c_int>();
+                            let data_ptr = unsafe { ctrl_base.add(off + c_hdr_size) };
+                            for i in 0..n_fds {
+                                let rfd = unsafe {
+                                    core::ptr::read_unaligned(data_ptr.add(i * 4) as *const c_int)
+                                };
+                                scm_fds.push(rfd);
+                            }
+                        }
+                        off += cmsg_align(chdr.cmsg_len);
+                    }
+
+                    deliver_wire_frame(port, &data_buf[..ret as usize], &scm_fds);
+                }
+
+                if eof || (ev_flags & (EPOLLHUP | EPOLLERR)) != 0 {
+                    reactor_retire_fd(fd, false);
+                }
+            }
+        }
+
+        // Safely close any FDs retired by unregister_port once outside recvmsg/accept4
+        let to_close = {
+            let r = mach_reactor();
+            let mut st = r.state.lock().unwrap();
+            core::mem::take(&mut st.retired_fds)
+        };
+        for fd in to_close {
+            close_fd(fd);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WirePortTransfer {
+    desc_index: u32,
+    ool_port_index: u32,
+    kind: u8,
+    disposition: u8,
+    max_prot: u32,
+    fd_index: i32,
+    mem_offset: u64,
+}
+
+enum OutgoingOol {
+    Inline { desc_index: u32, bytes: Vec<u8> },
+}
+
+struct PreparedWireMsg {
+    sender_pid: u32,
+    sender_uid: u32,
+    sender_euid: u32,
+    sender_gid: u32,
+    sender_egid: u32,
+    remote_disp: u32,
+    local_disp: u32,
+    has_reply_port: u8,
+    reply_port_disp: u8,
+    msg_bytes: Vec<u8>,
+    port_transfers: Vec<WirePortTransfer>,
+    ools: Vec<OutgoingOol>,
+    fds_to_send: Vec<c_int>,
+    dealloc_ranges: Vec<(u64, u64)>,
+    new_recv_fds: Vec<(c_int, u32)>,
+    pending_forwards: Vec<(c_int, u32, Vec<StoredMachMsg>)>,
+}
+
+fn descriptor_byte_size(desc_type: u8) -> Result<usize, c_int> {
+    match desc_type {
+        MACH_MSG_PORT_DESCRIPTOR => Ok(12),
+        MACH_MSG_OOL_DESCRIPTOR
+        | MACH_MSG_OOL_PORTS_DESCRIPTOR
+        | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => Ok(16),
+        _ => Err(MACH_SEND_INVALID_DATA),
+    }
+}
+
+fn compute_descriptor_offsets(bytes: &[u8]) -> Result<Vec<usize>, c_int> {
+    if bytes.len() < 28 {
+        return Err(MACH_SEND_INVALID_DATA);
+    }
+    let desc_count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+    if desc_count > (bytes.len() - 28) / 12 {
+        return Err(MACH_SEND_INVALID_DATA);
+    }
+    let mut offsets = Vec::with_capacity(desc_count);
+    let mut off = 28usize;
+    for _ in 0..desc_count {
+        if off.checked_add(12).is_none_or(|end| end > bytes.len()) {
+            return Err(MACH_SEND_INVALID_DATA);
+        }
+        let desc_type = bytes[off + 11];
+        let dlen = descriptor_byte_size(desc_type)?;
+        if off.checked_add(dlen).is_none_or(|end| end > bytes.len()) {
+            return Err(MACH_SEND_INVALID_DATA);
+        }
+        offsets.push(off);
+        off += dlen;
+    }
+    Ok(offsets)
+}
+
+#[derive(Clone, Copy)]
+enum SimPortKind {
+    Normal,
+    MemoryEntryOrFile,
+    RemoteSend,
+}
+
+#[derive(Clone, Copy)]
+struct SimPortState {
+    kind: SimPortKind,
+    send: u32,
+    send_once: u32,
+    receive: u32,
+}
+
+fn validate_port_transfer_step(
+    space: &MachPortSpace,
+    sim: &mut HashMap<u32, SimPortState>,
+    port: u32,
+    disp: u32,
+    allow_inproc_dest_copy_on_recv: bool,
+) -> Result<(), c_int> {
+    if port == MACH_PORT_NULL || port == MACH_PORT_DEAD {
+        return Ok(());
+    }
+    let st = if let Some(existing) = sim.get_mut(&port) {
+        existing
+    } else {
+        let Some(entry) = space.ports.get(&port) else {
+            return Err(MACH_SEND_INVALID_DATA);
+        };
+        let kind = match entry.kind {
+            PortKind::Normal => SimPortKind::Normal,
+            PortKind::MemoryEntry { .. } | PortKind::FilePort(_) => SimPortKind::MemoryEntryOrFile,
+            PortKind::RemoteSend { .. } => SimPortKind::RemoteSend,
+            PortKind::PortSet(_) | PortKind::ThreadPort(_) => return Err(MACH_SEND_INVALID_DATA),
+        };
+        sim.insert(
+            port,
+            SimPortState {
+                kind,
+                send: entry.urefs_send,
+                send_once: entry.urefs_send_once,
+                receive: entry.urefs_receive,
+            },
+        );
+        sim.get_mut(&port).unwrap()
+    };
+
+    if allow_inproc_dest_copy_on_recv {
+        match disp {
+            MACH_MSG_TYPE_MOVE_SEND => {
+                if st.send == 0 {
+                    return Err(MACH_SEND_INVALID_DEST);
+                }
+                st.send -= 1;
+                return Ok(());
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if st.send_once == 0 {
+                    return Err(MACH_SEND_INVALID_DEST);
+                }
+                st.send_once -= 1;
+                return Ok(());
+            }
+            _ => {
+                if st.send == 0 && st.send_once == 0 && st.receive == 0 {
+                    return Err(MACH_SEND_INVALID_DEST);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    match st.kind {
+        SimPortKind::MemoryEntryOrFile => match disp {
+            MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+                if st.send == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+            }
+            MACH_MSG_TYPE_MOVE_SEND => {
+                if st.send == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+                st.send -= 1;
+            }
+            _ => return Err(MACH_SEND_INVALID_DATA),
+        },
+        SimPortKind::RemoteSend => match disp {
+            MACH_MSG_TYPE_COPY_SEND => {
+                if st.send == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+            }
+            MACH_MSG_TYPE_MOVE_SEND => {
+                if st.send == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+                st.send -= 1;
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if st.send_once == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+                st.send_once -= 1;
+            }
+            _ => return Err(MACH_SEND_INVALID_DATA),
+        },
+        SimPortKind::Normal => match disp {
+            MACH_MSG_TYPE_MOVE_RECEIVE => {
+                if st.receive == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+                st.receive -= 1;
+                st.kind = SimPortKind::RemoteSend;
+            }
+            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                if st.receive == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+            }
+            MACH_MSG_TYPE_COPY_SEND => {
+                if st.send == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+            }
+            MACH_MSG_TYPE_MOVE_SEND => {
+                if st.send == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+                st.send -= 1;
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if st.send_once == 0 {
+                    return Err(MACH_SEND_INVALID_DATA);
+                }
+                st.send_once -= 1;
+            }
+            _ => return Err(MACH_SEND_INVALID_DATA),
+        },
+    }
+    Ok(())
+}
+
+enum ExportSlot {
+    ReplyPort,
+    PortDesc { desc_index: u32 },
+    OolPort { desc_index: u32, ool_port_index: u32 },
+}
+
+enum StagedPortMutation {
+    DecrementSend { port: u32 },
+    DecrementSendOnce { port: u32 },
+    AddRemoteRecvFd { port: u32 },
+    MoveReceiveNormal {
+        port: u32,
+        send_fd: c_int,
+        dup_fwd_fd: Option<c_int>,
+    },
+}
+
+fn prepare_wire_msg_from_raw(
+    space: &mut MachPortSpace,
+    msg_bytes: Vec<u8>,
+    remote_disp: u32,
+    local_disp: u32,
+    reply_port: u32,
+    sender_pid: u32,
+    sender_uid: u32,
+    sender_euid: u32,
+    sender_gid: u32,
+    sender_egid: u32,
+    pre_ools: Option<&[StoredOol]>,
+    dest_check: Option<(u32, u32)>,
+) -> Result<PreparedWireMsg, c_int> {
+    if msg_bytes.len() < core::mem::size_of::<MachMsgHeader>() {
+        return Err(MACH_SEND_INVALID_HEADER);
+    }
+
+    let is_forwarding = pre_ools.is_some();
+    let hdr = unsafe { core::ptr::read_unaligned(msg_bytes.as_ptr() as *const MachMsgHeader) };
+
+    let mut ools = Vec::new();
+    let mut dealloc_ranges = Vec::new();
+    let mut export_requests: Vec<(ExportSlot, u32, u32, u32)> = Vec::new();
+
+    if reply_port != MACH_PORT_NULL && local_disp != 0 {
+        let export_disp = if is_forwarding {
+            translate_sent_right_to_received(local_disp)
+        } else {
+            local_disp
+        };
+        export_requests.push((ExportSlot::ReplyPort, reply_port, export_disp, local_disp));
+    }
+
+    // Phase 1: Validate descriptor offsets, types, and non-null OOL pointers, and copy OOL data
+    // BEFORE mutating any port rights or allocating any FDs.
+    if (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 {
+        let desc_offsets = compute_descriptor_offsets(&msg_bytes)?;
+        for (desc_index, &off) in desc_offsets.iter().enumerate() {
+            let desc_type = msg_bytes[off + 11];
+            match desc_type {
+                MACH_MSG_PORT_DESCRIPTOR => {
+                    let pname = u32::from_le_bytes(msg_bytes[off..off + 4].try_into().unwrap());
+                    let disp = msg_bytes[off + 10] as u32;
+                    let export_disp = if is_forwarding {
+                        translate_sent_right_to_received(disp)
+                    } else {
+                        disp
+                    };
+                    export_requests.push((
+                        ExportSlot::PortDesc {
+                            desc_index: desc_index as u32,
+                        },
+                        pname,
+                        export_disp,
+                        disp,
+                    ));
+                }
+                MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
+                    let bytes = if let Some(stored) = pre_ools {
+                        stored
+                            .iter()
+                            .find_map(|o| match o {
+                                StoredOol::Bytes {
+                                    desc_index: idx,
+                                    data,
+                                } if *idx == desc_index => Some(data.clone()),
+                                StoredOol::Empty { desc_index: idx } if *idx == desc_index => {
+                                    Some(Vec::new())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        let addr = unsafe {
+                            core::ptr::read_unaligned(msg_bytes.as_ptr().add(off) as *const u64)
+                        };
+                        let deallocate = msg_bytes[off + 8];
+                        let size = u32::from_le_bytes(
+                            msg_bytes[off + 12..off + 16].try_into().unwrap(),
+                        ) as usize;
+                        if size > 0 && addr == 0 {
+                            return Err(MACH_SEND_INVALID_DATA);
+                        }
+                        let mut v = vec![0u8; size];
+                        if size > 0 {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    addr as *const u8,
+                                    v.as_mut_ptr(),
+                                    size,
+                                );
+                            }
+                            if deallocate != 0 {
+                                dealloc_ranges.push((addr, size as u64));
+                            }
+                        }
+                        v
+                    };
+                    ools.push(OutgoingOol::Inline {
+                        desc_index: desc_index as u32,
+                        bytes,
+                    });
+                }
+                MACH_MSG_OOL_PORTS_DESCRIPTOR => {
+                    let disp = msg_bytes[off + 10] as u32;
+                    let export_disp = if is_forwarding {
+                        translate_sent_right_to_received(disp)
+                    } else {
+                        disp
+                    };
+                    let ports_vec = if let Some(stored) = pre_ools {
+                        stored
+                            .iter()
+                            .find_map(|o| match o {
+                                StoredOol::Ports {
+                                    desc_index: idx,
+                                    ports,
+                                } if *idx == desc_index => Some(ports.clone()),
+                                StoredOol::Empty { desc_index: idx } if *idx == desc_index => {
+                                    Some(Vec::new())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        let addr = unsafe {
+                            core::ptr::read_unaligned(msg_bytes.as_ptr().add(off) as *const u64)
+                        };
+                        let deallocate = msg_bytes[off + 8];
+                        let count = u32::from_le_bytes(
+                            msg_bytes[off + 12..off + 16].try_into().unwrap(),
+                        ) as usize;
+                        if count > 0 && addr == 0 {
+                            return Err(MACH_SEND_INVALID_DATA);
+                        }
+                        let mut pv = Vec::with_capacity(count);
+                        for i in 0..count {
+                            let p = unsafe {
+                                core::ptr::read_unaligned((addr as *const u32).add(i))
+                            };
+                            pv.push(p);
+                        }
+                        if count > 0 && deallocate != 0 {
+                            dealloc_ranges.push((addr, (count as u64) * 4));
+                        }
+                        pv
+                    };
+
+                    for (ool_idx, pname) in ports_vec.into_iter().enumerate() {
+                        export_requests.push((
+                            ExportSlot::OolPort {
+                                desc_index: desc_index as u32,
+                                ool_port_index: ool_idx as u32,
+                            },
+                            pname,
+                            export_disp,
+                            disp,
+                        ));
+                    }
+                }
+                _ => return Err(MACH_SEND_INVALID_DATA),
+            }
+        }
+    }
+
+    // Phase 2: Cumulative port-right availability check (when not forwarding already-queued msgs).
+    if !is_forwarding {
+        let mut sim: HashMap<u32, SimPortState> = HashMap::new();
+        if let Some((dest_port, dest_disp)) = dest_check {
+            validate_port_transfer_step(space, &mut sim, dest_port, dest_disp, false)?;
+        }
+        for &(_, port, export_disp, _) in &export_requests {
+            validate_port_transfer_step(space, &mut sim, port, export_disp, false)?;
+        }
+    }
+
+    // Phase 3: Allocate all needed FDs (dup_cloexec / socketpair) WITHOUT mutating `space.ports`.
+    // If any FD allocation fails, close all newly created FDs and return Err cleanly.
+    let mut created_fds: Vec<c_int> = Vec::new();
+    let mut fds_to_send: Vec<c_int> = Vec::new();
+    let mut new_recv_fds: Vec<(c_int, u32)> = Vec::new();
+    let mut port_transfers: Vec<WirePortTransfer> = Vec::new();
+    let mut staged_mutations: Vec<StagedPortMutation> = Vec::new();
+    let mut staged_move_recv_send_fds: HashMap<u32, c_int> = HashMap::new();
+    let mut staged_send_dec: HashMap<u32, u32> = HashMap::new();
+    let mut staged_send_once_dec: HashMap<u32, u32> = HashMap::new();
+    let mut staged_extra_recv_fds: HashMap<u32, usize> = HashMap::new();
+
+    let mut has_reply_port = 0u8;
+    let mut reply_port_disp = 0u8;
+
+    let close_created = |fds: Vec<c_int>| {
+        for fd in fds {
+            close_fd(fd);
+        }
+    };
+
+    for (slot, port, disp, orig_disp) in export_requests {
+        let translated = translate_sent_right_to_received(disp) as u8;
+        let export_res: Result<(u8, u8, u32, i32, u64), c_int> = if port == MACH_PORT_NULL {
+            Ok((TRANSFER_KIND_NULL_OR_DEAD, translated, 0, -1, 0))
+        } else if port == MACH_PORT_DEAD {
+            Ok((TRANSFER_KIND_NULL_OR_DEAD, translated, u32::MAX, -1, 0))
+        } else if let Some(&staged_sfd) = staged_move_recv_send_fds.get(&port) {
+            let entry = space.ports.get(&port);
+            let avail_send = entry
+                .map(|e| e.urefs_send.saturating_sub(*staged_send_dec.get(&port).unwrap_or(&0)))
+                .unwrap_or(0);
+            let avail_so = entry
+                .map(|e| {
+                    e.urefs_send_once
+                        .saturating_sub(*staged_send_once_dec.get(&port).unwrap_or(&0))
+                })
+                .unwrap_or(0);
+            let ok = match disp {
+                MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND => avail_send > 0,
+                MACH_MSG_TYPE_MOVE_SEND_ONCE => avail_so > 0,
+                _ => false,
+            };
+            if !ok {
+                Err(MACH_SEND_INVALID_DATA)
+            } else if let Ok(dup_fd) = dup_cloexec(staged_sfd) {
+                created_fds.push(dup_fd);
+                let idx = fds_to_send.len() as i32;
+                fds_to_send.push(dup_fd);
+                if disp == MACH_MSG_TYPE_MOVE_SEND {
+                    *staged_send_dec.entry(port).or_insert(0) += 1;
+                    staged_mutations.push(StagedPortMutation::DecrementSend { port });
+                } else if disp == MACH_MSG_TYPE_MOVE_SEND_ONCE {
+                    *staged_send_once_dec.entry(port).or_insert(0) += 1;
+                    staged_mutations.push(StagedPortMutation::DecrementSendOnce { port });
+                }
+                Ok((TRANSFER_KIND_SEND, translated, 0, idx, 0))
+            } else {
+                Err(MACH_SEND_INVALID_DATA)
+            }
+        } else if let Some(entry) = space.ports.get(&port) {
+            let has_listener = space.service_sockets.contains_key(&port);
+            let avail_send = entry
+                .urefs_send
+                .saturating_sub(*staged_send_dec.get(&port).unwrap_or(&0));
+            let avail_so = entry
+                .urefs_send_once
+                .saturating_sub(*staged_send_once_dec.get(&port).unwrap_or(&0));
+            match entry.kind {
+                PortKind::MemoryEntry {
+                    fd,
+                    max_prot,
+                    base_offset,
+                } => {
+                    let ok = match disp {
+                        MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+                            avail_send > 0
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        Err(MACH_SEND_INVALID_DATA)
+                    } else if let Ok(dup_fd) = dup_cloexec(fd) {
+                        created_fds.push(dup_fd);
+                        let idx = fds_to_send.len() as i32;
+                        fds_to_send.push(dup_fd);
+                        if disp == MACH_MSG_TYPE_MOVE_SEND {
+                            *staged_send_dec.entry(port).or_insert(0) += 1;
+                            staged_mutations.push(StagedPortMutation::DecrementSend { port });
+                        }
+                        Ok((
+                            TRANSFER_KIND_MEMORY_ENTRY,
+                            translated,
+                            max_prot,
+                            idx,
+                            base_offset,
+                        ))
+                    } else {
+                        Err(MACH_SEND_INVALID_DATA)
+                    }
+                }
+                PortKind::FilePort(fd) => {
+                    let ok = match disp {
+                        MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+                            avail_send > 0
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        Err(MACH_SEND_INVALID_DATA)
+                    } else if let Ok(dup_fd) = dup_cloexec(fd) {
+                        created_fds.push(dup_fd);
+                        let idx = fds_to_send.len() as i32;
+                        fds_to_send.push(dup_fd);
+                        if disp == MACH_MSG_TYPE_MOVE_SEND {
+                            *staged_send_dec.entry(port).or_insert(0) += 1;
+                            staged_mutations.push(StagedPortMutation::DecrementSend { port });
+                        }
+                        Ok((TRANSFER_KIND_FILE_PORT, translated, 0, idx, 0))
+                    } else {
+                        Err(MACH_SEND_INVALID_DATA)
+                    }
+                }
+                PortKind::RemoteSend { send_fd } => {
+                    let ok = match disp {
+                        MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND => avail_send > 0,
+                        MACH_MSG_TYPE_MOVE_SEND_ONCE => avail_so > 0,
+                        _ => false,
+                    };
+                    if !ok {
+                        Err(MACH_SEND_INVALID_DATA)
+                    } else if let Ok(dup_fd) = dup_cloexec(send_fd) {
+                        created_fds.push(dup_fd);
+                        let idx = fds_to_send.len() as i32;
+                        fds_to_send.push(dup_fd);
+                        if disp == MACH_MSG_TYPE_MOVE_SEND {
+                            *staged_send_dec.entry(port).or_insert(0) += 1;
+                            staged_mutations.push(StagedPortMutation::DecrementSend { port });
+                        } else if disp == MACH_MSG_TYPE_MOVE_SEND_ONCE {
+                            *staged_send_once_dec.entry(port).or_insert(0) += 1;
+                            staged_mutations.push(StagedPortMutation::DecrementSendOnce { port });
+                        }
+                        Ok((TRANSFER_KIND_SEND, translated, 0, idx, 0))
+                    } else {
+                        Err(MACH_SEND_INVALID_DATA)
+                    }
+                }
+                PortKind::Normal => {
+                    if disp == MACH_MSG_TYPE_MOVE_RECEIVE {
+                        if entry.urefs_receive == 0 {
+                            Err(MACH_SEND_INVALID_DATA)
+                        } else {
+                            let mut sv = [-1i32; 2];
+                            if unsafe {
+                                socketpair(
+                                    AF_UNIX,
+                                    SOCK_STREAM_OR_SEQPACKET | SOCK_CLOEXEC,
+                                    0,
+                                    sv.as_mut_ptr(),
+                                )
+                            } != 0
+                            {
+                                Err(MACH_SEND_INVALID_DATA)
+                            } else {
+                                let (send_fd, recv_fd) = (sv[0], sv[1]);
+                                created_fds.push(send_fd);
+                                created_fds.push(recv_fd);
+                                staged_move_recv_send_fds.insert(port, send_fd);
+
+                                let extra_rfds = *staged_extra_recv_fds.get(&port).unwrap_or(&0);
+                                let keep_remote = avail_send > 0
+                                    || avail_so > 0
+                                    || entry.remote_recv_fds + extra_rfds > 0
+                                    || has_listener;
+                                let dup_fwd_fd = if keep_remote && !entry.queue.is_empty() {
+                                    dup_cloexec(send_fd).ok().inspect(|&dfd| created_fds.push(dfd))
+                                } else {
+                                    None
+                                };
+                                staged_mutations.push(StagedPortMutation::MoveReceiveNormal {
+                                    port,
+                                    send_fd,
+                                    dup_fwd_fd,
+                                });
+                                let idx = fds_to_send.len() as i32;
+                                fds_to_send.push(recv_fd);
+                                Ok((TRANSFER_KIND_RECEIVE, translated, 0, idx, 0))
+                            }
+                        }
+                    } else {
+                        let ok = match disp {
+                            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                                entry.urefs_receive > 0
+                            }
+                            MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND => avail_send > 0,
+                            MACH_MSG_TYPE_MOVE_SEND_ONCE => avail_so > 0,
+                            _ => false,
+                        };
+                        if !ok {
+                            Err(MACH_SEND_INVALID_DATA)
+                        } else {
+                            let mut sv = [-1i32; 2];
+                            if unsafe {
+                                socketpair(
+                                    AF_UNIX,
+                                    SOCK_STREAM_OR_SEQPACKET | SOCK_CLOEXEC,
+                                    0,
+                                    sv.as_mut_ptr(),
+                                )
+                            } != 0
+                            {
+                                Err(MACH_SEND_INVALID_DATA)
+                            } else {
+                                let (send_fd, recv_fd) = (sv[0], sv[1]);
+                                created_fds.push(send_fd);
+                                created_fds.push(recv_fd);
+                                *staged_extra_recv_fds.entry(port).or_insert(0) += 1;
+                                new_recv_fds.push((recv_fd, port));
+                                let idx = fds_to_send.len() as i32;
+                                fds_to_send.push(send_fd);
+                                staged_mutations.push(StagedPortMutation::AddRemoteRecvFd { port });
+                                if disp == MACH_MSG_TYPE_MOVE_SEND {
+                                    *staged_send_dec.entry(port).or_insert(0) += 1;
+                                    staged_mutations.push(StagedPortMutation::DecrementSend { port });
+                                } else if disp == MACH_MSG_TYPE_MOVE_SEND_ONCE {
+                                    *staged_send_once_dec.entry(port).or_insert(0) += 1;
+                                    staged_mutations
+                                        .push(StagedPortMutation::DecrementSendOnce { port });
+                                }
+                                Ok((TRANSFER_KIND_SEND, translated, 0, idx, 0))
+                            }
+                        }
+                    }
+                }
+                PortKind::PortSet(_) | PortKind::ThreadPort(_) => Err(MACH_SEND_INVALID_DATA),
+            }
+        } else {
+            Err(MACH_SEND_INVALID_DATA)
+        };
+
+        let (kind, tdisp, max_prot, fd_index, mem_offset) = match export_res {
+            Ok(v) => v,
+            Err(_) if is_forwarding => (
+                TRANSFER_KIND_NULL_OR_DEAD,
+                translate_sent_right_to_received(orig_disp) as u8,
+                u32::MAX,
+                -1,
+                0,
+            ),
+            Err(e) => {
+                close_created(created_fds);
+                return Err(e);
+            }
+        };
+
+        match slot {
+            ExportSlot::ReplyPort => {
+                if kind == TRANSFER_KIND_NULL_OR_DEAD {
+                    has_reply_port = 2;
+                    reply_port_disp = tdisp;
+                } else {
+                    has_reply_port = 1;
+                    reply_port_disp = tdisp;
+                }
+            }
+            ExportSlot::PortDesc { desc_index } => {
+                port_transfers.push(WirePortTransfer {
+                    desc_index,
+                    ool_port_index: u32::MAX,
+                    kind,
+                    disposition: tdisp,
+                    max_prot,
+                    fd_index,
+                    mem_offset,
+                });
+            }
+            ExportSlot::OolPort {
+                desc_index,
+                ool_port_index,
+            } => {
+                port_transfers.push(WirePortTransfer {
+                    desc_index,
+                    ool_port_index,
+                    kind,
+                    disposition: tdisp,
+                    max_prot,
+                    fd_index,
+                    mem_offset,
+                });
+            }
+        }
+    }
+
+    // Phase 4: Commit all staged `space.ports` mutations (now 100% infallible).
+    let mut pending_forwards: Vec<(c_int, u32, Vec<StoredMachMsg>)> = Vec::new();
+    for m in staged_mutations {
+        match m {
+            StagedPortMutation::AddRemoteRecvFd { port } => {
+                if let Some(entry) = space.ports.get_mut(&port) {
+                    entry.remote_recv_fds += 1;
+                }
+            }
+            StagedPortMutation::DecrementSend { port } => {
+                if let Some(entry) = space.ports.get_mut(&port) {
+                    if entry.urefs_send > 0 {
+                        entry.urefs_send -= 1;
+                    }
+                    let _ = space.cleanup_if_empty(port);
+                }
+            }
+            StagedPortMutation::DecrementSendOnce { port } => {
+                if let Some(entry) = space.ports.get_mut(&port) {
+                    if entry.urefs_send_once > 0 {
+                        entry.urefs_send_once -= 1;
+                    }
+                    let _ = space.cleanup_if_empty(port);
+                }
+            }
+            StagedPortMutation::MoveReceiveNormal {
+                port,
+                send_fd,
+                dup_fwd_fd,
+            } => {
+                let has_listener = space.service_sockets.contains_key(&port);
+                if let Some(entry) = space.ports.get_mut(&port) {
+                    let queued: Vec<StoredMachMsg> = entry.queue.drain(..).collect();
+                    entry.urefs_receive = 0;
+                    let keep_remote = entry.urefs_send > 0
+                        || entry.urefs_send_once > 0
+                        || entry.remote_recv_fds > 0
+                        || has_listener;
+                    if keep_remote {
+                        if !queued.is_empty() {
+                            if let Some(dup_fwd) = dup_fwd_fd {
+                                entry.forwarding_queued = true;
+                                pending_forwards.push((dup_fwd, port, queued));
+                            }
+                        }
+                        entry.kind = PortKind::RemoteSend { send_fd };
+                    } else {
+                        if let Some(dfd) = dup_fwd_fd {
+                            close_fd(dfd);
+                        }
+                        if !queued.is_empty() {
+                            pending_forwards.push((send_fd, 0, queued));
+                        } else {
+                            close_fd(send_fd);
+                        }
+                        let _ = space.cleanup_if_empty(port);
+                    }
+                } else {
+                    if let Some(dfd) = dup_fwd_fd {
+                        close_fd(dfd);
+                    }
+                    close_fd(send_fd);
+                }
+            }
+        }
+    }
+
+    Ok(PreparedWireMsg {
+        sender_pid,
+        sender_uid,
+        sender_euid,
+        sender_gid,
+        sender_egid,
+        remote_disp,
+        local_disp,
+        has_reply_port,
+        reply_port_disp,
+        msg_bytes,
+        port_transfers,
+        ools,
+        fds_to_send,
+        dealloc_ranges,
+        new_recv_fds,
+        pending_forwards,
+    })
+}
+
+fn dispatch_prepared_wire_msg(
+    target_fd: c_int,
+    mut prep: PreparedWireMsg,
+    timeout_ms: Option<u32>,
+) -> Result<(), c_int> {
+    // Register any new receive FDs created for reply/descriptor ports before sending
+    for (rfd, port) in core::mem::take(&mut prep.new_recv_fds) {
+        reactor_register_recv_fd(rfd, port);
+    }
+
+    // Forward any queued messages drained during MOVE_RECEIVE onto the new socketpair
+    let forwards = core::mem::take(&mut prep.pending_forwards);
+    for (fwd_fd, fwd_port, msgs) in forwards {
+        for m in msgs {
+            let fwd_prep = {
+                let g = mach_global();
+                let mut space = g.space.lock().unwrap();
+                prepare_wire_msg_from_raw(
+                    &mut space,
+                    m.bytes,
+                    m.sender_remote_disp,
+                    m.sender_local_disp,
+                    m.sender_reply_port,
+                    m.sender_pid,
+                    m.sender_uid,
+                    m.sender_euid,
+                    m.sender_gid,
+                    m.sender_egid,
+                    Some(&m.ools),
+                    None,
+                )
+            };
+            if let Ok(fp) = fwd_prep {
+                let _ = dispatch_prepared_wire_msg(fwd_fd, fp, None);
+            }
+        }
+        close_fd(fwd_fd);
+        if fwd_port != 0 {
+            let g = mach_global();
+            let mut space = g.space.lock().unwrap();
+            if let Some(entry) = space.ports.get_mut(&fwd_port) {
+                entry.forwarding_queued = false;
+            }
+            g.cvar.notify_all();
+        }
+    }
+
+    // Estimate serialized frame size; offload OOL payloads > 32 KiB total to memfd
+    let inline_ool_total: usize = prep
+        .ools
+        .iter()
+        .map(|o| match o {
+            OutgoingOol::Inline { bytes, .. } => bytes.len(),
+        })
+        .sum();
+    let base_len = 64 + prep.msg_bytes.len() + prep.port_transfers.len() * 26 + prep.ools.len() * 13;
+    let use_memfd = base_len + inline_ool_total > WIRE_INLINE_OOL_LIMIT;
+
+    let mut frame = Vec::with_capacity(base_len + if use_memfd { 0 } else { inline_ool_total });
+    frame.extend_from_slice(&WIRE_MAGIC.to_le_bytes());
+    frame.extend_from_slice(&WIRE_VERSION.to_le_bytes());
+    frame.extend_from_slice(&0u16.to_le_bytes());
+    frame.extend_from_slice(&prep.sender_pid.to_le_bytes());
+    frame.extend_from_slice(&prep.sender_uid.to_le_bytes());
+    frame.extend_from_slice(&prep.sender_euid.to_le_bytes());
+    frame.extend_from_slice(&prep.sender_gid.to_le_bytes());
+    frame.extend_from_slice(&prep.sender_egid.to_le_bytes());
+    frame.extend_from_slice(&prep.remote_disp.to_le_bytes());
+    frame.extend_from_slice(&prep.local_disp.to_le_bytes());
+    frame.push(prep.has_reply_port);
+    frame.push(prep.reply_port_disp);
+    frame.extend_from_slice(&(prep.msg_bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&prep.msg_bytes);
+    frame.extend_from_slice(&(prep.port_transfers.len() as u32).to_le_bytes());
+    for pt in &prep.port_transfers {
+        frame.extend_from_slice(&pt.desc_index.to_le_bytes());
+        frame.extend_from_slice(&pt.ool_port_index.to_le_bytes());
+        frame.push(pt.kind);
+        frame.push(pt.disposition);
+        frame.extend_from_slice(&pt.max_prot.to_le_bytes());
+        frame.extend_from_slice(&pt.fd_index.to_le_bytes());
+        frame.extend_from_slice(&pt.mem_offset.to_le_bytes());
+    }
+    frame.extend_from_slice(&(prep.ools.len() as u32).to_le_bytes());
+    for ool in &prep.ools {
+        let OutgoingOol::Inline { desc_index, bytes } = ool;
+        frame.extend_from_slice(&desc_index.to_le_bytes());
+        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        if use_memfd && !bytes.is_empty() {
+            match create_memfd_with_bytes(bytes) {
+                Ok(mfd) => {
+                    let idx = prep.fds_to_send.len() as i32;
+                    prep.fds_to_send.push(mfd);
+                    frame.push(1u8);
+                    frame.extend_from_slice(&idx.to_le_bytes());
+                }
+                Err(_) => {
+                    frame.push(0u8);
+                    frame.extend_from_slice(&(-1i32).to_le_bytes());
+                    frame.extend_from_slice(bytes);
+                }
+            }
+        } else {
+            frame.push(0u8);
+            frame.extend_from_slice(&(-1i32).to_le_bytes());
+            frame.extend_from_slice(bytes);
+        }
+    }
+
+    let send_res = send_seqpacket_with_fds(target_fd, &frame, &prep.fds_to_send, timeout_ms);
+    for fd in prep.fds_to_send.drain(..) {
+        close_fd(fd);
+    }
+    if send_res.is_ok() {
+        for (addr, size) in prep.dealloc_ranges.drain(..) {
+            darwin_mach_vm_deallocate(MACH_TASK_SELF_PORT, addr, size);
+        }
+    }
+    send_res
+}
+
+struct WireReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+    fn read_u16(&mut self) -> Option<u16> {
+        let s = self.buf.get(self.pos..self.pos + 2)?;
+        self.pos += 2;
+        Some(u16::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn read_u32(&mut self) -> Option<u32> {
+        let s = self.buf.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn read_i32(&mut self) -> Option<i32> {
+        let s = self.buf.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(i32::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn read_u64(&mut self) -> Option<u64> {
+        let s = self.buf.get(self.pos..self.pos + 8)?;
+        self.pos += 8;
+        Some(u64::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(s)
+    }
+}
+
+fn deliver_wire_frame(target_port: u32, frame_bytes: &[u8], scm_fds: &[c_int]) {
+    let close_all = |taken: &[bool]| {
+        for (i, &fd) in scm_fds.iter().enumerate() {
+            if !taken.get(i).copied().unwrap_or(false) {
+                close_fd(fd);
+            }
+        }
+    };
+
+    let mut r = WireReader::new(frame_bytes);
+    let Some(magic) = r.read_u32() else {
+        close_all(&[]);
+        return;
+    };
+    let Some(version) = r.read_u16() else {
+        close_all(&[]);
+        return;
+    };
+    let Some(_flags) = r.read_u16() else {
+        close_all(&[]);
+        return;
+    };
+    if magic != WIRE_MAGIC || version != WIRE_VERSION {
+        close_all(&[]);
+        return;
+    }
+
+    let (Some(sender_pid), Some(sender_uid), Some(sender_euid), Some(sender_gid), Some(sender_egid)) =
+        (r.read_u32(), r.read_u32(), r.read_u32(), r.read_u32(), r.read_u32())
+    else {
+        close_all(&[]);
+        return;
+    };
+    let (Some(remote_disp), Some(local_disp)) = (r.read_u32(), r.read_u32()) else {
+        close_all(&[]);
+        return;
+    };
+    let (Some(has_reply_port), Some(reply_port_disp)) = (r.read_u8(), r.read_u8()) else {
+        close_all(&[]);
+        return;
+    };
+    let Some(msg_len) = r.read_u32() else {
+        close_all(&[]);
+        return;
+    };
+    let Some(msg_slice) = r.read_bytes(msg_len as usize) else {
+        close_all(&[]);
+        return;
+    };
+    let mut msg_bytes = msg_slice.to_vec();
+
+    let Some(num_transfers) = r.read_u32() else {
+        close_all(&[]);
+        return;
+    };
+    let mut port_transfers = Vec::with_capacity((num_transfers as usize).min(4096));
+    for _ in 0..num_transfers {
+        let (
+            Some(desc_index),
+            Some(ool_port_index),
+            Some(kind),
+            Some(disposition),
+            Some(max_prot),
+            Some(fd_index),
+            Some(mem_offset),
+        ) = (
+            r.read_u32(),
+            r.read_u32(),
+            r.read_u8(),
+            r.read_u8(),
+            r.read_u32(),
+            r.read_i32(),
+            r.read_u64(),
+        )
+        else {
+            close_all(&[]);
+            return;
+        };
+        port_transfers.push(WirePortTransfer {
+            desc_index,
+            ool_port_index,
+            kind,
+            disposition,
+            max_prot,
+            fd_index,
+            mem_offset,
+        });
+    }
+
+    let Some(num_ools) = r.read_u32() else {
+        close_all(&[]);
+        return;
+    };
+    let mut raw_ools: Vec<(u32, u32, u8, i32, Vec<u8>)> =
+        Vec::with_capacity((num_ools as usize).min(4096));
+    for _ in 0..num_ools {
+        let (Some(desc_index), Some(size), Some(inline_or_memfd), Some(fd_index)) =
+            (r.read_u32(), r.read_u32(), r.read_u8(), r.read_i32())
+        else {
+            close_all(&[]);
+            return;
+        };
+        let bytes = if inline_or_memfd == 0 {
+            let Some(s) = r.read_bytes(size as usize) else {
+                close_all(&[]);
+                return;
+            };
+            s.to_vec()
+        } else {
+            Vec::new()
+        };
+        raw_ools.push((desc_index, size, inline_or_memfd, fd_index, bytes));
+    }
+
+    // Check if target_port was converted to RemoteSend via MOVE_RECEIVE while frame was in-flight
+    let fwd_fd = {
+        let g = mach_global();
+        let mut space = g.space.lock().unwrap();
+        loop {
+            match space.ports.get(&target_port) {
+                Some(e) => match e.kind {
+                    PortKind::RemoteSend { send_fd: _ } if e.forwarding_queued => {
+                        space = g.cvar.wait(space).unwrap();
+                    }
+                    PortKind::RemoteSend { send_fd } => {
+                        break dup_cloexec(send_fd).ok();
+                    }
+                    PortKind::Normal if e.urefs_receive > 0 => break None,
+                    _ => {
+                        drop(space);
+                        close_all(&[]);
+                        return;
+                    }
+                },
+                None => {
+                    drop(space);
+                    close_all(&[]);
+                    return;
+                }
+            }
+        }
+    };
+
+    if let Some(target_fwd) = fwd_fd {
+        let _ = send_seqpacket_with_fds(target_fwd, frame_bytes, scm_fds, None);
+        close_fd(target_fwd);
+        close_all(&[]);
+        return;
+    }
+
+    // Read any memfd OOL payloads outside the `space` lock
+    let mut ools: Vec<StoredOol> = Vec::with_capacity(raw_ools.len());
+    for (desc_index, size, inline_or_memfd, fd_index, inline_bytes) in raw_ools {
+        if size == 0 {
+            ools.push(StoredOol::Empty {
+                desc_index: desc_index as usize,
+            });
+        } else if inline_or_memfd == 0 {
+            ools.push(StoredOol::Bytes {
+                desc_index: desc_index as usize,
+                data: inline_bytes,
+            });
+        } else if let Some(&mfd) = scm_fds.get(fd_index as usize) {
+            let mut buf = vec![0u8; size as usize];
+            if read_exact_fd(mfd, &mut buf).is_err() {
+                close_all(&[]);
+                return;
+            }
+            ools.push(StoredOol::Bytes {
+                desc_index: desc_index as usize,
+                data: buf,
+            });
+        } else {
+            close_all(&[]);
+            return;
+        }
+    }
+
+    let mut fd_taken = vec![false; scm_fds.len()];
+    let mut new_recv_fds: Vec<(c_int, u32)> = Vec::new();
+
+    {
+        let g = mach_global();
+        let mut space = g.space.lock().unwrap();
+        if !space
+            .ports
+            .get(&target_port)
+            .is_some_and(|e| matches!(e.kind, PortKind::Normal) && e.urefs_receive > 0)
+        {
+            drop(space);
+            close_all(&fd_taken);
+            return;
+        }
+
+        let mut import_fd = |fd_index: i32, disp: u8, kind: u8, max_prot: u32, mem_offset: u64| -> u32 {
+            if kind == TRANSFER_KIND_NULL_OR_DEAD {
+                return if max_prot == u32::MAX {
+                    MACH_PORT_DEAD
+                } else {
+                    MACH_PORT_NULL
+                };
+            }
+            let Ok(idx) = usize::try_from(fd_index) else {
+                return MACH_PORT_NULL;
+            };
+            let Some(&raw_fd) = scm_fds.get(idx) else {
+                return MACH_PORT_NULL;
+            };
+            if raw_fd < 0 {
+                return MACH_PORT_NULL;
+            }
+            let fd = if fd_taken[idx] {
+                match dup_cloexec(raw_fd) {
+                    Ok(d) => d,
+                    Err(_) => return MACH_PORT_NULL,
+                }
+            } else {
+                fd_taken[idx] = true;
+                raw_fd
+            };
+
+            let p = space.alloc_name();
+            match kind {
+                TRANSFER_KIND_SEND => {
+                    let mut entry = MachPortEntry::new(PortKind::RemoteSend { send_fd: fd });
+                    if disp as u32 == MACH_MSG_TYPE_MOVE_SEND_ONCE {
+                        entry.urefs_send_once = 1;
+                    } else {
+                        entry.urefs_send = 1;
+                    }
+                    space.ports.insert(p, entry);
+                }
+                TRANSFER_KIND_RECEIVE => {
+                    let mut entry = MachPortEntry::new(PortKind::Normal);
+                    entry.urefs_receive = 1;
+                    space.ports.insert(p, entry);
+                    new_recv_fds.push((fd, p));
+                }
+                TRANSFER_KIND_MEMORY_ENTRY => {
+                    let mut entry = MachPortEntry::new(PortKind::MemoryEntry {
+                        fd,
+                        max_prot,
+                        base_offset: mem_offset,
+                    });
+                    entry.urefs_send = 1;
+                    space.ports.insert(p, entry);
+                }
+                TRANSFER_KIND_FILE_PORT => {
+                    let mut entry = MachPortEntry::new(PortKind::FilePort(fd));
+                    entry.urefs_send = 1;
+                    space.ports.insert(p, entry);
+                }
+                _ => {
+                    close_fd(fd);
+                    return MACH_PORT_NULL;
+                }
+            }
+            p
+        };
+
+        let desc_offsets = if msg_bytes.len() >= core::mem::size_of::<MachMsgHeader>() {
+            let hdr =
+                unsafe { core::ptr::read_unaligned(msg_bytes.as_ptr() as *const MachMsgHeader) };
+            if (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 {
+                match compute_descriptor_offsets(&msg_bytes) {
+                    Ok(offs) => offs,
+                    Err(_) => {
+                        drop(space);
+                        close_all(&fd_taken);
+                        return;
+                    }
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let reply_local = if has_reply_port == 1 {
+            import_fd(0, reply_port_disp, TRANSFER_KIND_SEND, 0, 0)
+        } else if has_reply_port == 2 {
+            MACH_PORT_DEAD
+        } else {
+            MACH_PORT_NULL
+        };
+
+        let mut ool_port_groups: HashMap<usize, Vec<(u32, u32)>> = HashMap::new();
+        for pt in &port_transfers {
+            let local_p = import_fd(
+                pt.fd_index,
+                pt.disposition,
+                pt.kind,
+                pt.max_prot,
+                pt.mem_offset,
+            );
+            let d_idx = pt.desc_index as usize;
+            if let Some(&off) = desc_offsets.get(d_idx) {
+                if pt.ool_port_index == u32::MAX {
+                    if off + 12 <= msg_bytes.len() {
+                        msg_bytes[off..off + 4].copy_from_slice(&local_p.to_le_bytes());
+                        msg_bytes[off + 10] = pt.disposition;
+                    }
+                } else {
+                    if off + 16 <= msg_bytes.len() {
+                        msg_bytes[off + 10] = pt.disposition;
+                    }
+                    ool_port_groups
+                        .entry(d_idx)
+                        .or_default()
+                        .push((pt.ool_port_index, local_p));
+                }
+            }
+        }
+
+        // Also handle OOL_PORTS_DESCRIPTORs with count == 0 and translate disposition
+        for (d_idx, &off) in desc_offsets.iter().enumerate() {
+            if off + 16 <= msg_bytes.len()
+                && msg_bytes[off + 11] == MACH_MSG_OOL_PORTS_DESCRIPTOR
+            {
+                let count = u32::from_le_bytes(msg_bytes[off + 12..off + 16].try_into().unwrap());
+                let orig_disp = msg_bytes[off + 10] as u32;
+                msg_bytes[off + 10] = translate_sent_right_to_received(orig_disp) as u8;
+                if count == 0 {
+                    ools.push(StoredOol::Empty { desc_index: d_idx });
+                }
+            }
+        }
+
+        for (d_idx, mut pairs) in ool_port_groups {
+            pairs.sort_by_key(|&(idx, _)| idx);
+            let ports = pairs.into_iter().map(|(_, p)| p).collect();
+            ools.push(StoredOol::Ports {
+                desc_index: d_idx,
+                ports,
+            });
+        }
+
+        if let Some(entry) = space.ports.get_mut(&target_port) {
+            let seqno = entry.seqno;
+            entry.seqno = entry.seqno.wrapping_add(1);
+            entry.queue.push_back(StoredMachMsg {
+                bytes: msg_bytes,
+                ools,
+                seqno,
+                sender_remote_disp: remote_disp,
+                sender_local_disp: local_disp,
+                sender_reply_port: reply_local,
+                dest_port: target_port,
+                sender_pid,
+                sender_uid,
+                sender_euid,
+                sender_gid,
+                sender_egid,
+            });
+            space.wake_port_waiters(target_port);
+            g.cvar.notify_all();
+        }
+    }
+
+    close_all(&fd_taken);
+    for (rfd, new_port) in new_recv_fds {
+        reactor_register_recv_fd(rfd, new_port);
+    }
+}
+
+// ============================================================================
+// Helpers for `kqueue.rs` & `dispatch.rs` EVFILT_MACHPORT / MACH_RECV
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn is_port_alive(port: u32) -> bool {
+    let g = mach_global();
+    let space = g.space.lock().unwrap();
+    space
+        .ports
+        .get(&port)
+        .is_some_and(|e| e.urefs_receive > 0 || matches!(e.kind, PortKind::PortSet(_)))
+}
 
 pub(crate) fn register_port_wake_fd(port: u32, wake_fd: c_int) -> bool {
     let g = mach_global();
@@ -551,8 +2628,19 @@ pub extern "C" fn darwin_mach_port_destruct(
     }
     entry.urefs_receive = 0;
     entry.guarded = false;
-    space.cleanup_if_empty(name);
+    entry.remote_recv_fds = 0;
+    entry.forwarding_queued = false;
+    let listener_sock = space.service_sockets.remove(&name);
+    let (_, cleaned_sock) = space.cleanup_if_empty(name);
+    let sock_path = listener_sock.or(cleaned_sock);
     g.cvar.notify_all();
+    drop(space);
+    reactor_unregister_port(name);
+    if let Some(p) = sock_path {
+        if let Ok(cp) = std::ffi::CString::new(p) {
+            unsafe { unlink(cp.as_ptr()) };
+        }
+    }
     KERN_SUCCESS
 }
 
@@ -572,7 +2660,16 @@ pub extern "C" fn darwin_mach_port_deallocate(_task: u32, name: u32) -> c_int {
     } else if entry.urefs_dead_name > 0 {
         entry.urefs_dead_name -= 1;
     }
-    space.cleanup_if_empty(name);
+    let (removed, sock_path) = space.cleanup_if_empty(name);
+    drop(space);
+    if removed {
+        reactor_unregister_port(name);
+        if let Some(p) = sock_path {
+            if let Ok(cp) = std::ffi::CString::new(p) {
+                unsafe { unlink(cp.as_ptr()) };
+            }
+        }
+    }
     KERN_SUCCESS
 }
 
@@ -587,11 +2684,22 @@ pub extern "C" fn darwin_mach_port_destroy(_task: u32, name: u32) -> c_int {
         entry.urefs_send = 0;
         entry.urefs_send_once = 0;
         entry.urefs_dead_name = 0;
+        entry.remote_recv_fds = 0;
+        entry.forwarding_queued = false;
         if let PortKind::PortSet(ref mut members) = entry.kind {
             members.clear();
         }
-        space.cleanup_if_empty(name);
+        let listener_sock = space.service_sockets.remove(&name);
+        let (_, cleaned_sock) = space.cleanup_if_empty(name);
+        let sock_path = listener_sock.or(cleaned_sock);
         g.cvar.notify_all();
+        drop(space);
+        reactor_unregister_port(name);
+        if let Some(p) = sock_path {
+            if let Ok(cp) = std::ffi::CString::new(p) {
+                unsafe { unlink(cp.as_ptr()) };
+            }
+        }
         KERN_SUCCESS
     } else {
         KERN_INVALID_NAME
@@ -642,9 +2750,30 @@ pub extern "C" fn darwin_mach_port_mod_refs(
         }
         _ => KERN_INVALID_VALUE,
     };
+    let lost_recv = right == MACH_PORT_RIGHT_RECEIVE
+        && space.ports.get(&name).is_some_and(|e| e.urefs_receive == 0);
     if rc == KERN_SUCCESS {
-        space.cleanup_if_empty(name);
+        let listener_sock = if lost_recv {
+            if let Some(e) = space.ports.get_mut(&name) {
+                e.remote_recv_fds = 0;
+                e.forwarding_queued = false;
+            }
+            space.service_sockets.remove(&name)
+        } else {
+            None
+        };
+        let (removed, cleaned_sock) = space.cleanup_if_empty(name);
+        let sock_path = listener_sock.or(cleaned_sock);
         g.cvar.notify_all();
+        drop(space);
+        if removed || lost_recv {
+            reactor_unregister_port(name);
+            if let Some(p) = sock_path {
+                if let Ok(cp) = std::ffi::CString::new(p) {
+                    unsafe { unlink(cp.as_ptr()) };
+                }
+            }
+        }
     }
     rc
 }
@@ -1299,68 +3428,310 @@ pub extern "C" fn darwin_mach_msg(
         let gid = unsafe { raw_syscall0(NR_GETGID) } as u32;
         let egid = unsafe { raw_syscall0(NR_GETEGID) } as u32;
 
-        let deadline = if (option & MACH_SEND_TIMEOUT) != 0 {
-            Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+        let remote_disp = hdr.msgh_bits & 0x1f;
+        let local_disp = (hdr.msgh_bits >> 8) & 0x1f;
+        let send_timeout_ms = if (option & MACH_SEND_TIMEOUT) != 0 {
+            Some(timeout_ms)
         } else {
             None
         };
+        let deadline = send_timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms as u64));
 
         let mut space = g.space.lock().unwrap();
-        loop {
-            let can_send = match space.ports.get(&dest) {
-                None => return MACH_SEND_INVALID_DEST,
-                Some(entry) => {
-                    if entry.urefs_send == 0 && entry.urefs_send_once == 0 && entry.urefs_receive == 0
-                    {
-                        return MACH_SEND_INVALID_DEST;
-                    }
-                    entry.queue.len() < entry.qlimit.max(1) as usize
+        let is_remote = match space.ports.get(&dest) {
+            None => return MACH_SEND_INVALID_DEST,
+            Some(entry) => matches!(entry.kind, PortKind::RemoteSend { .. }),
+        };
+
+        if is_remote {
+            let target_fd = {
+                let Some(entry) = space.ports.get(&dest) else {
+                    return MACH_SEND_INVALID_DEST;
+                };
+                let PortKind::RemoteSend { send_fd } = entry.kind else {
+                    return MACH_SEND_INVALID_DEST;
+                };
+                let valid = match remote_disp {
+                    MACH_MSG_TYPE_MOVE_SEND_ONCE => entry.urefs_send_once > 0,
+                    MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND => entry.urefs_send > 0,
+                    _ => false,
+                };
+                if !valid {
+                    return MACH_SEND_INVALID_DEST;
+                }
+                match dup_cloexec(send_fd) {
+                    Ok(d) => d,
+                    Err(_) => return MACH_SEND_INVALID_DEST,
                 }
             };
-            if can_send {
-                break;
-            }
-            if let Some(dl) = deadline {
-                let now = Instant::now();
-                if now >= dl {
-                    return MACH_SEND_TIMED_OUT;
-                }
-                let (ng, res) = g.cvar.wait_timeout(space, dl - now).unwrap();
-                space = ng;
-                if res.timed_out() {
-                    return MACH_SEND_TIMED_OUT;
-                }
-            } else {
-                space = g.cvar.wait(space).unwrap();
-            }
-        }
 
-        let remote_disp = hdr.msgh_bits & 0x1f;
-        let local_disp = (hdr.msgh_bits >> 8) & 0x1f;
+            let prep = match prepare_wire_msg_from_raw(
+                &mut space,
+                payload,
+                remote_disp,
+                local_disp,
+                hdr.msgh_local_port,
+                pid,
+                uid,
+                euid,
+                gid,
+                egid,
+                None,
+                Some((dest, remote_disp)),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    close_fd(target_fd);
+                    return e;
+                }
+            };
 
-        if let Some(entry) = space.ports.get_mut(&dest) {
-            if remote_disp == MACH_MSG_TYPE_MOVE_SEND_ONCE && entry.urefs_send_once > 0 {
-                entry.urefs_send_once -= 1;
+            if let Some(entry) = space.ports.get_mut(&dest) {
+                if remote_disp == MACH_MSG_TYPE_MOVE_SEND_ONCE && entry.urefs_send_once > 0 {
+                    entry.urefs_send_once -= 1;
+                } else if remote_disp == MACH_MSG_TYPE_MOVE_SEND && entry.urefs_send > 0 {
+                    entry.urefs_send -= 1;
+                }
+                let _ = space.cleanup_if_empty(dest);
             }
-            let seqno = entry.seqno;
-            entry.seqno = entry.seqno.wrapping_add(1);
-            entry.queue.push_back(StoredMachMsg {
-                bytes: payload,
-                seqno,
-                sender_remote_disp: remote_disp,
-                sender_local_disp: local_disp,
-                sender_reply_port: hdr.msgh_local_port,
-                dest_port: dest,
-                sender_pid: pid,
-                sender_uid: uid,
-                sender_euid: euid,
-                sender_gid: gid,
-                sender_egid: egid,
-            });
-            space.wake_port_waiters(dest);
-            g.cvar.notify_all();
+            drop(space);
+
+            let res = dispatch_prepared_wire_msg(target_fd, prep, send_timeout_ms);
+            close_fd(target_fd);
+            if let Err(e) = res {
+                return e;
+            }
         } else {
-            return MACH_SEND_INVALID_DEST;
+            loop {
+                let can_send = match space.ports.get(&dest) {
+                    None => return MACH_SEND_INVALID_DEST,
+                    Some(entry) => {
+                        if entry.urefs_send == 0
+                            && entry.urefs_send_once == 0
+                            && entry.urefs_receive == 0
+                        {
+                            return MACH_SEND_INVALID_DEST;
+                        }
+                        entry.queue.len() < entry.qlimit.max(1) as usize
+                    }
+                };
+                if can_send {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return MACH_SEND_TIMED_OUT;
+                    }
+                    let (ng, res) = g.cvar.wait_timeout(space, dl - now).unwrap();
+                    space = ng;
+                    if res.timed_out() {
+                        return MACH_SEND_TIMED_OUT;
+                    }
+                } else {
+                    space = g.cvar.wait(space).unwrap();
+                }
+            }
+
+            // Phase 1: Validate complex descriptors, read OOL data/port arrays, and check
+            // cumulative port right availability BEFORE mutating `space.ports` or `payload`.
+            let mut ools = Vec::new();
+            let mut dealloc_ranges: Vec<(u64, u64)> = Vec::new();
+            let mut port_desc_updates: Vec<(usize, u32, u32)> = Vec::new();
+            let mut ool_port_desc_updates: Vec<(usize, u32)> = Vec::new();
+            let mut ool_ports_to_apply: Vec<(u32, u32)> = Vec::new();
+
+            if (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 {
+                let desc_offsets = match compute_descriptor_offsets(&payload) {
+                    Ok(offs) => offs,
+                    Err(e) => return e,
+                };
+                for (desc_index, &off) in desc_offsets.iter().enumerate() {
+                    let desc_type = payload[off + 11];
+                    match desc_type {
+                        MACH_MSG_PORT_DESCRIPTOR => {
+                            let pname =
+                                u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
+                            let disp = payload[off + 10] as u32;
+                            port_desc_updates.push((off, pname, disp));
+                        }
+                        MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
+                            let addr = unsafe {
+                                core::ptr::read_unaligned(payload.as_ptr().add(off) as *const u64)
+                            };
+                            let deallocate = payload[off + 8];
+                            let size = u32::from_le_bytes(
+                                payload[off + 12..off + 16].try_into().unwrap(),
+                            ) as usize;
+                            if size == 0 {
+                                ools.push(StoredOol::Empty { desc_index });
+                            } else {
+                                if addr == 0 {
+                                    return MACH_SEND_INVALID_DATA;
+                                }
+                                let mut data = vec![0u8; size];
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        addr as *const u8,
+                                        data.as_mut_ptr(),
+                                        size,
+                                    );
+                                }
+                                ools.push(StoredOol::Bytes { desc_index, data });
+                                if deallocate != 0 {
+                                    dealloc_ranges.push((addr, size as u64));
+                                }
+                            }
+                        }
+                        MACH_MSG_OOL_PORTS_DESCRIPTOR => {
+                            let addr = unsafe {
+                                core::ptr::read_unaligned(payload.as_ptr().add(off) as *const u64)
+                            };
+                            let deallocate = payload[off + 8];
+                            let disp = payload[off + 10] as u32;
+                            let count = u32::from_le_bytes(
+                                payload[off + 12..off + 16].try_into().unwrap(),
+                            ) as usize;
+                            ool_port_desc_updates.push((off, disp));
+                            if count == 0 {
+                                ools.push(StoredOol::Empty { desc_index });
+                            } else {
+                                if addr == 0 {
+                                    return MACH_SEND_INVALID_DATA;
+                                }
+                                let mut ports = Vec::with_capacity(count);
+                                for i in 0..count {
+                                    let p = unsafe {
+                                        core::ptr::read_unaligned((addr as *const u32).add(i))
+                                    };
+                                    ool_ports_to_apply.push((p, disp));
+                                    ports.push(p);
+                                }
+                                ools.push(StoredOol::Ports { desc_index, ports });
+                                if deallocate != 0 {
+                                    dealloc_ranges.push((addr, (count as u64) * 4));
+                                }
+                            }
+                        }
+                        _ => return MACH_SEND_INVALID_DATA,
+                    }
+                }
+            }
+
+            // Cumulative port-right availability validation before any mutations
+            let mut sim: HashMap<u32, SimPortState> = HashMap::new();
+            if let Err(e) = validate_port_transfer_step(&space, &mut sim, dest, remote_disp, true) {
+                return e;
+            }
+            if hdr.msgh_local_port != MACH_PORT_NULL
+                && hdr.msgh_local_port != MACH_PORT_DEAD
+                && local_disp != 0
+            {
+                if let Err(e) = validate_port_transfer_step(
+                    &space,
+                    &mut sim,
+                    hdr.msgh_local_port,
+                    local_disp,
+                    false,
+                ) {
+                    return e;
+                }
+            }
+            for &(_, pname, disp) in &port_desc_updates {
+                if let Err(e) = validate_port_transfer_step(&space, &mut sim, pname, disp, false) {
+                    return e;
+                }
+            }
+            for &(p, disp) in &ool_ports_to_apply {
+                if let Err(e) = validate_port_transfer_step(&space, &mut sim, p, disp, false) {
+                    return e;
+                }
+            }
+
+            // Phase 2: Commit all payload & `space.ports` updates (now infallible).
+            if hdr.msgh_local_port != MACH_PORT_NULL
+                && hdr.msgh_local_port != MACH_PORT_DEAD
+                && local_disp != 0
+            {
+                if let Some(rp) = space.ports.get_mut(&hdr.msgh_local_port) {
+                    match local_disp {
+                        MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_COPY_SEND => {
+                            rp.urefs_send = rp.urefs_send.saturating_add(1);
+                        }
+                        MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                            rp.urefs_send_once = rp.urefs_send_once.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            for (off, pname, disp) in port_desc_updates {
+                payload[off + 10] = translate_sent_right_to_received(disp) as u8;
+                if pname != MACH_PORT_NULL && pname != MACH_PORT_DEAD {
+                    if let Some(pe) = space.ports.get_mut(&pname) {
+                        match disp {
+                            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_COPY_SEND => {
+                                pe.urefs_send = pe.urefs_send.saturating_add(1);
+                            }
+                            MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                                pe.urefs_send_once = pe.urefs_send_once.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for (off, disp) in ool_port_desc_updates {
+                payload[off + 10] = translate_sent_right_to_received(disp) as u8;
+            }
+            for (p, disp) in ool_ports_to_apply {
+                if p != MACH_PORT_NULL && p != MACH_PORT_DEAD {
+                    if let Some(pe) = space.ports.get_mut(&p) {
+                        match disp {
+                            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_COPY_SEND => {
+                                pe.urefs_send = pe.urefs_send.saturating_add(1);
+                            }
+                            MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                                pe.urefs_send_once = pe.urefs_send_once.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if let Some(entry) = space.ports.get_mut(&dest) {
+                if remote_disp == MACH_MSG_TYPE_MOVE_SEND_ONCE && entry.urefs_send_once > 0 {
+                    entry.urefs_send_once -= 1;
+                } else if remote_disp == MACH_MSG_TYPE_MOVE_SEND && entry.urefs_send > 0 {
+                    entry.urefs_send -= 1;
+                }
+                let seqno = entry.seqno;
+                entry.seqno = entry.seqno.wrapping_add(1);
+                entry.queue.push_back(StoredMachMsg {
+                    bytes: payload,
+                    ools,
+                    seqno,
+                    sender_remote_disp: remote_disp,
+                    sender_local_disp: local_disp,
+                    sender_reply_port: hdr.msgh_local_port,
+                    dest_port: dest,
+                    sender_pid: pid,
+                    sender_uid: uid,
+                    sender_euid: euid,
+                    sender_gid: gid,
+                    sender_egid: egid,
+                });
+                space.wake_port_waiters(dest);
+                g.cvar.notify_all();
+            } else {
+                return MACH_SEND_INVALID_DEST;
+            }
+            drop(space);
+            for (addr, size) in dealloc_ranges {
+                darwin_mach_vm_deallocate(MACH_TASK_SELF_PORT, addr, size);
+            }
         }
     }
 
@@ -1396,7 +3767,10 @@ pub extern "C" fn darwin_mach_msg(
                 }
                 let (ng, res) = g.cvar.wait_timeout(space, dl - now).unwrap();
                 space = ng;
-                if !space.ports.contains_key(&rcv_name) {
+                let still_alive = space.ports.get(&rcv_name).is_some_and(|e| {
+                    e.urefs_receive > 0 || matches!(e.kind, PortKind::PortSet(_))
+                });
+                if !still_alive {
                     return MACH_RCV_PORT_DIED;
                 }
                 if space.find_ready_port(rcv_name).is_none() && res.timed_out() {
@@ -1404,7 +3778,10 @@ pub extern "C" fn darwin_mach_msg(
                 }
             } else {
                 space = g.cvar.wait(space).unwrap();
-                if !space.ports.contains_key(&rcv_name) {
+                let still_alive = space.ports.get(&rcv_name).is_some_and(|e| {
+                    e.urefs_receive > 0 || matches!(e.kind, PortKind::PortSet(_))
+                });
+                if !still_alive {
                     return MACH_RCV_PORT_DIED;
                 }
             }
@@ -1471,12 +3848,82 @@ pub extern "C" fn darwin_mach_msg(
             let mut hdr = core::ptr::read_unaligned(dst as *const MachMsgHeader);
             let new_remote_bits = translate_sent_right_to_received(stored.sender_local_disp);
             let new_local_bits = translate_sent_right_to_received(stored.sender_remote_disp);
-            let complex_bit = hdr.msgh_bits & 0x8000_0000;
+            let complex_bit = hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX;
             hdr.msgh_bits = complex_bit | (new_local_bits << 8) | new_remote_bits;
             hdr.msgh_size = stored.bytes.len() as u32;
             hdr.msgh_remote_port = stored.sender_reply_port;
             hdr.msgh_local_port = stored.dest_port;
             core::ptr::write_unaligned(dst as *mut MachMsgHeader, hdr);
+
+            let desc_offsets = if (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 {
+                compute_descriptor_offsets(&stored.bytes).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            for ool in stored.ools {
+                match ool {
+                    StoredOol::Empty { desc_index } => {
+                        let Some(&off) = desc_offsets.get(desc_index) else {
+                            continue;
+                        };
+                        if off + 16 <= stored.bytes.len() {
+                            core::ptr::write_unaligned(dst.add(off) as *mut u64, 0u64);
+                            *dst.add(off + 8) = 0;
+                        }
+                    }
+                    StoredOol::Bytes { desc_index, data } => {
+                        let Some(&off) = desc_offsets.get(desc_index) else {
+                            continue;
+                        };
+                        if off + 16 <= stored.bytes.len() {
+                            if data.is_empty() {
+                                core::ptr::write_unaligned(dst.add(off) as *mut u64, 0u64);
+                                *dst.add(off + 8) = 0;
+                            } else {
+                                let ptr = alloc_vm_bytes(data.len());
+                                if !ptr.is_null() {
+                                    core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                                    core::ptr::write_unaligned(
+                                        dst.add(off) as *mut u64,
+                                        ptr as u64,
+                                    );
+                                    *dst.add(off + 8) = 1;
+                                } else {
+                                    core::ptr::write_unaligned(dst.add(off) as *mut u64, 0u64);
+                                    *dst.add(off + 8) = 0;
+                                }
+                            }
+                        }
+                    }
+                    StoredOol::Ports { desc_index, ports } => {
+                        let Some(&off) = desc_offsets.get(desc_index) else {
+                            continue;
+                        };
+                        if off + 16 <= stored.bytes.len() {
+                            if ports.is_empty() {
+                                core::ptr::write_unaligned(dst.add(off) as *mut u64, 0u64);
+                                *dst.add(off + 8) = 0;
+                            } else {
+                                let ptr = alloc_vm_bytes(ports.len() * 4) as *mut u32;
+                                if !ptr.is_null() {
+                                    for (i, p) in ports.into_iter().enumerate() {
+                                        core::ptr::write_unaligned(ptr.add(i), p);
+                                    }
+                                    core::ptr::write_unaligned(
+                                        dst.add(off) as *mut u64,
+                                        ptr as u64,
+                                    );
+                                    *dst.add(off + 8) = 1;
+                                } else {
+                                    core::ptr::write_unaligned(dst.add(off) as *mut u64, 0u64);
+                                    *dst.add(off + 8) = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1529,13 +3976,92 @@ pub extern "C" fn darwin_mach_msg_receive(msg: *mut MachMsgHeader) -> c_int {
     )
 }
 
+fn destroy_port_by_disp(port: u32, disp: u32) {
+    if port == MACH_PORT_NULL || port == MACH_PORT_DEAD {
+        return;
+    }
+    match disp {
+        MACH_MSG_TYPE_MOVE_SEND => {
+            darwin_mach_port_deallocate(MACH_TASK_SELF_PORT, port);
+        }
+        MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+            darwin_mach_port_mod_refs(MACH_TASK_SELF_PORT, port, MACH_PORT_RIGHT_SEND_ONCE, -1);
+        }
+        MACH_MSG_TYPE_MOVE_RECEIVE => {
+            darwin_mach_port_mod_refs(MACH_TASK_SELF_PORT, port, MACH_PORT_RIGHT_RECEIVE, -1);
+        }
+        _ => {}
+    }
+}
+
 pub extern "C" fn darwin_mach_msg_destroy(msg: *mut MachMsgHeader) {
     if msg.is_null() {
         return;
     }
-    let hdr = unsafe { *msg };
-    if hdr.msgh_remote_port != MACH_PORT_NULL {
-        darwin_mach_port_deallocate(MACH_TASK_SELF_PORT, hdr.msgh_remote_port);
+    let hdr = unsafe { core::ptr::read_unaligned(msg) };
+    let remote_disp = hdr.msgh_bits & 0x1f;
+    let local_disp = (hdr.msgh_bits >> 8) & 0x1f;
+    let voucher_disp = (hdr.msgh_bits >> 16) & 0x1f;
+    destroy_port_by_disp(hdr.msgh_remote_port, remote_disp);
+    destroy_port_by_disp(hdr.msgh_local_port, local_disp);
+    if hdr.msgh_voucher_port != MACH_PORT_NULL {
+        destroy_port_by_disp(hdr.msgh_voucher_port, voucher_disp);
+    }
+
+    if (hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 {
+        let msg_len = hdr.msgh_size as usize;
+        if msg_len >= 28 {
+            let bytes = unsafe { core::slice::from_raw_parts(msg as *const u8, msg_len) };
+            if let Ok(offsets) = compute_descriptor_offsets(bytes) {
+                for off in offsets {
+                    match bytes[off + 11] {
+                        MACH_MSG_PORT_DESCRIPTOR => {
+                            let pname = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                            let disp = bytes[off + 10] as u32;
+                            destroy_port_by_disp(pname, disp);
+                        }
+                        MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
+                            let addr = unsafe {
+                                core::ptr::read_unaligned(bytes.as_ptr().add(off) as *const u64)
+                            };
+                            let deallocate = bytes[off + 8];
+                            let size =
+                                u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap())
+                                    as u64;
+                            if deallocate != 0 && addr != 0 && size > 0 {
+                                darwin_mach_vm_deallocate(MACH_TASK_SELF_PORT, addr, size);
+                            }
+                        }
+                        MACH_MSG_OOL_PORTS_DESCRIPTOR => {
+                            let addr = unsafe {
+                                core::ptr::read_unaligned(bytes.as_ptr().add(off) as *const u64)
+                            };
+                            let deallocate = bytes[off + 8];
+                            let disp = bytes[off + 10] as u32;
+                            let count =
+                                u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap())
+                                    as usize;
+                            if addr != 0 && count > 0 {
+                                for i in 0..count {
+                                    let p = unsafe {
+                                        core::ptr::read_unaligned((addr as *const u32).add(i))
+                                    };
+                                    destroy_port_by_disp(p, disp);
+                                }
+                                if deallocate != 0 {
+                                    darwin_mach_vm_deallocate(
+                                        MACH_TASK_SELF_PORT,
+                                        addr,
+                                        (count as u64) * 4,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1630,7 +4156,207 @@ fn alloc_vm_bytes(size: usize) -> *mut u8 {
     }
 }
 
+static VM_OP_LOCK: Mutex<()> = Mutex::new(());
 static VM_MAX_PROTS: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
+
+#[derive(Clone)]
+struct VmMemfdRegion {
+    start: u64,
+    end: u64,
+    fd: c_int,
+    mem_offset: u64,
+    max_prot: u32,
+}
+
+static VM_MEMFD_BACKINGS: Mutex<Vec<VmMemfdRegion>> = Mutex::new(Vec::new());
+
+fn clear_vm_memfd_backings_locked(
+    regions: &mut Vec<VmMemfdRegion>,
+    page_start: u64,
+    page_end: u64,
+    fds_to_close: &mut Vec<c_int>,
+) {
+    let mut next = Vec::with_capacity(regions.len() + 2);
+    for r in regions.drain(..) {
+        if r.end <= page_start || r.start >= page_end {
+            next.push(r);
+        } else if r.start >= page_start && r.end <= page_end {
+            fds_to_close.push(r.fd);
+        } else if r.start < page_start && r.end > page_end {
+            next.push(VmMemfdRegion {
+                start: r.start,
+                end: page_start,
+                fd: r.fd,
+                mem_offset: r.mem_offset,
+                max_prot: r.max_prot,
+            });
+            if let Ok(right_fd) = dup_cloexec(r.fd) {
+                next.push(VmMemfdRegion {
+                    start: page_end,
+                    end: r.end,
+                    fd: right_fd,
+                    mem_offset: r.mem_offset.saturating_add(page_end - r.start),
+                    max_prot: r.max_prot,
+                });
+            }
+        } else if r.start < page_start {
+            next.push(VmMemfdRegion {
+                start: r.start,
+                end: page_start,
+                fd: r.fd,
+                mem_offset: r.mem_offset,
+                max_prot: r.max_prot,
+            });
+        } else {
+            next.push(VmMemfdRegion {
+                start: page_end,
+                end: r.end,
+                fd: r.fd,
+                mem_offset: r.mem_offset.saturating_add(page_end - r.start),
+                max_prot: r.max_prot,
+            });
+        }
+    }
+    *regions = next;
+}
+
+fn clear_vm_memfd_backings_collect(start: u64, size: u64) -> Vec<c_int> {
+    if size == 0 {
+        return Vec::new();
+    }
+    let page_start = start & !4095;
+    let page_end = start.saturating_add(size).saturating_add(4095) & !4095;
+    if page_end <= page_start {
+        return Vec::new();
+    }
+    let mut fds_to_close = Vec::new();
+    let mut regions = VM_MEMFD_BACKINGS.lock().unwrap();
+    clear_vm_memfd_backings_locked(&mut regions, page_start, page_end, &mut fds_to_close);
+    fds_to_close
+}
+
+fn record_vm_memfd_backing_collect(
+    start: u64,
+    size: u64,
+    fd: c_int,
+    mem_offset: u64,
+    max_prot: u32,
+) -> Vec<c_int> {
+    if size == 0 || fd < 0 {
+        return Vec::new();
+    }
+    let page_start = start & !4095;
+    let page_end = start.saturating_add(size).saturating_add(4095) & !4095;
+    if page_end <= page_start {
+        return Vec::new();
+    }
+    let Ok(dup_fd) = dup_cloexec(fd) else {
+        return clear_vm_memfd_backings_collect(start, size);
+    };
+    let mut fds_to_close = Vec::new();
+    let mut regions = VM_MEMFD_BACKINGS.lock().unwrap();
+    clear_vm_memfd_backings_locked(&mut regions, page_start, page_end, &mut fds_to_close);
+    regions.push(VmMemfdRegion {
+        start: page_start,
+        end: page_end,
+        fd: dup_fd,
+        mem_offset,
+        max_prot: max_prot & 0x7,
+    });
+    fds_to_close
+}
+
+fn clamp_vm_memfd_max_prot(start: u64, size: u64, req_prot: u32) {
+    if size == 0 {
+        return;
+    }
+    let page_start = start & !4095;
+    let page_end = start.saturating_add(size).saturating_add(4095) & !4095;
+    if page_end <= page_start {
+        return;
+    }
+    let clamp = req_prot & 0x7;
+    let mut regions = VM_MEMFD_BACKINGS.lock().unwrap();
+    let mut next = Vec::with_capacity(regions.len() + 2);
+    for mut r in regions.drain(..) {
+        if r.end <= page_start || r.start >= page_end {
+            next.push(r);
+        } else if r.start >= page_start && r.end <= page_end {
+            r.max_prot &= clamp;
+            next.push(r);
+        } else {
+            let ov_start = r.start.max(page_start);
+            let ov_end = r.end.min(page_end);
+            let mut own_original_fd = true;
+            if r.start < ov_start {
+                next.push(VmMemfdRegion {
+                    start: r.start,
+                    end: ov_start,
+                    fd: r.fd,
+                    mem_offset: r.mem_offset,
+                    max_prot: r.max_prot,
+                });
+                own_original_fd = false;
+            }
+            let mid_fd = if own_original_fd {
+                own_original_fd = false;
+                Some(r.fd)
+            } else {
+                dup_cloexec(r.fd).ok()
+            };
+            if let Some(mfd) = mid_fd {
+                next.push(VmMemfdRegion {
+                    start: ov_start,
+                    end: ov_end,
+                    fd: mfd,
+                    mem_offset: r.mem_offset.saturating_add(ov_start - r.start),
+                    max_prot: r.max_prot & clamp,
+                });
+            }
+            if r.end > ov_end {
+                let right_fd = if own_original_fd {
+                    Some(r.fd)
+                } else {
+                    dup_cloexec(r.fd).ok()
+                };
+                if let Some(rfd) = right_fd {
+                    next.push(VmMemfdRegion {
+                        start: ov_end,
+                        end: r.end,
+                        fd: rfd,
+                        mem_offset: r.mem_offset.saturating_add(ov_end - r.start),
+                        max_prot: r.max_prot,
+                    });
+                }
+            }
+        }
+    }
+    *regions = next;
+}
+
+fn lookup_and_dup_memfd_backing(
+    offset: u64,
+    aligned_size: u64,
+    req_prot: u32,
+) -> Result<Option<(c_int, u32, u64)>, c_int> {
+    let _vm_op = VM_OP_LOCK.lock().unwrap();
+    let regions = VM_MEMFD_BACKINGS.lock().unwrap();
+    let Some(r) = regions.iter().find(|r| r.start <= offset && offset < r.end) else {
+        return Ok(None);
+    };
+    let sub_off = r.mem_offset.saturating_add(offset - r.start);
+    if (sub_off & 4095) != 0 || aligned_size > r.end - offset {
+        return Ok(None);
+    }
+    let clamped_prot = req_prot & r.max_prot;
+    if clamped_prot == 0 {
+        return Err(KERN_PROTECTION_FAILURE);
+    }
+    match dup_cloexec(r.fd) {
+        Ok(dup_fd) => Ok(Some((dup_fd, clamped_prot, sub_off))),
+        Err(_) => Err(KERN_NO_SPACE),
+    }
+}
 
 fn clear_vm_max_prot_locked(ranges: &mut Vec<(u64, u64, u32)>, start: u64, end: u64) {
     let mut next = Vec::with_capacity(ranges.len() + 2);
@@ -1692,43 +4418,59 @@ pub extern "C" fn darwin_mach_vm_allocate(
     if (flags & VM_FLAGS_ANYWHERE) == 0 && req_addr != 0 {
         lflags |= LINUX_MAP_FIXED;
     }
-    let mapped = unsafe {
-        raw_syscall6(
-            NR_MMAP,
-            if (flags & VM_FLAGS_ANYWHERE) != 0 {
-                0
-            } else {
-                req_addr
-            },
-            size,
-            0x3,
-            lflags as u64,
-            (-1i64) as u64,
-            0,
-        )
-    };
-    match decode_linux_ret(mapped) {
-        Ok(ptr) => {
-            record_vm_max_prot(ptr, size, 0x7);
-            unsafe { *address = ptr };
-            KERN_SUCCESS
+    let (rc, fds_to_close) = {
+        let _vm_op = VM_OP_LOCK.lock().unwrap();
+        let mapped = unsafe {
+            raw_syscall6(
+                NR_MMAP,
+                if (flags & VM_FLAGS_ANYWHERE) != 0 {
+                    0
+                } else {
+                    req_addr
+                },
+                size,
+                0x3,
+                lflags as u64,
+                (-1i64) as u64,
+                0,
+            )
+        };
+        match decode_linux_ret(mapped) {
+            Ok(ptr) => {
+                record_vm_max_prot(ptr, size, 0x7);
+                let fds = clear_vm_memfd_backings_collect(ptr, size);
+                unsafe { *address = ptr };
+                (KERN_SUCCESS, fds)
+            }
+            Err(_) => (KERN_NO_SPACE, Vec::new()),
         }
-        Err(_) => KERN_NO_SPACE,
+    };
+    for fd in fds_to_close {
+        close_fd(fd);
     }
+    rc
 }
 
 pub extern "C" fn darwin_mach_vm_deallocate(_target: u32, address: u64, size: u64) -> c_int {
     if size == 0 {
         return KERN_SUCCESS;
     }
-    let ret = unsafe { raw_syscall2(NR_MUNMAP, address, size) };
-    match decode_linux_ret(ret) {
-        Ok(_) => {
-            clear_vm_max_prot(address, size);
-            KERN_SUCCESS
+    let (rc, fds_to_close) = {
+        let _vm_op = VM_OP_LOCK.lock().unwrap();
+        let ret = unsafe { raw_syscall2(NR_MUNMAP, address, size) };
+        match decode_linux_ret(ret) {
+            Ok(_) => {
+                clear_vm_max_prot(address, size);
+                let fds = clear_vm_memfd_backings_collect(address, size);
+                (KERN_SUCCESS, fds)
+            }
+            Err(_) => (KERN_INVALID_ADDRESS, Vec::new()),
         }
-        Err(_) => KERN_INVALID_ADDRESS,
+    };
+    for fd in fds_to_close {
+        close_fd(fd);
     }
+    rc
 }
 
 pub extern "C" fn darwin_mach_vm_protect(
@@ -1739,6 +4481,7 @@ pub extern "C" fn darwin_mach_vm_protect(
     new_protection: u32,
 ) -> c_int {
     let req_prot = new_protection & 0x7;
+    let _vm_op = VM_OP_LOCK.lock().unwrap();
     if set_maximum != 0 {
         let base_max = lookup_vm_max_prot(address).unwrap_or(0x7);
         let new_max = base_max & req_prot;
@@ -1752,6 +4495,7 @@ pub extern "C" fn darwin_mach_vm_protect(
             }
         }
         record_vm_max_prot(address, size, new_max);
+        clamp_vm_memfd_max_prot(address, size, req_prot);
         return KERN_SUCCESS;
     }
     if let Some(max_p) = lookup_vm_max_prot(address) {
@@ -1788,13 +4532,17 @@ pub extern "C" fn darwin_mach_make_memory_entry_64(
         permission & 0x7
     };
 
-    let (fd, entry_max_prot) = if parent_handle != MACH_PORT_NULL {
-        let (parent_fd, parent_max) = {
+    let (fd, entry_max_prot, base_offset) = if parent_handle != MACH_PORT_NULL {
+        let (parent_fd, parent_max, parent_base_offset) = {
             let g = mach_global();
             let space = g.space.lock().unwrap();
             match space.ports.get(&parent_handle) {
                 Some(e) => match e.kind {
-                    PortKind::MemoryEntry { fd, max_prot } => (fd, max_prot),
+                    PortKind::MemoryEntry {
+                        fd,
+                        max_prot,
+                        base_offset,
+                    } => (fd, max_prot, base_offset),
                     _ => return KERN_INVALID_ARGUMENT,
                 },
                 None => return KERN_INVALID_NAME,
@@ -1807,43 +4555,59 @@ pub extern "C" fn darwin_mach_make_memory_entry_64(
             Ok(f) => f as c_int,
             Err(_) => return KERN_NO_SPACE,
         };
-        (fd, req_prot & parent_max)
+        (fd, req_prot & parent_max, parent_base_offset.saturating_add(offset))
     } else {
-        let fd_ret =
-            unsafe { raw_syscall2(NR_MEMFD_CREATE, c"mach_mem".as_ptr() as u64, MFD_CLOEXEC) };
-        let fd = match decode_linux_ret(fd_ret) {
-            Ok(f) => f as c_int,
-            Err(_) => return KERN_NO_SPACE,
-        };
-        let trunc_ret = unsafe { raw_syscall2(NR_FTRUNCATE, fd as u64, aligned_size) };
-        if decode_linux_ret(trunc_ret).is_err() {
-            unsafe { raw_syscall1(NR_CLOSE, fd as u64) };
-            return KERN_NO_SPACE;
-        }
-
-        // If wrapping an existing virtual memory range (MAP_MEM_NAMED_CREATE not set and offset != 0),
-        // copy bytes into the memfd.
-        if (permission & MAP_MEM_NAMED_CREATE) == 0 && offset != 0 {
-            let mut written = 0usize;
-            let total = req_size as usize;
-            let src = offset as *const u8;
-            while written < total {
-                let chunk = (total - written).min(65536);
-                let w = unsafe {
-                    darwin_sys::linux::raw_syscall3(
-                        darwin_sys::linux::NR_WRITE,
-                        fd as u64,
-                        src.add(written) as u64,
-                        chunk as u64,
-                    )
-                };
-                if w <= 0 {
-                    break;
-                }
-                written += w as usize;
+        let aliased = if (permission & MAP_MEM_NAMED_CREATE) == 0
+            && (permission & MAP_MEM_VM_COPY) == 0
+            && offset != 0
+        {
+            match lookup_and_dup_memfd_backing(offset, aligned_size, req_prot) {
+                Ok(found) => found,
+                Err(rc) => return rc,
             }
+        } else {
+            None
+        };
+
+        if let Some((dup_fd, clamped_prot, sub_off)) = aliased {
+            (dup_fd, clamped_prot, sub_off)
+        } else {
+            let fd_ret =
+                unsafe { raw_syscall2(NR_MEMFD_CREATE, c"mach_mem".as_ptr() as u64, MFD_CLOEXEC) };
+            let fd = match decode_linux_ret(fd_ret) {
+                Ok(f) => f as c_int,
+                Err(_) => return KERN_NO_SPACE,
+            };
+            let trunc_ret = unsafe { raw_syscall2(NR_FTRUNCATE, fd as u64, aligned_size) };
+            if decode_linux_ret(trunc_ret).is_err() {
+                unsafe { raw_syscall1(NR_CLOSE, fd as u64) };
+                return KERN_NO_SPACE;
+            }
+
+            // If wrapping an existing virtual memory range (MAP_MEM_NAMED_CREATE not set and offset != 0),
+            // copy bytes into the memfd.
+            if (permission & MAP_MEM_NAMED_CREATE) == 0 && offset != 0 {
+                let mut written = 0usize;
+                let total = req_size as usize;
+                let src = offset as *const u8;
+                while written < total {
+                    let chunk = (total - written).min(65536);
+                    let w = unsafe {
+                        darwin_sys::linux::raw_syscall3(
+                            darwin_sys::linux::NR_WRITE,
+                            fd as u64,
+                            src.add(written) as u64,
+                            chunk as u64,
+                        )
+                    };
+                    if w <= 0 {
+                        break;
+                    }
+                    written += w as usize;
+                }
+            }
+            (fd, req_prot, 0)
         }
-        (fd, req_prot)
     };
 
     let g = mach_global();
@@ -1852,6 +4616,7 @@ pub extern "C" fn darwin_mach_make_memory_entry_64(
     let mut entry = MachPortEntry::new(PortKind::MemoryEntry {
         fd,
         max_prot: entry_max_prot,
+        base_offset,
     });
     entry.urefs_send = 1;
     space.ports.insert(port, entry);
@@ -1887,7 +4652,7 @@ pub extern "C" fn darwin_mach_vm_map(
     let req_max = max_protection & 0x7;
     let prot = req_cur as u64;
 
-    let (fd, mem_offset, effective_max) = if object == MACH_PORT_NULL {
+    let (owned_fd, fd, mem_offset, effective_max) = if object == MACH_PORT_NULL {
         if req_max != 0 && (req_cur & !req_max) != 0 {
             return KERN_PROTECTION_FAILURE;
         }
@@ -1896,13 +4661,17 @@ pub extern "C" fn darwin_mach_vm_map(
         } else {
             req_max
         };
-        (-1i64, 0u64, eff_max)
+        (None, -1i64, 0u64, eff_max)
     } else {
         let g = mach_global();
         let space = g.space.lock().unwrap();
         match space.ports.get(&object) {
             Some(e) => match e.kind {
-                PortKind::MemoryEntry { fd, max_prot } => {
+                PortKind::MemoryEntry {
+                    fd,
+                    max_prot,
+                    base_offset,
+                } => {
                     if (req_cur & !max_prot) != 0 {
                         return KERN_INVALID_RIGHT;
                     }
@@ -1914,7 +4683,19 @@ pub extern "C" fn darwin_mach_vm_map(
                     if (req_cur & !eff_max) != 0 {
                         return KERN_INVALID_RIGHT;
                     }
-                    (fd as i64, offset, eff_max)
+                    let total_offset = base_offset.saturating_add(offset);
+                    if fd >= 0 && (total_offset & 4095) != 0 {
+                        return KERN_INVALID_ARGUMENT;
+                    }
+                    let dup = if fd >= 0 {
+                        match dup_cloexec(fd) {
+                            Ok(d) => Some(d),
+                            Err(_) => return KERN_NO_SPACE,
+                        }
+                    } else {
+                        None
+                    };
+                    (dup, dup.map(|d| d as i64).unwrap_or(-1), total_offset, eff_max)
                 }
                 PortKind::FilePort(fd) => {
                     let eff_max = if req_max == 0 && req_cur != 0 {
@@ -1922,7 +4703,15 @@ pub extern "C" fn darwin_mach_vm_map(
                     } else {
                         req_max
                     };
-                    (fd as i64, offset, eff_max)
+                    let dup = if fd >= 0 {
+                        match dup_cloexec(fd) {
+                            Ok(d) => Some(d),
+                            Err(_) => return KERN_NO_SPACE,
+                        }
+                    } else {
+                        None
+                    };
+                    (dup, dup.map(|d| d as i64).unwrap_or(-1), offset, eff_max)
                 }
                 _ => return KERN_INVALID_ARGUMENT,
             },
@@ -1941,66 +4730,106 @@ pub extern "C" fn darwin_mach_vm_map(
         lflags |= LINUX_MAP_FIXED as u64;
     }
 
-    // Handle alignment mask if anywhere and mask != 0
-    if anywhere && mask > 4095 {
-        let align = mask + 1;
-        if align.is_power_of_two() {
-            let probe = unsafe {
-                raw_syscall6(
-                    NR_MMAP,
-                    0,
-                    size + align,
-                    0,
-                    (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS) as u64,
-                    (-1i64) as u64,
-                    0,
-                )
-            };
-            if let Ok(base) = decode_linux_ret(probe) {
-                let aligned = (base + mask) & !mask;
-                if aligned > base {
-                    unsafe { raw_syscall2(NR_MUNMAP, base, aligned - base) };
-                }
-                let tail = (base + size + align) - (aligned + size);
-                if tail > 0 {
-                    unsafe { raw_syscall2(NR_MUNMAP, aligned + size, tail) };
-                }
-                let ret = unsafe {
+    let (rc, fds_to_close) = {
+        let _vm_op = VM_OP_LOCK.lock().unwrap();
+        let mut aligned_res: Option<(c_int, Vec<c_int>)> = None;
+
+        // Handle alignment mask if anywhere and mask != 0
+        if anywhere && mask > 4095 {
+            let align = mask + 1;
+            if align.is_power_of_two() {
+                let probe = unsafe {
                     raw_syscall6(
                         NR_MMAP,
-                        aligned,
-                        size,
-                        prot,
-                        lflags | LINUX_MAP_FIXED as u64,
-                        fd as u64,
-                        mem_offset,
+                        0,
+                        size + align,
+                        0,
+                        (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS) as u64,
+                        (-1i64) as u64,
+                        0,
                     )
                 };
-                return match decode_linux_ret(ret) {
-                    Ok(ptr) => {
-                        record_vm_max_prot(ptr, size, effective_max);
-                        unsafe { *address = ptr };
-                        KERN_SUCCESS
+                if let Ok(base) = decode_linux_ret(probe) {
+                    let aligned = (base + mask) & !mask;
+                    if aligned > base {
+                        unsafe { raw_syscall2(NR_MUNMAP, base, aligned - base) };
                     }
-                    Err(_) => {
-                        unsafe { raw_syscall2(NR_MUNMAP, aligned, size) };
-                        KERN_NO_SPACE
+                    let tail = (base + size + align) - (aligned + size);
+                    if tail > 0 {
+                        unsafe { raw_syscall2(NR_MUNMAP, aligned + size, tail) };
                     }
-                };
+                    let ret = unsafe {
+                        raw_syscall6(
+                            NR_MMAP,
+                            aligned,
+                            size,
+                            prot,
+                            lflags | LINUX_MAP_FIXED as u64,
+                            fd as u64,
+                            mem_offset,
+                        )
+                    };
+                    aligned_res = Some(match decode_linux_ret(ret) {
+                        Ok(ptr) => {
+                            record_vm_max_prot(ptr, size, effective_max);
+                            let fds = if fd >= 0 && copy == 0 {
+                                record_vm_memfd_backing_collect(
+                                    ptr,
+                                    size,
+                                    fd as c_int,
+                                    mem_offset,
+                                    effective_max,
+                                )
+                            } else {
+                                clear_vm_memfd_backings_collect(ptr, size)
+                            };
+                            unsafe { *address = ptr };
+                            (KERN_SUCCESS, fds)
+                        }
+                        Err(_) => {
+                            unsafe { raw_syscall2(NR_MUNMAP, aligned, size) };
+                            (KERN_NO_SPACE, Vec::new())
+                        }
+                    });
+                }
             }
         }
-    }
 
-    let hint = if anywhere { 0 } else { req_addr };
-    let mapped = unsafe { raw_syscall6(NR_MMAP, hint, size, prot, lflags, fd as u64, mem_offset) };
-    match decode_linux_ret(mapped) {
-        Ok(ptr) => {
-            record_vm_max_prot(ptr, size, effective_max);
-            unsafe { *address = ptr };
-            KERN_SUCCESS
+        if let Some(res) = aligned_res {
+            res
+        } else {
+            let hint = if anywhere { 0 } else { req_addr };
+            let mapped =
+                unsafe { raw_syscall6(NR_MMAP, hint, size, prot, lflags, fd as u64, mem_offset) };
+            match decode_linux_ret(mapped) {
+                Ok(ptr) => {
+                    record_vm_max_prot(ptr, size, effective_max);
+                    let fds = if fd >= 0 && copy == 0 {
+                        record_vm_memfd_backing_collect(
+                            ptr,
+                            size,
+                            fd as c_int,
+                            mem_offset,
+                            effective_max,
+                        )
+                    } else {
+                        clear_vm_memfd_backings_collect(ptr, size)
+                    };
+                    unsafe { *address = ptr };
+                    (KERN_SUCCESS, fds)
+                }
+                Err(_) => (KERN_NO_SPACE, Vec::new()),
+            }
         }
-        Err(_) => KERN_NO_SPACE,
+    };
+
+    if let Some(d) = owned_fd {
+        close_fd(d);
     }
+    for old_fd in fds_to_close {
+        close_fd(old_fd);
+    }
+    rc
 }
 
 pub extern "C" fn darwin_mach_vm_remap(
@@ -2804,6 +5633,34 @@ pub extern "C" fn darwin_host_page_size(_host: u32, out_page_size: *mut usize) -
 
 // ---- Bootstrap ----
 
+fn bind_bootstrap_listener(sock_path: &str) -> Result<c_int, c_int> {
+    let (addr, addr_len) = make_sockaddr_un(sock_path)?;
+    let Ok(c_path) = std::ffi::CString::new(sock_path) else {
+        return Err(BOOTSTRAP_NO_MEMORY);
+    };
+    let lfd = unsafe {
+        socket(
+            AF_UNIX,
+            SOCK_STREAM_OR_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if lfd < 0 {
+        return Err(BOOTSTRAP_NO_MEMORY);
+    }
+    unsafe { unlink(c_path.as_ptr()) };
+    if unsafe { bind(lfd, (&raw const addr) as *const u8, addr_len) } != 0 {
+        close_fd(lfd);
+        return Err(BOOTSTRAP_NO_MEMORY);
+    }
+    if unsafe { listen(lfd, 128) } != 0 {
+        unsafe { unlink(c_path.as_ptr()) };
+        close_fd(lfd);
+        return Err(BOOTSTRAP_NO_MEMORY);
+    }
+    Ok(lfd)
+}
+
 pub extern "C" fn darwin_bootstrap_check_in(
     _bp: u32,
     service_name: *const c_char,
@@ -2816,18 +5673,59 @@ pub extern "C" fn darwin_bootstrap_check_in(
         .to_string_lossy()
         .into_owned();
     let g = mach_global();
-    let mut space = g.space.lock().unwrap();
-    let port = if let Some(&existing) = space.bootstrap_services.get(&name) {
-        existing
-    } else {
-        let p = space.alloc_name();
-        let mut entry = MachPortEntry::new(PortKind::Normal);
-        entry.urefs_receive = 1;
-        entry.urefs_send = 1;
-        space.ports.insert(p, entry);
-        space.bootstrap_services.insert(name, p);
-        p
+
+    {
+        let space = g.space.lock().unwrap();
+        if let Some(&existing) = space.bootstrap_services.get(&name) {
+            if space.ports.contains_key(&existing) {
+                unsafe { *sp_out = existing };
+                return BOOTSTRAP_SUCCESS;
+            }
+        }
+    }
+
+    let mach_dir = ensure_mach_dir();
+    let sock_path = match service_socket_path(&mach_dir, &name) {
+        Ok(p) => p,
+        Err(e) => return e,
     };
+    let lfd = match bind_bootstrap_listener(&sock_path) {
+        Ok(fd) => fd,
+        Err(e) => return e,
+    };
+
+    let (port, used_new) = {
+        let mut space = g.space.lock().unwrap();
+        if let Some(&existing) = space.bootstrap_services.get(&name) {
+            if space.ports.contains_key(&existing) {
+                (existing, false)
+            } else {
+                let p = space.alloc_name();
+                let mut entry = MachPortEntry::new(PortKind::Normal);
+                entry.urefs_receive = 1;
+                entry.urefs_send = 1;
+                space.ports.insert(p, entry);
+                space.bootstrap_services.insert(name, p);
+                space.service_sockets.insert(p, sock_path);
+                (p, true)
+            }
+        } else {
+            let p = space.alloc_name();
+            let mut entry = MachPortEntry::new(PortKind::Normal);
+            entry.urefs_receive = 1;
+            entry.urefs_send = 1;
+            space.ports.insert(p, entry);
+            space.bootstrap_services.insert(name, p);
+            space.service_sockets.insert(p, sock_path);
+            (p, true)
+        }
+    };
+
+    if used_new {
+        reactor_register_listener(lfd, port);
+    } else {
+        close_fd(lfd);
+    }
     unsafe { *sp_out = port };
     BOOTSTRAP_SUCCESS
 }
@@ -2844,17 +5742,61 @@ pub extern "C" fn darwin_bootstrap_look_up(
         .to_string_lossy()
         .into_owned();
     let g = mach_global();
-    let mut space = g.space.lock().unwrap();
-    if let Some(&port) = space.bootstrap_services.get(&name) {
-        if let Some(entry) = space.ports.get_mut(&port) {
-            entry.urefs_send = entry.urefs_send.saturating_add(1);
+    {
+        let mut space = g.space.lock().unwrap();
+        if let Some(&port) = space.bootstrap_services.get(&name) {
+            if let Some(entry) = space.ports.get_mut(&port) {
+                entry.urefs_send = entry.urefs_send.saturating_add(1);
+                unsafe { *sp_out = port };
+                return BOOTSTRAP_SUCCESS;
+            }
         }
-        unsafe { *sp_out = port };
-        BOOTSTRAP_SUCCESS
-    } else {
-        unsafe { *sp_out = MACH_PORT_NULL };
-        BOOTSTRAP_UNKNOWN_SERVICE
     }
+
+    let mach_dir = ensure_mach_dir();
+    let sock_path = match service_socket_path(&mach_dir, &name) {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe { *sp_out = MACH_PORT_NULL };
+            return e;
+        }
+    };
+    let Ok((addr, addr_len)) = make_sockaddr_un(&sock_path) else {
+        unsafe { *sp_out = MACH_PORT_NULL };
+        return BOOTSTRAP_NO_MEMORY;
+    };
+
+    let sfd = unsafe { socket(AF_UNIX, SOCK_STREAM_OR_SEQPACKET | SOCK_CLOEXEC, 0) };
+    if sfd < 0 {
+        unsafe { *sp_out = MACH_PORT_NULL };
+        return BOOTSTRAP_UNKNOWN_SERVICE;
+    }
+
+    let connected = loop {
+        let rc = unsafe { connect(sfd, (&raw const addr) as *const u8, addr_len) };
+        if rc == 0 {
+            break true;
+        }
+        let err = unsafe { *__errno_location() };
+        if err == LINUX_EINTR {
+            continue;
+        }
+        break false;
+    };
+
+    if !connected {
+        close_fd(sfd);
+        unsafe { *sp_out = MACH_PORT_NULL };
+        return BOOTSTRAP_UNKNOWN_SERVICE;
+    }
+
+    let mut space = g.space.lock().unwrap();
+    let port = space.alloc_name();
+    let mut entry = MachPortEntry::new(PortKind::RemoteSend { send_fd: sfd });
+    entry.urefs_send = 1;
+    space.ports.insert(port, entry);
+    unsafe { *sp_out = port };
+    BOOTSTRAP_SUCCESS
 }
 
 pub extern "C" fn darwin_bootstrap_register(
@@ -2878,8 +5820,44 @@ pub extern "C" fn darwin_bootstrap_register2(
         .to_string_lossy()
         .into_owned();
     let g = mach_global();
-    let mut space = g.space.lock().unwrap();
-    space.bootstrap_services.insert(name, sp);
+    let is_local_recv = {
+        let mut space = g.space.lock().unwrap();
+        space.bootstrap_services.insert(name.clone(), sp);
+        space
+            .ports
+            .get(&sp)
+            .is_some_and(|e| matches!(e.kind, PortKind::Normal) && e.urefs_receive > 0)
+            && !space.service_sockets.contains_key(&sp)
+    };
+
+    if is_local_recv {
+        let mach_dir = ensure_mach_dir();
+        let sock_path = match service_socket_path(&mach_dir, &name) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if let Ok(lfd) = bind_bootstrap_listener(&sock_path) {
+            let register = {
+                let mut space = g.space.lock().unwrap();
+                if space
+                    .ports
+                    .get(&sp)
+                    .is_some_and(|e| matches!(e.kind, PortKind::Normal) && e.urefs_receive > 0)
+                    && !space.service_sockets.contains_key(&sp)
+                {
+                    space.service_sockets.insert(sp, sock_path);
+                    true
+                } else {
+                    false
+                }
+            };
+            if register {
+                reactor_register_listener(lfd, sp);
+            } else {
+                close_fd(lfd);
+            }
+        }
+    }
     BOOTSTRAP_SUCCESS
 }
 

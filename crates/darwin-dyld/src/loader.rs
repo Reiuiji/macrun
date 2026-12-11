@@ -15,7 +15,6 @@ use darwin_macho::{
 };
 
 unsafe extern "C" {
-    fn _exit(status: i32) -> !;
     fn pthread_key_create(key: *mut u32, destructor: Option<extern "C" fn(*mut core::ffi::c_void)>) -> i32;
     fn pthread_getspecific(key: u32) -> *mut core::ffi::c_void;
     fn pthread_setspecific(key: u32, value: *const core::ffi::c_void) -> i32;
@@ -299,16 +298,32 @@ struct StubArena {
 
 static STUB_ARENA: Mutex<Option<StubArena>> = Mutex::new(None);
 
+extern "C" fn report_unresolved_symbol_inner(
+    name_ptr: *const core::ffi::c_char,
+    caller_rip: usize,
+    caller_rsp: usize,
+    caller_rbp: usize,
+) -> ! {
+    crate::crash::record_unresolved_symbol_crash(name_ptr, caller_rip, caller_rsp, caller_rbp)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn report_unresolved_symbol(_name_ptr: *const core::ffi::c_char) -> ! {
+    core::arch::naked_asm!(
+        "mov rsi, [rsp]",
+        "lea rdx, [rsp + 8]",
+        "mov rcx, rbp",
+        "and rsp, -16",
+        "call {inner}",
+        "ud2",
+        inner = sym report_unresolved_symbol_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn report_unresolved_symbol(name_ptr: *const core::ffi::c_char) -> ! {
-    let name = if name_ptr.is_null() {
-        "<null>"
-    } else {
-        unsafe { core::ffi::CStr::from_ptr(name_ptr) }
-            .to_str()
-            .unwrap_or("<non-utf8>")
-    };
-    eprintln!("[macrun] fatal: called unimplemented macOS symbol '{name}'");
-    unsafe { _exit(127) };
+    report_unresolved_symbol_inner(name_ptr, 0, 0, 0)
 }
 
 #[cfg(target_arch = "x86_64")]

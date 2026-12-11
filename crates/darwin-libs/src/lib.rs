@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod framework_keys;
 pub mod kqueue;
 pub mod launchd;
+pub mod libcxx_sync;
 pub mod mach;
 pub mod mdns;
 pub mod media;
@@ -66,7 +67,7 @@ pub fn set_process_metadata(exe_path: &str, main_header_addr: usize) {
 }
 
 #[inline]
-fn set_darwin_errno(err: i32) {
+pub(crate) fn set_darwin_errno(err: i32) {
     DARWIN_ERRNO.with(|e| e.set(err));
 }
 
@@ -237,6 +238,7 @@ unsafe extern "C" {
     fn abort() -> !;
     fn atexit(func: extern "C" fn()) -> c_int;
     fn signal(signum: c_int, handler: usize) -> usize;
+    fn sigaltstack(ss: *const LinuxStackT, oss: *mut LinuxStackT) -> c_int;
     fn getenv(name: *const c_char) -> *mut c_char;
     fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     fn unsetenv(name: *const c_char) -> c_int;
@@ -283,6 +285,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn opendir(name: *const c_char) -> *mut c_void;
+    fn fdopendir(fd: c_int) -> *mut c_void;
     fn readdir(dirp: *mut c_void) -> *mut LinuxDirent;
     fn rewinddir(dirp: *mut c_void);
     fn closedir(dirp: *mut c_void) -> c_int;
@@ -361,11 +364,6 @@ unsafe extern "C" {
     fn strcspn(s: *const c_char, reject: *const c_char) -> usize;
     fn strspn(s: *const c_char, accept: *const c_char) -> usize;
     fn strpbrk(s: *const c_char, accept: *const c_char) -> *mut c_char;
-    fn poll(fds: *mut c_void, nfds: c_ulong, timeout: c_int) -> c_int;
-    fn shutdown(sockfd: c_int, how: c_int) -> c_int;
-    fn listen(sockfd: c_int, backlog: c_int) -> c_int;
-    fn send(sockfd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
-    fn recv(sockfd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
     fn wcslen(s: *const c_int) -> usize;
     fn wcscmp(s1: *const c_int, s2: *const c_int) -> c_int;
 
@@ -454,8 +452,14 @@ unsafe extern "C" fn darwin_chkstk() {
 extern "C" fn darwin_chkstk() {}
 
 extern "C" fn darwin_stack_chk_fail() -> ! {
+    darwin_dyld::crash::set_abort_reason("stack smashing detected (__stack_chk_fail)");
     eprintln!("[macrun] fatal: stack smashing detected (__stack_chk_fail)");
     std::process::abort();
+}
+
+extern "C" fn darwin_abort() -> ! {
+    darwin_dyld::crash::set_abort_reason("abort() called");
+    unsafe { abort() }
 }
 
 extern "C" fn darwin_bzero(s: *mut c_void, n: usize) {
@@ -576,6 +580,26 @@ extern "C" fn darwin_opendir(path: *const c_char) -> *mut c_void {
     let mut buf = [0u8; 4096];
     let p = vfs::translate_c_path(path as *const u8, &mut buf);
     let host_dir = unsafe { opendir(p as *const c_char) };
+    if host_dir.is_null() {
+        sync_errno_from_host();
+        return core::ptr::null_mut();
+    }
+    let wrapped = Box::new(DarwinDir {
+        host_dir,
+        entry: DarwinDirent64 {
+            d_ino: 0,
+            d_seekoff: 0,
+            d_reclen: 0,
+            d_namlen: 0,
+            d_type: 0,
+            d_name: [0; 1024],
+        },
+    });
+    Box::into_raw(wrapped) as *mut c_void
+}
+
+extern "C" fn darwin_fdopendir(fd: c_int) -> *mut c_void {
+    let host_dir = unsafe { fdopendir(fd) };
     if host_dir.is_null() {
         sync_errno_from_host();
         return core::ptr::null_mut();
@@ -1321,8 +1345,106 @@ extern "C" fn darwin_tsd_thread_exit(raw: *mut c_void) {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxStackT {
+    ss_sp: *mut c_void,
+    ss_flags: c_int,
+    ss_size: usize,
+}
+
+const LINUX_SS_DISABLE: c_int = 2;
+const GUEST_ALT_STACK_SIZE: usize = 64 * 1024;
+
+pub(crate) struct GuestAltStackGuard {
+    mapped_addr: Option<usize>,
+    prev_stack: Option<LinuxStackT>,
+}
+
+impl GuestAltStackGuard {
+    pub(crate) fn install_if_needed() -> Self {
+        let mut old = LinuxStackT {
+            ss_sp: core::ptr::null_mut(),
+            ss_flags: 0,
+            ss_size: 0,
+        };
+        let rc = unsafe { sigaltstack(core::ptr::null(), &raw mut old) };
+        if rc != 0 {
+            return Self {
+                mapped_addr: None,
+                prev_stack: None,
+            };
+        }
+        let old_disabled = (old.ss_flags & LINUX_SS_DISABLE) != 0;
+        if !old_disabled && old.ss_size >= GUEST_ALT_STACK_SIZE {
+            return Self {
+                mapped_addr: None,
+                prev_stack: None,
+            };
+        }
+        let ret = unsafe {
+            raw_syscall6(
+                NR_MMAP,
+                0,
+                GUEST_ALT_STACK_SIZE as u64,
+                0x1 | 0x2,   // PROT_READ | PROT_WRITE
+                0x02 | 0x20, // MAP_PRIVATE | MAP_ANONYMOUS
+                (-1i64) as u64,
+                0,
+            )
+        };
+        let Ok(addr) = decode_linux_ret(ret) else {
+            return Self {
+                mapped_addr: None,
+                prev_stack: None,
+            };
+        };
+        if addr == 0 {
+            return Self {
+                mapped_addr: None,
+                prev_stack: None,
+            };
+        }
+        let ss = LinuxStackT {
+            ss_sp: addr as *mut c_void,
+            ss_flags: 0,
+            ss_size: GUEST_ALT_STACK_SIZE,
+        };
+        if unsafe { sigaltstack(&raw const ss, core::ptr::null_mut()) } != 0 {
+            unsafe {
+                let _ = munmap(addr as *mut c_void, GUEST_ALT_STACK_SIZE);
+            }
+            return Self {
+                mapped_addr: None,
+                prev_stack: None,
+            };
+        }
+        Self {
+            mapped_addr: Some(addr as usize),
+            prev_stack: if old_disabled { None } else { Some(old) },
+        }
+    }
+}
+
+impl Drop for GuestAltStackGuard {
+    fn drop(&mut self) {
+        if let Some(addr) = self.mapped_addr.take() {
+            let restore = self.prev_stack.unwrap_or(LinuxStackT {
+                ss_sp: core::ptr::null_mut(),
+                ss_flags: LINUX_SS_DISABLE,
+                ss_size: 0,
+            });
+            unsafe {
+                let _ = sigaltstack(&raw const restore, core::ptr::null_mut());
+                let _ = munmap(addr as *mut c_void, GUEST_ALT_STACK_SIZE);
+            }
+        }
+    }
+}
+
 extern "C" fn guest_thread_trampoline(raw: *mut c_void) -> *mut c_void {
     let start = unsafe { Box::from_raw(raw as *mut GuestThreadStart) };
+    let _alt_stack = GuestAltStackGuard::install_if_needed();
     let _ = init_thread_tsd();
     (start.func)(start.arg)
 }
@@ -1346,7 +1468,7 @@ extern "C" fn darwin_pthread_create(
     0
 }
 
-extern "C" fn darwin_pthread_mutex_init(m: *mut c_void, attr: *const c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_mutex_init(m: *mut c_void, attr: *const c_void) -> c_int {
     if m.is_null() {
         return DARWIN_EINVAL;
     }
@@ -1391,7 +1513,7 @@ fn ensure_linux_rwlock_init(rw: *mut c_void) {
     ensure_linux_static_init(rw, DARWIN_RWLOCK_SIG, 200, pthread_rwlock_init);
 }
 
-extern "C" fn darwin_pthread_cond_init(c: *mut c_void, _attr: *const c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_cond_init(c: *mut c_void, _attr: *const c_void) -> c_int {
     if c.is_null() {
         return DARWIN_EINVAL;
     }
@@ -1401,12 +1523,12 @@ extern "C" fn darwin_pthread_cond_init(c: *mut c_void, _attr: *const c_void) -> 
     }
 }
 
-extern "C" fn darwin_pthread_cond_destroy(c: *mut c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_cond_destroy(c: *mut c_void) -> c_int {
     ensure_linux_cond_init(c);
     unsafe { pthread_cond_destroy(c) }
 }
 
-extern "C" fn darwin_pthread_cond_wait(c: *mut c_void, m: *mut c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_cond_wait(c: *mut c_void, m: *mut c_void) -> c_int {
     ensure_linux_cond_init(c);
     ensure_linux_mutex_init(m);
     unsafe { pthread_cond_wait(c, m) }
@@ -1451,12 +1573,12 @@ extern "C" fn darwin_pthread_cond_timedwait_relative_np(
     darwin_pthread_cond_timedwait(c, m, &abs)
 }
 
-extern "C" fn darwin_pthread_cond_signal(c: *mut c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_cond_signal(c: *mut c_void) -> c_int {
     ensure_linux_cond_init(c);
     unsafe { pthread_cond_signal(c) }
 }
 
-extern "C" fn darwin_pthread_cond_broadcast(c: *mut c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_cond_broadcast(c: *mut c_void) -> c_int {
     ensure_linux_cond_init(c);
     unsafe { pthread_cond_broadcast(c) }
 }
@@ -1518,12 +1640,17 @@ extern "C" fn darwin_pthread_main_np() -> c_int {
     }
 }
 
-extern "C" fn darwin_pthread_mutex_lock(m: *mut c_void) -> c_int {
+#[inline]
+pub(crate) fn current_pthread_id() -> c_ulong {
+    unsafe { pthread_self() }
+}
+
+pub(crate) extern "C" fn darwin_pthread_mutex_lock(m: *mut c_void) -> c_int {
     ensure_linux_mutex_init(m);
     unsafe { pthread_mutex_lock(m) }
 }
 
-extern "C" fn darwin_pthread_mutex_trylock(m: *mut c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_mutex_trylock(m: *mut c_void) -> c_int {
     ensure_linux_mutex_init(m);
     let rc = unsafe { pthread_mutex_trylock(m) };
     if rc == 0 {
@@ -1533,7 +1660,7 @@ extern "C" fn darwin_pthread_mutex_trylock(m: *mut c_void) -> c_int {
     }
 }
 
-extern "C" fn darwin_pthread_mutex_unlock(m: *mut c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_mutex_unlock(m: *mut c_void) -> c_int {
     ensure_linux_mutex_init(m);
     unsafe { pthread_mutex_unlock(m) }
 }
@@ -1592,7 +1719,7 @@ extern "C" fn darwin_cpp_cv_do_timed_wait(
     let _ = darwin_pthread_cond_timedwait(cv, m, &ts);
 }
 
-extern "C" fn darwin_pthread_mutex_destroy(m: *mut c_void) -> c_int {
+pub(crate) extern "C" fn darwin_pthread_mutex_destroy(m: *mut c_void) -> c_int {
     ensure_linux_mutex_init(m);
     unsafe { pthread_mutex_destroy(m) }
 }
@@ -1681,6 +1808,30 @@ fn check_host_rc(rc: c_int) -> c_int {
         sync_errno_from_host();
     }
     rc
+}
+
+#[inline]
+fn check_isize_host_rc(rc: isize) -> isize {
+    if rc < 0 {
+        sync_errno_from_host();
+    }
+    rc
+}
+
+pub extern "C" fn darwin_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
+    check_isize_host_rc(unsafe { read(fd, buf, count) })
+}
+
+pub extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
+    check_isize_host_rc(unsafe { write(fd, buf, count) })
+}
+
+pub extern "C" fn darwin_pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize {
+    check_isize_host_rc(unsafe { pread(fd, buf, count, offset) })
+}
+
+pub extern "C" fn darwin_pwrite(fd: c_int, buf: *const c_void, count: usize, offset: i64) -> isize {
+    check_isize_host_rc(unsafe { pwrite(fd, buf, count, offset) })
 }
 
 extern "C" fn darwin_fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
@@ -1824,8 +1975,8 @@ struct DarwinSigaction {
 
 #[inline]
 fn is_protected_host_signal(lsig: c_int) -> bool {
-    // Never overwrite SIGBUS (7), SIGSEGV (11), or SIGSYS (31, required by Linux SUD)
-    matches!(lsig, 7 | 11 | 31)
+    // Never overwrite SIGILL (4), SIGTRAP (5), SIGABRT (6), SIGBUS (7), SIGFPE (8), SIGSEGV (11), or SIGSYS (31, required by Linux SUD)
+    matches!(lsig, 4 | 5 | 6 | 7 | 8 | 11 | 31)
 }
 
 extern "C" fn darwin_signal(sig: c_int, handler: usize) -> usize {
@@ -2093,7 +2244,9 @@ extern "C" fn darwin_assert_rtn(
     } else {
         unsafe { CStr::from_ptr(expr) }.to_str().unwrap_or("<utf8>")
     };
-    eprintln!("Assertion failed: ({expr_s}), function {func_s}, file {file_s}, line {line}.");
+    let reason = format!("Assertion failed: ({expr_s}), function {func_s}, file {file_s}, line {line}.");
+    darwin_dyld::crash::set_abort_reason(&reason);
+    eprintln!("{reason}");
     std::process::abort()
 }
 
@@ -2103,6 +2256,7 @@ extern "C" fn darwin_abort_report_np(fmt: *const c_char) -> ! {
     } else {
         unsafe { CStr::from_ptr(fmt) }.to_str().unwrap_or("<utf8>")
     };
+    darwin_dyld::crash::set_abort_reason(&format!("abort_report_np: {msg}"));
     eprintln!("[macrun] abort_report_np: {msg}");
     std::process::abort()
 }
@@ -2530,7 +2684,88 @@ extern "C" fn darwin_responsibility_get_pid_responsible_for_pid(pid: c_int) -> c
 // ============================================================================
 
 const DARWIN_POSIX_SPAWN_SETPGROUP: i16 = 0x0002;
+const DARWIN_POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000;
 const LINUX_F_SETFD: c_int = 2;
+const LINUX_FD_CLOEXEC: c_int = 1;
+
+fn parse_ascii_fd(bytes: &[u8]) -> Option<c_int> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: i64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as i64)?;
+        if val > c_int::MAX as i64 {
+            return None;
+        }
+    }
+    Some(val as c_int)
+}
+
+/// Async-signal-safe FD_CLOEXEC sweep for `POSIX_SPAWN_CLOEXEC_DEFAULT` in the `fork()` child.
+unsafe fn set_cloexec_default_child() {
+    #[cfg(target_arch = "aarch64")]
+    const O_DIR_FLAG: c_int = 0o0040000;
+    #[cfg(not(target_arch = "aarch64"))]
+    const O_DIR_FLAG: c_int = darwin_abi::flags::LINUX_O_DIRECTORY;
+
+    let dirfd = unsafe {
+        open(
+            c"/proc/self/fd".as_ptr(),
+            O_DIR_FLAG | darwin_abi::flags::LINUX_O_CLOEXEC,
+            0,
+        )
+    };
+    if dirfd >= 0 {
+        let mut buf = [0u8; 4096];
+        loop {
+            let nread = unsafe {
+                raw_syscall3(
+                    darwin_sys::linux::NR_GETDENTS64,
+                    dirfd as u64,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                )
+            };
+            if nread <= 0 {
+                break;
+            }
+            let n = nread as usize;
+            let mut pos = 0usize;
+            while pos + 19 <= n {
+                let reclen = u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                if reclen < 19 || pos + reclen > n {
+                    break;
+                }
+                let name_slice = &buf[pos + 19..pos + reclen];
+                let name_len = name_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_slice.len());
+                if let Some(fd) = parse_ascii_fd(&name_slice[..name_len]) {
+                    if fd >= 3 && fd != dirfd {
+                        unsafe {
+                            let _ = fcntl(fd, LINUX_F_SETFD, LINUX_FD_CLOEXEC);
+                        }
+                    }
+                }
+                pos += reclen;
+            }
+        }
+        unsafe {
+            let _ = close(dirfd);
+        }
+    } else {
+        for fd in 3..1024 {
+            unsafe {
+                let _ = fcntl(fd, LINUX_F_SETFD, LINUX_FD_CLOEXEC);
+            }
+        }
+    }
+}
 
 struct DarwinSpawnAttr {
     flags: i16,
@@ -2876,19 +3111,58 @@ fn darwin_posix_spawn_common(
         }
     }
 
+    let mach_dir = mach::ensure_mach_dir();
+    let mut extra_envs: Vec<CString> = Vec::new();
     let mut env_ptrs: Vec<*const c_char> = Vec::new();
     let exec_envp: *const *const c_char = if envp.is_null() {
         unsafe { environ as *const *const c_char }
     } else {
+        let mut has_mach_dir = false;
+        let mut has_crash_dir = false;
+        let mut has_crash_stdout = false;
+        let mut has_monitor = false;
         let mut idx = 0usize;
         loop {
             let ev = unsafe { *envp.add(idx) };
-            env_ptrs.push(ev);
             if ev.is_null() {
                 break;
             }
+            let bytes = unsafe { CStr::from_ptr(ev) }.to_bytes();
+            if bytes.starts_with(b"MACRUN_MACH_DIR=") {
+                has_mach_dir = true;
+            } else if bytes.starts_with(b"MACRUN_CRASH_DIR=") {
+                has_crash_dir = true;
+            } else if bytes.starts_with(b"MACRUN_CRASH_STDOUT=") {
+                has_crash_stdout = true;
+            } else if bytes.starts_with(b"MACRUN_MONITOR=") {
+                has_monitor = true;
+            }
+            env_ptrs.push(ev);
             idx += 1;
         }
+        if !has_mach_dir {
+            if let Ok(c_env) = CString::new(format!("MACRUN_MACH_DIR={mach_dir}")) {
+                env_ptrs.push(c_env.as_ptr());
+                extra_envs.push(c_env);
+            }
+        }
+        for (present, key) in [
+            (has_crash_dir, "MACRUN_CRASH_DIR"),
+            (has_crash_stdout, "MACRUN_CRASH_STDOUT"),
+            (has_monitor, "MACRUN_MONITOR"),
+        ] {
+            if !present {
+                if let Ok(val) = std::env::var(key) {
+                    if !val.is_empty() {
+                        if let Ok(c_env) = CString::new(format!("{key}={val}")) {
+                            env_ptrs.push(c_env.as_ptr());
+                            extra_envs.push(c_env);
+                        }
+                    }
+                }
+            }
+        }
+        env_ptrs.push(core::ptr::null());
         env_ptrs.as_ptr()
     };
 
@@ -2923,6 +3197,11 @@ fn darwin_posix_spawn_common(
             if (attr.flags & DARWIN_POSIX_SPAWN_SETPGROUP) != 0 {
                 unsafe {
                     let _ = setpgid(0, attr.pgroup);
+                }
+            }
+            if (attr.flags & DARWIN_POSIX_SPAWN_CLOEXEC_DEFAULT) != 0 {
+                unsafe {
+                    set_cloexec_default_child();
                 }
             }
         }
@@ -2969,6 +3248,9 @@ fn darwin_posix_spawn_common(
             _exit(127);
         }
     }
+
+    drop(extra_envs);
+    drop(env_ptrs);
 
     if !pid_out.is_null() {
         unsafe { *pid_out = child };
@@ -3781,6 +4063,8 @@ static APP_SANDBOX_READ: SyncCStr = SyncCStr(c"com.apple.app-sandbox.read".as_pt
 static APP_SANDBOX_READ_WRITE: SyncCStr = SyncCStr(c"com.apple.app-sandbox.read-write".as_ptr());
 static K_SBX_PROFILE_PURE_COMP: SyncCStr = SyncCStr(c"pure-computation".as_ptr());
 
+static SANDBOX_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn darwin_sandbox_init(
     _profile: *const c_char,
     _flags: u64,
@@ -3789,6 +4073,7 @@ extern "C" fn darwin_sandbox_init(
     if !errorbuf.is_null() {
         unsafe { *errorbuf = core::ptr::null_mut() };
     }
+    SANDBOX_ACTIVE.store(true, Ordering::Release);
     0
 }
 
@@ -3801,11 +4086,20 @@ extern "C" fn darwin_sandbox_init_with_parameters(
     if !errorbuf.is_null() {
         unsafe { *errorbuf = core::ptr::null_mut() };
     }
+    SANDBOX_ACTIVE.store(true, Ordering::Release);
     0
 }
 
-extern "C" fn darwin_sandbox_check(_pid: c_int, _op: *const c_char, _stype: c_int) -> c_int {
-    0
+extern "C" fn darwin_sandbox_check(_pid: c_int, op: *const c_char, _stype: c_int) -> c_int {
+    if op.is_null() {
+        if SANDBOX_ACTIVE.load(Ordering::Acquire) {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    }
 }
 
 extern "C" fn darwin_sandbox_free_error(_errorbuf: *mut c_char) {}
@@ -3878,6 +4172,7 @@ extern "C" fn darwin_sandbox_compile_string(
 }
 
 extern "C" fn darwin_sandbox_apply(_profile: *mut c_void) -> c_int {
+    SANDBOX_ACTIVE.store(true, Ordering::Release);
     0
 }
 
@@ -4096,15 +4391,6 @@ extern "C" fn darwin_xattr_not_supported() -> isize {
     set_darwin_errno(93); // Darwin ENOATTR
     -1
 }
-
-extern "C" fn darwin_getifaddrs(ifap: *mut *mut c_void) -> c_int {
-    if !ifap.is_null() {
-        unsafe { *ifap = core::ptr::null_mut() };
-    }
-    0
-}
-
-extern "C" fn darwin_freeifaddrs(_ifa: *mut c_void) {}
 
 extern "C" fn darwin_remove(path: *const c_char) -> c_int {
     if reject_if_ro(path) {
@@ -4856,6 +5142,7 @@ impl LibSystemResolver {
             std::sync::atomic::Ordering::Relaxed,
         );
         cf::set_main_thread();
+        let _ = mach::ensure_mach_dir();
 
         let mut s: HashMap<&'static str, usize> = HashMap::new();
 
@@ -4984,7 +5271,7 @@ impl LibSystemResolver {
         // Process & environment
         reg!("_exit", darwin_exit);
         reg!("__exit", darwin_raw_exit);
-        reg!("_abort", abort);
+        reg!("_abort", darwin_abort);
         reg!("_atexit", atexit);
         reg!("___cxa_atexit", darwin_cxa_atexit);
         reg!("_signal", darwin_signal);
@@ -5010,10 +5297,10 @@ impl LibSystemResolver {
         // POSIX IO & VM
         reg!("_open", darwin_open);
         reg!("_close", darwin_close);
-        reg!("_read", read);
-        reg!("_write", write);
-        reg!("_pread", pread);
-        reg!("_pwrite", pwrite);
+        reg!("_read", darwin_read);
+        reg!("_write", darwin_write);
+        reg!("_pread", darwin_pread);
+        reg!("_pwrite", darwin_pwrite);
         reg!("_lseek", lseek);
         reg!("_unlink", darwin_unlink);
         reg!("_rename", darwin_rename);
@@ -5047,6 +5334,8 @@ impl LibSystemResolver {
         reg!("_fstat", darwin_fstat64);
         reg!("_opendir$INODE64", darwin_opendir);
         reg!("_opendir", darwin_opendir);
+        reg!("_fdopendir$INODE64", darwin_fdopendir);
+        reg!("_fdopendir", darwin_fdopendir);
         reg!("_readdir$INODE64", darwin_readdir);
         reg!("_readdir", darwin_readdir);
         reg!("_readdir_r$INODE64", darwin_readdir_r);
@@ -5208,11 +5497,6 @@ impl LibSystemResolver {
         reg!("_strcspn", strcspn);
         reg!("_strspn", strspn);
         reg!("_strpbrk", strpbrk);
-        reg!("_poll", poll);
-        reg!("_shutdown", shutdown);
-        reg!("_listen", listen);
-        reg!("_send", send);
-        reg!("_recv", recv);
         reg!("_wcslen", wcslen);
         reg!("_wcscmp", wcscmp);
 
@@ -5350,8 +5634,12 @@ impl LibSystemResolver {
         reg!("_flistxattr", darwin_xattr_not_supported);
         reg!("_removexattr", darwin_xattr_not_supported);
         reg!("_fremovexattr", darwin_xattr_not_supported);
-        reg!("_getifaddrs", darwin_getifaddrs);
-        reg!("_freeifaddrs", darwin_freeifaddrs);
+        reg!("_getifaddrs", net::darwin_getifaddrs);
+        reg!("_freeifaddrs", net::darwin_freeifaddrs);
+        reg!("_if_nametoindex", net::darwin_if_nametoindex);
+        reg!("_if_indextoname", net::darwin_if_indextoname);
+        reg!("_gethostbyname", net::darwin_gethostbyname);
+        reg!("_inet_addr", net::darwin_inet_addr);
         reg!("_remove", darwin_remove);
         reg!("_chown", darwin_chown);
         reg!("_utime", darwin_utime);
@@ -5404,6 +5692,7 @@ impl LibSystemResolver {
         dispatch::register_symbols(&mut s);
         mdns::register_symbols(&mut s);
         net::register_symbols(&mut s);
+        libcxx_sync::register_symbols(&mut s);
         darwin_gui::register_symbols(&mut s);
         darwin_gui::coregraphics::set_cf_bridge(darwin_gui::coregraphics::CfBridge {
             read_cf_string: cf::read_cf_string,
@@ -5503,7 +5792,7 @@ impl SymbolResolver for LibSystemResolver {
             }
         }
         // Dynamic host library bridging for ABI-compatible libraries (zlib, libm, LLVM libc++)
-        if let Some(hint) = dylib_hint {
+        if let Some(hint) = dylib_hint.filter(|h| *h != "<flat>") {
             if hint.contains("libz.") {
                 if let Some(addr) = try_dlsym(self.host_libz, symbol) {
                     return Some(addr);
@@ -5523,8 +5812,17 @@ impl SymbolResolver for LibSystemResolver {
                 if let Some(addr) = try_dlsym(self.host_libm, symbol) {
                     return Some(addr);
                 }
+            } else if hint.contains("OpenGL") || hint.contains("AGL") {
+                if let Some(addr) = darwin_gui::opengl::resolve_gl_proc(symbol) {
+                    return Some(addr);
+                }
             }
         } else {
+            if symbol.starts_with("_gl") || symbol.starts_with("gl") {
+                if let Some(addr) = darwin_gui::opengl::resolve_gl_proc(symbol) {
+                    return Some(addr);
+                }
+            }
             // Flat lookup fallback into zlib / libm / libc++
             if let Some(addr) = try_dlsym(self.host_libz, symbol)
                 .or_else(|| try_dlsym(self.host_libm, symbol))

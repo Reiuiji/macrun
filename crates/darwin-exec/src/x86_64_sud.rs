@@ -13,7 +13,7 @@
 
 use core::arch::{asm, naked_asm};
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use darwin_abi::syscalls::DarwinSyscall;
@@ -30,12 +30,15 @@ const NR_PRCTL: u64 = 157;
 
 const SIGILL: u64 = 4;
 const SIGTRAP: u64 = 5;
+const SIGABRT: u64 = 6;
 const SIGBUS: u64 = 7;
+const SIGFPE: u64 = 8;
 const SIGSEGV: u64 = 11;
 const SIGSYS: u64 = 31;
 const SYS_USER_DISPATCH: i32 = 2;
 const SA_SIGINFO: u64 = 0x4;
 const SA_RESTORER: u64 = 0x0400_0000;
+const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 
 const PR_SET_SYSCALL_USER_DISPATCH: u64 = 59;
@@ -49,11 +52,19 @@ const UCONTEXT_GREGS_OFFSET: usize = 40;
 const REG_R8: usize = 0;
 const REG_R9: usize = 1;
 const REG_R10: usize = 2;
+const REG_R11: usize = 3;
+const REG_R12: usize = 4;
+const REG_R13: usize = 5;
+const REG_R14: usize = 6;
+const REG_R15: usize = 7;
 const REG_RDI: usize = 8;
 const REG_RSI: usize = 9;
 const REG_RBP: usize = 10;
+const REG_RBX: usize = 11;
 const REG_RDX: usize = 12;
 const REG_RAX: usize = 13;
+const REG_RCX: usize = 14;
+const REG_RSP: usize = 15;
 const REG_RIP: usize = 16;
 const REG_EFL: usize = 17;
 
@@ -73,6 +84,13 @@ struct GlibcSigaction {
     sa_restorer: usize,
 }
 
+#[repr(C)]
+struct LinuxStackT {
+    ss_sp: *mut c_void,
+    ss_flags: c_int,
+    ss_size: usize,
+}
+
 #[link(name = "c")]
 unsafe extern "C" {
     #[link_name = "sigaction"]
@@ -81,6 +99,7 @@ unsafe extern "C" {
         act: *const GlibcSigaction,
         oldact: *mut GlibcSigaction,
     ) -> c_int;
+    fn sigaltstack(ss: *const LinuxStackT, oss: *mut LinuxStackT) -> c_int;
 }
 
 // Fixed lock-free table of mapped Mach-O executable ranges (async-signal-safe readers!).
@@ -169,81 +188,45 @@ unsafe extern "C" fn sigsegv_diagnostic_handler(
     ucontext: *mut u8,
 ) {
     SUD_SELECTOR.store(SYSCALL_DISPATCH_FILTER_ALLOW, Ordering::SeqCst);
-    let sig_name = match sig as u64 {
-        SIGILL => "SIGILL",
-        SIGTRAP => "SIGTRAP",
-        SIGBUS => "SIGBUS",
-        SIGSEGV => "SIGSEGV",
-        _ => "SIG",
+    let si_code = if !info.is_null() {
+        unsafe { *(info.add(8) as *const i32) }
+    } else {
+        0
     };
-    let fault_addr = if !info.is_null() {
+    let fault_addr = if !info.is_null() && sig as u64 != SIGABRT {
         unsafe { *(info.add(16) as *const usize) }
     } else {
         0
     };
-    if !ucontext.is_null() {
+    let regs = if !ucontext.is_null() {
         let gregs = unsafe { ucontext.add(UCONTEXT_GREGS_OFFSET) as *const usize };
-        let rip = unsafe { *gregs.add(REG_RIP) };
-        let mut rbp = unsafe { *gregs.add(REG_RBP) };
-        let rdi = unsafe { *gregs.add(REG_RDI) };
-        let rsi = unsafe { *gregs.add(REG_RSI) };
-        let rax = unsafe { *gregs.add(REG_RAX) };
-        eprintln!(
-            "\n[macrun-crash] {sig_name}({sig}) at fault_addr=0x{fault_addr:x} rip=0x{rip:x} rax=0x{rax:x} rdi=0x{rdi:x} rsi=0x{rsi:x}"
-        );
-        print_macho_frame(0, rip);
-        for depth in 1..=12 {
-            if rbp == 0 || (rbp & 0x7) != 0 || rbp < 0x10000 {
-                break;
+        unsafe {
+            darwin_dyld::crash::CrashRegs {
+                rip: *gregs.add(REG_RIP),
+                rsp: *gregs.add(REG_RSP),
+                rbp: *gregs.add(REG_RBP),
+                rax: *gregs.add(REG_RAX),
+                rbx: *gregs.add(REG_RBX),
+                rcx: *gregs.add(REG_RCX),
+                rdx: *gregs.add(REG_RDX),
+                rsi: *gregs.add(REG_RSI),
+                rdi: *gregs.add(REG_RDI),
+                r8: *gregs.add(REG_R8),
+                r9: *gregs.add(REG_R9),
+                r10: *gregs.add(REG_R10),
+                r11: *gregs.add(REG_R11),
+                r12: *gregs.add(REG_R12),
+                r13: *gregs.add(REG_R13),
+                r14: *gregs.add(REG_R14),
+                r15: *gregs.add(REG_R15),
+                eflags: *gregs.add(REG_EFL),
             }
-            let next_rbp = unsafe { *(rbp as *const usize) };
-            let ret_rip = unsafe { *((rbp + 8) as *const usize) };
-            if ret_rip == 0 {
-                break;
-            }
-            print_macho_frame(depth, ret_rip);
-            if next_rbp <= rbp {
-                break;
-            }
-            rbp = next_rbp;
         }
-    }
-    unsafe { darwin_sys::linux::raw_syscall1(darwin_sys::linux::NR_EXIT_GROUP, 128 + sig as u64) };
-}
-
-fn print_macho_frame(depth: usize, addr: usize) {
-    let mut dl = darwin_dyld::DarwinDlInfo {
-        dli_fname: core::ptr::null(),
-        dli_fbase: core::ptr::null_mut(),
-        dli_sname: core::ptr::null(),
-        dli_saddr: core::ptr::null_mut(),
-    };
-    if darwin_dyld::rt_dladdr(addr, &mut dl) != 0 {
-        let fname = if !dl.dli_fname.is_null() {
-            unsafe { core::ffi::CStr::from_ptr(dl.dli_fname) }
-                .to_str()
-                .unwrap_or("?")
-                .rsplit('/')
-                .next()
-                .unwrap_or("?")
-        } else {
-            "?"
-        };
-        let sname = if !dl.dli_sname.is_null() {
-            unsafe { core::ffi::CStr::from_ptr(dl.dli_sname) }
-                .to_str()
-                .unwrap_or("?")
-        } else {
-            "<unknown>"
-        };
-        let off = addr.saturating_sub(dl.dli_saddr as usize);
-        let img_off = addr.saturating_sub(dl.dli_fbase as usize);
-        eprintln!(
-            "  #{depth} 0x{addr:012x}  {fname} (+0x{img_off:x})  {sname} + 0x{off:x}"
-        );
     } else {
-        eprintln!("  #{depth} 0x{addr:012x}  <host/unknown>");
-    }
+        darwin_dyld::crash::CrashRegs::default()
+    };
+    darwin_dyld::crash::record_signal_crash(sig, si_code, fault_addr, &regs);
+    unsafe { darwin_sys::linux::raw_syscall1(darwin_sys::linux::NR_EXIT_GROUP, 128 + sig as u64) };
 }
 
 unsafe extern "C" fn sigsys_handler(_sig: c_int, info: *const u8, ucontext: *mut u8) {
@@ -337,12 +320,48 @@ pub fn check_sud_support() -> Result<(), String> {
     Ok(())
 }
 
+static ALT_SIGNAL_STACK: OnceLock<usize> = OnceLock::new();
+const ALT_SIGNAL_STACK_SIZE: usize = 64 * 1024;
+
+fn ensure_sigaltstack() {
+    let sp = *ALT_SIGNAL_STACK.get_or_init(|| {
+        let mapped = unsafe {
+            raw_syscall6(
+                darwin_sys::linux::NR_MMAP,
+                0,
+                ALT_SIGNAL_STACK_SIZE as u64,
+                0x1 | 0x2, // PROT_READ | PROT_WRITE
+                0x02 | 0x20, // MAP_PRIVATE | MAP_ANONYMOUS
+                (-1i64) as u64,
+                0,
+            )
+        };
+        if mapped > 0 {
+            mapped as usize
+        } else {
+            let boxed = vec![0u8; ALT_SIGNAL_STACK_SIZE].into_boxed_slice();
+            Box::into_raw(boxed) as *mut u8 as usize
+        }
+    });
+    if sp != 0 {
+        let ss = LinuxStackT {
+            ss_sp: sp as *mut c_void,
+            ss_flags: 0,
+            ss_size: ALT_SIGNAL_STACK_SIZE,
+        };
+        unsafe {
+            let _ = sigaltstack(&ss, core::ptr::null_mut());
+        }
+    }
+}
+
 struct SudGuard;
 
 impl SudGuard {
     fn activate(ranges: &[ExecRange]) -> Result<Self, String> {
         register_guest_ranges(ranges);
         SUD_SELECTOR.store(SYSCALL_DISPATCH_FILTER_ALLOW, Ordering::SeqCst);
+        ensure_sigaltstack();
 
         let (region_start, region_len) = if let Some((start, len)) = find_libc_exec_range() {
             // Use glibc's sigaction so sa_restorer (__restore_rt) resides inside libc.so.6!
@@ -356,16 +375,17 @@ impl SudGuard {
             if rc != 0 {
                 return Err(format!("sigaction(SIGSYS) failed: {rc}"));
             }
-            let sa_segv = GlibcSigaction {
+            let sa_crash = GlibcSigaction {
                 sa_handler: sigsegv_diagnostic_handler as *const () as usize,
                 sa_mask: [0; 16],
-                sa_flags: SA_SIGINFO as c_int,
+                sa_flags: (SA_SIGINFO | SA_ONSTACK) as c_int,
                 sa_restorer: 0,
             };
-            let _ = unsafe { glibc_sigaction(SIGSEGV as c_int, &sa_segv, core::ptr::null_mut()) };
-            let _ = unsafe { glibc_sigaction(SIGTRAP as c_int, &sa_segv, core::ptr::null_mut()) };
-            let _ = unsafe { glibc_sigaction(SIGILL as c_int, &sa_segv, core::ptr::null_mut()) };
-            let _ = unsafe { glibc_sigaction(SIGBUS as c_int, &sa_segv, core::ptr::null_mut()) };
+            for crash_sig in [SIGSEGV, SIGTRAP, SIGILL, SIGBUS, SIGABRT, SIGFPE] {
+                let _ = unsafe {
+                    glibc_sigaction(crash_sig as c_int, &sa_crash, core::ptr::null_mut())
+                };
+            }
             (start, len)
         } else {
             let sa = KernelSigaction {
@@ -385,6 +405,23 @@ impl SudGuard {
             };
             if ret != 0 {
                 return Err(format!("rt_sigaction(SIGSYS) failed: {ret}"));
+            }
+            let sa_crash = KernelSigaction {
+                sa_handler: sigsegv_diagnostic_handler as *const () as usize,
+                sa_flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK,
+                sa_restorer: sud_rt_sigreturn as *const () as usize,
+                sa_mask: 0,
+            };
+            for crash_sig in [SIGSEGV, SIGTRAP, SIGILL, SIGBUS, SIGABRT, SIGFPE] {
+                let _ = unsafe {
+                    raw_syscall4(
+                        NR_RT_SIGACTION,
+                        crash_sig,
+                        &sa_crash as *const KernelSigaction as u64,
+                        0,
+                        8,
+                    )
+                };
             }
             (sud_rt_sigreturn as *const () as u64, 16)
         };
@@ -544,6 +581,14 @@ impl ExecutionBackend for X86_64NativeBackend {
         let _ = darwin_libs::init_thread_tsd();
 
         darwin_libs::set_process_metadata(&plan.main_path.to_string_lossy(), plan.main_base);
+
+        let prefix_root = darwin_sys::vfs::get_prefix_macos_root()
+            .map(|m| m.strip_suffix("/macos").unwrap_or(&m).to_string());
+        darwin_dyld::crash::init_from_env(
+            &plan.main_path.to_string_lossy(),
+            prefix_root.as_deref(),
+            args,
+        );
 
         let sud = SudGuard::activate(&plan.exec_ranges)?;
 

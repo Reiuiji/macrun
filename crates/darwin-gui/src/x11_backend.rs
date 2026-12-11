@@ -13,11 +13,16 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
+type FnXInitThreads = unsafe extern "C" fn() -> c_int;
 type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type FnXDefaultScreen = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnXDisplayWidth = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnXDisplayHeight = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnXRootWindow = unsafe extern "C" fn(*mut c_void, c_int) -> c_ulong;
+type FnXFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnXCreateColormap =
+    unsafe extern "C" fn(*mut c_void, c_ulong, *mut c_void, c_int) -> c_ulong;
+type FnXFreeColormap = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type FnXCreateSimpleWindow = unsafe extern "C" fn(
     *mut c_void,
     c_ulong,
@@ -109,6 +114,98 @@ type FnXFlush = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnXDefaultGC = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
 type FnXDefaultVisual = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
 type FnXDefaultDepth = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct XVisualInfo {
+    visual: *mut c_void,
+    visualid: c_ulong,
+    screen: c_int,
+    depth: c_int,
+    class: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    colormap_size: c_int,
+    bits_per_rgb: c_int,
+}
+
+#[repr(C)]
+struct XWindowAttributes {
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    depth: c_int,
+    visual: *mut c_void,
+    root: c_ulong,
+    class: c_int,
+    bit_gravity: c_int,
+    win_gravity: c_int,
+    backing_store: c_int,
+    backing_planes: c_ulong,
+    backing_pixel: c_ulong,
+    save_under: c_int,
+    colormap: c_ulong,
+    map_installed: c_int,
+    map_state: c_int,
+    all_event_masks: isize,
+    your_event_mask: isize,
+    do_not_propagate_mask: isize,
+    override_redirect: c_int,
+    screen: *mut c_void,
+}
+
+#[repr(C)]
+struct XImageFuncs {
+    create_image: *const c_void,
+    destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+    get_pixel: *const c_void,
+    put_pixel: *const c_void,
+    sub_image: *const c_void,
+    add_pixel: *const c_void,
+}
+
+#[repr(C)]
+struct XImage {
+    width: c_int,
+    height: c_int,
+    xoffset: c_int,
+    format: c_int,
+    data: *mut c_char,
+    byte_order: c_int,
+    bitmap_unit: c_int,
+    bitmap_bit_order: c_int,
+    bitmap_pad: c_int,
+    depth: c_int,
+    bytes_per_line: c_int,
+    bits_per_pixel: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    obdata: *mut c_void,
+    f: XImageFuncs,
+}
+
+type FnXGetVisualInfo = unsafe extern "C" fn(
+    *mut c_void,
+    isize,
+    *mut XVisualInfo,
+    *mut c_int,
+) -> *mut XVisualInfo;
+type FnXGetWindowAttributes =
+    unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWindowAttributes) -> c_int;
+type FnXGetImage = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_uint,
+    c_uint,
+    c_ulong,
+    c_int,
+) -> *mut XImage;
+
 type FnXCreateImage = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
@@ -308,6 +405,12 @@ struct X11Api {
     x_flush: FnXFlush,
     x_create_image: FnXCreateImage,
     x_put_image: FnXPutImage,
+    x_get_visual_info: FnXGetVisualInfo,
+    x_free: FnXFree,
+    x_create_colormap: FnXCreateColormap,
+    x_free_colormap: FnXFreeColormap,
+    x_get_window_attributes: FnXGetWindowAttributes,
+    x_get_image: FnXGetImage,
     x_pending: FnXPending,
     x_next_event: FnXNextEvent,
     x_select_input: FnXSelectInput,
@@ -319,6 +422,8 @@ struct X11Api {
     win_top_inset: HashMap<u64, u32>,
     win_override_redirect: HashMap<u64, bool>,
     win_pos: HashMap<u64, (i32, i32)>,
+    gl_child_colormaps: HashMap<u64, c_ulong>,
+    gl_child_parents: HashMap<u64, u64>,
     next_win_id: u64,
 }
 
@@ -343,6 +448,9 @@ fn init_x11() -> Option<X11Api> {
     }
 
     unsafe {
+        if let Some(x_init_threads) = load_sym::<FnXInitThreads>(lib, c"XInitThreads") {
+            x_init_threads();
+        }
         let x_open_display: FnXOpenDisplay = load_sym(lib, c"XOpenDisplay")?;
         let x_default_screen: FnXDefaultScreen = load_sym(lib, c"XDefaultScreen")?;
         let x_display_width: FnXDisplayWidth = load_sym(lib, c"XDisplayWidth")?;
@@ -394,6 +502,12 @@ fn init_x11() -> Option<X11Api> {
             x_flush: load_sym(lib, c"XFlush")?,
             x_create_image: load_sym(lib, c"XCreateImage")?,
             x_put_image: load_sym(lib, c"XPutImage")?,
+            x_get_visual_info: load_sym(lib, c"XGetVisualInfo")?,
+            x_free: load_sym(lib, c"XFree")?,
+            x_create_colormap: load_sym(lib, c"XCreateColormap")?,
+            x_free_colormap: load_sym(lib, c"XFreeColormap")?,
+            x_get_window_attributes: load_sym(lib, c"XGetWindowAttributes")?,
+            x_get_image: load_sym(lib, c"XGetImage")?,
             x_pending: load_sym(lib, c"XPending")?,
             x_next_event: load_sym(lib, c"XNextEvent")?,
             x_select_input: load_sym(lib, c"XSelectInput")?,
@@ -405,6 +519,8 @@ fn init_x11() -> Option<X11Api> {
             win_top_inset: HashMap::new(),
             win_override_redirect: HashMap::new(),
             win_pos: HashMap::new(),
+            gl_child_colormaps: HashMap::new(),
+            gl_child_parents: HashMap::new(),
             next_win_id: 1,
         })
     }
@@ -716,10 +832,258 @@ pub fn destroy_window(win_id: u64) {
             api.win_top_inset.remove(&win_id);
             api.win_override_redirect.remove(&win_id);
             api.win_pos.remove(&win_id);
+            api.gl_child_parents.retain(|_, &mut p| p != win_id);
             (api.x_destroy_window)(api.display, win);
             (api.x_flush)(api.display);
         }
     });
+}
+
+/// Return the raw X11 `Display*` pointer when X11 is initialized.
+pub fn x11_display_ptr() -> Option<*mut c_void> {
+    with_x11(|api| api.display)
+}
+
+/// Create an unmapped child X11 `InputOutput` window matching `visual_id` under `parent_win_id`.
+pub fn create_gl_child_window(
+    parent_win_id: u64,
+    visual_id: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Option<u64> {
+    with_x11(|api| unsafe {
+        let &parent_xwin = api.windows.get(&parent_win_id)?;
+        let top_inset = api.win_top_inset.get(&parent_win_id).copied().unwrap_or(0);
+
+        let mut visual = api.visual;
+        let mut depth = api.depth;
+        if visual_id != 0 {
+            const VISUAL_ID_MASK: isize = 0x1;
+            let mut tmpl = XVisualInfo {
+                visualid: visual_id as c_ulong,
+                ..XVisualInfo::default()
+            };
+            let mut nitems: c_int = 0;
+            let vis_info = (api.x_get_visual_info)(
+                api.display,
+                VISUAL_ID_MASK,
+                &raw mut tmpl,
+                &raw mut nitems,
+            );
+            if !vis_info.is_null() {
+                if nitems > 0 {
+                    visual = (*vis_info).visual;
+                    depth = (*vis_info).depth;
+                }
+                (api.x_free)(vis_info as *mut c_void);
+            }
+        }
+
+        const ALLOC_NONE: c_int = 0;
+        let colormap = (api.x_create_colormap)(api.display, api.root, visual, ALLOC_NONE);
+
+        const CW_BACK_PIXEL: c_ulong = 1 << 1;
+        const CW_BORDER_PIXEL: c_ulong = 1 << 3;
+        const CW_EVENT_MASK: c_ulong = 1 << 11;
+        const CW_COLORMAP: c_ulong = 1 << 13;
+        const EXPOSURE_MASK: isize = 1 << 15;
+        const INPUT_OUTPUT: c_uint = 1;
+
+        let mut attrs = XSetWindowAttributes {
+            background_pixmap: 0,
+            background_pixel: 0,
+            border_pixmap: 0,
+            border_pixel: 0,
+            bit_gravity: 0,
+            win_gravity: 0,
+            backing_store: 0,
+            backing_planes: 0,
+            backing_pixel: 0,
+            save_under: 0,
+            event_mask: EXPOSURE_MASK,
+            do_not_propagate_mask: 0,
+            override_redirect: 0,
+            colormap,
+            cursor: 0,
+        };
+
+        let child_xwin = (api.x_create_window)(
+            api.display,
+            parent_xwin,
+            x,
+            y.saturating_add(top_inset as i32),
+            w.max(1),
+            h.max(1),
+            0,
+            depth,
+            INPUT_OUTPUT,
+            visual,
+            CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_COLORMAP | CW_EVENT_MASK,
+            &raw mut attrs,
+        );
+        if child_xwin == 0 {
+            if colormap != 0 {
+                (api.x_free_colormap)(api.display, colormap);
+            }
+            return None;
+        }
+        let child_u64 = child_xwin as u64;
+        api.gl_child_colormaps.insert(child_u64, colormap);
+        api.gl_child_parents.insert(child_u64, parent_win_id);
+        (api.x_flush)(api.display);
+        Some(child_u64)
+    })
+    .flatten()
+}
+
+pub fn map_gl_child_window(xwin_child: u64) {
+    if xwin_child == 0 {
+        return;
+    }
+    let _ = with_x11(|api| unsafe {
+        (api.x_map_window)(api.display, xwin_child as c_ulong);
+        (api.x_flush)(api.display);
+    });
+}
+
+pub fn unmap_gl_child_window(xwin_child: u64) {
+    if xwin_child == 0 {
+        return;
+    }
+    let _ = with_x11(|api| unsafe {
+        (api.x_unmap_window)(api.display, xwin_child as c_ulong);
+        (api.x_flush)(api.display);
+    });
+}
+
+pub fn update_gl_child_window(
+    xwin_child: u64,
+    parent_win_id: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) {
+    if xwin_child == 0 {
+        return;
+    }
+    let _ = with_x11(|api| unsafe {
+        let top_inset = api.win_top_inset.get(&parent_win_id).copied().unwrap_or(0);
+        (api.x_move_resize_window)(
+            api.display,
+            xwin_child as c_ulong,
+            x,
+            y.saturating_add(top_inset as i32),
+            w.max(1),
+            h.max(1),
+        );
+        (api.x_flush)(api.display);
+    });
+}
+
+pub fn destroy_gl_child_window(xwin_child: u64) {
+    if xwin_child == 0 {
+        return;
+    }
+    let _ = with_x11(|api| unsafe {
+        let parent_alive = api.gl_child_parents.remove(&xwin_child).is_some();
+        if parent_alive {
+            (api.x_destroy_window)(api.display, xwin_child as c_ulong);
+        }
+        if let Some(cmap) = api.gl_child_colormaps.remove(&xwin_child) {
+            if cmap != 0 {
+                (api.x_free_colormap)(api.display, cmap);
+            }
+        }
+        (api.x_flush)(api.display);
+    });
+}
+
+/// Capture the visible content region of `win_id` as tightly packed 32-bit BGRA bytes.
+pub fn capture_window_bgra(win_id: u64) -> Option<(u32, u32, Vec<u8>)> {
+    with_x11(|api| unsafe {
+        let &xwin = api.windows.get(&win_id)?;
+        let top_inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
+        let mut attrs: XWindowAttributes = core::mem::zeroed();
+        if (api.x_get_window_attributes)(api.display, xwin, &raw mut attrs) == 0 {
+            return None;
+        }
+        const IS_VIEWABLE: c_int = 2;
+        if attrs.map_state != IS_VIEWABLE
+            || attrs.width <= 0
+            || attrs.height <= top_inset as i32
+        {
+            return None;
+        }
+        let cap_w = attrs.width as u32;
+        let cap_h = (attrs.height as u32).saturating_sub(top_inset);
+        if cap_w == 0 || cap_h == 0 {
+            return None;
+        }
+
+        const ALL_PLANES: c_ulong = !0;
+        const ZPIXMAP: c_int = 2;
+        let img = (api.x_get_image)(
+            api.display,
+            xwin,
+            0,
+            top_inset as i32,
+            cap_w,
+            cap_h,
+            ALL_PLANES,
+            ZPIXMAP,
+        );
+        if img.is_null() {
+            return None;
+        }
+
+        let out = if !(*img).data.is_null()
+            && (*img).width > 0
+            && (*img).height > 0
+            && (*img).bytes_per_line > 0
+        {
+            let w = ((*img).width as u32).min(cap_w) as usize;
+            let h = ((*img).height as u32).min(cap_h) as usize;
+            let bpl = (*img).bytes_per_line as usize;
+            let bpp = ((*img).bits_per_pixel.max(8) as usize) / 8;
+            let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+            let src_ptr = (*img).data as *const u8;
+            if bpp == 4 && bpl >= w * 4 {
+                for row in 0..h {
+                    let src_row = core::slice::from_raw_parts(src_ptr.add(row * bpl), w * 4);
+                    let dst_off = row * w * 4;
+                    buf[dst_off..dst_off + w * 4].copy_from_slice(src_row);
+                }
+                Some((w as u32, h as u32, buf))
+            } else if bpp == 3 && bpl >= w * 3 {
+                for row in 0..h {
+                    let src_row = core::slice::from_raw_parts(src_ptr.add(row * bpl), w * 3);
+                    let dst_off = row * w * 4;
+                    for col in 0..w {
+                        buf[dst_off + col * 4] = src_row[col * 3];
+                        buf[dst_off + col * 4 + 1] = src_row[col * 3 + 1];
+                        buf[dst_off + col * 4 + 2] = src_row[col * 3 + 2];
+                        buf[dst_off + col * 4 + 3] = 0xff;
+                    }
+                }
+                Some((w as u32, h as u32, buf))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(destroy) = (*img).f.destroy_image {
+            destroy(img);
+        } else {
+            (api.x_free)(img as *mut c_void);
+        }
+        out
+    })
+    .flatten()
 }
 
 unsafe fn put_bgra_ximage(

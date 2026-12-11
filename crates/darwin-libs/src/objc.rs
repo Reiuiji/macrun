@@ -1,6 +1,7 @@
 //! Minimal `libobjc.A.dylib` runtime shim with real selector dispatch for core macOS bootstrap classes.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -26,16 +27,25 @@ pub static OBJC_EMPTY_CACHE: [usize; 2] = [0, 0];
 
 macro_rules! define_objc_class {
     ($cls:ident, $meta:ident, $name:literal) => {
+        define_objc_class!(
+            $cls,
+            $meta,
+            $name,
+            OBJC_CLASS_NSOBJECT,
+            OBJC_METACLASS_NSOBJECT
+        );
+    };
+    ($cls:ident, $meta:ident, $name:literal, $super_cls:path, $super_meta:path) => {
         pub static $meta: ObjcClass = ObjcClass {
             isa: &raw const OBJC_METACLASS_NSOBJECT,
-            superclass: &raw const OBJC_METACLASS_NSOBJECT,
+            superclass: &raw const $super_meta,
             cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
             vtable: OBJC_CLASS_MAGIC as *const c_void,
             name: $name.as_ptr(),
         };
         pub static $cls: ObjcClass = ObjcClass {
             isa: &raw const $meta,
-            superclass: &raw const OBJC_CLASS_NSOBJECT,
+            superclass: &raw const $super_cls,
             cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
             vtable: OBJC_CLASS_MAGIC as *const c_void,
             name: $name.as_ptr(),
@@ -161,7 +171,13 @@ define_objc_class!(OBJC_CLASS_NSMUTABLESTRING, OBJC_META_NSMUTABLESTRING, c"NSMu
 define_objc_class!(OBJC_CLASS_NSATTRIBUTEDSTRING, OBJC_META_NSATTRIBUTEDSTRING, c"NSAttributedString");
 define_objc_class!(OBJC_CLASS_NSALERT, OBJC_META_NSALERT, c"NSAlert");
 define_objc_class!(OBJC_CLASS_NSAPPLEEVENTMANAGER, OBJC_META_NSAPPLEEVENTMANAGER, c"NSAppleEventManager");
-define_objc_class!(OBJC_CLASS_NSBUTTON, OBJC_META_NSBUTTON, c"NSButton");
+define_objc_class!(
+    OBJC_CLASS_NSBUTTON,
+    OBJC_META_NSBUTTON,
+    c"NSButton",
+    crate::objc_extra::OBJC_CLASS_NSCONTROL,
+    crate::objc_extra::OBJC_META_NSCONTROL
+);
 define_objc_class!(OBJC_CLASS_NSCOLORPANEL, OBJC_META_NSCOLORPANEL, c"NSColorPanel");
 define_objc_class!(OBJC_CLASS_NSCOLORSAMPLER, OBJC_META_NSCOLORSAMPLER, c"NSColorSampler");
 define_objc_class!(OBJC_CLASS_NSDRAGGINGITEM, OBJC_META_NSDRAGGINGITEM, c"NSDraggingItem");
@@ -171,12 +187,42 @@ define_objc_class!(OBJC_CLASS_NSFONTPANEL, OBJC_META_NSFONTPANEL, c"NSFontPanel"
 define_objc_class!(OBJC_CLASS_NSMUTABLESET, OBJC_META_NSMUTABLESET, c"NSMutableSet");
 define_objc_class!(OBJC_CLASS_NSOPENGLCONTEXT, OBJC_META_NSOPENGLCONTEXT, c"NSOpenGLContext");
 define_objc_class!(OBJC_CLASS_NSOPENGLPIXELFORMAT, OBJC_META_NSOPENGLPIXELFORMAT, c"NSOpenGLPixelFormat");
-define_objc_class!(OBJC_CLASS_NSOPENPANEL, OBJC_META_NSOPENPANEL, c"NSOpenPanel");
-define_objc_class!(OBJC_CLASS_NSPOPUPBUTTON, OBJC_META_NSPOPUPBUTTON, c"NSPopUpButton");
-define_objc_class!(OBJC_CLASS_NSPOPUPBUTTONCELL, OBJC_META_NSPOPUPBUTTONCELL, c"NSPopUpButtonCell");
-define_objc_class!(OBJC_CLASS_NSSAVEPANEL, OBJC_META_NSSAVEPANEL, c"NSSavePanel");
+define_objc_class!(
+    OBJC_CLASS_NSOPENPANEL,
+    OBJC_META_NSOPENPANEL,
+    c"NSOpenPanel",
+    OBJC_CLASS_NSSAVEPANEL,
+    OBJC_META_NSSAVEPANEL
+);
+define_objc_class!(
+    OBJC_CLASS_NSPOPUPBUTTON,
+    OBJC_META_NSPOPUPBUTTON,
+    c"NSPopUpButton",
+    crate::objc_extra::OBJC_CLASS_NSCONTROL,
+    crate::objc_extra::OBJC_META_NSCONTROL
+);
+define_objc_class!(
+    OBJC_CLASS_NSPOPUPBUTTONCELL,
+    OBJC_META_NSPOPUPBUTTONCELL,
+    c"NSPopUpButtonCell",
+    crate::objc_extra::OBJC_CLASS_NSBUTTONCELL,
+    crate::objc_extra::OBJC_META_NSBUTTONCELL
+);
+define_objc_class!(
+    OBJC_CLASS_NSSAVEPANEL,
+    OBJC_META_NSSAVEPANEL,
+    c"NSSavePanel",
+    OBJC_CLASS_NSPANEL,
+    OBJC_META_NSPANEL
+);
 define_objc_class!(OBJC_CLASS_NSSTATUSBAR, OBJC_META_NSSTATUSBAR, c"NSStatusBar");
-define_objc_class!(OBJC_CLASS_NSTEXTFIELD, OBJC_META_NSTEXTFIELD, c"NSTextField");
+define_objc_class!(
+    OBJC_CLASS_NSTEXTFIELD,
+    OBJC_META_NSTEXTFIELD,
+    c"NSTextField",
+    crate::objc_extra::OBJC_CLASS_NSCONTROL,
+    crate::objc_extra::OBJC_META_NSCONTROL
+);
 define_objc_class!(OBJC_CLASS_NSTEXTINPUTCONTEXT, OBJC_META_NSTEXTINPUTCONTEXT, c"NSTextInputContext");
 define_objc_class!(OBJC_CLASS_NSTEXTVIEW, OBJC_META_NSTEXTVIEW, c"NSTextView");
 define_objc_class!(OBJC_CLASS_NSUSERNOTIFICATION, OBJC_META_NSUSERNOTIFICATION, c"NSUserNotification");
@@ -232,10 +278,149 @@ static NSSCREEN_MAIN_SINGLETON: SingletonInstance = SingletonInstance {
 static NSCURSOR_SINGLETON: SingletonInstance = SingletonInstance {
     isa: &raw const OBJC_CLASS_NSCURSOR,
 };
+static NSFONTMANAGER_SINGLETON: SingletonInstance = SingletonInstance {
+    isa: &raw const OBJC_CLASS_NSFONTMANAGER,
+};
+
+#[inline]
+fn ensure_nsfont_class() {
+    darwin_gui::coretext::set_nsfont_class((&raw const OBJC_CLASS_NSFONT) as *const c_void);
+}
+
+extern "C" fn objc_nsfont_system(_self_obj: *mut c_void, _sel: *const c_char, size: f64) -> *mut c_void {
+    ensure_nsfont_class();
+    let sz = if size > 0.0 && size.is_finite() { size } else { 13.0 };
+    darwin_gui::coretext::create_nsfont("Adwaita Sans", sz, false, false)
+}
+
+extern "C" fn objc_nsfont_system_weight(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    size: f64,
+    weight: f64,
+) -> *mut c_void {
+    ensure_nsfont_class();
+    let sz = if size > 0.0 && size.is_finite() { size } else { 13.0 };
+    let bold = weight.is_finite() && weight >= 0.25;
+    darwin_gui::coretext::create_nsfont("Adwaita Sans", sz, bold, false)
+}
+
+extern "C" fn objc_nsfont_bold_system(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    size: f64,
+) -> *mut c_void {
+    ensure_nsfont_class();
+    let sz = if size > 0.0 && size.is_finite() { size } else { 13.0 };
+    darwin_gui::coretext::create_nsfont("Adwaita Sans", sz, true, false)
+}
+
+extern "C" fn objc_nsfont_mono(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    size: f64,
+    weight: f64,
+) -> *mut c_void {
+    ensure_nsfont_class();
+    let sz = if size > 0.0 && size.is_finite() { size } else { 13.0 };
+    let bold = weight.is_finite() && weight >= 0.25;
+    darwin_gui::coretext::create_nsfont("Liberation Mono", sz, bold, false)
+}
+
+extern "C" fn objc_nsfont_mono_simple(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    size: f64,
+) -> *mut c_void {
+    ensure_nsfont_class();
+    let sz = if size > 0.0 && size.is_finite() { size } else { 13.0 };
+    darwin_gui::coretext::create_nsfont("Liberation Mono", sz, false, false)
+}
+
+extern "C" fn objc_nsfont_with_name_size(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    name: *const c_void,
+    size: f64,
+) -> *mut c_void {
+    ensure_nsfont_class();
+    darwin_gui::coretext::ct_font_create_with_name(name, size, core::ptr::null())
+}
+
+extern "C" fn objc_nsfont_with_desc_size(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    desc: *const c_void,
+    size: f64,
+) -> *mut c_void {
+    ensure_nsfont_class();
+    darwin_gui::coretext::ct_font_create_with_font_descriptor(desc, size, core::ptr::null())
+}
+
+extern "C" fn objc_nsfont_copy_with_size(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    size: f64,
+) -> *mut c_void {
+    ensure_nsfont_class();
+    darwin_gui::coretext::ct_font_create_copy_with_attributes(
+        self_obj,
+        size,
+        core::ptr::null(),
+        core::ptr::null(),
+    )
+}
+
+extern "C" fn objc_nsfont_system_size(_self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    13.0
+}
+
+extern "C" fn objc_nsfont_small_size(_self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    11.0
+}
+
+extern "C" fn objc_nsfont_label_size(_self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    10.0
+}
+
+extern "C" fn objc_nsfont_point_size(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_size(self_obj)
+}
+
+extern "C" fn objc_nsfont_ascender(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_ascent(self_obj)
+}
+
+extern "C" fn objc_nsfont_descender(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    -darwin_gui::coretext::ct_font_get_descent(self_obj)
+}
+
+extern "C" fn objc_nsfont_leading(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_leading(self_obj)
+}
+
+extern "C" fn objc_nsfont_cap_height(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_cap_height(self_obj)
+}
+
+extern "C" fn objc_nsfont_x_height(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_x_height(self_obj)
+}
+
+extern "C" fn objc_nsfont_underline_pos(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_underline_pos(self_obj)
+}
+
+extern "C" fn objc_nsfont_underline_thick(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_underline_thick(self_obj)
+}
+
+extern "C" fn objc_nsfont_italic_angle(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    darwin_gui::coretext::ct_font_get_slant_angle(self_obj)
+}
 
 #[unsafe(no_mangle)]
-pub static mut DARWIN_NSAPP: *mut c_void =
-    (&raw const NSAPP_SINGLETON) as *mut c_void;
+pub static mut DARWIN_NSAPP: *mut c_void = core::ptr::null_mut();
 
 #[unsafe(no_mangle)]
 pub static NS_CONCRETE_GLOBAL_BLOCK: [usize; 8] = [0; 8];
@@ -296,10 +481,50 @@ static WINDOW_LEVELS: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 static MUTABLE_SETS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 static WINDOW_VIEWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static VIEW_TO_WINDOW: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static VIEW_TO_SUPER: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static VIEW_SUBVIEWS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
+static VIEW_BEST_RES_GL: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static VIEW_GL_CONTEXTS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 static VIEW_LAYERS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static LAYER_TO_VIEW: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static LAYER_DELEGATES: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static VIEW_HIDDEN: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct OpenGLPixelFormatState {
+    cgl_pixfmt: usize,
+    objc_refcount: usize,
+}
+
+#[derive(Clone, Copy)]
+struct OpenGLContextState {
+    cgl_ctx: usize,
+    pixel_format_obj: usize,
+    view_obj: usize,
+    objc_refcount: usize,
+}
+
+static OPENGL_PIXEL_FORMATS: Mutex<Option<HashMap<usize, OpenGLPixelFormatState>>> =
+    Mutex::new(None);
+static OPENGL_CONTEXTS: Mutex<Option<HashMap<usize, OpenGLContextState>>> = Mutex::new(None);
+static ACTIVE_NSGL_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CURRENT_NSGL_CONTEXT: Cell<usize> = const { Cell::new(0) };
+    static THREAD_NSRUNLOOP: Cell<usize> = const { Cell::new(0) };
+}
+const NSDATE_EPOCH_OFFSET: f64 = 978_307_200.0;
+const NSDATE_DISTANT_FUTURE: f64 = 63_113_904_000.0;
+const NSDATE_DISTANT_PAST: f64 = -63_114_076_800.0;
+static NSDATE_DISTANT_FUTURE_SINGLETON: SingletonInstance = SingletonInstance {
+    isa: &raw const OBJC_CLASS_NSDATE,
+};
+static NSDATE_DISTANT_PAST_SINGLETON: SingletonInstance = SingletonInstance {
+    isa: &raw const OBJC_CLASS_NSDATE,
+};
+static NSDATES: Mutex<Option<HashMap<usize, f64>>> = Mutex::new(None);
+static NSRUNLOOPS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static MAIN_NSRUNLOOP: AtomicUsize = AtomicUsize::new(0);
 static WINDOW_VISIBLE: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 static WINDOW_DELEGATES: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static DIRTY_LAYERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -709,6 +934,27 @@ fn sanitize_rect(r: darwin_gui::coregraphics::CGRect) -> darwin_gui::coregraphic
     }
 }
 
+fn sanitize_view_rect(r: darwin_gui::coregraphics::CGRect) -> darwin_gui::coregraphics::CGRect {
+    darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint {
+            x: if r.origin.x.is_finite() { r.origin.x } else { 0.0 },
+            y: if r.origin.y.is_finite() { r.origin.y } else { 0.0 },
+        },
+        size: darwin_gui::coregraphics::CGSize {
+            width: if r.size.width.is_finite() {
+                r.size.width.clamp(0.0, 16384.0)
+            } else {
+                0.0
+            },
+            height: if r.size.height.is_finite() {
+                r.size.height.clamp(0.0, 16384.0)
+            } else {
+                0.0
+            },
+        },
+    }
+}
+
 #[inline]
 fn is_valid_ptr(addr: usize) -> bool {
     addr >= 0x10000 && addr < 0x0000_7fff_ffff_ffff && (addr & 7) == 0
@@ -886,16 +1132,14 @@ fn lookup_imp_from_class(start_cls: *const MachOObjcClass, target_sel: &str) -> 
             }
         }
         let mc = unsafe { &*cur };
-        if mc.vtable as usize == OBJC_CLASS_MAGIC {
-            // Reached our built-in AppKit/Foundation class hierarchy; let Rust handle it.
-            break;
-        }
-        let ro_addr = mc.data & !7usize;
-        if is_valid_ptr(ro_addr) {
-            let ro = unsafe { &*(ro_addr as *const MachOClassRo) };
-            let imp = lookup_method_in_list(ro.base_methods, target_sel);
-            if imp != 0 {
-                return imp;
+        if mc.vtable as usize != OBJC_CLASS_MAGIC {
+            let ro_addr = mc.data & !7usize;
+            if is_valid_ptr(ro_addr) {
+                let ro = unsafe { &*(ro_addr as *const MachOClassRo) };
+                let imp = lookup_method_in_list(ro.base_methods, target_sel);
+                if imp != 0 {
+                    return imp;
+                }
             }
         }
         if mc.superclass == cur {
@@ -985,6 +1229,623 @@ fn height_for_view(view: *mut c_void) -> Option<f64> {
     None
 }
 
+fn view_owning_window(view: usize) -> Option<usize> {
+    if view == 0 {
+        return None;
+    }
+    if let Some(w) = VIEW_TO_WINDOW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&view).copied())
+    {
+        return Some(w);
+    }
+    let chain: Vec<usize> = {
+        let guard = VIEW_TO_SUPER.lock().unwrap();
+        let mut list = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = view;
+        for _ in 0..64 {
+            if !seen.insert(cur) {
+                break;
+            }
+            list.push(cur);
+            if let Some(sup) = guard.as_ref().and_then(|m| m.get(&cur).copied()) {
+                if sup == 0 {
+                    break;
+                }
+                cur = sup;
+            } else {
+                break;
+            }
+        }
+        list
+    };
+    {
+        let vw = VIEW_TO_WINDOW.lock().unwrap();
+        if let Some(map) = vw.as_ref() {
+            for &v in &chain {
+                if let Some(&w) = map.get(&v) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    let root = *chain.last()?;
+    WINDOW_VIEWS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.iter().find_map(|(&w, &cv)| if cv == root { Some(w) } else { None }))
+}
+
+fn collect_view_subtree(root: usize) -> Vec<usize> {
+    if root == 0 {
+        return Vec::new();
+    }
+    let guard = VIEW_SUBVIEWS.lock().unwrap();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        out.push(v);
+        if let Some(children) = guard.as_ref().and_then(|m| m.get(&v)) {
+            for &c in children.iter().rev() {
+                if !seen.contains(&c) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_view_or_ancestor_hidden(view: usize) -> bool {
+    if view == 0 {
+        return false;
+    }
+    let chain: Vec<usize> = {
+        let guard = VIEW_TO_SUPER.lock().unwrap();
+        let mut list = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = view;
+        for _ in 0..64 {
+            if !seen.insert(cur) {
+                break;
+            }
+            list.push(cur);
+            if let Some(sup) = guard.as_ref().and_then(|m| m.get(&cur).copied()) {
+                if sup == 0 {
+                    break;
+                }
+                cur = sup;
+            } else {
+                break;
+            }
+        }
+        list
+    };
+    let hidden = VIEW_HIDDEN.lock().unwrap();
+    if let Some(map) = hidden.as_ref() {
+        for v in chain {
+            if map.get(&v).copied() == Some(true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn view_has_superview(view: usize) -> bool {
+    VIEW_TO_SUPER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&view).copied())
+        .is_some_and(|s| s != 0)
+}
+
+fn view_content_top_down_rect(view: usize) -> Option<(usize, f64, f64, f64, f64)> {
+    let owning_win = view_owning_window(view)?;
+    let content_view = view_for_window(owning_win);
+    let chain: Vec<usize> = {
+        let guard = VIEW_TO_SUPER.lock().unwrap();
+        let mut list = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = view;
+        for _ in 0..64 {
+            if !seen.insert(cur) {
+                break;
+            }
+            list.push(cur);
+            if Some(cur) == content_view {
+                break;
+            }
+            if let Some(sup) = guard.as_ref().and_then(|m| m.get(&cur).copied()) {
+                if sup == 0 {
+                    break;
+                }
+                cur = sup;
+            } else {
+                break;
+            }
+        }
+        list
+    };
+
+    let frames: HashMap<usize, darwin_gui::coregraphics::CGRect> = {
+        let guard = WINDOW_FRAMES.lock().unwrap();
+        let mut snap = HashMap::new();
+        if let Some(map) = guard.as_ref() {
+            for &v in &chain {
+                if let Some(&r) = map.get(&v) {
+                    snap.insert(v, r);
+                }
+            }
+            if let Some(cv) = content_view {
+                if let Some(&r) = map.get(&cv) {
+                    snap.insert(cv, r);
+                }
+            }
+            if let Some(&r) = map.get(&owning_win) {
+                snap.insert(owning_win, r);
+            }
+        }
+        snap
+    };
+
+    if chain.len() == 1 {
+        let r = if Some(view) == content_view {
+            frames
+                .get(&view)
+                .copied()
+                .or_else(|| frames.get(&owning_win).copied())
+                .unwrap_or_else(|| window_frame_or_default(owning_win))
+        } else {
+            frames
+                .get(&view)
+                .copied()
+                .or_else(|| frames.get(&owning_win).copied())
+                .unwrap_or_else(|| window_frame_or_default(owning_win))
+        };
+        return Some((owning_win, 0.0, 0.0, r.size.width, r.size.height));
+    }
+
+    let vf = frames.get(&view).copied().unwrap_or_default();
+    let mut x = 0.0f64;
+    let mut y = 0.0f64;
+    for i in 0..(chain.len() - 1) {
+        let child = chain[i];
+        let sup = chain[i + 1];
+        let cf = frames.get(&child).copied().unwrap_or_default();
+        let sf = frames
+            .get(&sup)
+            .copied()
+            .or_else(|| {
+                if Some(sup) == content_view {
+                    frames.get(&owning_win).copied()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| window_frame_or_default(owning_win));
+        let flipped = view_is_flipped(sup as *mut c_void);
+        x += cf.origin.x;
+        y += if flipped {
+            cf.origin.y
+        } else {
+            sf.size.height - (cf.origin.y + cf.size.height)
+        };
+    }
+    Some((owning_win, x, y, vf.size.width, vf.size.height))
+}
+
+fn view_window_and_x11_rect(view: usize) -> Option<(u64, i32, i32, u32, u32)> {
+    let (owning_win, x, y, w, h) = view_content_top_down_rect(view)?;
+    let win_id = win_id_for_window(owning_win)?;
+    Some((
+        win_id,
+        x.round() as i32,
+        y.round() as i32,
+        w.max(1.0).round() as u32,
+        h.max(1.0).round() as u32,
+    ))
+}
+
+fn gl_contexts_for_view(view: usize) -> Vec<usize> {
+    let nsgl_ctxs: Vec<usize> = VIEW_GL_CONTEXTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&view).cloned())
+        .unwrap_or_default();
+    if nsgl_ctxs.is_empty() {
+        return Vec::new();
+    }
+    let guard = OPENGL_CONTEXTS.lock().unwrap();
+    let Some(map) = guard.as_ref() else {
+        return Vec::new();
+    };
+    nsgl_ctxs
+        .into_iter()
+        .filter_map(|ns| map.get(&ns).map(|st| st.cgl_ctx))
+        .filter(|&c| c != 0)
+        .collect()
+}
+
+fn sync_view_subtree_gl_rects(root_view: usize) {
+    let views = collect_view_subtree(root_view);
+    for v in views {
+        let cgl_ctxs = gl_contexts_for_view(v);
+        if cgl_ctxs.is_empty() {
+            continue;
+        }
+        if let Some((_win_id, x, y, w, h)) = view_window_and_x11_rect(v) {
+            for cgl_ctx in cgl_ctxs {
+                darwin_gui::opengl::cgl_update_view_rect(cgl_ctx as *mut c_void, x, y, w, h);
+            }
+        }
+    }
+}
+
+fn sync_subtree_gl_hidden(root_view: usize) {
+    let views = collect_view_subtree(root_view);
+    for v in views {
+        let cgl_ctxs = gl_contexts_for_view(v);
+        if cgl_ctxs.is_empty() {
+            continue;
+        }
+        let hidden = is_view_or_ancestor_hidden(v);
+        for cgl_ctx in cgl_ctxs {
+            darwin_gui::opengl::cgl_set_view_hidden(cgl_ctx as *mut c_void, hidden);
+        }
+    }
+}
+
+fn attach_subtree_to_window(root_view: usize, nswin: usize) {
+    let views = collect_view_subtree(root_view);
+    if views.is_empty() {
+        return;
+    }
+    {
+        let mut guard = VIEW_TO_WINDOW.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        for &v in &views {
+            map.insert(v, nswin);
+        }
+    }
+    let did_move_sel = sel_register_name(c"viewDidMoveToWindow".as_ptr());
+    for &v in &views {
+        let imp = resolve_macho_imp(v as *mut c_void, did_move_sel);
+        if imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char) =
+                unsafe { core::mem::transmute(imp) };
+            f(v as *mut c_void, did_move_sel);
+        }
+    }
+    for &v in &views {
+        let cgl_ctxs = gl_contexts_for_view(v);
+        if cgl_ctxs.is_empty() {
+            continue;
+        }
+        if let Some((win_id, x, y, w, h)) = view_window_and_x11_rect(v) {
+            let hidden = is_view_or_ancestor_hidden(v);
+            for cgl_ctx in cgl_ctxs {
+                darwin_gui::opengl::cgl_set_view_window(cgl_ctx as *mut c_void, win_id, x, y, w, h);
+                darwin_gui::opengl::cgl_set_view_hidden(cgl_ctx as *mut c_void, hidden);
+            }
+        }
+    }
+}
+
+fn detach_subtree_from_window(root_view: usize) {
+    let views = collect_view_subtree(root_view);
+    if views.is_empty() {
+        return;
+    }
+    let had_win = {
+        let mut guard = VIEW_TO_WINDOW.lock().unwrap();
+        let mut any = false;
+        if let Some(map) = guard.as_mut() {
+            for &v in &views {
+                if map.remove(&v).is_some() {
+                    any = true;
+                }
+            }
+        }
+        any
+    };
+    for &v in &views {
+        let cgl_ctxs = gl_contexts_for_view(v);
+        for cgl_ctx in cgl_ctxs {
+            darwin_gui::opengl::cgl_clear_drawable(cgl_ctx as *mut c_void);
+        }
+    }
+    if had_win {
+        let did_move_sel = sel_register_name(c"viewDidMoveToWindow".as_ptr());
+        for &v in &views {
+            let imp = resolve_macho_imp(v as *mut c_void, did_move_sel);
+            if imp != 0 {
+                let f: extern "C" fn(*mut c_void, *const c_char) =
+                    unsafe { core::mem::transmute(imp) };
+                f(v as *mut c_void, did_move_sel);
+            }
+        }
+    }
+}
+
+fn add_subview_impl(superview: usize, subview: usize, positioning: Option<(isize, usize)>) {
+    if superview == 0
+        || subview == 0
+        || superview == subview
+        || is_objc_class(superview as *const c_void)
+        || is_objc_class(subview as *const c_void)
+    {
+        return;
+    }
+    let old_super = {
+        let mut guard = VIEW_TO_SUPER.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let prev = map.get(&subview).copied();
+        map.insert(subview, superview);
+        prev
+    };
+    if let Some(prev) = old_super {
+        if prev != 0 && prev != superview {
+            if let Some(vec) = VIEW_SUBVIEWS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&prev))
+            {
+                vec.retain(|&v| v != subview);
+            }
+        }
+    }
+    {
+        let mut guard = VIEW_SUBVIEWS.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let vec = map.entry(superview).or_insert_with(Vec::new);
+        vec.retain(|&v| v != subview);
+        match positioning {
+            Some((place, other_view)) => {
+                if other_view != 0 {
+                    if let Some(pos) = vec.iter().position(|&v| v == other_view) {
+                        let insert_idx = if place < 0 { pos } else { pos + 1 };
+                        vec.insert(insert_idx, subview);
+                    } else {
+                        vec.push(subview);
+                    }
+                } else if place < 0 {
+                    vec.insert(0, subview);
+                } else {
+                    vec.push(subview);
+                }
+            }
+            None => vec.push(subview),
+        }
+    }
+    if let Some(win) = view_owning_window(superview) {
+        attach_subtree_to_window(subview, win);
+    } else {
+        detach_subtree_from_window(subview);
+    }
+}
+
+fn remove_from_superview_impl(view: usize) {
+    if view == 0 || is_objc_class(view as *const c_void) {
+        return;
+    }
+    let old_super = VIEW_TO_SUPER
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&view));
+    if let Some(sup) = old_super {
+        if let Some(vec) = VIEW_SUBVIEWS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|m| m.get_mut(&sup))
+        {
+            vec.retain(|&v| v != view);
+        }
+    }
+    detach_subtree_from_window(view);
+}
+
+fn retain_nsgl_object(obj: *mut c_void) -> bool {
+    let addr = obj as usize;
+    if !is_valid_ptr(addr) || ACTIVE_NSGL_OBJECTS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    {
+        let mut guard = OPENGL_PIXEL_FORMATS.lock().unwrap();
+        if let Some(st) = guard.as_mut().and_then(|m| m.get_mut(&addr)) {
+            st.objc_refcount = st.objc_refcount.saturating_add(1);
+            return true;
+        }
+    }
+    {
+        let mut guard = OPENGL_CONTEXTS.lock().unwrap();
+        if let Some(st) = guard.as_mut().and_then(|m| m.get_mut(&addr)) {
+            st.objc_refcount = st.objc_refcount.saturating_add(1);
+            return true;
+        }
+    }
+    false
+}
+
+fn release_nsgl_object(obj: *mut c_void) -> bool {
+    let addr = obj as usize;
+    if !is_valid_ptr(addr) || ACTIVE_NSGL_OBJECTS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    {
+        let mut found = false;
+        let mut should_dealloc = false;
+        {
+            let mut guard = OPENGL_PIXEL_FORMATS.lock().unwrap();
+            if let Some(st) = guard.as_mut().and_then(|m| m.get_mut(&addr)) {
+                found = true;
+                if st.objc_refcount > 1 {
+                    st.objc_refcount -= 1;
+                } else if st.objc_refcount == 1 {
+                    st.objc_refcount = 0;
+                    should_dealloc = true;
+                }
+            }
+        }
+        if found {
+            if should_dealloc {
+                let send_fn: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                send_fn(obj, sel_register_name(c"dealloc".as_ptr()));
+            }
+            return true;
+        }
+    }
+    {
+        let mut found = false;
+        let mut should_dealloc = false;
+        {
+            let mut guard = OPENGL_CONTEXTS.lock().unwrap();
+            if let Some(st) = guard.as_mut().and_then(|m| m.get_mut(&addr)) {
+                found = true;
+                if st.objc_refcount > 1 {
+                    st.objc_refcount -= 1;
+                } else if st.objc_refcount == 1 {
+                    st.objc_refcount = 0;
+                    should_dealloc = true;
+                }
+            }
+        }
+        if found {
+            if should_dealloc {
+                let send_fn: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                send_fn(obj, sel_register_name(c"dealloc".as_ptr()));
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn dealloc_nsgl_object(obj: *mut c_void) -> bool {
+    let addr = obj as usize;
+    if !is_valid_ptr(addr) || ACTIVE_NSGL_OBJECTS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let ctx_st = OPENGL_CONTEXTS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&addr));
+    if let Some(st) = ctx_st {
+        ACTIVE_NSGL_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+        if st.view_obj != 0 {
+            if let Some(vec) = VIEW_GL_CONTEXTS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&st.view_obj))
+            {
+                vec.retain(|&c| c != addr);
+            }
+        }
+        CURRENT_NSGL_CONTEXT.with(|c| {
+            if c.get() == addr {
+                c.set(0);
+            }
+        });
+        if st.cgl_ctx != 0 {
+            if darwin_gui::opengl::cgl_get_current_context() as usize == st.cgl_ctx {
+                darwin_gui::opengl::cgl_set_current_context(core::ptr::null_mut());
+            }
+            darwin_gui::opengl::cgl_clear_drawable(st.cgl_ctx as *mut c_void);
+            darwin_gui::opengl::cgl_release_context(st.cgl_ctx as *mut c_void);
+        }
+        if st.pixel_format_obj != 0 {
+            release_nsgl_object(st.pixel_format_obj as *mut c_void);
+        }
+        return true;
+    }
+
+    let pf_st = OPENGL_PIXEL_FORMATS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&addr));
+    if let Some(st) = pf_st {
+        ACTIVE_NSGL_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+        if st.cgl_pixfmt != 0 {
+            darwin_gui::opengl::cgl_release_pixel_format(st.cgl_pixfmt as *mut c_void);
+        }
+        return true;
+    }
+    false
+}
+
+fn is_nsgl_context_receiver(obj: *const c_void) -> bool {
+    if !is_valid_ptr(obj as usize) {
+        return false;
+    }
+    let target = (&raw const OBJC_CLASS_NSOPENGLCONTEXT) as *const c_void;
+    if obj == target {
+        return true;
+    }
+    if OPENGL_CONTEXTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&(obj as usize)))
+    {
+        return true;
+    }
+    if objc_opt_is_kind_of_class(obj, target) != 0 {
+        return true;
+    }
+    let mut cur = obj as *const MachOObjcClass;
+    for _ in 0..16 {
+        if !is_valid_ptr(cur as usize) {
+            break;
+        }
+        if cur as *const c_void == target {
+            return true;
+        }
+        let next = unsafe { (*cur).superclass };
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    false
+}
+
+fn is_nsgl_pixfmt_receiver(obj: *const c_void) -> bool {
+    if !is_valid_ptr(obj as usize) {
+        return false;
+    }
+    let target = (&raw const OBJC_CLASS_NSOPENGLPIXELFORMAT) as *const c_void;
+    if obj == target {
+        return true;
+    }
+    if OPENGL_PIXEL_FORMATS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&(obj as usize)))
+    {
+        return true;
+    }
+    objc_opt_is_kind_of_class(obj, target) != 0
+}
+
 extern "C" fn objc_event_mouse_location(
     _self_obj: *mut c_void,
     _sel: *const c_char,
@@ -992,23 +1853,305 @@ extern "C" fn objc_event_mouse_location(
     *LAST_SCREEN_MOUSE.lock().unwrap()
 }
 
-extern "C" fn objc_convert_point_view(
+fn convert_point_impl(
+    self_obj: *mut c_void,
+    pt: darwin_gui::coregraphics::CGPoint,
+    other_view: *mut c_void,
+    to_other: bool,
+) -> darwin_gui::coregraphics::CGPoint {
+    if self_obj == other_view {
+        return pt;
+    }
+    let (from_view, to_view) = if to_other {
+        (self_obj as usize, other_view as usize)
+    } else {
+        (other_view as usize, self_obj as usize)
+    };
+    let win_from = if from_view != 0 {
+        view_owning_window(from_view)
+    } else {
+        None
+    };
+    let win_to = if to_view != 0 {
+        view_owning_window(to_view)
+    } else {
+        None
+    };
+
+    if from_view != 0 && to_view != 0 {
+        let same_win = win_from.is_some() && win_from == win_to;
+        if same_win && (view_has_superview(from_view) || view_has_superview(to_view)) {
+            if let (Some((_, fx, fy, _fw, fh)), Some((_, tx, ty, _tw, th))) = (
+                view_content_top_down_rect(from_view),
+                view_content_top_down_rect(to_view),
+            ) {
+                let wx = fx + pt.x;
+                let wy = if view_is_flipped(from_view as *mut c_void) {
+                    fy + pt.y
+                } else {
+                    fy + (fh - pt.y)
+                };
+                let px = wx - tx;
+                let py = if view_is_flipped(to_view as *mut c_void) {
+                    wy - ty
+                } else {
+                    th - (wy - ty)
+                };
+                return darwin_gui::coregraphics::CGPoint { x: px, y: py };
+            }
+        }
+        let self_flipped = view_is_flipped(self_obj);
+        let other_flipped = view_is_flipped(other_view);
+        if self_flipped != other_flipped {
+            if let Some(h) = height_for_view(self_obj).or_else(|| height_for_view(other_view)) {
+                return darwin_gui::coregraphics::CGPoint {
+                    x: pt.x,
+                    y: h - pt.y,
+                };
+            }
+        }
+        return pt;
+    }
+
+    // One side is nil (window base coordinates).
+    if let Some(w) = win_from.or(win_to) {
+        let win_h = window_frame_or_default(w).size.height;
+        let (wx, wy) = if from_view == 0 {
+            (pt.x, win_h - pt.y)
+        } else if view_has_superview(from_view) {
+            if let Some((_, fx, fy, _fw, fh)) = view_content_top_down_rect(from_view) {
+                let flipped = view_is_flipped(from_view as *mut c_void);
+                (fx + pt.x, if flipped { fy + pt.y } else { fy + (fh - pt.y) })
+            } else {
+                return pt;
+            }
+        } else {
+            let h = height_for_view(from_view as *mut c_void).unwrap_or(win_h);
+            let flipped = view_is_flipped(from_view as *mut c_void);
+            (pt.x, if flipped { pt.y } else { h - pt.y })
+        };
+
+        if to_view == 0 {
+            return darwin_gui::coregraphics::CGPoint {
+                x: wx,
+                y: win_h - wy,
+            };
+        } else if view_has_superview(to_view) {
+            if let Some((_, tx, ty, _tw, th)) = view_content_top_down_rect(to_view) {
+                let flipped = view_is_flipped(to_view as *mut c_void);
+                return darwin_gui::coregraphics::CGPoint {
+                    x: wx - tx,
+                    y: if flipped { wy - ty } else { th - (wy - ty) },
+                };
+            }
+        } else {
+            let h = height_for_view(to_view as *mut c_void).unwrap_or(win_h);
+            let flipped = view_is_flipped(to_view as *mut c_void);
+            return darwin_gui::coregraphics::CGPoint {
+                x: wx,
+                y: if flipped { wy } else { h - wy },
+            };
+        }
+    }
+    pt
+}
+
+extern "C" fn objc_convert_point_to_view(
     self_obj: *mut c_void,
     _sel: *const c_char,
     pt: darwin_gui::coregraphics::CGPoint,
     other_view: *mut c_void,
 ) -> darwin_gui::coregraphics::CGPoint {
-    let self_flipped = view_is_flipped(self_obj);
-    let other_flipped = view_is_flipped(other_view);
-    if self_flipped != other_flipped {
-        if let Some(h) = height_for_view(self_obj).or_else(|| height_for_view(other_view)) {
-            return darwin_gui::coregraphics::CGPoint {
-                x: pt.x,
-                y: h - pt.y,
-            };
-        }
+    convert_point_impl(self_obj, pt, other_view, true)
+}
+
+extern "C" fn objc_convert_point_from_view(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    pt: darwin_gui::coregraphics::CGPoint,
+    other_view: *mut c_void,
+) -> darwin_gui::coregraphics::CGPoint {
+    convert_point_impl(self_obj, pt, other_view, false)
+}
+
+fn convert_rect_impl(
+    self_obj: usize,
+    rect: darwin_gui::coregraphics::CGRect,
+    other_view: usize,
+    to_other: bool,
+) -> darwin_gui::coregraphics::CGRect {
+    let rx = if rect.origin.x.is_finite() { rect.origin.x } else { 0.0 };
+    let ry = if rect.origin.y.is_finite() { rect.origin.y } else { 0.0 };
+    let rw = if rect.size.width.is_finite() { rect.size.width } else { 0.0 };
+    let rh = if rect.size.height.is_finite() { rect.size.height } else { 0.0 };
+    let clean = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: rx, y: ry },
+        size: darwin_gui::coregraphics::CGSize { width: rw, height: rh },
+    };
+    if self_obj == other_view {
+        return clean;
     }
-    pt
+    let (from_view, to_view) = if to_other {
+        (self_obj, other_view)
+    } else {
+        (other_view, self_obj)
+    };
+    let win_from = if from_view != 0 {
+        view_owning_window(from_view)
+    } else {
+        None
+    };
+    let win_to = if to_view != 0 {
+        view_owning_window(to_view)
+    } else {
+        None
+    };
+    let Some(w) = win_from.or(win_to) else {
+        if from_view != 0 && to_view != 0 {
+            let f1 = view_is_flipped(from_view as *mut c_void);
+            let f2 = view_is_flipped(to_view as *mut c_void);
+            if f1 != f2 {
+                if let Some(h) = height_for_view(from_view as *mut c_void)
+                    .or_else(|| height_for_view(to_view as *mut c_void))
+                {
+                    return darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint {
+                            x: rx,
+                            y: h - (ry + rh),
+                        },
+                        size: clean.size,
+                    };
+                }
+            }
+        }
+        return clean;
+    };
+
+    let win_h = window_frame_or_default(w).size.height;
+    let (wx, wy) = if from_view == 0 {
+        (rx, win_h - (ry + rh))
+    } else if view_has_superview(from_view) {
+        if let Some((_, vx, vy, _vw, vh)) = view_content_top_down_rect(from_view) {
+            let flipped = view_is_flipped(from_view as *mut c_void);
+            (
+                vx + rx,
+                if flipped {
+                    vy + ry
+                } else {
+                    vy + (vh - (ry + rh))
+                },
+            )
+        } else {
+            return clean;
+        }
+    } else {
+        let vh = height_for_view(from_view as *mut c_void).unwrap_or(win_h);
+        let flipped = view_is_flipped(from_view as *mut c_void);
+        (rx, if flipped { ry } else { vh - (ry + rh) })
+    };
+
+    let (dx, dy) = if to_view == 0 {
+        (wx, win_h - (wy + rh))
+    } else if view_has_superview(to_view) {
+        if let Some((_, ox, oy, _ow, oh)) = view_content_top_down_rect(to_view) {
+            let flipped = view_is_flipped(to_view as *mut c_void);
+            (
+                wx - ox,
+                if flipped {
+                    wy - oy
+                } else {
+                    oh - (wy - oy + rh)
+                },
+            )
+        } else {
+            return clean;
+        }
+    } else {
+        let oh = height_for_view(to_view as *mut c_void).unwrap_or(win_h);
+        let flipped = view_is_flipped(to_view as *mut c_void);
+        (wx, if flipped { wy } else { oh - (wy + rh) })
+    };
+
+    darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: dx, y: dy },
+        size: clean.size,
+    }
+}
+
+extern "C" fn objc_set_frame_size(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    size: darwin_gui::coregraphics::CGSize,
+) {
+    if self_obj.is_null() || is_objc_class(self_obj) {
+        return;
+    }
+    let w = if size.width.is_finite() {
+        size.width.clamp(0.0, 16384.0)
+    } else {
+        0.0
+    };
+    let h = if size.height.is_finite() {
+        size.height.clamp(0.0, 16384.0)
+    } else {
+        0.0
+    };
+    {
+        let mut guard = WINDOW_FRAMES.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let entry = map
+            .entry(self_obj as usize)
+            .or_insert(darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: w,
+                    height: h,
+                },
+            });
+        entry.size.width = w;
+        entry.size.height = h;
+    }
+    sync_view_subtree_gl_rects(self_obj as usize);
+}
+
+extern "C" fn objc_set_frame_origin(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    origin: darwin_gui::coregraphics::CGPoint,
+) {
+    if self_obj.is_null() || is_objc_class(self_obj) {
+        return;
+    }
+    let x = if origin.x.is_finite() { origin.x } else { 0.0 };
+    let y = if origin.y.is_finite() { origin.y } else { 0.0 };
+    let updated = {
+        let mut guard = WINDOW_FRAMES.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let entry = map
+            .entry(self_obj as usize)
+            .or_insert(darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x, y },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            });
+        entry.origin.x = x;
+        entry.origin.y = y;
+        *entry
+    };
+    if let Some(wid) = win_id_for_window(self_obj as usize) {
+        let inset = darwin_gui::x11_backend::window_top_inset(wid);
+        let (x11_x, x11_y) = cocoa_rect_to_x11_pos(updated, inset);
+        darwin_gui::x11_backend::set_window_frame(
+            wid,
+            x11_x,
+            x11_y,
+            updated.size.width.max(1.0) as u32,
+            updated.size.height.max(1.0) as u32,
+        );
+    }
+    sync_view_subtree_gl_rects(self_obj as usize);
 }
 
 extern "C" fn objc_dragging_location(
@@ -1038,6 +2181,300 @@ extern "C" fn objc_image_size(
         })
 }
 
+fn current_cf_absolute_time() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() - NSDATE_EPOCH_OFFSET)
+        .unwrap_or(0.0)
+}
+
+fn ns_date_abs_time(obj: usize) -> Option<f64> {
+    if obj == 0 {
+        return None;
+    }
+    if obj == (&raw const NSDATE_DISTANT_FUTURE_SINGLETON) as usize {
+        return Some(NSDATE_DISTANT_FUTURE);
+    }
+    if obj == (&raw const NSDATE_DISTANT_PAST_SINGLETON) as usize {
+        return Some(NSDATE_DISTANT_PAST);
+    }
+    if let Some(t) = NSDATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&obj).copied())
+    {
+        return Some(t);
+    }
+    if is_valid_ptr(obj)
+        && cf::cf_get_type_id(obj as *const c_void) == cf::cf_date_get_type_id()
+    {
+        return Some(cf::cf_date_get_absolute_time(obj as *const c_void));
+    }
+    None
+}
+
+fn ns_date_to_timeout_secs(date_obj: usize) -> f64 {
+    let Some(target) = ns_date_abs_time(date_obj) else {
+        return 0.0;
+    };
+    let delta = target - current_cf_absolute_time();
+    if delta.is_finite() && delta > 0.0 {
+        delta
+    } else {
+        0.0
+    }
+}
+
+fn alloc_ns_date_with_abs_time(cls_hint: *mut c_void, abs_time: f64) -> *mut c_void {
+    let cls = if !cls_hint.is_null() && is_objc_class(cls_hint) {
+        cls_hint
+    } else {
+        (&raw const OBJC_CLASS_NSDATE) as *mut c_void
+    };
+    let obj = objc_alloc(cls);
+    if !obj.is_null() {
+        NSDATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(obj as usize, abs_time);
+    }
+    obj
+}
+
+fn is_ns_date_receiver(obj: *const c_void) -> bool {
+    if !is_valid_ptr(obj as usize) {
+        return false;
+    }
+    let target = (&raw const OBJC_CLASS_NSDATE) as *const c_void;
+    if obj == target
+        || obj as usize == (&raw const NSDATE_DISTANT_FUTURE_SINGLETON) as usize
+        || obj as usize == (&raw const NSDATE_DISTANT_PAST_SINGLETON) as usize
+    {
+        return true;
+    }
+    if NSDATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&(obj as usize)))
+    {
+        return true;
+    }
+    objc_opt_is_kind_of_class(obj, target) != 0
+}
+
+fn is_ns_runloop_receiver(obj: *const c_void) -> bool {
+    if !is_valid_ptr(obj as usize) {
+        return false;
+    }
+    let target = (&raw const OBJC_CLASS_NSRUNLOOP) as *const c_void;
+    if obj == target {
+        return true;
+    }
+    if NSRUNLOOPS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&(obj as usize)))
+    {
+        return true;
+    }
+    objc_opt_is_kind_of_class(obj, target) != 0
+}
+
+fn main_ns_runloop() -> *mut c_void {
+    let cached = MAIN_NSRUNLOOP.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached as *mut c_void;
+    }
+    let obj = objc_alloc((&raw const OBJC_CLASS_NSRUNLOOP) as *mut c_void);
+    if obj.is_null() {
+        return core::ptr::null_mut();
+    }
+    let cf_rl = cf::cf_run_loop_get_main() as usize;
+    NSRUNLOOPS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(obj as usize, cf_rl);
+    match MAIN_NSRUNLOOP.compare_exchange(0, obj as usize, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => obj,
+        Err(existing) => existing as *mut c_void,
+    }
+}
+
+fn current_ns_runloop() -> *mut c_void {
+    if cf::is_main_thread() {
+        return main_ns_runloop();
+    }
+    THREAD_NSRUNLOOP.with(|slot| {
+        let existing = slot.get();
+        if existing != 0 {
+            return existing as *mut c_void;
+        }
+        let obj = objc_alloc((&raw const OBJC_CLASS_NSRUNLOOP) as *mut c_void);
+        if obj.is_null() {
+            return core::ptr::null_mut();
+        }
+        let cf_rl = cf::cf_run_loop_get_current() as usize;
+        NSRUNLOOPS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(obj as usize, cf_rl);
+        slot.set(obj as usize);
+        obj
+    })
+}
+
+fn cf_runloop_for_nsrunloop(obj: *mut c_void) -> *mut c_void {
+    if !obj.is_null() {
+        if let Some(rl) = NSRUNLOOPS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(obj as usize)).copied())
+        {
+            if rl != 0 {
+                return rl as *mut c_void;
+            }
+        }
+    }
+    cf::cf_run_loop_get_current()
+}
+
+extern "C" fn objc_date_with_time_interval_since_now(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+) -> *mut c_void {
+    alloc_ns_date_with_abs_time(self_obj, current_cf_absolute_time() + secs)
+}
+
+extern "C" fn objc_init_with_time_interval_since_now(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+) -> *mut c_void {
+    if !self_obj.is_null() && !is_objc_class(self_obj) {
+        NSDATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(self_obj as usize, current_cf_absolute_time() + secs);
+    }
+    self_obj
+}
+
+extern "C" fn objc_date_with_time_interval_since_ref(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+) -> *mut c_void {
+    alloc_ns_date_with_abs_time(self_obj, secs)
+}
+
+extern "C" fn objc_init_with_time_interval_since_ref(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+) -> *mut c_void {
+    if !self_obj.is_null() && !is_objc_class(self_obj) {
+        NSDATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(self_obj as usize, secs);
+    }
+    self_obj
+}
+
+extern "C" fn objc_date_with_time_interval_since_1970(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+) -> *mut c_void {
+    alloc_ns_date_with_abs_time(self_obj, secs - NSDATE_EPOCH_OFFSET)
+}
+
+extern "C" fn objc_init_with_time_interval_since_1970(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+) -> *mut c_void {
+    if !self_obj.is_null() && !is_objc_class(self_obj) {
+        NSDATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(self_obj as usize, secs - NSDATE_EPOCH_OFFSET);
+    }
+    self_obj
+}
+
+extern "C" fn objc_date_with_time_interval_since_date(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+    since_date: *mut c_void,
+) -> *mut c_void {
+    let base = ns_date_abs_time(since_date as usize).unwrap_or_else(current_cf_absolute_time);
+    alloc_ns_date_with_abs_time(self_obj, base + secs)
+}
+
+extern "C" fn objc_init_with_time_interval_since_date(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    secs: f64,
+    since_date: *mut c_void,
+) -> *mut c_void {
+    if !self_obj.is_null() && !is_objc_class(self_obj) {
+        let base = ns_date_abs_time(since_date as usize).unwrap_or_else(current_cf_absolute_time);
+        NSDATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(self_obj as usize, base + secs);
+    }
+    self_obj
+}
+
+extern "C" fn objc_time_interval_since_now(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    ns_date_abs_time(self_obj as usize)
+        .map(|t| t - current_cf_absolute_time())
+        .unwrap_or(0.0)
+}
+
+extern "C" fn objc_time_interval_since_ref(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    if is_objc_class(self_obj) {
+        current_cf_absolute_time()
+    } else {
+        ns_date_abs_time(self_obj as usize).unwrap_or(0.0)
+    }
+}
+
+extern "C" fn objc_time_interval_since_1970(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    ns_date_abs_time(self_obj as usize)
+        .map(|t| t + NSDATE_EPOCH_OFFSET)
+        .unwrap_or(0.0)
+}
+
+extern "C" fn objc_time_interval_since_date(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    other: *mut c_void,
+) -> f64 {
+    match (
+        ns_date_abs_time(self_obj as usize),
+        ns_date_abs_time(other as usize),
+    ) {
+        (Some(a), Some(b)) => a - b,
+        _ => 0.0,
+    }
+}
+
 #[inline]
 fn builtin_float_imp(sname: &str) -> usize {
     match sname {
@@ -1055,9 +2492,67 @@ fn builtin_float_imp(sname: &str) -> usize {
         "deltaY" | "scrollingDeltaY" => objc_event_delta_y as *const () as usize,
         "deltaX" | "scrollingDeltaX" => objc_event_delta_zero as *const () as usize,
         "timestamp" => objc_event_timestamp as *const () as usize,
-        "convertPoint:fromView:" | "convertPoint:toView:" => {
-            objc_convert_point_view as *const () as usize
+        "convertPoint:toView:" => objc_convert_point_to_view as *const () as usize,
+        "convertPoint:fromView:" => objc_convert_point_from_view as *const () as usize,
+        "setFrameSize:" => objc_set_frame_size as *const () as usize,
+        "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
+        "dateWithTimeIntervalSinceNow:" => {
+            objc_date_with_time_interval_since_now as *const () as usize
         }
+        "initWithTimeIntervalSinceNow:" => {
+            objc_init_with_time_interval_since_now as *const () as usize
+        }
+        "dateWithTimeIntervalSinceReferenceDate:" => {
+            objc_date_with_time_interval_since_ref as *const () as usize
+        }
+        "initWithTimeIntervalSinceReferenceDate:" => {
+            objc_init_with_time_interval_since_ref as *const () as usize
+        }
+        "dateWithTimeIntervalSince1970:" => {
+            objc_date_with_time_interval_since_1970 as *const () as usize
+        }
+        "initWithTimeIntervalSince1970:" => {
+            objc_init_with_time_interval_since_1970 as *const () as usize
+        }
+        "dateWithTimeInterval:sinceDate:" => {
+            objc_date_with_time_interval_since_date as *const () as usize
+        }
+        "initWithTimeInterval:sinceDate:" => {
+            objc_init_with_time_interval_since_date as *const () as usize
+        }
+        "timeIntervalSinceNow" => objc_time_interval_since_now as *const () as usize,
+        "timeIntervalSinceReferenceDate" => objc_time_interval_since_ref as *const () as usize,
+        "timeIntervalSince1970" => objc_time_interval_since_1970 as *const () as usize,
+        "timeIntervalSinceDate:" => objc_time_interval_since_date as *const () as usize,
+        "systemFontOfSize:"
+        | "userFontOfSize:"
+        | "labelFontOfSize:"
+        | "menuFontOfSize:"
+        | "menuBarFontOfSize:"
+        | "titleBarFontOfSize:"
+        | "toolTipsFontOfSize:"
+        | "controlContentFontOfSize:"
+        | "messageFontOfSize:" => objc_nsfont_system as *const () as usize,
+        "systemFontOfSize:weight:" => objc_nsfont_system_weight as *const () as usize,
+        "boldSystemFontOfSize:" => objc_nsfont_bold_system as *const () as usize,
+        "monospacedSystemFontOfSize:weight:"
+        | "monospacedDigitSystemFontOfSize:weight:" => objc_nsfont_mono as *const () as usize,
+        "userFixedPitchFontOfSize:" => objc_nsfont_mono_simple as *const () as usize,
+        "fontWithName:size:" => objc_nsfont_with_name_size as *const () as usize,
+        "fontWithDescriptor:size:" => objc_nsfont_with_desc_size as *const () as usize,
+        "fontWithSize:" => objc_nsfont_copy_with_size as *const () as usize,
+        "systemFontSize" => objc_nsfont_system_size as *const () as usize,
+        "smallSystemFontSize" => objc_nsfont_small_size as *const () as usize,
+        "labelFontSize" => objc_nsfont_label_size as *const () as usize,
+        "pointSize" => objc_nsfont_point_size as *const () as usize,
+        "ascender" => objc_nsfont_ascender as *const () as usize,
+        "descender" => objc_nsfont_descender as *const () as usize,
+        "leading" => objc_nsfont_leading as *const () as usize,
+        "capHeight" => objc_nsfont_cap_height as *const () as usize,
+        "xHeight" => objc_nsfont_x_height as *const () as usize,
+        "underlinePosition" => objc_nsfont_underline_pos as *const () as usize,
+        "underlineThickness" => objc_nsfont_underline_thick as *const () as usize,
+        "italicAngle" => objc_nsfont_italic_angle as *const () as usize,
         _ => 0,
     }
 }
@@ -1224,10 +2719,13 @@ pub extern "C" fn objc_autorelease_pool_push() -> *mut c_void {
 pub extern "C" fn objc_autorelease_pool_pop(_pool: *mut c_void) {}
 
 pub extern "C" fn objc_retain(obj: *mut c_void) -> *mut c_void {
+    let _ = retain_nsgl_object(obj);
     obj
 }
 
-pub extern "C" fn objc_release(_obj: *mut c_void) {}
+pub extern "C" fn objc_release(obj: *mut c_void) {
+    let _ = release_nsgl_object(obj);
+}
 
 pub extern "C" fn objc_autorelease(obj: *mut c_void) -> *mut c_void {
     obj
@@ -1243,7 +2741,13 @@ pub extern "C" fn objc_retain_autoreleased_return_value(obj: *mut c_void) -> *mu
 
 pub extern "C" fn objc_store_strong(location: *mut *mut c_void, obj: *mut c_void) {
     if !location.is_null() {
+        let prev = unsafe { *location };
+        if prev == obj {
+            return;
+        }
+        objc_retain(obj);
         unsafe { *location = obj };
+        objc_release(prev);
     }
 }
 
@@ -2279,7 +3783,8 @@ pub fn pump_x11_events() -> usize {
                             );
                         }
                     }
-                    if view.is_some() {
+                    if let Some(v) = view {
+                        sync_view_subtree_gl_rects(v);
                         invoke_window_delegate_sel(nswin, c"windowDidResize:");
                     }
                     post_ns_notification("NSWindowDidResizeNotification", nswin as *mut c_void);
@@ -2916,6 +4421,19 @@ pub extern "C" fn objc_msg_send_builtin(
             cf::create_cf_string_from_str(&s)
         }
         "compare:" => {
+            if let (Some(a), Some(b)) = (
+                ns_date_abs_time(self_obj as usize),
+                ns_date_abs_time(a1 as usize),
+            ) {
+                let ord: isize = if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                };
+                return (ord as usize) as *mut c_void;
+            }
             let a = cf::read_cf_string(self_obj).unwrap_or_default();
             let b = cf::read_cf_string(a1).unwrap_or_default();
             let ord: isize = match a.cmp(&b) {
@@ -2924,6 +4442,16 @@ pub extern "C" fn objc_msg_send_builtin(
                 std::cmp::Ordering::Greater => 1,
             };
             (ord as usize) as *mut c_void
+        }
+        "isEqualToDate:" => {
+            let eq = match (
+                ns_date_abs_time(self_obj as usize),
+                ns_date_abs_time(a1 as usize),
+            ) {
+                (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                _ => self_obj == a1,
+            };
+            (if eq { 1usize } else { 0usize }) as *mut c_void
         }
         "dictionaryWithObjects:forKeys:count:" => cf::cf_dictionary_create(
             core::ptr::null(),
@@ -3100,7 +4628,11 @@ pub extern "C" fn objc_msg_send_builtin(
         }
         "description" => cf::create_cf_string_from_str("<ObjCObject>"),
         "beginActivityWithOptions:reason:" => (&raw const NSPROCESSINFO_SINGLETON) as *mut c_void,
-        "sharedApplication" => (&raw const NSAPP_SINGLETON) as *mut c_void,
+        "sharedApplication" => {
+            let app = (&raw const NSAPP_SINGLETON) as *mut c_void;
+            unsafe { DARWIN_NSAPP = app; }
+            app
+        }
         "mainScreen" | "screen" => (&raw const NSSCREEN_MAIN_SINGLETON) as *mut c_void,
         "screens" => {
             let scr = (&raw const NSSCREEN_MAIN_SINGLETON) as *const c_void;
@@ -3137,6 +4669,25 @@ pub extern "C" fn objc_msg_send_builtin(
                 menubar::register_menu(self_obj as usize, "");
             } else if is_ns_menu_item(self_obj) {
                 menubar::register_menu_item(self_obj as usize, false);
+            } else if is_ns_date_receiver(self_obj) && !is_objc_class(self_obj) {
+                let now = current_cf_absolute_time();
+                let mut guard = NSDATES.lock().unwrap();
+                guard
+                    .get_or_insert_with(HashMap::new)
+                    .entry(self_obj as usize)
+                    .or_insert(now);
+            } else if !is_objc_class(self_obj)
+                && objc_opt_is_kind_of_class(
+                    self_obj as *const c_void,
+                    (&raw const OBJC_CLASS_NSVIEW) as *const c_void,
+                ) != 0
+            {
+                WINDOW_FRAMES
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .entry(self_obj as usize)
+                    .or_insert_with(darwin_gui::coregraphics::CGRect::default);
             }
             self_obj
         }
@@ -3316,6 +4867,30 @@ pub extern "C" fn objc_msg_send_builtin(
         "update" => {
             if is_ns_menu(self_obj) {
                 notify_menu_will_open(self_obj as usize);
+            } else {
+                let gl_info = OPENGL_CONTEXTS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).copied());
+                if let Some(st) = gl_info {
+                    if st.cgl_ctx != 0 && st.view_obj != 0 {
+                        if let Some((win_id, x, y, w, h)) = view_window_and_x11_rect(st.view_obj) {
+                            darwin_gui::opengl::cgl_set_view_window(
+                                st.cgl_ctx as *mut c_void,
+                                win_id,
+                                x,
+                                y,
+                                w,
+                                h,
+                            );
+                            darwin_gui::opengl::cgl_set_view_hidden(
+                                st.cgl_ctx as *mut c_void,
+                                is_view_or_ancestor_hidden(st.view_obj),
+                            );
+                        }
+                    }
+                }
             }
             core::ptr::null_mut()
         }
@@ -3329,7 +4904,7 @@ pub extern "C" fn objc_msg_send_builtin(
         }
         "mainMenu" => menubar::main_menu() as *mut c_void,
         "initWithFrame:" => {
-            let r = sanitize_rect(stack_rect);
+            let r = sanitize_view_rect(stack_rect);
             WINDOW_FRAMES
                 .lock()
                 .unwrap()
@@ -3412,36 +4987,54 @@ pub extern "C" fn objc_msg_send_builtin(
             core::ptr::null_mut()
         }
         "setFrame:" | "setFrame:display:" | "setFrame:display:animate:" => {
-            let r = sanitize_rect(stack_rect);
-            let view = WINDOW_VIEWS
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|m| m.get(&(self_obj as usize)).copied());
-            {
-                let mut guard = WINDOW_FRAMES.lock().unwrap();
-                let map = guard.get_or_insert_with(HashMap::new);
-                map.insert(self_obj as usize, r);
-                if let Some(v) = view {
-                    map.insert(
-                        v,
-                        darwin_gui::coregraphics::CGRect {
-                            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
-                            size: r.size,
-                        },
+            let is_win = win_id_for_window(self_obj as usize).is_some()
+                || objc_opt_is_kind_of_class(
+                    self_obj as *const c_void,
+                    (&raw const OBJC_CLASS_NSWINDOW) as *const c_void,
+                ) != 0;
+            if is_win {
+                let r = sanitize_rect(stack_rect);
+                let view = WINDOW_VIEWS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).copied());
+                {
+                    let mut guard = WINDOW_FRAMES.lock().unwrap();
+                    let map = guard.get_or_insert_with(HashMap::new);
+                    map.insert(self_obj as usize, r);
+                    if let Some(v) = view {
+                        map.insert(
+                            v,
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                                size: r.size,
+                            },
+                        );
+                    }
+                }
+                if let Some(wid) = win_id_for_window(self_obj as usize) {
+                    let inset = darwin_gui::x11_backend::window_top_inset(wid);
+                    let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, inset);
+                    darwin_gui::x11_backend::set_window_frame(
+                        wid,
+                        x11_x,
+                        x11_y,
+                        r.size.width as u32,
+                        r.size.height as u32,
                     );
                 }
-            }
-            if let Some(wid) = win_id_for_window(self_obj as usize) {
-                let inset = darwin_gui::x11_backend::window_top_inset(wid);
-                let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, inset);
-                darwin_gui::x11_backend::set_window_frame(
-                    wid,
-                    x11_x,
-                    x11_y,
-                    r.size.width as u32,
-                    r.size.height as u32,
-                );
+                if let Some(v) = view {
+                    sync_view_subtree_gl_rects(v);
+                }
+            } else {
+                let r = sanitize_view_rect(stack_rect);
+                WINDOW_FRAMES
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(self_obj as usize, r);
+                sync_view_subtree_gl_rects(self_obj as usize);
             }
             core::ptr::null_mut()
         }
@@ -3807,23 +5400,36 @@ pub extern "C" fn objc_msg_send_builtin(
             }
         }
         "setContentView:" => {
-            WINDOW_VIEWS
+            let old_cv = WINDOW_VIEWS
                 .lock()
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(self_obj as usize, a1 as usize);
+            if let Some(prev) = old_cv {
+                if prev != 0 && prev != a1 as usize {
+                    detach_subtree_from_window(prev);
+                }
+            }
             if !a1.is_null() {
-                VIEW_TO_WINDOW
+                let win_frame_opt = WINDOW_FRAMES
                     .lock()
                     .unwrap()
-                    .get_or_insert_with(HashMap::new)
-                    .insert(a1 as usize, self_obj as usize);
-                let did_move = resolve_macho_imp(a1, c"viewDidMoveToWindow".as_ptr());
-                if did_move != 0 {
-                    let f: extern "C" fn(*mut c_void, *const c_char) =
-                        unsafe { core::mem::transmute(did_move) };
-                    f(a1, sel_register_name(c"viewDidMoveToWindow".as_ptr()));
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).copied());
+                if let Some(wf) = win_frame_opt {
+                    WINDOW_FRAMES
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(
+                            a1 as usize,
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                                size: wf.size,
+                            },
+                        );
                 }
+                attach_subtree_to_window(a1 as usize, self_obj as usize);
             }
             let vis = WINDOW_VISIBLE
                 .lock()
@@ -3930,6 +5536,54 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             self_obj
         }
+        "initWithIconRef:" => {
+            if a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            IMAGE_SIZES
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    self_obj as usize,
+                    darwin_gui::coregraphics::CGSize {
+                        width: 32.0,
+                        height: 32.0,
+                    },
+                );
+            self_obj
+        }
+        "fontName" => darwin_gui::coretext::ct_font_copy_postscript_name(self_obj),
+        "familyName" => darwin_gui::coretext::ct_font_copy_family_name(self_obj),
+        "displayName" => darwin_gui::coretext::ct_font_copy_full_name(self_obj),
+        "fontDescriptor" => darwin_gui::coretext::ct_font_copy_font_descriptor(self_obj),
+        "screenFont" | "printerFont" => self_obj,
+        "isFixedPitch" => {
+            usize::from(darwin_gui::coretext::nsfont_is_fixed_pitch(self_obj)) as *mut c_void
+        }
+        "numberOfGlyphs" => 256usize as *mut c_void,
+        "sharedFontManager" => (&raw const NSFONTMANAGER_SINGLETON) as *mut c_void,
+        "availableFontFamilies" | "availableFonts" => {
+            darwin_gui::coretext::ct_font_manager_copy_available_families()
+        }
+        "availableMembersOfFontFamily:" => {
+            cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
+        }
+        "convertFont:toHaveTrait:"
+        | "convertFont:toNotHaveTrait:"
+        | "convertFont:toSize:" => a1,
+        "convertWeight:ofFont:" => a2 as *mut c_void,
+        "traitsOfFont:" => {
+            (darwin_gui::coretext::ct_font_get_symbolic_traits(a1) as usize) as *mut c_void
+        }
+        "fontWithName:matrix:" => {
+            ensure_nsfont_class();
+            darwin_gui::coretext::ct_font_create_with_name(a1, 13.0, core::ptr::null())
+        }
+        "fontWithDescriptor:textTransform:" => {
+            ensure_nsfont_class();
+            darwin_gui::coretext::ct_font_create_with_font_descriptor(a1, 0.0, core::ptr::null())
+        }
         "draggingSourceOperationMask" => ACTIVE_DRAG
             .lock()
             .unwrap()
@@ -4023,11 +5677,12 @@ pub extern "C" fn objc_msg_send_builtin(
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
                     .insert(self_obj as usize, hide);
+                sync_subtree_gl_hidden(self_obj as usize);
             }
             core::ptr::null_mut()
         }
-        "isHidden" | "isHiddenOrHasHiddenAncestor" => {
-            if sname == "isHidden" && is_ns_menu_item(self_obj) {
+        "isHidden" => {
+            if is_ns_menu_item(self_obj) {
                 (if menubar::item_hidden(self_obj as usize) {
                     1usize
                 } else {
@@ -4043,17 +5698,50 @@ pub extern "C" fn objc_msg_send_builtin(
                 (if hidden { 1usize } else { 0usize }) as *mut c_void
             }
         }
+        "isHiddenOrHasHiddenAncestor" => {
+            let hidden = is_view_or_ancestor_hidden(self_obj as usize);
+            (if hidden { 1usize } else { 0usize }) as *mut c_void
+        }
         "arrowCursor" | "IBeamCursor" | "pointingHandCursor" | "crosshairCursor"
         | "closedHandCursor" | "openHandCursor" | "resizeLeftRightCursor"
         | "resizeUpDownCursor" | "currentCursor" => {
             (&raw const NSCURSOR_SINGLETON) as *mut c_void
         }
         "contentView" => {
-            let mut guard = WINDOW_VIEWS.lock().unwrap();
-            let map = guard.get_or_insert_with(HashMap::new);
-            let view = *map.entry(self_obj as usize).or_insert_with(|| {
-                objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void) as usize
-            });
+            let mut created = false;
+            let view = {
+                let mut guard = WINDOW_VIEWS.lock().unwrap();
+                let map = guard.get_or_insert_with(HashMap::new);
+                *map.entry(self_obj as usize).or_insert_with(|| {
+                    created = true;
+                    objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void) as usize
+                })
+            };
+            if created && view != 0 {
+                let win_frame_opt = WINDOW_FRAMES
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).copied());
+                if let Some(wf) = win_frame_opt {
+                    WINDOW_FRAMES
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(
+                            view,
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                                size: wf.size,
+                            },
+                        );
+                }
+                VIEW_TO_WINDOW
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(view, self_obj as usize);
+            }
             view as *mut c_void
         }
         "beginSheet:completionHandler:" | "beginCriticalSheet:completionHandler:" => {
@@ -4307,6 +5995,10 @@ pub extern "C" fn objc_msg_send_builtin(
             0usize
         }) as *mut c_void,
         "run" => {
+            if is_ns_runloop_receiver(self_obj) {
+                crate::cf::cf_run_loop_run();
+                return core::ptr::null_mut();
+            }
             APP_IS_RUNNING.store(true, Ordering::Relaxed);
             // Pump one pass so Qt's QCocoaEventDispatcher::processEvents returns cleanly to main/exec loops
             let xcnt = pump_x11_events();
@@ -4317,10 +6009,59 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             core::ptr::null_mut()
         }
+        "distantFuture" => (&raw const NSDATE_DISTANT_FUTURE_SINGLETON) as *mut c_void,
+        "distantPast" => (&raw const NSDATE_DISTANT_PAST_SINGLETON) as *mut c_void,
+        "date" => alloc_ns_date_with_abs_time(self_obj, current_cf_absolute_time()),
+        "mainRunLoop" => main_ns_runloop(),
+        "currentRunLoop" => current_ns_runloop(),
+        "getCFRunLoop" => cf_runloop_for_nsrunloop(self_obj),
+        "currentMode" => {
+            let rl = cf_runloop_for_nsrunloop(self_obj);
+            crate::cf::cf_run_loop_copy_current_mode(rl)
+        }
+        "runMode:beforeDate:" => {
+            let secs = ns_date_to_timeout_secs(a2);
+            let res = crate::cf::cf_run_loop_run_in_mode_abi(a1 as *const c_void, secs, 1);
+            let handled = res == 4 || res == 2;
+            (if handled { 1usize } else { 0usize }) as *mut c_void
+        }
+        "runUntilDate:" => {
+            let secs = ns_date_to_timeout_secs(a1 as usize);
+            let _ = crate::cf::cf_run_loop_run_in_mode_abi(core::ptr::null(), secs, 0);
+            core::ptr::null_mut()
+        }
+        "addTimer:forMode:" => {
+            let rl = cf_runloop_for_nsrunloop(self_obj);
+            crate::cf::cf_run_loop_add_timer(rl, a1, a2 as *const c_void);
+            crate::cf::cf_run_loop_wake_up(rl);
+            core::ptr::null_mut()
+        }
+        "performBlock:" => {
+            let rl = cf_runloop_for_nsrunloop(self_obj);
+            crate::cf::cf_run_loop_perform_block(rl, core::ptr::null(), a1);
+            crate::cf::cf_run_loop_wake_up(rl);
+            core::ptr::null_mut()
+        }
+        "performInModes:block:" => {
+            let rl = cf_runloop_for_nsrunloop(self_obj);
+            crate::cf::cf_run_loop_perform_block(rl, core::ptr::null(), a2 as *mut c_void);
+            crate::cf::cf_run_loop_wake_up(rl);
+            core::ptr::null_mut()
+        }
+        "addPort:forMode:" | "removePort:forMode:" => core::ptr::null_mut(),
         "nextEventMatchingMask:untilDate:inMode:dequeue:" => {
-            let _ = pump_x11_events();
-            let _ = cf::pump_main_runloop();
+            let xcnt = pump_x11_events();
+            let fired = cf::pump_main_runloop();
             flush_dirty_layers();
+            if xcnt == 0 && fired == 0 && a2 != 0 {
+                let timeout = ns_date_to_timeout_secs(a2);
+                if timeout > 0.001 {
+                    cf::wait_main_runloop(timeout.min(0.020));
+                    let _ = pump_x11_events();
+                    let _ = cf::pump_main_runloop();
+                    flush_dirty_layers();
+                }
+            }
             core::ptr::null_mut()
         }
         "isKindOfClass:" => (objc_opt_is_kind_of_class(self_obj, a1) as usize) as *mut c_void,
@@ -4361,6 +6102,11 @@ pub extern "C" fn objc_msg_send_builtin(
         "isEqual:" => {
             let eq = if self_obj == a1 {
                 1usize
+            } else if let (Some(a), Some(b)) = (
+                ns_date_abs_time(self_obj as usize),
+                ns_date_abs_time(a1 as usize),
+            ) {
+                usize::from((a - b).abs() < 1e-9)
             } else if !self_obj.is_null() && !a1.is_null() {
                 cf::cf_equal(self_obj, a1) as usize
             } else {
@@ -4467,7 +6213,511 @@ pub extern "C" fn objc_msg_send_builtin(
             };
             (if ok { 1usize } else { 0usize }) as *mut c_void
         }
-        "self" | "retain" | "autorelease" | "copy" => self_obj,
+        "initWithAttributes:" => {
+            let mut pix: *mut c_void = core::ptr::null_mut();
+            let mut npix: c_int = 0;
+            let err = darwin_gui::opengl::cgl_choose_pixel_format(
+                a1 as *const c_int,
+                &raw mut pix,
+                &raw mut npix,
+            );
+            if err == 0 && !pix.is_null() {
+                let prev = OPENGL_PIXEL_FORMATS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(
+                        self_obj as usize,
+                        OpenGLPixelFormatState {
+                            cgl_pixfmt: pix as usize,
+                            objc_refcount: 1,
+                        },
+                    );
+                if let Some(old) = prev {
+                    if old.cgl_pixfmt != 0 && old.cgl_pixfmt != pix as usize {
+                        darwin_gui::opengl::cgl_release_pixel_format(old.cgl_pixfmt as *mut c_void);
+                    }
+                } else {
+                    ACTIVE_NSGL_OBJECTS.fetch_add(1, Ordering::Release);
+                }
+                self_obj
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "initWithCGLPixelFormatObj:" => {
+            if a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            darwin_gui::opengl::cgl_retain_pixel_format(a1);
+            let prev = OPENGL_PIXEL_FORMATS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    self_obj as usize,
+                    OpenGLPixelFormatState {
+                        cgl_pixfmt: a1 as usize,
+                        objc_refcount: 1,
+                    },
+                );
+            if let Some(old) = prev {
+                if old.cgl_pixfmt != 0 && old.cgl_pixfmt != a1 as usize {
+                    darwin_gui::opengl::cgl_release_pixel_format(old.cgl_pixfmt as *mut c_void);
+                }
+            } else {
+                ACTIVE_NSGL_OBJECTS.fetch_add(1, Ordering::Release);
+            }
+            self_obj
+        }
+        "CGLPixelFormatObj" => OPENGL_PIXEL_FORMATS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.cgl_pixfmt))
+            .unwrap_or(0) as *mut c_void,
+        "getValues:forAttribute:forVirtualScreen:" => {
+            let cgl_pf = OPENGL_PIXEL_FORMATS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.cgl_pixfmt))
+                .unwrap_or(0);
+            if cgl_pf != 0 {
+                darwin_gui::opengl::cgl_describe_pixel_format(
+                    cgl_pf as *mut c_void,
+                    a3 as c_int,
+                    a2 as c_int,
+                    a1 as *mut c_int,
+                );
+            }
+            core::ptr::null_mut()
+        }
+        "numberOfVirtualScreens" => 1usize as *mut c_void,
+        "initWithFormat:shareContext:" => {
+            if a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            let cgl_pf = OPENGL_PIXEL_FORMATS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(a1 as usize)).map(|st| st.cgl_pixfmt))
+                .unwrap_or(0);
+            if cgl_pf == 0 {
+                return core::ptr::null_mut();
+            }
+            let share_cgl = if a2 != 0 {
+                OPENGL_CONTEXTS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&a2).map(|st| st.cgl_ctx))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut cgl_ctx: *mut c_void = core::ptr::null_mut();
+            let err = darwin_gui::opengl::cgl_create_context(
+                cgl_pf as *mut c_void,
+                share_cgl as *mut c_void,
+                &raw mut cgl_ctx,
+            );
+            if err == 0 && !cgl_ctx.is_null() {
+                let _ = retain_nsgl_object(a1);
+                let prev = OPENGL_CONTEXTS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(
+                        self_obj as usize,
+                        OpenGLContextState {
+                            cgl_ctx: cgl_ctx as usize,
+                            pixel_format_obj: a1 as usize,
+                            view_obj: 0,
+                            objc_refcount: 1,
+                        },
+                    );
+                if let Some(old) = prev {
+                    if old.cgl_ctx != 0 && old.cgl_ctx != cgl_ctx as usize {
+                        darwin_gui::opengl::cgl_release_context(old.cgl_ctx as *mut c_void);
+                    }
+                    if old.pixel_format_obj != 0 {
+                        let _ = release_nsgl_object(old.pixel_format_obj as *mut c_void);
+                    }
+                } else {
+                    ACTIVE_NSGL_OBJECTS.fetch_add(1, Ordering::Release);
+                }
+                self_obj
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "initWithCGLContextObj:" => {
+            if a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            darwin_gui::opengl::cgl_retain_context(a1);
+            if darwin_gui::opengl::cgl_get_context_retain_count(a1) == 0 {
+                return core::ptr::null_mut();
+            }
+            let prev = OPENGL_CONTEXTS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    self_obj as usize,
+                    OpenGLContextState {
+                        cgl_ctx: a1 as usize,
+                        pixel_format_obj: 0,
+                        view_obj: 0,
+                        objc_refcount: 1,
+                    },
+                );
+            if let Some(old) = prev {
+                if old.cgl_ctx != 0 && old.cgl_ctx != a1 as usize {
+                    darwin_gui::opengl::cgl_release_context(old.cgl_ctx as *mut c_void);
+                }
+                if old.pixel_format_obj != 0 {
+                    let _ = release_nsgl_object(old.pixel_format_obj as *mut c_void);
+                }
+            } else {
+                ACTIVE_NSGL_OBJECTS.fetch_add(1, Ordering::Release);
+            }
+            self_obj
+        }
+        "CGLContextObj" => OPENGL_CONTEXTS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.cgl_ctx))
+            .unwrap_or(0) as *mut c_void,
+        "pixelFormat" => {
+            let st_opt = OPENGL_CONTEXTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied());
+            let Some(st) = st_opt else {
+                return core::ptr::null_mut();
+            };
+            if st.pixel_format_obj != 0 {
+                return st.pixel_format_obj as *mut c_void;
+            }
+            if st.cgl_ctx == 0 {
+                return core::ptr::null_mut();
+            }
+            let cgl_pf = darwin_gui::opengl::cgl_get_pixel_format(st.cgl_ctx as *mut c_void);
+            if cgl_pf.is_null() {
+                return core::ptr::null_mut();
+            }
+            let pf_obj = objc_alloc((&raw const OBJC_CLASS_NSOPENGLPIXELFORMAT) as *mut c_void);
+            if pf_obj.is_null() {
+                return core::ptr::null_mut();
+            }
+            darwin_gui::opengl::cgl_retain_pixel_format(cgl_pf);
+            OPENGL_PIXEL_FORMATS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    pf_obj as usize,
+                    OpenGLPixelFormatState {
+                        cgl_pixfmt: cgl_pf as usize,
+                        objc_refcount: 1,
+                    },
+                );
+            ACTIVE_NSGL_OBJECTS.fetch_add(1, Ordering::Release);
+            if let Some(ctx_st) = OPENGL_CONTEXTS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                ctx_st.pixel_format_obj = pf_obj as usize;
+            }
+            pf_obj
+        }
+        "setView:" => {
+            let new_view = a1 as usize;
+            let update_info = {
+                let mut guard = OPENGL_CONTEXTS.lock().unwrap();
+                guard.as_mut().and_then(|m| {
+                    m.get_mut(&(self_obj as usize)).map(|st| {
+                        let old_view = st.view_obj;
+                        st.view_obj = new_view;
+                        (old_view, st.cgl_ctx)
+                    })
+                })
+            };
+            if let Some((old_view, cgl_ctx)) = update_info {
+                if old_view != 0 && old_view != new_view {
+                    if let Some(vec) = VIEW_GL_CONTEXTS
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|m| m.get_mut(&old_view))
+                    {
+                        vec.retain(|&c| c != self_obj as usize);
+                    }
+                }
+                if new_view == 0 {
+                    if cgl_ctx != 0 {
+                        darwin_gui::opengl::cgl_clear_drawable(cgl_ctx as *mut c_void);
+                    }
+                } else {
+                    {
+                        let mut guard = VIEW_GL_CONTEXTS.lock().unwrap();
+                        let vec = guard
+                            .get_or_insert_with(HashMap::new)
+                            .entry(new_view)
+                            .or_insert_with(Vec::new);
+                        if !vec.contains(&(self_obj as usize)) {
+                            vec.push(self_obj as usize);
+                        }
+                    }
+                    if cgl_ctx != 0 {
+                        if let Some((win_id, x, y, w, h)) = view_window_and_x11_rect(new_view) {
+                            darwin_gui::opengl::cgl_set_view_window(
+                                cgl_ctx as *mut c_void,
+                                win_id,
+                                x,
+                                y,
+                                w,
+                                h,
+                            );
+                            darwin_gui::opengl::cgl_set_view_hidden(
+                                cgl_ctx as *mut c_void,
+                                is_view_or_ancestor_hidden(new_view),
+                            );
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "view" => OPENGL_CONTEXTS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.view_obj))
+            .unwrap_or(0) as *mut c_void,
+        "clearDrawable" => {
+            let clear_info = {
+                let mut guard = OPENGL_CONTEXTS.lock().unwrap();
+                guard.as_mut().and_then(|m| {
+                    m.get_mut(&(self_obj as usize)).map(|st| {
+                        let old_view = st.view_obj;
+                        st.view_obj = 0;
+                        (old_view, st.cgl_ctx)
+                    })
+                })
+            };
+            if let Some((old_view, cgl_ctx)) = clear_info {
+                if old_view != 0 {
+                    if let Some(vec) = VIEW_GL_CONTEXTS
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|m| m.get_mut(&old_view))
+                    {
+                        vec.retain(|&c| c != self_obj as usize);
+                    }
+                }
+                if cgl_ctx != 0 {
+                    darwin_gui::opengl::cgl_clear_drawable(cgl_ctx as *mut c_void);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "makeCurrentContext" => {
+            let cgl_ctx = OPENGL_CONTEXTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.cgl_ctx))
+                .unwrap_or(0);
+            if cgl_ctx != 0 {
+                darwin_gui::opengl::cgl_set_current_context(cgl_ctx as *mut c_void);
+                CURRENT_NSGL_CONTEXT.with(|c| c.set(self_obj as usize));
+            }
+            core::ptr::null_mut()
+        }
+        "clearCurrentContext" => {
+            if is_nsgl_context_receiver(self_obj) {
+                CURRENT_NSGL_CONTEXT.with(|c| c.set(0));
+                darwin_gui::opengl::cgl_set_current_context(core::ptr::null_mut());
+            }
+            core::ptr::null_mut()
+        }
+        "currentContext" => {
+            if !is_nsgl_context_receiver(self_obj) {
+                return core::ptr::null_mut();
+            }
+            let cgl_cur = darwin_gui::opengl::cgl_get_current_context() as usize;
+            if cgl_cur == 0 {
+                CURRENT_NSGL_CONTEXT.with(|c| c.set(0));
+                return core::ptr::null_mut();
+            }
+            let ns_cur = CURRENT_NSGL_CONTEXT.with(|c| c.get());
+            let resolved = {
+                let guard = OPENGL_CONTEXTS.lock().unwrap();
+                if let Some(map) = guard.as_ref() {
+                    if ns_cur != 0 && map.get(&ns_cur).is_some_and(|st| st.cgl_ctx == cgl_cur) {
+                        ns_cur
+                    } else {
+                        map.iter()
+                            .find_map(|(&k, st)| if st.cgl_ctx == cgl_cur { Some(k) } else { None })
+                            .unwrap_or(0)
+                    }
+                } else {
+                    0
+                }
+            };
+            CURRENT_NSGL_CONTEXT.with(|c| c.set(resolved));
+            resolved as *mut c_void
+        }
+        "flushBuffer" => {
+            let cgl_ctx = OPENGL_CONTEXTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.cgl_ctx))
+                .unwrap_or(0);
+            if cgl_ctx != 0 {
+                darwin_gui::opengl::cgl_flush_drawable(cgl_ctx as *mut c_void);
+            }
+            core::ptr::null_mut()
+        }
+        "setValues:forParameter:" => {
+            let cgl_ctx = OPENGL_CONTEXTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.cgl_ctx))
+                .unwrap_or(0);
+            if cgl_ctx != 0 {
+                darwin_gui::opengl::cgl_set_parameter(
+                    cgl_ctx as *mut c_void,
+                    a2 as c_int,
+                    a1 as *const c_int,
+                );
+            }
+            core::ptr::null_mut()
+        }
+        "getValues:forParameter:" => {
+            let cgl_ctx = OPENGL_CONTEXTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|st| st.cgl_ctx))
+                .unwrap_or(0);
+            if cgl_ctx != 0 {
+                darwin_gui::opengl::cgl_get_parameter(
+                    cgl_ctx as *mut c_void,
+                    a2 as c_int,
+                    a1 as *mut c_int,
+                );
+            }
+            core::ptr::null_mut()
+        }
+        "addSubview:" => {
+            add_subview_impl(self_obj as usize, a1 as usize, None);
+            core::ptr::null_mut()
+        }
+        "addSubview:positioned:relativeTo:" => {
+            add_subview_impl(self_obj as usize, a1 as usize, Some((a2 as isize, a3)));
+            core::ptr::null_mut()
+        }
+        "removeFromSuperview" => {
+            remove_from_superview_impl(self_obj as usize);
+            core::ptr::null_mut()
+        }
+        "superview" => VIEW_TO_SUPER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(self_obj as usize)).copied())
+            .unwrap_or(0) as *mut c_void,
+        "subviews" => {
+            let subs: Vec<*const c_void> = VIEW_SUBVIEWS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .map(|v| v.iter().map(|&p| p as *const c_void).collect())
+                .unwrap_or_default();
+            cf::cf_array_create(
+                core::ptr::null(),
+                subs.as_ptr(),
+                subs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "setWantsBestResolutionOpenGLSurface:" => {
+            if !is_objc_class(self_obj) {
+                VIEW_BEST_RES_GL
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(self_obj as usize, (a1 as usize & 0xff) != 0);
+            }
+            core::ptr::null_mut()
+        }
+        "wantsBestResolutionOpenGLSurface" => {
+            let wants = VIEW_BEST_RES_GL
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .unwrap_or(false);
+            (if wants { 1usize } else { 0usize }) as *mut c_void
+        }
+        "retain" => objc_retain(self_obj),
+        "release" => {
+            objc_release(self_obj);
+            core::ptr::null_mut()
+        }
+        "dealloc" => {
+            if !dealloc_nsgl_object(self_obj) && !is_objc_class(self_obj) {
+                remove_from_superview_impl(self_obj as usize);
+                if let Some(children) = VIEW_SUBVIEWS
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|m| m.remove(&(self_obj as usize)))
+                {
+                    let mut guard = VIEW_TO_SUPER.lock().unwrap();
+                    if let Some(map) = guard.as_mut() {
+                        for c in children {
+                            map.remove(&c);
+                        }
+                    }
+                }
+                let _ = VIEW_HIDDEN
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|m| m.remove(&(self_obj as usize)));
+                let _ = VIEW_BEST_RES_GL
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|m| m.remove(&(self_obj as usize)));
+                let _ = VIEW_GL_CONTEXTS
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|m| m.remove(&(self_obj as usize)));
+                let _ = NSDATES
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|m| m.remove(&(self_obj as usize)));
+            }
+            core::ptr::null_mut()
+        }
+        "self" | "autorelease" | "copy" => self_obj,
         _ => core::ptr::null_mut(),
     }
 }
@@ -4496,6 +6746,10 @@ pub extern "C" fn objc_msg_send_stret(
                 (*ver).minor = os.minor as i64;
                 (*ver).patch = os.patch as i64;
             },
+            "boundingRectForFont" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) =
+                    darwin_gui::coretext::ct_font_get_bbox(self_obj);
+            },
             "convertRectToBacking:"
             | "convertRectFromBacking:"
             | "contentRectForFrameRect:"
@@ -4503,6 +6757,14 @@ pub extern "C" fn objc_msg_send_stret(
             | "contentRectForFrameRect:styleMask:"
             | "frameRectForContentRect:styleMask:" => unsafe {
                 *(sret as *mut darwin_gui::coregraphics::CGRect) = sanitize_rect(stack_rect);
+            },
+            "convertRect:toView:" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) =
+                    convert_rect_impl(self_obj as usize, stack_rect, _a1, true);
+            },
+            "convertRect:fromView:" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) =
+                    convert_rect_impl(self_obj as usize, stack_rect, _a1, false);
             },
             "convertRectToScreen:" => {
                 sync_window_origin_from_x11(self_obj as usize);
@@ -4585,17 +6847,19 @@ pub extern "C" fn objc_msg_send_stret(
                 let stored = {
                     let guard = WINDOW_FRAMES.lock().unwrap();
                     let map = guard.as_ref();
-                    let owner_frame = if sname == "bounds" {
-                        VIEW_TO_WINDOW
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|vw| vw.get(&(self_obj as usize)).copied())
-                            .and_then(|w| map.and_then(|m| m.get(&w).copied()))
-                    } else {
-                        None
-                    };
-                    owner_frame.or_else(|| map.and_then(|m| m.get(&(self_obj as usize)).copied()))
+                    let self_frame = map.and_then(|m| m.get(&(self_obj as usize)).copied());
+                    self_frame.or_else(|| {
+                        if sname == "bounds" {
+                            VIEW_TO_WINDOW
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|vw| vw.get(&(self_obj as usize)).copied())
+                                .and_then(|w| map.and_then(|m| m.get(&w).copied()))
+                        } else {
+                            None
+                        }
+                    })
                 };
                 let rect_val = if let Some(r) = stored {
                     if sname == "bounds" {
@@ -4628,9 +6892,22 @@ pub extern "C" fn objc_msg_send_stret(
     sret
 }
 
-pub extern "C" fn objc_msg_send_fpret(_self_obj: *mut c_void, sel: *const c_char) -> f64 {
+pub extern "C" fn objc_msg_send_fpret(self_obj: *mut c_void, sel: *const c_char) -> f64 {
     match sel_str(sel) {
         "backingScaleFactor" | "userSpaceScaleFactor" => 1.0,
+        "timeIntervalSinceNow" => ns_date_abs_time(self_obj as usize)
+            .map(|t| t - current_cf_absolute_time())
+            .unwrap_or(0.0),
+        "timeIntervalSinceReferenceDate" => {
+            if is_objc_class(self_obj) {
+                current_cf_absolute_time()
+            } else {
+                ns_date_abs_time(self_obj as usize).unwrap_or(0.0)
+            }
+        }
+        "timeIntervalSince1970" => ns_date_abs_time(self_obj as usize)
+            .map(|t| t + NSDATE_EPOCH_OFFSET)
+            .unwrap_or(0.0),
         _ => 0.0,
     }
 }
@@ -4731,11 +7008,26 @@ pub extern "C" fn objc_look_up_class(name: *const c_char) -> *const c_void {
         "NSFileManager" => return (&raw const OBJC_CLASS_NSFILEMANAGER) as *const c_void,
         "NSThread" => return (&raw const OBJC_CLASS_NSTHREAD) as *const c_void,
         "NSRunLoop" => return (&raw const OBJC_CLASS_NSRUNLOOP) as *const c_void,
+        "NSDate" => return (&raw const OBJC_CLASS_NSDATE) as *const c_void,
         "NSApplication" => return (&raw const OBJC_CLASS_NSAPPLICATION) as *const c_void,
         "NSScreen" => return (&raw const OBJC_CLASS_NSSCREEN) as *const c_void,
         "NSWindow" => return (&raw const OBJC_CLASS_NSWINDOW) as *const c_void,
         "NSPanel" => return (&raw const OBJC_CLASS_NSPANEL) as *const c_void,
         "NSView" => return (&raw const OBJC_CLASS_NSVIEW) as *const c_void,
+        "NSImage" => return (&raw const OBJC_CLASS_NSIMAGE) as *const c_void,
+        "NSFont" => return (&raw const OBJC_CLASS_NSFONT) as *const c_void,
+        "NSFontManager" => return (&raw const OBJC_CLASS_NSFONTMANAGER) as *const c_void,
+        "NSAlert" => return (&raw const OBJC_CLASS_NSALERT) as *const c_void,
+        "NSButton" => return (&raw const OBJC_CLASS_NSBUTTON) as *const c_void,
+        "NSPopUpButton" => return (&raw const OBJC_CLASS_NSPOPUPBUTTON) as *const c_void,
+        "NSPopUpButtonCell" => return (&raw const OBJC_CLASS_NSPOPUPBUTTONCELL) as *const c_void,
+        "NSTextField" => return (&raw const OBJC_CLASS_NSTEXTFIELD) as *const c_void,
+        "NSOpenPanel" => return (&raw const OBJC_CLASS_NSOPENPANEL) as *const c_void,
+        "NSSavePanel" => return (&raw const OBJC_CLASS_NSSAVEPANEL) as *const c_void,
+        "NSOpenGLContext" => return (&raw const OBJC_CLASS_NSOPENGLCONTEXT) as *const c_void,
+        "NSOpenGLPixelFormat" => {
+            return (&raw const OBJC_CLASS_NSOPENGLPIXELFORMAT) as *const c_void;
+        }
         "CALayer" => return (&raw const OBJC_CLASS_CALAYER) as *const c_void,
         "CATransaction" => return (&raw const OBJC_CLASS_CATRANSACTION) as *const c_void,
         "NSBitmapImageRep" => return (&raw const OBJC_CLASS_NSBITMAPIMAGEREP) as *const c_void,
@@ -4847,6 +7139,94 @@ pub extern "C" fn objc_opt_responds_to_selector(obj: *const c_void, sel: *const 
     if resolve_macho_imp(obj as *mut c_void, sel as *const c_char) != 0 {
         return 1;
     }
+    let sname = sel_str(sel as *const c_char);
+    if matches!(
+        sname,
+        "setWantsBestResolutionOpenGLSurface:"
+            | "wantsBestResolutionOpenGLSurface"
+            | "addSubview:"
+            | "addSubview:positioned:relativeTo:"
+            | "removeFromSuperview"
+            | "superview"
+            | "subviews"
+    ) && (obj == (&raw const OBJC_CLASS_NSVIEW) as *const c_void
+        || objc_opt_is_kind_of_class(obj, (&raw const OBJC_CLASS_NSVIEW) as *const c_void) != 0)
+    {
+        return 1;
+    }
+    if matches!(
+        sname,
+        "initWithFormat:shareContext:"
+            | "initWithCGLContextObj:"
+            | "CGLContextObj"
+            | "pixelFormat"
+            | "setView:"
+            | "view"
+            | "clearDrawable"
+            | "update"
+            | "makeCurrentContext"
+            | "clearCurrentContext"
+            | "currentContext"
+            | "flushBuffer"
+            | "setValues:forParameter:"
+            | "getValues:forParameter:"
+    ) && is_nsgl_context_receiver(obj)
+    {
+        return 1;
+    }
+    if matches!(
+        sname,
+        "initWithAttributes:"
+            | "initWithCGLPixelFormatObj:"
+            | "CGLPixelFormatObj"
+            | "getValues:forAttribute:forVirtualScreen:"
+            | "numberOfVirtualScreens"
+    ) && is_nsgl_pixfmt_receiver(obj)
+    {
+        return 1;
+    }
+    if matches!(
+        sname,
+        "distantFuture"
+            | "distantPast"
+            | "date"
+            | "init"
+            | "dateWithTimeIntervalSinceNow:"
+            | "initWithTimeIntervalSinceNow:"
+            | "dateWithTimeIntervalSinceReferenceDate:"
+            | "initWithTimeIntervalSinceReferenceDate:"
+            | "dateWithTimeIntervalSince1970:"
+            | "initWithTimeIntervalSince1970:"
+            | "dateWithTimeInterval:sinceDate:"
+            | "initWithTimeInterval:sinceDate:"
+            | "timeIntervalSinceNow"
+            | "timeIntervalSinceReferenceDate"
+            | "timeIntervalSince1970"
+            | "timeIntervalSinceDate:"
+            | "isEqualToDate:"
+            | "compare:"
+    ) && is_ns_date_receiver(obj)
+    {
+        return 1;
+    }
+    if matches!(
+        sname,
+        "mainRunLoop"
+            | "currentRunLoop"
+            | "getCFRunLoop"
+            | "currentMode"
+            | "runMode:beforeDate:"
+            | "runUntilDate:"
+            | "run"
+            | "addTimer:forMode:"
+            | "performBlock:"
+            | "performInModes:block:"
+            | "addPort:forMode:"
+            | "removePort:forMode:"
+    ) && is_ns_runloop_receiver(obj)
+    {
+        return 1;
+    }
     0
 }
 
@@ -4918,21 +7298,61 @@ pub extern "C" fn objc_allocate_class_pair(
     name: *const c_char,
     _extra: usize,
 ) -> *mut c_void {
-    let cls = Box::new(ObjcClass {
-        isa: &raw const OBJC_METACLASS_NSOBJECT,
-        superclass: if superclass.is_null() {
-            &raw const OBJC_CLASS_NSOBJECT
+    let resolved_super = if superclass.is_null() {
+        &raw const OBJC_CLASS_NSOBJECT
+    } else {
+        superclass
+    };
+    let super_meta = unsafe {
+        if is_valid_ptr(resolved_super as usize) && is_valid_ptr((*resolved_super).isa as usize) {
+            (*resolved_super).isa
         } else {
-            superclass
-        },
+            &raw const OBJC_METACLASS_NSOBJECT
+        }
+    };
+    let cls_name = if !name.is_null() {
+        let s = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        CString::new(s.as_ref())
+            .map(|c| c.into_raw() as *const c_char)
+            .unwrap_or_else(|_| c"AnonymousClass".as_ptr())
+    } else {
+        c"AnonymousClass".as_ptr()
+    };
+    let meta = Box::into_raw(Box::new(ObjcClass {
+        isa: &raw const OBJC_METACLASS_NSOBJECT,
+        superclass: super_meta,
         cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
         vtable: OBJC_CLASS_MAGIC as *const c_void,
-        name,
-    });
-    Box::into_raw(cls) as *mut c_void
+        name: cls_name,
+    }));
+    let cls = Box::into_raw(Box::new(ObjcClass {
+        isa: meta,
+        superclass: resolved_super,
+        cache: (&raw const OBJC_EMPTY_CACHE) as *const c_void,
+        vtable: OBJC_CLASS_MAGIC as *const c_void,
+        name: cls_name,
+    }));
+    cls as *mut c_void
 }
 
-pub extern "C" fn objc_register_class_pair(_cls: *mut c_void) {}
+pub extern "C" fn objc_register_class_pair(cls: *mut c_void) {
+    if !is_valid_ptr(cls as usize) {
+        return;
+    }
+    let name_ptr = unsafe { (*(cls as *const ObjcClass)).name };
+    if name_ptr.is_null() {
+        return;
+    }
+    if let Ok(name_str) = unsafe { CStr::from_ptr(name_ptr) }.to_str() {
+        if !name_str.is_empty() {
+            CLASSES
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(name_str.to_string(), cls as usize);
+        }
+    }
+}
 pub extern "C" fn block_noop() {}
 
 /// Foundation `NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde)`
@@ -5182,7 +7602,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_METACLASS_$_NSMenuItem", &raw const OBJC_META_NSMENUITEM);
     reg!("_OBJC_CLASS_$_NSColor", &raw const OBJC_CLASS_NSCOLOR);
     reg!("_OBJC_CLASS_$_NSFont", &raw const OBJC_CLASS_NSFONT);
+    reg!("_OBJC_METACLASS_$_NSFont", &raw const OBJC_META_NSFONT);
+    ensure_nsfont_class();
     reg!("_OBJC_CLASS_$_NSImage", &raw const OBJC_CLASS_NSIMAGE);
+    reg!("_OBJC_METACLASS_$_NSImage", &raw const OBJC_META_NSIMAGE);
     reg!("_OBJC_CLASS_$_NSAppearance", &raw const OBJC_CLASS_NSAPPEARANCE);
     reg!("_OBJC_CLASS_$_NSCursor", &raw const OBJC_CLASS_NSCURSOR);
     reg!("_OBJC_CLASS_$_NSWorkspace", &raw const OBJC_CLASS_NSWORKSPACE);
@@ -5218,8 +7641,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSMutableString", &raw const OBJC_CLASS_NSMUTABLESTRING);
     reg!("_OBJC_CLASS_$_NSAttributedString", &raw const OBJC_CLASS_NSATTRIBUTEDSTRING);
     reg!("_OBJC_CLASS_$_NSAlert", &raw const OBJC_CLASS_NSALERT);
+    reg!("_OBJC_METACLASS_$_NSAlert", &raw const OBJC_META_NSALERT);
     reg!("_OBJC_CLASS_$_NSAppleEventManager", &raw const OBJC_CLASS_NSAPPLEEVENTMANAGER);
     reg!("_OBJC_CLASS_$_NSButton", &raw const OBJC_CLASS_NSBUTTON);
+    reg!("_OBJC_METACLASS_$_NSButton", &raw const OBJC_META_NSBUTTON);
     reg!("_OBJC_CLASS_$_NSColorPanel", &raw const OBJC_CLASS_NSCOLORPANEL);
     reg!("_OBJC_CLASS_$_NSColorSampler", &raw const OBJC_CLASS_NSCOLORSAMPLER);
     reg!("_OBJC_CLASS_$_NSDraggingItem", &raw const OBJC_CLASS_NSDRAGGINGITEM);
@@ -5231,10 +7656,14 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSOpenGLPixelFormat", &raw const OBJC_CLASS_NSOPENGLPIXELFORMAT);
     reg!("_OBJC_CLASS_$_NSOpenPanel", &raw const OBJC_CLASS_NSOPENPANEL);
     reg!("_OBJC_CLASS_$_NSPopUpButton", &raw const OBJC_CLASS_NSPOPUPBUTTON);
+    reg!("_OBJC_METACLASS_$_NSPopUpButton", &raw const OBJC_META_NSPOPUPBUTTON);
     reg!("_OBJC_CLASS_$_NSPopUpButtonCell", &raw const OBJC_CLASS_NSPOPUPBUTTONCELL);
+    reg!("_OBJC_METACLASS_$_NSPopUpButtonCell", &raw const OBJC_META_NSPOPUPBUTTONCELL);
     reg!("_OBJC_CLASS_$_NSSavePanel", &raw const OBJC_CLASS_NSSAVEPANEL);
+    reg!("_OBJC_METACLASS_$_NSSavePanel", &raw const OBJC_META_NSSAVEPANEL);
     reg!("_OBJC_CLASS_$_NSStatusBar", &raw const OBJC_CLASS_NSSTATUSBAR);
     reg!("_OBJC_CLASS_$_NSTextField", &raw const OBJC_CLASS_NSTEXTFIELD);
+    reg!("_OBJC_METACLASS_$_NSTextField", &raw const OBJC_META_NSTEXTFIELD);
     reg!("_OBJC_CLASS_$_NSTextInputContext", &raw const OBJC_CLASS_NSTEXTINPUTCONTEXT);
     reg!("_OBJC_CLASS_$_NSTextView", &raw const OBJC_CLASS_NSTEXTVIEW);
     reg!("_OBJC_CLASS_$_NSUserNotification", &raw const OBJC_CLASS_NSUSERNOTIFICATION);
@@ -6427,5 +8856,170 @@ mod tests {
         // Changing window or button resets to 1
         assert_eq!(next_click_count(2, 1, 120, 198, 11.3), 1);
         assert_eq!(next_click_count(2, 3, 120, 198, 11.4), 1);
+    }
+
+    #[test]
+    fn next_event_matching_mask_until_date_idle_and_wake() {
+        let _main_rl_guard = cf::MAIN_RL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = (&raw const NSAPP_SINGLETON) as *mut c_void;
+        let sel = c"nextEventMatchingMask:untilDate:inMode:dequeue:".as_ptr();
+        let zero_rect = darwin_gui::coregraphics::CGRect::default();
+
+        // 1. a2 == 0 (untilDate == nil) must return promptly without blocking.
+        let t0 = std::time::Instant::now();
+        let ev0 = objc_msg_send_builtin(app, sel, usize::MAX as *mut c_void, 0, 0, 1, zero_rect);
+        assert!(ev0.is_null());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+
+        // 2. Non-zero future NSDate sleeps in wait_main_runloop and wakes promptly on cf_run_loop_wake_up.
+        struct WaitState {
+            before_waiting: AtomicBool,
+            after_waiting: AtomicBool,
+            done: AtomicBool,
+        }
+        let st = Box::into_raw(Box::new(WaitState {
+            before_waiting: AtomicBool::new(false),
+            after_waiting: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        }));
+        extern "C" fn on_wait_obs(_obs: *mut c_void, activity: usize, info: *mut c_void) {
+            let s = unsafe { &*(info as *const WaitState) };
+            if activity == (1 << 5) {
+                s.before_waiting.store(true, Ordering::Release);
+            } else if activity == (1 << 6) {
+                s.after_waiting.store(true, Ordering::Release);
+            }
+        }
+        let obs_ctx = cf::CfRunLoopObserverContext {
+            version: 0,
+            info: st as *mut c_void,
+            retain: core::ptr::null(),
+            release: core::ptr::null(),
+            copy_description: core::ptr::null(),
+        };
+        let main_rl = cf::cf_run_loop_get_main();
+        let obs = cf::cf_run_loop_observer_create(
+            core::ptr::null(),
+            (1 << 5) | (1 << 6),
+            1,
+            0,
+            on_wait_obs as *const () as usize,
+            &raw const obs_ctx,
+        );
+        cf::cf_run_loop_add_observer(main_rl, obs, core::ptr::null());
+
+        let st_addr = st as usize;
+        let rl_addr = main_rl as usize;
+        let waker = std::thread::spawn(move || {
+            let s = unsafe { &*(st_addr as *const WaitState) };
+            while !s.done.load(Ordering::Acquire) {
+                if s.before_waiting.load(Ordering::Acquire) {
+                    cf::cf_run_loop_wake_up(rl_addr as *mut c_void);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+
+        let distant_future = (&raw const NSDATE_DISTANT_FUTURE_SINGLETON) as usize;
+        let t1 = std::time::Instant::now();
+        for _ in 0..4 {
+            let ev = objc_msg_send_builtin(
+                app,
+                sel,
+                usize::MAX as *mut c_void,
+                distant_future,
+                0,
+                1,
+                zero_rect,
+            );
+            assert!(ev.is_null());
+            let s = unsafe { &*st };
+            if s.before_waiting.load(Ordering::Acquire) && s.after_waiting.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        let elapsed = t1.elapsed();
+        unsafe { (*st).done.store(true, Ordering::Release) };
+        waker.join().unwrap();
+
+        let s = unsafe { &*st };
+        assert!(s.before_waiting.load(Ordering::Acquire));
+        assert!(s.after_waiting.load(Ordering::Acquire));
+        assert!(elapsed < std::time::Duration::from_millis(200));
+
+        cf::cf_run_loop_remove_observer(main_rl, obs, core::ptr::null());
+        cf::cf_run_loop_observer_invalidate(obs);
+        cf::cf_release(obs);
+        unsafe { drop(Box::from_raw(st)) };
+    }
+
+    #[test]
+    fn runtime_class_pair_inheritance_and_nsfont_work() {
+        assert_eq!(
+            OBJC_CLASS_NSBUTTON.superclass,
+            &raw const crate::objc_extra::OBJC_CLASS_NSCONTROL
+        );
+        assert_eq!(
+            OBJC_CLASS_NSPOPUPBUTTON.superclass,
+            &raw const crate::objc_extra::OBJC_CLASS_NSCONTROL
+        );
+        assert_eq!(
+            OBJC_CLASS_NSTEXTFIELD.superclass,
+            &raw const crate::objc_extra::OBJC_CLASS_NSCONTROL
+        );
+
+        let sub = objc_allocate_class_pair(
+            &raw const crate::objc_extra::OBJC_CLASS_NSBOX,
+            c"M3TestBoxSubclass".as_ptr(),
+            0,
+        );
+        assert!(!sub.is_null());
+        let sub_meta = object_get_class(sub as *const *const ObjcClass);
+        assert_ne!(
+            sub_meta as *const ObjcClass,
+            &raw const OBJC_METACLASS_NSOBJECT
+        );
+        assert_eq!(
+            class_get_superclass(sub_meta),
+            &raw const crate::objc_extra::OBJC_META_NSBOX
+        );
+        objc_register_class_pair(sub);
+        assert_eq!(
+            objc_look_up_class(c"M3TestBoxSubclass".as_ptr()),
+            sub as *const c_void
+        );
+
+        let inst = objc_alloc(sub);
+        assert_ne!(
+            objc_opt_is_kind_of_class(inst, (&raw const OBJC_CLASS_NSVIEW) as *const c_void),
+            0
+        );
+
+        // Verify lookup_imp_from_class walks through OBJC_CLASS_MAGIC built-in classes
+        extern "C" fn dummy_view_imp() {}
+        objc_class_add_method(
+            (&raw const OBJC_CLASS_NSVIEW) as *mut c_void,
+            c"m3TestCategoryMethod".as_ptr(),
+            dummy_view_imp as *const c_void,
+            c"v@:".as_ptr(),
+        );
+        assert_eq!(
+            lookup_imp_from_class(sub as *const MachOObjcClass, "m3TestCategoryMethod"),
+            dummy_view_imp as *const () as usize
+        );
+
+        // Verify NSFont systemFontOfSize:weight: and pointSize
+        let font = objc_nsfont_system_weight(
+            (&raw const OBJC_CLASS_NSFONT) as *mut c_void,
+            c"systemFontOfSize:weight:".as_ptr(),
+            15.0,
+            0.4,
+        );
+        assert!(!font.is_null());
+        assert_eq!(
+            objc_opt_is_kind_of_class(font, (&raw const OBJC_CLASS_NSFONT) as *const c_void),
+            1
+        );
+        assert!((objc_nsfont_point_size(font, c"pointSize".as_ptr()) - 15.0).abs() < 1e-6);
     }
 }
