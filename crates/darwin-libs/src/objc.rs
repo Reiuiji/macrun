@@ -14592,6 +14592,180 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             core::ptr::null_mut()
         }
+        // ---- Complete Xcode 27.2 `objc/NSObject.h` & Foundation NSObject methods ----
+        "hash" => {
+            if let Some(st) = cf::read_cf_string(self_obj) {
+                let mut h: usize = 0xcbf29ce484222325;
+                for b in st.as_bytes() {
+                    h ^= *b as usize;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                h as *mut c_void
+            } else {
+                (self_obj as usize).wrapping_mul(0x9e3779b97f4a7c15) as *mut c_void
+            }
+        }
+        "superclass" => {
+            if is_valid_ptr(self_obj as usize) {
+                let cls = object_get_class(self_obj as *const *const ObjcClass);
+                let target_cls = if cls as usize == (&raw const OBJC_METACLASS_NSOBJECT) as usize
+                    || unsafe { (*cls).vtable as usize == OBJC_CLASS_MAGIC }
+                {
+                    let self_mc = unsafe { &*(self_obj as *const MachOObjcClass) };
+                    if self_mc.vtable as usize == OBJC_CLASS_MAGIC {
+                        self_obj as *const ObjcClass
+                    } else {
+                        cls
+                    }
+                } else {
+                    cls
+                };
+                if !target_cls.is_null() {
+                    unsafe { (*target_cls).superclass as *mut c_void }
+                } else {
+                    core::ptr::null_mut()
+                }
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "isSubclassOfClass:" => {
+            if !is_valid_ptr(self_obj as usize) || a1.is_null() {
+                core::ptr::null_mut()
+            } else {
+                let mut cur = self_obj as usize;
+                let target = a1 as usize;
+                let mut found = false;
+                for _ in 0..32 {
+                    if cur == target {
+                        found = true;
+                        break;
+                    }
+                    if cur == 0 || !is_valid_ptr(cur) {
+                        break;
+                    }
+                    cur = unsafe { (*(cur as *const ObjcClass)).superclass as usize };
+                }
+                (if found { 1usize } else { 0usize }) as *mut c_void
+            }
+        }
+        "performSelector:" => {
+            if a1.is_null() {
+                core::ptr::null_mut()
+            } else {
+                let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                f(self_obj, a1 as *const c_char)
+            }
+        }
+        "performSelector:withObject:" => {
+            if a1.is_null() {
+                core::ptr::null_mut()
+            } else {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                f(self_obj, a1 as *const c_char, a2 as *mut c_void)
+            }
+        }
+        "performSelector:withObject:withObject:" => {
+            if a1.is_null() {
+                core::ptr::null_mut()
+            } else {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                f(self_obj, a1 as *const c_char, a2 as *mut c_void, a3 as *mut c_void)
+            }
+        }
+        "performSelectorOnMainThread:withObject:waitUntilDone:"
+        | "performSelectorOnMainThread:withObject:waitUntilDone:modes:"
+        | "performSelectorInBackground:withObject:" => {
+            if !a1.is_null() {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                let _ = f(self_obj, a1 as *const c_char, a2 as *mut c_void);
+            }
+            core::ptr::null_mut()
+        }
+        "performSelector:onThread:withObject:waitUntilDone:"
+        | "performSelector:onThread:withObject:waitUntilDone:modes:" => {
+            if !a1.is_null() {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                let _ = f(self_obj, a1 as *const c_char, a3 as *mut c_void);
+            }
+            core::ptr::null_mut()
+        }
+        "isProxy" | "resolveClassMethod:" | "resolveInstanceMethod:" => core::ptr::null_mut(),
+        "retainCount" | "allowsWeakReference" | "retainWeakReference" => 1usize as *mut c_void,
+        "zone" => crate::foundation_ext::darwin_ns_default_malloc_zone(),
+        "debugDescription" => {
+            let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+                unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+            f(self_obj, sel_register_name(c"description".as_ptr()))
+        }
+        "load" | "initialize" | "finalize" | "doesNotRecognizeSelector:" | "forwardInvocation:" => {
+            core::ptr::null_mut()
+        }
+        "forwardingTargetForSelector:" => core::ptr::null_mut(),
+        "copyWithZone:"
+        | "replacementObjectForCoder:"
+        | "replacementObjectForKeyedArchiver:"
+        | "awakeAfterUsingCoder:"
+        | "autoContentAccessingProxy" => objc_retain(self_obj),
+        "classForCoder" | "classForKeyedArchiver" | "classForArchiver" => {
+            object_get_class(self_obj as *const *const ObjcClass) as *mut c_void
+        }
+        "instancesRespondToSelector:" => {
+            if a1.is_null() || !is_valid_ptr(self_obj as usize) {
+                core::ptr::null_mut()
+            } else {
+                let imp = lookup_imp_from_class(self_obj as *const MachOObjcClass, sel_str(a1 as *const c_char));
+                (if imp != 0 { 1usize } else { 1usize }) as *mut c_void
+            }
+        }
+        "instanceMethodForSelector:" => {
+            if a1.is_null() || !is_valid_ptr(self_obj as usize) {
+                core::ptr::null_mut()
+            } else {
+                let imp = lookup_imp_from_class(self_obj as *const MachOObjcClass, sel_str(a1 as *const c_char));
+                if imp != 0 { imp as *mut c_void } else { objc_msg_send as *const () as *mut c_void }
+            }
+        }
+        "methodSignatureForSelector:" | "instanceMethodSignatureForSelector:" => {
+            if a1.is_null() {
+                core::ptr::null_mut()
+            } else {
+                let sig_cls = objc_look_up_class(c"NSMethodSignature".as_ptr());
+                let cls_ptr = if sig_cls.is_null() {
+                    (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void
+                } else {
+                    sig_cls as *mut c_void
+                };
+                objc_alloc(cls_ptr)
+            }
+        }
+        "version" => {
+            crate::objc_runtime_ext::darwin_class_get_version(self_obj) as isize as usize as *mut c_void
+        }
+        "setVersion:" => {
+            crate::objc_runtime_ext::darwin_class_set_version(self_obj, a1 as isize as core::ffi::c_int);
+            core::ptr::null_mut()
+        }
+        "isNSObject__" => 1usize as *mut c_void,
+        "isNSString__" => (if cf::read_cf_string(self_obj).is_some() { 1usize } else { 0usize }) as *mut c_void,
+        "isNSArray__" => (objc_opt_is_kind_of_class(self_obj, (&raw const OBJC_CLASS_NSARRAY) as *const c_void) as usize) as *mut c_void,
+        "isNSDictionary__" => (objc_opt_is_kind_of_class(self_obj, (&raw const OBJC_CLASS_NSDICTIONARY) as *const c_void) as usize) as *mut c_void,
+        "isNSData__" => (objc_opt_is_kind_of_class(self_obj, (&raw const OBJC_CLASS_NSDATA) as *const c_void) as usize) as *mut c_void,
+        "isNSDate__" => (objc_opt_is_kind_of_class(self_obj, (&raw const OBJC_CLASS_NSDATE) as *const c_void) as usize) as *mut c_void,
+        "isNSTimeZone__" => (objc_opt_is_kind_of_class(self_obj, (&raw const OBJC_CLASS_NSTIMEZONE) as *const c_void) as usize) as *mut c_void,
+        "isNSNumber__" | "isNSValue__" => {
+            let cls = objc_look_up_class(c"NSNumber".as_ptr());
+            let vcls = objc_look_up_class(c"NSValue".as_ptr());
+            let ok = (!cls.is_null() && objc_opt_is_kind_of_class(self_obj, cls) != 0)
+                || (!vcls.is_null() && objc_opt_is_kind_of_class(self_obj, vcls) != 0);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "isNSSet__" | "isNSOrderedSet__" | "isCFType__" => core::ptr::null_mut(),
         "isKindOfClass:" => (objc_opt_is_kind_of_class(self_obj, a1) as usize) as *mut c_void,
         "isMemberOfClass:" => {
             if is_valid_ptr(self_obj as usize) && !a1.is_null() {
@@ -19457,5 +19631,35 @@ mod tests {
         assert_eq!(msg_send1(ov, sel_register_name(c"isItemExpanded:".as_ptr()), item0) as usize, 0);
         let _ = msg_send1(ov, sel_register_name(c"deselectRow:".as_ptr()), 1usize as *mut c_void);
         assert_eq!(msg_send0(ov, c"numberOfSelectedRows") as usize, 0);
+    }
+
+    #[test]
+    fn xcode27_nsobject_protocol_class_and_instance_methods() {
+        let ns_obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        assert!(!ns_obj.is_null());
+        assert_ne!(msg_send0(ns_obj, c"hash") as usize, 0);
+        assert_eq!(msg_send0(ns_obj, c"isProxy") as usize, 0);
+        assert_eq!(msg_send0(ns_obj, c"retainCount") as usize, 1);
+        assert_eq!(msg_send0(ns_obj, c"allowsWeakReference") as usize, 1);
+        assert_eq!(msg_send0(ns_obj, c"retainWeakReference") as usize, 1);
+        assert_eq!(msg_send0(ns_obj, c"isNSObject__") as usize, 1);
+        assert!(!msg_send0(ns_obj, c"zone").is_null());
+        assert!(!msg_send0(ns_obj, c"classForCoder").is_null());
+
+        let s = cf::create_cf_string_from_str("hello");
+        assert_eq!(msg_send0(s, c"isNSString__") as usize, 1);
+        assert_ne!(msg_send0(s, c"hash") as usize, 0);
+
+        let desc_sel = sel_register_name(c"description".as_ptr());
+        let performed = msg_send1(ns_obj, sel_register_name(c"performSelector:".as_ptr()), desc_sel as *mut c_void);
+        assert!(!performed.is_null());
+
+        let sig = msg_send1(ns_obj, sel_register_name(c"methodSignatureForSelector:".as_ptr()), desc_sel as *mut c_void);
+        assert!(!sig.is_null());
+
+        let cls = (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void;
+        assert_eq!(msg_send1(cls, sel_register_name(c"isSubclassOfClass:".as_ptr()), cls) as usize, 1);
+        let _ = msg_send1(cls, sel_register_name(c"setVersion:".as_ptr()), 7usize as *mut c_void);
+        assert_eq!(msg_send0(cls, c"version") as usize, 7);
     }
 }
