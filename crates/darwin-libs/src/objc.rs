@@ -3942,6 +3942,233 @@ static TABLE_ROW_COUNT: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static TABLE_ROW_TEXTS: Mutex<Option<HashMap<usize, Vec<String>>>> = Mutex::new(None);
 static TABLE_SELECTED_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 static TABLE_CLICKED_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
+static WORKSPACE_SPLIT_Y: Mutex<Option<HashMap<usize, i32>>> = Mutex::new(None);
+static ACTIVE_SPLIT_DRAG: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Draw crisp vector icons for QLab's 25 cue toolbar buttons (matching macOS QLab 5.6.5).
+fn draw_cue_toolbar_icon(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: i32,
+    cy: i32,
+    col: [u8; 4],
+    label: &str,
+) -> bool {
+    let px = |buf: &mut [u8], x: i32, y: i32| {
+        fill_rect_bgra(buf, w, h, x, y, 1, 1, col);
+    };
+    let circle_outline = |buf: &mut [u8], ox: i32, oy: i32, r: i32| {
+        let r2_hi = r * r + r;
+        let r2_lo = (r - 1) * (r - 1);
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r2_hi && d2 >= r2_lo {
+                    px(buf, ox + dx, oy + dy);
+                }
+            }
+        }
+    };
+    match label {
+        "Group" => {
+            // [ ] corner brackets
+            fill_rect_bgra(pixels, w, h, cx - 6, cy - 5, 3, 1, col);
+            fill_rect_bgra(pixels, w, h, cx - 6, cy - 5, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx + 4, cy - 5, 3, 1, col);
+            fill_rect_bgra(pixels, w, h, cx + 6, cy - 5, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx - 6, cy + 5, 3, 1, col);
+            fill_rect_bgra(pixels, w, h, cx - 6, cy + 3, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx + 4, cy + 5, 3, 1, col);
+            fill_rect_bgra(pixels, w, h, cx + 6, cy + 3, 1, 3, col);
+            true
+        }
+        "Audio" => {
+            // Speaker cone + waves
+            fill_rect_bgra(pixels, w, h, cx - 6, cy - 2, 3, 5, col);
+            fill_rect_bgra(pixels, w, h, cx - 3, cy - 3, 1, 7, col);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy - 4, 1, 9, col);
+            fill_rect_bgra(pixels, w, h, cx - 1, cy - 5, 1, 11, col);
+            fill_rect_bgra(pixels, w, h, cx + 2, cy - 2, 1, 5, col);
+            fill_rect_bgra(pixels, w, h, cx + 4, cy - 4, 1, 9, col);
+            true
+        }
+        "Mic" => {
+            // Microphone capsule + stand
+            stroke_rect_bgra(pixels, w, h, cx - 2, cy - 6, 5, 7, col);
+            fill_rect_bgra(pixels, w, h, cx - 4, cy - 1, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx + 4, cy - 1, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx - 3, cy + 2, 7, 1, col);
+            fill_rect_bgra(pixels, w, h, cx, cy + 3, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx - 3, cy + 5, 7, 1, col);
+            true
+        }
+        "Video" => {
+            // Filmstrip frame
+            stroke_rect_bgra(pixels, w, h, cx - 6, cy - 4, 13, 9, col);
+            fill_rect_bgra(pixels, w, h, cx - 3, cy - 4, 1, 9, col);
+            fill_rect_bgra(pixels, w, h, cx + 3, cy - 4, 1, 9, col);
+            for sy in [-2, 0, 2] {
+                fill_rect_bgra(pixels, w, h, cx - 5, cy + sy, 2, 1, col);
+                fill_rect_bgra(pixels, w, h, cx + 4, cy + sy, 2, 1, col);
+            }
+            true
+        }
+        "Camera" => {
+            // Video camera body + lens
+            stroke_rect_bgra(pixels, w, h, cx - 6, cy - 4, 9, 9, col);
+            fill_rect_bgra(pixels, w, h, cx + 3, cy - 1, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx + 4, cy - 2, 1, 5, col);
+            fill_rect_bgra(pixels, w, h, cx + 5, cy - 3, 1, 7, col);
+            true
+        }
+        "Text" => {
+            // Serif T
+            fill_rect_bgra(pixels, w, h, cx - 4, cy - 5, 9, 1, col);
+            fill_rect_bgra(pixels, w, h, cx - 4, cy - 5, 1, 2, col);
+            fill_rect_bgra(pixels, w, h, cx + 4, cy - 5, 1, 2, col);
+            fill_rect_bgra(pixels, w, h, cx, cy - 5, 1, 11, col);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy + 5, 5, 1, col);
+            true
+        }
+        "Light" => {
+            // Lightbulb
+            circle_outline(pixels, cx, cy - 2, 4);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy + 2, 5, 2, col);
+            fill_rect_bgra(pixels, w, h, cx - 1, cy + 5, 3, 1, col);
+            true
+        }
+        "Fade" => {
+            // Two vertical fader sliders
+            fill_rect_bgra(pixels, w, h, cx - 3, cy - 5, 1, 11, col);
+            fill_rect_bgra(pixels, w, h, cx - 5, cy - 2, 5, 2, col);
+            fill_rect_bgra(pixels, w, h, cx + 3, cy - 5, 1, 11, col);
+            fill_rect_bgra(pixels, w, h, cx + 1, cy + 2, 5, 2, col);
+            true
+        }
+        "Network" => {
+            // 6-ray network star
+            fill_rect_bgra(pixels, w, h, cx, cy - 5, 1, 11, col);
+            fill_rect_bgra(pixels, w, h, cx - 5, cy, 11, 1, col);
+            for d in -3..=3 {
+                px(pixels, cx + d, cy + d);
+                px(pixels, cx + d, cy - d);
+            }
+            true
+        }
+        "MIDI" => {
+            // 5-pin MIDI DIN circle
+            circle_outline(pixels, cx, cy, 5);
+            for &(dx, dy) in &[(-2, -1), (0, -2), (2, -1), (-2, 1), (2, 1)] {
+                px(pixels, cx + dx, cy + dy);
+            }
+            true
+        }
+        "MIDI File" => {
+            // Musical eighth note
+            fill_rect_bgra(pixels, w, h, cx - 3, cy + 2, 3, 3, col);
+            fill_rect_bgra(pixels, w, h, cx + 2, cy + 1, 3, 3, col);
+            fill_rect_bgra(pixels, w, h, cx - 1, cy - 4, 1, 7, col);
+            fill_rect_bgra(pixels, w, h, cx + 4, cy - 5, 1, 7, col);
+            fill_rect_bgra(pixels, w, h, cx - 1, cy - 5, 6, 2, col);
+            true
+        }
+        "Timecode" => {
+            // Clock
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx, cy - 3, 1, 4, col);
+            fill_rect_bgra(pixels, w, h, cx, cy, 3, 1, col);
+            true
+        }
+        "Start" => {
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy - 3, 1, 7, col);
+            fill_rect_bgra(pixels, w, h, cx - 1, cy - 2, 1, 5, col);
+            fill_rect_bgra(pixels, w, h, cx, cy - 1, 1, 3, col);
+            px(pixels, cx + 1, cy);
+            true
+        }
+        "Stop" => {
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy - 2, 5, 5, col);
+            true
+        }
+        "Pause" => {
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy - 2, 1, 5, col);
+            fill_rect_bgra(pixels, w, h, cx + 1, cy - 2, 1, 5, col);
+            true
+        }
+        "Load" => {
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx, cy - 4, 4, 4, col);
+            true
+        }
+        "Reset" => {
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy - 2, 1, 5, col);
+            fill_rect_bgra(pixels, w, h, cx, cy - 1, 1, 3, col);
+            fill_rect_bgra(pixels, w, h, cx + 1, cy - 2, 1, 5, col);
+            true
+        }
+        "Devamp" => {
+            circle_outline(pixels, cx, cy, 4);
+            fill_rect_bgra(pixels, w, h, cx + 2, cy - 5, 3, 2, col);
+            true
+        }
+        "GoTo" => {
+            fill_rect_bgra(pixels, w, h, cx - 5, cy, 9, 1, col);
+            px(pixels, cx + 2, cy - 2);
+            px(pixels, cx + 3, cy - 1);
+            px(pixels, cx + 4, cy);
+            px(pixels, cx + 3, cy + 1);
+            px(pixels, cx + 2, cy + 2);
+            true
+        }
+        "Target" => {
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx - 1, cy - 1, 3, 3, col);
+            true
+        }
+        "Arm" => {
+            circle_outline(pixels, cx, cy + 1, 4);
+            fill_rect_bgra(pixels, w, h, cx, cy - 5, 1, 5, col);
+            true
+        }
+        "Disarm" => {
+            circle_outline(pixels, cx, cy, 5);
+            fill_rect_bgra(pixels, w, h, cx, cy - 3, 1, 6, col);
+            true
+        }
+        "Wait" => {
+            // Hourglass
+            fill_rect_bgra(pixels, w, h, cx - 3, cy - 5, 7, 1, col);
+            fill_rect_bgra(pixels, w, h, cx - 3, cy + 5, 7, 1, col);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy - 4, 5, 2, col);
+            fill_rect_bgra(pixels, w, h, cx - 1, cy - 2, 3, 5, col);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy + 3, 5, 2, col);
+            true
+        }
+        "Memo" => {
+            // Speech bubble
+            stroke_rect_bgra(pixels, w, h, cx - 5, cy - 4, 11, 7, col);
+            fill_rect_bgra(pixels, w, h, cx - 3, cy - 1, 1, 1, col);
+            fill_rect_bgra(pixels, w, h, cx, cy - 1, 1, 1, col);
+            fill_rect_bgra(pixels, w, h, cx + 3, cy - 1, 1, 1, col);
+            fill_rect_bgra(pixels, w, h, cx - 2, cy + 3, 2, 2, col);
+            true
+        }
+        "Script" => {
+            // 4-dot grid
+            fill_rect_bgra(pixels, w, h, cx - 3, cy - 3, 2, 2, col);
+            fill_rect_bgra(pixels, w, h, cx + 1, cy - 3, 2, 2, col);
+            fill_rect_bgra(pixels, w, h, cx - 3, cy + 1, 2, 2, col);
+            fill_rect_bgra(pixels, w, h, cx + 1, cy + 1, 2, 2, col);
+            true
+        }
+        _ => false,
+    }
+}
 static CELL_TEXT_FIELDS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static CELL_SMALL_LABELS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static CELL_IMAGE_VIEWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
@@ -5155,11 +5382,32 @@ fn render_dirty_nib_windows() {
                     } else {
                         ([0x2A, 0x27, 0x27, 0xFF], [0x44, 0x40, 0x40, 0xFF], "")
                     };
+                    let custom_split_y = if has_cue_list {
+                        WORKSPACE_SPLIT_Y
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&nswin).copied())
+                    } else {
+                        None
+                    };
                     let (prx, pry, prw, prh) = if has_cue_list && c.class_name == "CueListHeaderView" {
-                        (0, 98, w as i32, 24)
-                    } else if has_cue_list && c.class_name == "CueListOutlineView" && ry < 122 {
-                        let delta = 122 - ry;
-                        (rx, 122, rw, (rh - delta).max(40))
+                        (0, 108, w as i32, 24)
+                    } else if has_cue_list && c.class_name == "CueListOutlineView" {
+                        let top = 132;
+                        let bot = custom_split_y.unwrap_or_else(|| (ry + rh).max(top + 60));
+                        (rx, top, rw, (bot - top).max(36))
+                    } else if has_cue_list && c.class_name == "InspectorContainerView" && rw >= 200 {
+                        let top = custom_split_y.map(|sy| sy + 5).unwrap_or(ry);
+                        if custom_split_y.is_none() {
+                            WORKSPACE_SPLIT_Y
+                                .lock()
+                                .unwrap()
+                                .get_or_insert_with(HashMap::new)
+                                .insert(nswin, ry - 5);
+                        }
+                        let bot = (h as i32) - 34;
+                        (0, top, w as i32, (bot - top).max(48))
                     } else {
                         (rx, ry, rw, rh)
                     };
@@ -5183,10 +5431,10 @@ fn render_dirty_nib_windows() {
                         for &dx in &[56i32, 128, 482, 548, 646, 744, 846] {
                             fill_rect_bgra(&mut pixels, w, h, dx, pry + 3, 1, prh - 6, [0x4E, 0x4A, 0x4A, 0xFF]);
                         }
-                        fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 5, pry - 4, 10, 3, [0xC8, 0xC4, 0xC4, 0xFF]);
+                        fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 6, pry - 5, 12, 3, [0xCC, 0xC8, 0xC8, 0xFF]);
                     }
                     if has_cue_list && c.class_name == "InspectorContainerView" && rw >= 200 {
-                        fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 5, pry - 4, 10, 3, [0xC8, 0xC4, 0xC4, 0xFF]);
+                        fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 6, pry - 4, 12, 3, [0xCC, 0xC8, 0xC8, 0xFF]);
                     }
                     let is_table = c.class_name.contains("TableView")
                         || c.class_name.contains("OutlineView")
@@ -5389,13 +5637,18 @@ fn render_dirty_nib_windows() {
                         .and_then(|m| m.get(&nswin).copied())
                         == Some(c.view);
                     if !is_list_cell {
-                        fill_rect_bgra(&mut pixels, w, h, rx, ry, rw, rh, [0x20, 0x1D, 0x1D, 0xFF]);
+                        let (tf_x, tf_y, tf_w, tf_h) = if has_cue_list && ry >= 26 && ry <= 52 && rx >= 120 && rw >= 200 {
+                            (148, 38, ((w as i32) - 160).max(200), 28)
+                        } else {
+                            (rx, ry, rw, rh)
+                        };
+                        fill_rect_bgra(&mut pixels, w, h, tf_x, tf_y, tf_w, tf_h, [0x20, 0x1D, 0x1D, 0xFF]);
                         let border_col = if is_focused {
                             [0xFF, 0x84, 0x0A, 0xFF] // macOS focus ring #0A84FF in BGRA
                         } else {
                             [0x56, 0x50, 0x50, 0xFF]
                         };
-                        stroke_rect_bgra(&mut pixels, w, h, rx, ry, rw, rh, border_col);
+                        stroke_rect_bgra(&mut pixels, w, h, tf_x, tf_y, tf_w, tf_h, border_col);
                     }
                     let placeholder = if c.title.is_empty() {
                         TEXT_PLACEHOLDERS
@@ -5449,10 +5702,11 @@ fn render_dirty_nib_windows() {
                     if !c.title.is_empty() {
                         if has_cue_list && c.title == "No Cue Selected" {
                             if let Some((ix, iy, iw, ih)) = inspector_rect {
-                                let irx = ix.round() as i32;
-                                let iry = (h as f64 - (iy + ih)).round() as i32;
-                                let irw = iw.round() as i32;
-                                let irh = ih.round() as i32;
+                                let custom_sy = WORKSPACE_SPLIT_Y.lock().unwrap().as_ref().and_then(|m| m.get(&nswin).copied());
+                                let irx = if custom_sy.is_some() { 0 } else { ix.round() as i32 };
+                                let iry = custom_sy.map(|sy| sy + 5).unwrap_or_else(|| (h as f64 - (iy + ih)).round() as i32);
+                                let irw = if custom_sy.is_some() { w as i32 } else { iw.round() as i32 };
+                                let irh = custom_sy.map(|sy| ((h as i32) - 34 - (sy + 5)).max(48)).unwrap_or_else(|| ih.round() as i32);
                                 let approx_w = (c.title.len() as i32) * 10;
                                 darwin_gui::coretext::draw_text_bgra(
                                     &mut pixels,
@@ -5466,41 +5720,44 @@ fn render_dirty_nib_windows() {
                                 );
                             }
                         } else if has_cue_list
-                            && ry >= 92
-                            && ry <= 116
+                            && ry >= 90
+                            && ry <= 126
                             && matches!(
                                 c.title.as_str(),
                                 "Number" | "Name" | "Target" | "Pre-Wait" | "Duration" | "Post-Wait"
                             )
                         {
-                            let hx = match c.title.as_str() {
-                                "Number" => 64,
-                                "Name" => 136,
-                                "Target" => 490,
-                                "Pre-Wait" => 556,
-                                "Duration" => 654,
-                                "Post-Wait" => 752,
-                                _ => rx + 2,
+                            let (hx, suffix) = match c.title.as_str() {
+                                "Number" => (64, ""),
+                                "Name" => (136, ""),
+                                "Target" => (490, ""),
+                                "Pre-Wait" => (556, " >"),
+                                "Duration" => (654, " >"),
+                                "Post-Wait" => (752, " >"),
+                                _ => (rx + 2, ""),
                             };
+                            let full_hdr = format!("{}{}", c.title, suffix);
                             darwin_gui::coretext::draw_text_bgra(
                                 &mut pixels,
                                 w,
                                 h,
                                 hx,
-                                114,
+                                124,
                                 12.0,
                                 [0xCC, 0xC8, 0xC8, 0xFF],
-                                &c.title,
+                                &full_hdr,
                             );
-                        } else if has_cue_list && ry <= 24 && c.title.contains("standby") {
-                            fill_rect_bgra(&mut pixels, w, h, rx - 4, ry - 2, rw.max(300), 22, [0x38, 0x35, 0x35, 0xFF]);
-                            stroke_rect_bgra(&mut pixels, w, h, rx - 4, ry - 2, rw.max(300), 22, [0x4C, 0x48, 0x48, 0xFF]);
+                        } else if has_cue_list && ry <= 28 && c.title.contains("standby") {
+                            let sx = 148;
+                            let sw = ((w as i32) - sx - 12).max(200);
+                            fill_rect_bgra(&mut pixels, w, h, sx, 8, sw, 24, [0x38, 0x35, 0x35, 0xFF]);
+                            stroke_rect_bgra(&mut pixels, w, h, sx, 8, sw, 24, [0x4C, 0x48, 0x48, 0xFF]);
                             darwin_gui::coretext::draw_text_bgra(
                                 &mut pixels,
                                 w,
                                 h,
-                                rx + 6,
-                                ry + 13,
+                                sx + 10,
+                                24,
                                 12.5,
                                 [0xB4, 0xB0, 0xB0, 0xFF],
                                 &c.title,
@@ -5637,29 +5894,29 @@ fn render_dirty_nib_windows() {
                         continue;
                     }
                     let is_primary = !is_go && c.bordered && c.is_default;
-                    let is_cue_toolbar_btn = has_cue_list && !is_go && ry >= 56 && ry <= 94;
+                    let is_cue_toolbar_btn = has_cue_list && !is_go && ry >= 56 && ry <= 98;
                     let btn_h = if is_go {
-                        (rh - 8).max(32)
+                        58
                     } else if is_cue_toolbar_btn {
-                        (rh - 2).max(20)
+                        24
                     } else if rh > 22 {
                         (rh - 4).max(18)
                     } else {
                         rh.max(14)
                     };
                     let btn_y = if is_go {
-                        ry + 4
+                        8
                     } else if is_cue_toolbar_btn {
-                        ry + 1
+                        74
                     } else if rh > 22 {
                         ry + 2
                     } else {
                         ry
                     };
                     if is_go {
-                        // Single clean rounded lavender-grey GO button matching macOS QLab (#86828E)
-                        let gx = rx + 4;
-                        let gw = (rw - 8).max(40);
+                        // Single clean rounded lavender-grey GO button aligned flush with standby + notes boxes
+                        let gx = 12;
+                        let gw = 124;
                         let fill = [0x8E, 0x82, 0x86, 0xFF];
                         fill_rect_bgra(&mut pixels, w, h, gx + 2, btn_y, gw - 4, btn_h, fill);
                         fill_rect_bgra(&mut pixels, w, h, gx, btn_y + 2, gw, btn_h - 4, fill);
@@ -5736,7 +5993,18 @@ fn render_dirty_nib_windows() {
                     } else {
                         ""
                     };
-                    if !icon_label.is_empty() {
+                    let drew_cue_icon = is_cue_toolbar_btn
+                        && !icon_label.is_empty()
+                        && draw_cue_toolbar_icon(
+                            &mut pixels,
+                            w,
+                            h,
+                            rx + rw / 2,
+                            btn_y + btn_h / 2,
+                            [0xDC, 0xD8, 0xD8, 0xFF],
+                            icon_label,
+                        );
+                    if !icon_label.is_empty() && !drew_cue_icon {
                         let short_owned: String;
                         let draw_lbl = if !is_go && rw <= 44 && icon_label.len() > 3 {
                             short_owned = match icon_label {
@@ -5804,7 +6072,9 @@ fn render_dirty_nib_windows() {
                         }
                         let font_sz = if is_go { 28.0 } else if rw <= 36 { 10.5 } else { 12.0 };
                         let approx_w = (draw_lbl.len() as i32) * (if is_go { 17 } else if rw <= 36 { 6 } else { 7 });
-                        let tx = if is_checkbox {
+                        let tx = if is_go {
+                            12 + (124 - approx_w) / 2
+                        } else if is_checkbox {
                             rx + 22
                         } else {
                             rx + ((rw - approx_w) / 2).max(2)
@@ -7126,6 +7396,17 @@ pub fn pump_x11_events() -> usize {
                 CURRENT_PRESSED_BUTTONS.fetch_or(btn_bit, Ordering::Relaxed);
 
                 let frame = window_frame_or_default(nswin);
+                if *ACTIVE_SPLIT_DRAG.lock().unwrap() == Some(nswin) {
+                    let max_y = (frame.size.height as i32 - 90).max(190);
+                    let clamped = y.clamp(165, max_y);
+                    WORKSPACE_SPLIT_Y
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(nswin, clamped);
+                    mark_window_dirty(nswin);
+                    continue;
+                }
                 let cocoa_y = (frame.size.height - y as f64).max(0.0);
                 *LAST_SCREEN_MOUSE.lock().unwrap() = darwin_gui::coregraphics::CGPoint {
                     x: frame.origin.x + x as f64,
@@ -7155,6 +7436,18 @@ pub fn pump_x11_events() -> usize {
                     timestamp: now,
                 });
                 CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
+                if button == 1 {
+                    let hit_split = WORKSPACE_SPLIT_Y
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&nswin).copied())
+                        .is_some_and(|sy| (y - sy).abs() <= 10);
+                    if hit_split {
+                        *ACTIVE_SPLIT_DRAG.lock().unwrap() = Some(nswin);
+                        continue;
+                    }
+                }
                 let target = hit_test_guest_view(nswin, x as f64, cocoa_y, sel).or_else(|| view_for_window(nswin));
                 MOUSE_DOWN_VIEW.store(target.unwrap_or(0), Ordering::Release);
                 if let Some(view) = target {
@@ -7222,6 +7515,13 @@ pub fn pump_x11_events() -> usize {
                     dispatch_view_event(down_view, sel, ev_ptr);
                     mark_window_dirty(nswin);
                     continue;
+                }
+                if button == 1 {
+                    let mut drag = ACTIVE_SPLIT_DRAG.lock().unwrap();
+                    if *drag == Some(nswin) {
+                        *drag = None;
+                        continue;
+                    }
                 }
                 if button == 1 && hit_test_and_dispatch_nib_click(nswin, x as f64, cocoa_y) {
                     continue;
