@@ -606,6 +606,22 @@ static NSIMAGE_CGIMAGES: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None)
 static TAB_VIEW_ITEMS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 static TAB_VIEW_SELECTED: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static AV_ASSET_DURATIONS: Mutex<Option<HashMap<usize, f64>>> = Mutex::new(None);
+static AV_ASSET_PATHS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+static AV_IMAGE_GEN_ASSETS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static AV_PLAYER_ITEMS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static AV_PLAYER_PLAYING: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static MTL_DEVICE_NAMES: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+
+/// Create a Vulkan-backed `MTLDevice` ObjC object exposing the real host GPU name.
+pub fn create_vulkan_mtl_device(gpu_name: &str) -> *mut c_void {
+    let dev = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    MTL_DEVICE_NAMES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(dev as usize, gpu_name.to_string());
+    dev
+}
 static WK_WEBVIEW_HTML: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
 
 
@@ -8801,6 +8817,11 @@ pub extern "C" fn objc_msg_send_builtin(
                 let path_cf = cf::cf_url_copy_file_system_path(a1 as *const c_void, 0);
                 let path = cf::read_cf_string(path_cf).unwrap_or_default();
                 if !path.is_empty() {
+                    AV_ASSET_PATHS
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(obj as usize, path.clone());
                     if let Some(probe) = crate::host_bridges::probe_media_file(&path) {
                         AV_ASSET_DURATIONS
                             .lock()
@@ -8812,6 +8833,87 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             obj
         }
+        "assetImageGeneratorWithAsset:" => {
+            let img_gen = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !a1.is_null() {
+                AV_IMAGE_GEN_ASSETS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(img_gen as usize, a1 as usize);
+            }
+            img_gen
+        }
+        "copyCGImageAtTime:actualTime:error:" => {
+            let asset_ptr = AV_IMAGE_GEN_ASSETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied());
+            let path = asset_ptr.and_then(|ap| {
+                AV_ASSET_PATHS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&ap).cloned())
+            });
+            if let Some(path) = path {
+                crate::host_bridges::decode_video_frame_to_cgimage(&path, 0.0, 320, 180)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "playerItemWithURL:" => {
+            let item = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !a1.is_null() {
+                let path_cf = cf::cf_url_copy_file_system_path(a1 as *const c_void, 0);
+                let path = cf::read_cf_string(path_cf).unwrap_or_default();
+                if !path.is_empty() {
+                    AV_ASSET_PATHS.lock().unwrap().get_or_insert_with(HashMap::new).insert(item as usize, path.clone());
+                    if let Some(probe) = crate::host_bridges::probe_media_file(&path) {
+                        AV_ASSET_DURATIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(item as usize, probe.duration_secs);
+                    }
+                }
+            }
+            item
+        }
+        "playerWithURL:" | "playerWithPlayerItem:" => {
+            let player = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            let item = if sname == "playerWithURL:" && !a1.is_null() {
+                let it = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                let path_cf = cf::cf_url_copy_file_system_path(a1 as *const c_void, 0);
+                let path = cf::read_cf_string(path_cf).unwrap_or_default();
+                if !path.is_empty() {
+                    AV_ASSET_PATHS.lock().unwrap().get_or_insert_with(HashMap::new).insert(it as usize, path);
+                }
+                it as usize
+            } else {
+                a1 as usize
+            };
+            AV_PLAYER_ITEMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(player as usize, item);
+            player
+        }
+        "currentItem" => {
+            AV_PLAYER_ITEMS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .unwrap_or(0) as *mut c_void
+        }
+        "play" => {
+            AV_PLAYER_PLAYING.lock().unwrap().get_or_insert_with(HashMap::new).insert(self_obj as usize, true);
+            core::ptr::null_mut()
+        }
+        "pause" => {
+            AV_PLAYER_PLAYING.lock().unwrap().get_or_insert_with(HashMap::new).insert(self_obj as usize, false);
+            core::ptr::null_mut()
+        }
+        // --- Opt-in Metal -> Vulkan MTLDevice methods ---
+        "newCommandQueue" | "newBufferWithLength:options:" | "newTextureWithDescriptor:" | "newDefaultLibrary" => {
+            objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
+        }
+        "supportsFamily:" => 1usize as *mut c_void,
         "loadRequest:" => core::ptr::null_mut(),
         "loadHTMLString:baseURL:" => {
             if let Some(html) = cf::read_cf_string(a1 as *const c_void) {
@@ -12686,7 +12788,14 @@ pub extern "C" fn objc_msg_send_builtin(
             }
         }
         "name" => {
-            if is_ns_notification(self_obj) {
+            if let Some(gpu_name) = MTL_DEVICE_NAMES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).cloned())
+            {
+                cf::create_cf_string_from_str(&gpu_name)
+            } else if is_ns_notification(self_obj) {
                 unsafe { (*(self_obj as *const NsNotificationObj)).name }
             } else {
                 core::ptr::null_mut()
@@ -17599,5 +17708,25 @@ mod tests {
         apply_active_layout_constraints(&[0x7999_0001]);
         let r = WINDOW_FRAMES.lock().unwrap().as_ref().and_then(|m| m.get(&(v1 as usize)).copied()).unwrap();
         assert!((r.size.width - 240.0).abs() < 1e-6);
+
+        // Next-Wave: Opt-in Metal->Vulkan MTLDevice exposes real GPU name + command queue
+        let dev = create_vulkan_mtl_device("AMD Radeon Vulkan");
+        let name_cf = msg_send0(dev, c"name");
+        assert_eq!(cf::read_cf_string(name_cf).as_deref(), Some("AMD Radeon Vulkan"));
+        let cq = msg_send0(dev, c"newCommandQueue");
+        assert!(!cq.is_null());
+
+        // Next-Wave: AVPlayer lifecycle
+        let dummy_item = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        let player = msg_send1(
+            (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+            sel_register_name(c"playerWithPlayerItem:".as_ptr()),
+            dummy_item,
+        );
+        assert_eq!(msg_send0(player, c"currentItem"), dummy_item);
+        let _ = msg_send0(player, c"play");
+        assert_eq!(AV_PLAYER_PLAYING.lock().unwrap().as_ref().and_then(|m| m.get(&(player as usize)).copied()), Some(true));
+        let _ = msg_send0(player, c"pause");
+        assert_eq!(AV_PLAYER_PLAYING.lock().unwrap().as_ref().and_then(|m| m.get(&(player as usize)).copied()), Some(false));
     }
 }

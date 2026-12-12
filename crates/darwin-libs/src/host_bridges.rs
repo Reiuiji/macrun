@@ -766,6 +766,16 @@ pub fn default_metal_gpu_name() -> Option<String> {
     enumerate_vulkan_gpus().into_iter().next().map(|g| g.name)
 }
 
+/// Opt-in `_MTLCreateSystemDefaultDevice`: returns a Vulkan-backed `MTLDevice` when
+/// `MACRUN_ENABLE_METAL_VULKAN=1`, or `NULL` by default so Qt/QLab stay on the raster path.
+pub extern "C" fn darwin_mtl_create_system_default_device() -> *mut c_void {
+    if !metal_vulkan_enabled() {
+        return core::ptr::null_mut();
+    }
+    let name = default_metal_gpu_name().unwrap_or_else(|| "macrun Vulkan GPU".to_string());
+    crate::objc::create_vulkan_mtl_device(&name)
+}
+
 // ============================================================================
 // Tier 4: Accelerate BLAS / LAPACK (`cblas_dgemm`, `dgesv_`)
 // ============================================================================
@@ -1243,6 +1253,7 @@ pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
     reg.insert("_CGImageSourceGetCount", darwin_cg_image_source_get_count as *const () as usize);
     reg.insert("_CGImageSourceCreateImageAtIndex", darwin_cg_image_source_create_image_at_index as *const () as usize);
     reg.insert("_CGImageSourceCopyPropertiesAtIndex", darwin_cg_image_source_copy_properties_at_index as *const () as usize);
+    reg.insert("_MTLCreateSystemDefaultDevice", darwin_mtl_create_system_default_device as *const () as usize);
 
     // Network.framework
     reg.insert("_nw_path_monitor_create", darwin_nw_path_monitor_create as *const () as usize);
