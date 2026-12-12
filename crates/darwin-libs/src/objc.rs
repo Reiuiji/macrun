@@ -8125,6 +8125,26 @@ fn attach_menubar_to_eligible_windows() {
     }
 }
 
+fn is_secondary_controller_class(obj: usize) -> bool {
+    if obj == 0 || !is_valid_ptr(obj) {
+        return false;
+    }
+    let cptr = object_get_class_name(obj as *const *const ObjcClass);
+    if cptr.is_null() {
+        return false;
+    }
+    let cls = unsafe { CStr::from_ptr(cptr) }.to_string_lossy();
+    cls.contains("Settings")
+        || cls.contains("Prefs")
+        || cls.contains("Preferences")
+        || cls.contains("Inspector")
+        || cls.contains("Warnings")
+        || cls.contains("Audition")
+        || cls.contains("Status")
+        || cls.contains("Editor")
+        || cls.contains("Patch")
+}
+
 fn is_primary_menubar_window(nswin: usize) -> bool {
     let mask = window_style_mask(nswin);
     let is_panel =
@@ -8137,28 +8157,44 @@ fn is_primary_menubar_window(nswin: usize) -> bool {
     if (mask & ((1 << 4) | (1 << 13))) != 0 {
         return false;
     }
-    // Exclude secondary settings / prefs / inspector / warnings / audition / editor / patch windows
-    if let Some(del) = WINDOW_DELEGATES
+    // Exclude secondary windows by delegate or NSWindowController class name
+    let del = WINDOW_DELEGATES
         .lock()
         .unwrap()
         .as_ref()
         .and_then(|m| m.get(&nswin).copied())
-    {
-        let cptr = object_get_class_name(del as *const *const ObjcClass);
-        if !cptr.is_null() {
-            let dcls = unsafe { CStr::from_ptr(cptr) }.to_string_lossy();
-            if dcls.contains("Settings")
-                || dcls.contains("Prefs")
-                || dcls.contains("Preferences")
-                || dcls.contains("Inspector")
-                || dcls.contains("Warnings")
-                || dcls.contains("Audition")
-                || dcls.contains("Status")
-                || dcls.contains("Editor")
-                || dcls.contains("Patch")
-            {
-                return false;
-            }
+        .unwrap_or(0);
+    let ctrl = WINDOW_TO_CTRL
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&nswin).copied())
+        .unwrap_or(0);
+    if is_secondary_controller_class(del) || is_secondary_controller_class(ctrl) {
+        return false;
+    }
+    // If another visible window already owns the menubar, only allow a new primary workspace
+    // window (one containing a CueListOutlineView) to also get the menubar; secondary dialogs
+    // like Settings/Preferences stay menubar-free (top_inset = 0).
+    let other_visible_has_menubar = {
+        let vis = WINDOW_VISIBLE.lock().unwrap();
+        let ids = WINDOW_IDS.lock().unwrap();
+        match (vis.as_ref(), ids.as_ref()) {
+            (Some(vm), Some(im)) => vm.iter().any(|(w, v)| {
+                *v && *w != nswin && im.get(w).is_some_and(|&id| menubar::has_menubar(id))
+            }),
+            _ => false,
+        }
+    };
+    if other_visible_has_menubar {
+        let has_workspace_cuelist = NIB_WINDOW_CONTROLS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&nswin))
+            .is_some_and(|v| v.iter().any(|c| c.class_name == "CueListOutlineView"));
+        if !has_workspace_cuelist {
+            return false;
         }
     }
     true
