@@ -4023,7 +4023,14 @@ fn is_cue_list_outline_view(tv: usize) -> bool {
     if ds != 0 && is_valid_ptr(ds) {
         let dcls = unsafe { *(ds as *const *const ObjcClass) } as usize;
         if let Some(dname) = macho_class_name(dcls) {
-            if dname.contains("Toolbox") || dname.contains("Settings") || dname.contains("Launcher") {
+            if dname.contains("Toolbox")
+                || dname.contains("Settings")
+                || dname.contains("Launcher")
+                || dname.contains("Warnings")
+                || dname.contains("LightPatch")
+                || dname.contains("LightDefinition")
+                || dname.contains("NetworkPatch")
+            {
                 return false;
             }
         }
@@ -8107,12 +8114,16 @@ pub fn pump_x11_events() -> usize {
                         .map(|m| m.values().sum())
                         .unwrap_or(0);
                     dispatch_view_event(down_view, sel, ev_ptr);
-                    let tvs: Vec<usize> = TABLE_DATASOURCES
+                    let all_tvs: Vec<usize> = TABLE_DATASOURCES
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .map(|m| m.keys().copied().filter(|&tv| is_cue_list_outline_view(tv)).collect())
+                        .map(|m| m.keys().copied().collect())
                         .unwrap_or_default();
+                    let tvs: Vec<usize> = all_tvs
+                        .into_iter()
+                        .filter(|&tv| is_cue_list_outline_view(tv))
+                        .collect();
                     for tv in tvs {
                         let _ = reload_outline_view_rows(tv);
                     }
