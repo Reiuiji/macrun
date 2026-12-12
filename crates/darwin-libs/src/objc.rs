@@ -4033,7 +4033,7 @@ fn reload_outline_view_rows(tv: usize) -> bool {
             items.push(item);
             let qnum = read_guest_string_prop(item, c"qNumber");
             let qname = {
-                let n = read_guest_string_prop(item, c"qName");
+                let n = read_guest_string_prop(item, c"displayName");
                 if !n.is_empty() { n } else { read_guest_string_prop(item, c"listName") }
             };
             let qtype = read_guest_string_prop(item, c"qType");
@@ -5270,6 +5270,15 @@ fn render_dirty_nib_windows() {
         } else {
             None
         };
+        if let Some((_, iy, _, ih)) = inspector_rect {
+            let default_sy = ((h as f64 - (iy + ih)).round() as i32 - 5).clamp(165, (h as i32 - 90).max(190));
+            WORKSPACE_SPLIT_Y
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .entry(nswin)
+                .or_insert(default_sy);
+        }
         let cue_bar_y_range: Option<(f64, f64)> = if has_cue_list {
             let mut min_y = f64::INFINITY;
             let mut max_y = f64::NEG_INFINITY;
@@ -5558,7 +5567,11 @@ fn render_dirty_nib_windows() {
                         fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 6, pry - 5, 12, 3, [0xCC, 0xC8, 0xC8, 0xFF]);
                     }
                     if has_cue_list && c.class_name == "InspectorContainerView" && rw >= 200 {
-                        fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 6, pry - 4, 12, 3, [0xCC, 0xC8, 0xC8, 0xFF]);
+                        let dragging = *ACTIVE_SPLIT_DRAG.lock().unwrap() == Some(nswin);
+                        if dragging {
+                            fill_rect_bgra(&mut pixels, w, h, 0, pry - 3, w as i32, 2, [0xFF, 0x84, 0x0A, 0xFF]);
+                        }
+                        fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 8, pry - 4, 16, 3, if dragging { [0xFF, 0xFF, 0xFF, 0xFF] } else { [0xCC, 0xC8, 0xC8, 0xFF] });
                     }
                     let is_table = c.class_name.contains("TableView")
                         || c.class_name.contains("OutlineView")
@@ -5919,6 +5932,40 @@ fn render_dirty_nib_windows() {
                             let sw = ((w as i32) - sx - 12).max(200);
                             fill_rect_bgra(&mut pixels, w, h, sx, 8, sw, 24, [0x38, 0x35, 0x35, 0xFF]);
                             stroke_rect_bgra(&mut pixels, w, h, sx, 8, sw, 24, [0x4C, 0x48, 0x48, 0xFF]);
+                            let standby_display = if c.title.contains("no cue on standby") {
+                                OUTLINE_ROW_DISPLAY
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .and_then(|m| {
+                                        m.iter().find_map(|(&tv, rows)| {
+                                            if rows.is_empty() {
+                                                return None;
+                                            }
+                                            let sr = TABLE_SELECTED_ROW
+                                                .lock()
+                                                .unwrap()
+                                                .as_ref()
+                                                .and_then(|sm| sm.get(&tv).copied())
+                                                .unwrap_or((rows.len() - 1) as isize);
+                                            let r = rows.get(sr.max(0) as usize).or_else(|| rows.last())?;
+                                            let nm = if r.name.is_empty() {
+                                                if r.is_group { "(Untitled Group Cue)" } else { "(Untitled Cue)" }
+                                            } else {
+                                                r.name.as_str()
+                                            };
+                                            Some(format!("{} • {}", r.number, nm))
+                                        })
+                                    })
+                                    .unwrap_or_else(|| c.title.clone())
+                            } else {
+                                c.title.clone()
+                            };
+                            let sb_col = if standby_display.contains("no cue on standby") {
+                                [0xB4, 0xB0, 0xB0, 0xFF]
+                            } else {
+                                [0xF0, 0xF0, 0xF4, 0xFF]
+                            };
                             darwin_gui::coretext::draw_text_bgra(
                                 &mut pixels,
                                 w,
@@ -5926,8 +5973,8 @@ fn render_dirty_nib_windows() {
                                 sx + 10,
                                 24,
                                 12.5,
-                                [0xB4, 0xB0, 0xB0, 0xFF],
-                                &c.title,
+                                sb_col,
+                                &standby_display,
                             );
                         } else if has_cue_list && ry >= (h as i32) - 36 && c.title.contains("cue") {
                             let approx_w = (c.title.len() as i32) * 7;
@@ -7629,7 +7676,7 @@ pub fn pump_x11_events() -> usize {
                         .unwrap()
                         .as_ref()
                         .and_then(|m| m.get(&nswin).copied())
-                        .is_some_and(|sy| (y - sy).abs() <= 10);
+                        .is_some_and(|sy| (y - sy).abs() <= 16);
                     if hit_split {
                         *ACTIVE_SPLIT_DRAG.lock().unwrap() = Some(nswin);
                         continue;
