@@ -3956,6 +3956,7 @@ struct OutlineRowDisplay {
 }
 static OUTLINE_ROW_ITEMS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 static OUTLINE_ROW_DISPLAY: Mutex<Option<HashMap<usize, Vec<OutlineRowDisplay>>>> = Mutex::new(None);
+static OUTLINE_EXPANDED_ITEMS: Mutex<Option<HashMap<usize, HashSet<usize>>>> = Mutex::new(None);
 
 thread_local! {
     static SELECT_ROW_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -12100,6 +12101,179 @@ pub extern "C" fn objc_msg_send_builtin(
                 .unwrap_or(-1);
             idx as *mut c_void
         }
+        // --- Xcode 27.2 AppKit NSOutlineView.h / NSTableView.h contract methods ---
+        "numberOfSelectedRows" => {
+            let tv = self_obj as usize;
+            let count = TABLE_SELECTED_INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&tv).copied())
+                .and_then(|iset| INDEX_SETS.lock().unwrap().as_ref().and_then(|m| m.get(&iset).map(|v| v.len())))
+                .unwrap_or_else(|| {
+                    let sr = TABLE_SELECTED_ROW
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&tv).copied())
+                        .unwrap_or(-1);
+                    if sr >= 0 { 1 } else { 0 }
+                });
+            count as *mut c_void
+        }
+        "isRowSelected:" => {
+            let tv = self_obj as usize;
+            let row = a1 as usize;
+            let selected = TABLE_SELECTED_INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&tv).copied())
+                .and_then(|iset| INDEX_SETS.lock().unwrap().as_ref().and_then(|m| m.get(&iset).map(|v| v.contains(&row))))
+                .unwrap_or_else(|| {
+                    TABLE_SELECTED_ROW
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&tv).copied())
+                        == Some(row as isize)
+                });
+            (if selected { 1usize } else { 0usize }) as *mut c_void
+        }
+        "deselectAll:" => {
+            let tv = self_obj as usize;
+            TABLE_SELECTED_ROW.lock().unwrap().get_or_insert_with(HashMap::new).insert(tv, -1);
+            let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            INDEX_SETS.lock().unwrap().get_or_insert_with(HashMap::new).insert(iset as usize, Vec::new());
+            TABLE_SELECTED_INDEX_SETS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tv, iset as usize);
+            if let Some(win) = VIEW_TO_WINDOW.lock().unwrap().as_ref().and_then(|m| m.get(&tv).copied()) {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "deselectRow:" => {
+            let tv = self_obj as usize;
+            let row = a1 as usize;
+            let prev_iset = TABLE_SELECTED_INDEX_SETS.lock().unwrap().as_ref().and_then(|m| m.get(&tv).copied());
+            let mut cur = prev_iset
+                .and_then(|p| INDEX_SETS.lock().unwrap().as_ref().and_then(|m| m.get(&p).cloned()))
+                .unwrap_or_default();
+            cur.retain(|&r| r != row);
+            let first = cur.first().map(|&r| r as isize).unwrap_or(-1);
+            TABLE_SELECTED_ROW.lock().unwrap().get_or_insert_with(HashMap::new).insert(tv, first);
+            let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            INDEX_SETS.lock().unwrap().get_or_insert_with(HashMap::new).insert(iset as usize, cur);
+            TABLE_SELECTED_INDEX_SETS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tv, iset as usize);
+            if let Some(win) = VIEW_TO_WINDOW.lock().unwrap().as_ref().and_then(|m| m.get(&tv).copied()) {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "levelForItem:" | "levelForRow:" => 0usize as *mut c_void,
+        "parentForItem:" => core::ptr::null_mut(),
+        "childIndexForItem:" => {
+            let item = a1 as usize;
+            let idx = OUTLINE_ROW_ITEMS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|v| v.iter().position(|&p| p == item))
+                .map(|i| i as isize)
+                .unwrap_or(-1);
+            idx as *mut c_void
+        }
+        "isItemExpanded:" => {
+            let tv = self_obj as usize;
+            let item = a1 as usize;
+            let exp = OUTLINE_EXPANDED_ITEMS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&tv))
+                .is_some_and(|set| set.contains(&item));
+            (if exp { 1usize } else { 0usize }) as *mut c_void
+        }
+        "expandItem:" | "expandItem:expandChildren:" => {
+            let tv = self_obj as usize;
+            let item = a1 as usize;
+            if item != 0 {
+                OUTLINE_EXPANDED_ITEMS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .entry(tv)
+                    .or_default()
+                    .insert(item);
+                post_ns_notification("NSOutlineViewItemDidExpandNotification", self_obj);
+                reload_outline_view_rows(tv);
+                if let Some(win) = VIEW_TO_WINDOW.lock().unwrap().as_ref().and_then(|m| m.get(&tv).copied()) {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "collapseItem:" | "collapseItem:collapseChildren:" => {
+            let tv = self_obj as usize;
+            let item = a1 as usize;
+            if item != 0 {
+                if let Some(set) = OUTLINE_EXPANDED_ITEMS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&tv)) {
+                    set.remove(&item);
+                }
+                post_ns_notification("NSOutlineViewItemDidCollapseNotification", self_obj);
+                reload_outline_view_rows(tv);
+                if let Some(win) = VIEW_TO_WINDOW.lock().unwrap().as_ref().and_then(|m| m.get(&tv).copied()) {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "numberOfColumns" => {
+            let n = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|md| md.columns.len()))
+                .unwrap_or(0);
+            n.max(1) as *mut c_void
+        }
+        "tableColumns" => {
+            let n = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|md| md.columns.len()))
+                .unwrap_or(0);
+            let mut cols: Vec<*const c_void> = Vec::with_capacity(n);
+            for _ in 0..n {
+                cols.push(objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void) as *const c_void);
+            }
+            cf::cf_array_create(core::ptr::null(), cols.as_ptr(), cols.len() as isize, core::ptr::null())
+        }
+        "columnWithIdentifier:" => {
+            let id = cf::read_cf_string(a1).unwrap_or_default();
+            let idx = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|md| md.columns.iter().position(|(t, _)| t.eq_ignore_ascii_case(&id)))
+                .map(|i| i as isize)
+                .unwrap_or(-1);
+            idx as *mut c_void
+        }
+        "rowViewAtRow:makeIfNecessary:" | "viewAtColumn:row:makeIfNecessary:" => {
+            objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void)
+        }
+        "beginUpdates" => core::ptr::null_mut(),
+        "endUpdates" | "noteNumberOfRowsChanged" | "reloadDataForRowIndexes:columnIndexes:" => {
+            let tv = self_obj as usize;
+            let _ = reload_outline_view_rows(tv);
+            if let Some(win) = VIEW_TO_WINDOW.lock().unwrap().as_ref().and_then(|m| m.get(&tv).copied()) {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
         "reloadItem:" | "reloadItem:reloadChildren:" | "insertItemsAtIndexes:inParent:withAnimation:" | "removeItemsAtIndexes:inParent:withAnimation:" | "moveItemAtIndex:inParent:toIndex:inParent:" => {
             let tv = self_obj as usize;
             reload_outline_view_rows(tv);
@@ -18424,5 +18598,33 @@ mod tests {
         assert_eq!(AV_PLAYER_PLAYING.lock().unwrap().as_ref().and_then(|m| m.get(&(player as usize)).copied()), Some(true));
         let _ = msg_send0(player, c"pause");
         assert_eq!(AV_PLAYER_PLAYING.lock().unwrap().as_ref().and_then(|m| m.get(&(player as usize)).copied()), Some(false));
+
+        // Xcode 27.2 AppKit NSOutlineView / NSTableView contract tests
+        let ov = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+        let item0 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        let item1 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        OUTLINE_ROW_ITEMS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(ov as usize, vec![item0 as usize, item1 as usize]);
+        assert_eq!(msg_send1(ov, sel_register_name(c"itemAtRow:".as_ptr()), 1usize as *mut c_void), item1);
+        assert_eq!(msg_send1(ov, sel_register_name(c"rowForItem:".as_ptr()), item1) as isize, 1);
+        assert_eq!(msg_send1(ov, sel_register_name(c"childIndexForItem:".as_ptr()), item0) as isize, 0);
+        assert_eq!(msg_send0(ov, c"numberOfSelectedRows") as usize, 0);
+        let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        INDEX_SETS.lock().unwrap().get_or_insert_with(HashMap::new).insert(iset as usize, vec![1]);
+        let f_sel: extern "C" fn(*mut c_void, *const c_char, *mut c_void, u8) =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        f_sel(ov, sel_register_name(c"selectRowIndexes:byExtendingSelection:".as_ptr()), iset, 0);
+        assert_eq!(msg_send0(ov, c"numberOfSelectedRows") as usize, 1);
+        assert_eq!(msg_send1(ov, sel_register_name(c"isRowSelected:".as_ptr()), 1usize as *mut c_void) as usize, 1);
+        assert_eq!(msg_send1(ov, sel_register_name(c"isRowSelected:".as_ptr()), 0usize as *mut c_void) as usize, 0);
+        let _ = msg_send1(ov, sel_register_name(c"expandItem:".as_ptr()), item0);
+        assert_eq!(msg_send1(ov, sel_register_name(c"isItemExpanded:".as_ptr()), item0) as usize, 1);
+        let _ = msg_send1(ov, sel_register_name(c"collapseItem:".as_ptr()), item0);
+        assert_eq!(msg_send1(ov, sel_register_name(c"isItemExpanded:".as_ptr()), item0) as usize, 0);
+        let _ = msg_send1(ov, sel_register_name(c"deselectRow:".as_ptr()), 1usize as *mut c_void);
+        assert_eq!(msg_send0(ov, c"numberOfSelectedRows") as usize, 0);
     }
 }
