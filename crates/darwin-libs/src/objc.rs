@@ -524,6 +524,7 @@ static TEXT_PLACEHOLDERS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(Non
 static POPUP_ITEMS: Mutex<Option<HashMap<usize, Vec<(String, isize)>>>> = Mutex::new(None);
 /// `NSPopUpButton` selected index: popup_ptr -> index.
 static POPUP_SELECTED: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static VIEW_MENUS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 /// Per-window first responder (focused NSTextField / NSTextView / NSTableView).
 static WINDOW_FIRST_RESPONDER: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 /// `NSButton` state (0 = Off, 1 = On, -1 = Mixed).
@@ -7042,6 +7043,28 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
             mark_window_dirty(nswin);
             return true;
         }
+        let attached_menu = VIEW_MENUS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&btn.view).copied())
+            .filter(|&m| m != 0);
+        if let Some(menu_ptr) = attached_menu {
+            if let Some(wid) = win_id_for_window(nswin) {
+                let inset = darwin_gui::x11_backend::window_top_inset(wid) as i32;
+                menubar::open_context_menu(
+                    nswin,
+                    wid,
+                    menu_ptr,
+                    x as i32,
+                    (h - cocoa_y) as i32 + inset,
+                    notify_menu_will_open,
+                    notify_menu_did_close,
+                );
+                mark_window_dirty(nswin);
+                return true;
+            }
+        }
         if btn.class_name.contains("PopUpButton") {
             let count = POPUP_ITEMS
                 .lock()
@@ -7122,7 +7145,6 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
             (tbl.y + tbl.h - hdr_h) - cocoa_y
         };
         if offset_from_top >= 0.0 {
-            let row = (offset_from_top / 24.0).floor() as usize;
             let mut target_tv = tbl.view;
             let mut row_count = TABLE_ROW_COUNT
                 .lock()
@@ -7136,6 +7158,36 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                     row_count = live_rows.len();
                 }
             }
+            let tbl_ds_or_del = TABLE_DATASOURCES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&target_tv).copied())
+                .or_else(|| {
+                    WINDOW_DELEGATES
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&target_tv).copied())
+                })
+                .unwrap_or(0);
+            if row_count == 0 && tbl_ds_or_del != 0 && is_valid_ptr(tbl_ds_or_del) {
+                let nrows_sel = sel_register_name(c"numberOfRowsInTableView:".as_ptr());
+                let nrows_imp = resolve_macho_imp(tbl_ds_or_del as *mut c_void, nrows_sel);
+                if nrows_imp != 0 {
+                    let nf: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> isize =
+                        unsafe { core::mem::transmute(nrows_imp) };
+                    let n = nf(tbl_ds_or_del as *mut c_void, nrows_sel, target_tv as *mut c_void);
+                    if n > 0 && n < 10000 {
+                        row_count = n as usize;
+                        TABLE_ROW_COUNT
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(HashMap::new)
+                            .insert(target_tv, row_count);
+                    }
+                }
+            }
             if row_count == 0 {
                 row_count = TABLE_ROW_TEXTS
                     .lock()
@@ -7143,6 +7195,33 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                     .as_ref()
                     .and_then(|m| m.get(&tbl.view).map(|v| v.len()))
                     .unwrap_or(0);
+            }
+            // Compute clicked row using delegate tableView:heightOfRow: when implemented
+            let mut row = (offset_from_top / 24.0).floor() as usize;
+            let tbl_del = WINDOW_DELEGATES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&target_tv).copied())
+                .unwrap_or(tbl_ds_or_del);
+            if row_count > 0 && row_count <= 200 && tbl_del != 0 && is_valid_ptr(tbl_del) {
+                let h_sel = sel_register_name(c"tableView:heightOfRow:".as_ptr());
+                let h_imp = resolve_macho_imp(tbl_del as *mut c_void, h_sel);
+                if h_imp != 0 {
+                    let hf: extern "C" fn(*mut c_void, *const c_char, *mut c_void, isize) -> f64 =
+                        unsafe { core::mem::transmute(h_imp) };
+                    let mut acc = 0.0f64;
+                    row = row_count;
+                    for r in 0..row_count {
+                        let rh = hf(tbl_del as *mut c_void, h_sel, target_tv as *mut c_void, r as isize);
+                        let step = if rh.is_finite() && rh >= 8.0 && rh <= 200.0 { rh } else { 24.0 };
+                        if offset_from_top < acc + step {
+                            row = r;
+                            break;
+                        }
+                        acc += step;
+                    }
+                }
             }
             if row < row_count {
                 TABLE_CLICKED_ROW
@@ -7156,12 +7235,39 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                     .get_or_insert_with(HashMap::new)
                     .insert(target_tv, row as isize);
                 *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
-                let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                let mut iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
                 INDEX_SETS
                     .lock()
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
                     .insert(iset as usize, vec![row]);
+                if tbl_del != 0 && is_valid_ptr(tbl_del) {
+                    let prop_sel = sel_register_name(c"tableView:selectionIndexesForProposedSelection:".as_ptr());
+                    let prop_imp = resolve_macho_imp(tbl_del as *mut c_void, prop_sel);
+                    if prop_imp != 0 {
+                        let pf: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
+                            unsafe { core::mem::transmute(prop_imp) };
+                        let approved = pf(tbl_del as *mut c_void, prop_sel, target_tv as *mut c_void, iset);
+                        if !approved.is_null() {
+                            iset = approved;
+                        }
+                    }
+                    // QLab SettingsController: containerForRow: + setSelectedContainer:
+                    let cfr_sel = sel_register_name(c"containerForRow:".as_ptr());
+                    let cfr_imp = resolve_macho_imp(tbl_del as *mut c_void, cfr_sel);
+                    let ssc_sel = sel_register_name(c"setSelectedContainer:".as_ptr());
+                    let ssc_imp = resolve_macho_imp(tbl_del as *mut c_void, ssc_sel);
+                    if cfr_imp != 0 && ssc_imp != 0 {
+                        let cfr_fn: extern "C" fn(*mut c_void, *const c_char, isize) -> *mut c_void =
+                            unsafe { core::mem::transmute(cfr_imp) };
+                        let cont = cfr_fn(tbl_del as *mut c_void, cfr_sel, row as isize);
+                        if !cont.is_null() {
+                            let ssc_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                                unsafe { core::mem::transmute(ssc_imp) };
+                            ssc_fn(tbl_del as *mut c_void, ssc_sel, cont);
+                        }
+                    }
+                }
                 let sel_rows = sel_register_name(c"selectRowIndexes:byExtendingSelection:".as_ptr());
                 let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, u8) =
                     unsafe { core::mem::transmute(objc_msg_send as *const ()) };
@@ -7966,20 +8072,79 @@ fn attach_menubar_to_eligible_windows() {
             .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect())
             .unwrap_or_default()
     };
+    let visible_set: HashSet<usize> = WINDOW_VISIBLE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|m| m.iter().filter(|(_, v)| **v).map(|(&k, _)| k).collect())
+        .unwrap_or_default();
+    let mut any_visible_has_menubar = win_list
+        .iter()
+        .any(|(nswin, wid)| visible_set.contains(nswin) && menubar::has_menubar(*wid));
     for (nswin, wid) in win_list {
+        if !visible_set.contains(&nswin) {
+            continue;
+        }
         let mask = window_style_mask(nswin);
         let is_panel =
             objc_opt_is_kind_of_class(nswin as *const c_void, (&raw const OBJC_CLASS_NSPANEL) as *const c_void)
                 != 0;
-        if menubar::window_eligible_for_menubar(mask, is_panel) {
-            if !menubar::has_menubar(wid) {
-                menubar::mark_window_has_menubar(wid);
-                darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
-                mark_window_dirty(nswin);
-            }
+        if !any_visible_has_menubar && menubar::window_eligible_for_menubar(mask, is_panel) {
+            menubar::mark_window_has_menubar(wid);
+            darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
+            mark_window_dirty(nswin);
+            any_visible_has_menubar = true;
+        }
+        if menubar::has_menubar(wid) {
             if let Some((w, _)) = darwin_gui::x11_backend::window_content_size(wid) {
                 menubar::draw_menubar_for_window(wid, w);
             }
+        }
+    }
+}
+
+fn sync_primary_menubar_on_show(nswin: usize) {
+    if menubar::main_menu() == 0 {
+        return;
+    }
+    let Some(wid) = win_id_for_window(nswin) else {
+        return;
+    };
+    if menubar::has_menubar(wid) {
+        return;
+    }
+    let mask = window_style_mask(nswin);
+    let is_panel =
+        objc_opt_is_kind_of_class(nswin as *const c_void, (&raw const OBJC_CLASS_NSPANEL) as *const c_void)
+            != 0;
+    if !menubar::window_eligible_for_menubar(mask, is_panel) {
+        return;
+    }
+    let visible_wids: Vec<(usize, u64)> = {
+        let vis = WINDOW_VISIBLE.lock().unwrap();
+        let ids = WINDOW_IDS.lock().unwrap();
+        match (vis.as_ref(), ids.as_ref()) {
+            (Some(vm), Some(im)) => vm
+                .iter()
+                .filter(|(w, v)| **v && **w != nswin)
+                .filter_map(|(w, _)| im.get(w).map(|&id| (*w, id)))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    if visible_wids.iter().any(|(_, other_wid)| menubar::has_menubar(*other_wid)) {
+        return;
+    }
+    menubar::mark_window_has_menubar(wid);
+    darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
+}
+
+fn sync_primary_menubar_on_hide(nswin: usize) {
+    if let Some(wid) = win_id_for_window(nswin) {
+        if menubar::has_menubar(wid) {
+            menubar::unmark_window_menubar(wid);
+            darwin_gui::x11_backend::set_window_top_inset(wid, 0);
+            attach_menubar_to_eligible_windows();
         }
     }
 }
@@ -11915,6 +12080,14 @@ pub extern "C" fn objc_msg_send_builtin(
         "menu" => {
             if is_ns_menu(self_obj) {
                 self_obj
+            } else if let Some(m) = VIEW_MENUS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|map| map.get(&(self_obj as usize)).copied())
+                .filter(|&m| m != 0)
+            {
+                m as *mut c_void
             } else {
                 menubar::item_parent_menu(self_obj as usize) as *mut c_void
             }
@@ -12078,6 +12251,12 @@ pub extern "C" fn objc_msg_send_builtin(
             if sname == "setMainMenu:" || is_nsapp(self_obj) {
                 menubar::set_main_menu(a1 as usize);
                 attach_menubar_to_eligible_windows();
+            } else if !self_obj.is_null() {
+                VIEW_MENUS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(self_obj as usize, a1 as usize);
             }
             core::ptr::null_mut()
         }
@@ -12106,17 +12285,7 @@ pub extern "C" fn objc_msg_send_builtin(
                 .get_or_insert_with(HashMap::new)
                 .insert(self_obj as usize, r);
             let is_popup = (style_mask & menubar::NS_WINDOW_STYLE_MASK_TITLED) == 0;
-            let is_panel = objc_opt_is_kind_of_class(
-                self_obj as *const c_void,
-                (&raw const OBJC_CLASS_NSPANEL) as *const c_void,
-            ) != 0;
-            let use_menubar = menubar::main_menu() != 0
-                && menubar::window_eligible_for_menubar(style_mask, is_panel);
-            let top_inset = if use_menubar {
-                menubar::MENU_BAR_HEIGHT
-            } else {
-                0
-            };
+            let top_inset = 0u32;
             let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, top_inset);
             let win_id = darwin_gui::x11_backend::create_window_ex(
                 x11_x,
@@ -12133,9 +12302,6 @@ pub extern "C" fn objc_msg_send_builtin(
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
                     .insert(self_obj as usize, win_id);
-                if use_menubar {
-                    menubar::mark_window_has_menubar(win_id);
-                }
             }
             self_obj
         }
@@ -12436,6 +12602,11 @@ pub extern "C" fn objc_msg_send_builtin(
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(self_obj as usize, show);
+            if show {
+                sync_primary_menubar_on_show(self_obj as usize);
+            } else {
+                sync_primary_menubar_on_hide(self_obj as usize);
+            }
             if let Some(wid) = win_id_for_window(self_obj as usize) {
                 if show {
                     darwin_gui::x11_backend::show_window(wid);
@@ -12468,6 +12639,7 @@ pub extern "C" fn objc_msg_send_builtin(
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(self_obj as usize, true);
+            sync_primary_menubar_on_show(self_obj as usize);
             if let Some(wid) = win_id_for_window(self_obj as usize) {
                 darwin_gui::x11_backend::show_window(wid);
             }
@@ -12484,6 +12656,7 @@ pub extern "C" fn objc_msg_send_builtin(
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(self_obj as usize, true);
+            sync_primary_menubar_on_show(self_obj as usize);
             if let Some(wid) = win_id_for_window(self_obj as usize) {
                 darwin_gui::x11_backend::show_window(wid);
             }
@@ -12500,6 +12673,7 @@ pub extern "C" fn objc_msg_send_builtin(
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(self_obj as usize, false);
+            sync_primary_menubar_on_hide(self_obj as usize);
             if let Some(wid) = win_id_for_window(self_obj as usize) {
                 darwin_gui::x11_backend::hide_window(wid);
             }
@@ -12509,6 +12683,50 @@ pub extern "C" fn objc_msg_send_builtin(
                 let kw = KEY_WINDOW.load(Ordering::Acquire);
                 if kw != 0 {
                     mark_window_dirty(kw);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "performClose:" => {
+            let target_win = if win_id_for_window(self_obj as usize).is_some() {
+                self_obj as usize
+            } else {
+                KEY_WINDOW.load(Ordering::Acquire)
+            };
+            if target_win != 0 {
+                let del = WINDOW_DELEGATES
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&target_win).copied());
+                let should_close = if let Some(d) = del {
+                    let sel = sel_register_name(c"windowShouldClose:".as_ptr());
+                    let imp = resolve_macho_imp(d as *mut c_void, sel);
+                    if imp != 0 {
+                        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> u8 =
+                            unsafe { core::mem::transmute(imp) };
+                        f(d as *mut c_void, sel, target_win as *mut c_void) != 0
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if should_close {
+                    post_ns_notification("NSWindowWillCloseNotification", target_win as *mut c_void);
+                    invoke_window_delegate_sel(target_win, c"windowWillClose:");
+                    WINDOW_VISIBLE
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(target_win, false);
+                    sync_primary_menubar_on_hide(target_win);
+                    if let Some(wid) = win_id_for_window(target_win) {
+                        darwin_gui::x11_backend::hide_window(wid);
+                    }
+                    if KEY_WINDOW.load(Ordering::Acquire) == target_win {
+                        set_key_window(0);
+                    }
                 }
             }
             core::ptr::null_mut()
