@@ -7008,12 +7008,13 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
     }
 
     // 2. Check Button / SegmentedControl / PopUpButton / Checkbox
+    let has_cue_list = controls.iter().any(|c| c.class_name == "CueListOutlineView");
     if let Some(btn) = controls
         .iter()
         .rev()
         .find(|c| {
             let cy_top = h - (c.y + c.h);
-            let is_cue_bar = cy_top >= 56.0 && cy_top <= 98.0 && !c.class_name.contains("GoButton");
+            let is_cue_bar = has_cue_list && cy_top >= 56.0 && cy_top <= 98.0 && !c.class_name.contains("GoButton");
             let (hit_y_lo, hit_y_hi) = if is_cue_bar {
                 (h - 98.0, h - 74.0)
             } else {
@@ -8081,29 +8082,60 @@ fn attach_menubar_to_eligible_windows() {
         .as_ref()
         .map(|m| m.iter().filter(|(_, v)| **v).map(|(&k, _)| k).collect())
         .unwrap_or_default();
-    let mut any_visible_has_menubar = win_list
-        .iter()
-        .any(|(nswin, wid)| visible_set.contains(nswin) && menubar::has_menubar(*wid));
     for (nswin, wid) in win_list {
         if !visible_set.contains(&nswin) {
             continue;
         }
-        let mask = window_style_mask(nswin);
-        let is_panel =
-            objc_opt_is_kind_of_class(nswin as *const c_void, (&raw const OBJC_CLASS_NSPANEL) as *const c_void)
-                != 0;
-        if !any_visible_has_menubar && menubar::window_eligible_for_menubar(mask, is_panel) {
-            menubar::mark_window_has_menubar(wid);
-            darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
-            mark_window_dirty(nswin);
-            any_visible_has_menubar = true;
-        }
-        if menubar::has_menubar(wid) {
+        if is_primary_menubar_window(nswin) {
+            if !menubar::has_menubar(wid) {
+                menubar::mark_window_has_menubar(wid);
+                darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
+                mark_window_dirty(nswin);
+            }
             if let Some((w, _)) = darwin_gui::x11_backend::window_content_size(wid) {
                 menubar::draw_menubar_for_window(wid, w);
             }
         }
     }
+}
+
+fn is_primary_menubar_window(nswin: usize) -> bool {
+    let mask = window_style_mask(nswin);
+    let is_panel =
+        objc_opt_is_kind_of_class(nswin as *const c_void, (&raw const OBJC_CLASS_NSPANEL) as *const c_void)
+            != 0;
+    if !menubar::window_eligible_for_menubar(mask, is_panel) {
+        return false;
+    }
+    // Exclude utility/HUD windows (NSWindowStyleMaskUtilityWindow=1<<4, HUD=1<<13)
+    if (mask & ((1 << 4) | (1 << 13))) != 0 {
+        return false;
+    }
+    // Exclude secondary settings / prefs / inspector / warnings / audition / editor / patch windows
+    if let Some(del) = WINDOW_DELEGATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&nswin).copied())
+    {
+        let cptr = object_get_class_name(del as *const *const ObjcClass);
+        if !cptr.is_null() {
+            let dcls = unsafe { CStr::from_ptr(cptr) }.to_string_lossy();
+            if dcls.contains("Settings")
+                || dcls.contains("Prefs")
+                || dcls.contains("Preferences")
+                || dcls.contains("Inspector")
+                || dcls.contains("Warnings")
+                || dcls.contains("Audition")
+                || dcls.contains("Status")
+                || dcls.contains("Editor")
+                || dcls.contains("Patch")
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn sync_primary_menubar_on_show(nswin: usize) {
@@ -8113,33 +8145,17 @@ fn sync_primary_menubar_on_show(nswin: usize) {
     let Some(wid) = win_id_for_window(nswin) else {
         return;
     };
-    if menubar::has_menubar(wid) {
-        return;
-    }
-    let mask = window_style_mask(nswin);
-    let is_panel =
-        objc_opt_is_kind_of_class(nswin as *const c_void, (&raw const OBJC_CLASS_NSPANEL) as *const c_void)
-            != 0;
-    if !menubar::window_eligible_for_menubar(mask, is_panel) {
-        return;
-    }
-    let visible_wids: Vec<(usize, u64)> = {
-        let vis = WINDOW_VISIBLE.lock().unwrap();
-        let ids = WINDOW_IDS.lock().unwrap();
-        match (vis.as_ref(), ids.as_ref()) {
-            (Some(vm), Some(im)) => vm
-                .iter()
-                .filter(|(w, v)| **v && **w != nswin)
-                .filter_map(|(w, _)| im.get(w).map(|&id| (*w, id)))
-                .collect(),
-            _ => Vec::new(),
+    if !is_primary_menubar_window(nswin) {
+        if menubar::has_menubar(wid) {
+            menubar::unmark_window_menubar(wid);
+            darwin_gui::x11_backend::set_window_top_inset(wid, 0);
         }
-    };
-    if visible_wids.iter().any(|(_, other_wid)| menubar::has_menubar(*other_wid)) {
         return;
     }
-    menubar::mark_window_has_menubar(wid);
-    darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
+    if !menubar::has_menubar(wid) {
+        menubar::mark_window_has_menubar(wid);
+        darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
+    }
     if let Some((w, _)) = darwin_gui::x11_backend::window_content_size(wid) {
         menubar::draw_menubar_for_window(wid, w);
     }
