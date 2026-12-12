@@ -386,7 +386,13 @@ macro_rules! for_each_extra_class {
             (OBJC_CLASS_SCSTREAMCONFIGURATION, OBJC_META_SCSTREAMCONFIGURATION, "SCStreamConfiguration", c"SCStreamConfiguration", "_OBJC_CLASS_$_SCStreamConfiguration"),
             (OBJC_CLASS_SCCONTENTFILTER, OBJC_META_SCCONTENTFILTER, "SCContentFilter", c"SCContentFilter", "_OBJC_CLASS_$_SCContentFilter"),
             (OBJC_CLASS_MLMODEL, OBJC_META_MLMODEL, "MLModel", c"MLModel", "_OBJC_CLASS_$_MLModel"),
-            (OBJC_CLASS_CLLOCATION, OBJC_META_CLLOCATION, "CLLocation", c"CLLocation", "_OBJC_CLASS_$_CLLocation")
+            (OBJC_CLASS_CLLOCATION, OBJC_META_CLLOCATION, "CLLocation", c"CLLocation", "_OBJC_CLASS_$_CLLocation"),
+            // SwiftUI & Combine base classes
+            (OBJC_CLASS_NSHOSTINGVIEW, OBJC_META_NSHOSTINGVIEW, "NSHostingView", c"NSHostingView", "_OBJC_CLASS_$_NSHostingView"),
+            (OBJC_CLASS_NSHOSTINGCONTROLLER, OBJC_META_NSHOSTINGCONTROLLER, "NSHostingController", c"NSHostingController", "_OBJC_CLASS_$_NSHostingController"),
+            (OBJC_CLASS_ANYCANCELLABLE, OBJC_META_ANYCANCELLABLE, "AnyCancellable", c"AnyCancellable", "_OBJC_CLASS_$_AnyCancellable"),
+            (OBJC_CLASS_PASSTHROUGHSUBJECT, OBJC_META_PASSTHROUGHSUBJECT, "PassthroughSubject", c"PassthroughSubject", "_OBJC_CLASS_$_PassthroughSubject"),
+            (OBJC_CLASS_CURRENTVALUESUBJECT, OBJC_META_CURRENTVALUESUBJECT, "CurrentValueSubject", c"CurrentValueSubject", "_OBJC_CLASS_$_CurrentValueSubject")
         }
     };
 }

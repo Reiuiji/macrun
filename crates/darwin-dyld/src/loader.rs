@@ -451,6 +451,77 @@ pub fn is_macho_file(path: &Path) -> bool {
     )
 }
 
+/// Explicit per-library override mode for swapping between Rust native thunks (`Native`)
+/// and real Apple/open-source Mach-O binaries installed in a prefix (`Macho`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibOverrideMode {
+    /// Force macrun's Rust native thunk / Linux host bridge even if a prefix Mach-O exists.
+    Native,
+    /// Force loading the real Mach-O binary from the prefix (including core boundary libs).
+    Macho,
+}
+
+fn match_lib_override_entry(install_name: &str, base: &str, key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() {
+        return false;
+    }
+    let base_no_ext = base.strip_suffix(".dylib").unwrap_or(base);
+    install_name.eq_ignore_ascii_case(k)
+        || base.eq_ignore_ascii_case(k)
+        || base_no_ext.eq_ignore_ascii_case(k)
+        || install_name.contains(&format!("/{k}.framework/"))
+}
+
+/// Resolve an explicit override for `install_name` from `MACRUN_LIB_OVERRIDES`
+/// (e.g. `libswiftCore=native,Foundation=macho`) or `<prefix>/macrun_lib_overrides.conf`.
+pub fn lookup_lib_override(install_name: &str, prefix_root: Option<&Path>) -> Option<LibOverrideMode> {
+    let base = Path::new(install_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(install_name);
+
+    let parse_mode = |val: &str| match val.trim().to_ascii_lowercase().as_str() {
+        "native" | "rust" | "builtin" | "thunk" => Some(LibOverrideMode::Native),
+        "macho" | "apple" | "prefix" | "external" => Some(LibOverrideMode::Macho),
+        _ => None,
+    };
+
+    // 1. Environment variable takes precedence: MACRUN_LIB_OVERRIDES="libA=native,libB=macho"
+    if let Ok(env_val) = std::env::var("MACRUN_LIB_OVERRIDES") {
+        for entry in env_val.split(',') {
+            if let Some((k, v)) = entry.split_once('=') {
+                if match_lib_override_entry(install_name, base, k) {
+                    if let Some(m) = parse_mode(v) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Prefix-persistent config: <prefix>/macrun_lib_overrides.conf
+    if let Some(root) = prefix_root {
+        let cfg = root.join("macrun_lib_overrides.conf");
+        if let Ok(text) = std::fs::read_to_string(&cfg) {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    if match_lib_override_entry(install_name, base, k) {
+                        if let Some(m) = parse_mode(v) {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolve a system/runtime library (such as `/usr/lib/swift/libswiftCore.dylib` or a third-party
 /// open-source Darwin Mach-O library) if a real Mach-O binary is installed inside `prefix_root`.
 /// Abstract text markers and missing files return `None` so execution falls back to native thunks.
@@ -465,26 +536,32 @@ pub fn resolve_prefix_system_macho(
     if !is_system_dylib(install_name) {
         return None;
     }
-    if let Ok(filter) = std::env::var("MACRUN_OVERRIDE_DYLIBS") {
-        let filter = filter.trim();
-        if !filter.is_empty() {
-            let base = Path::new(install_name)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(install_name);
-            let allowed = filter.split(',').any(|tok| {
-                let t = tok.trim();
-                !t.is_empty() && (install_name.contains(t) || base.eq_ignore_ascii_case(t))
-            });
-            if !allowed {
-                return None;
+    let explicit_override = lookup_lib_override(install_name, Some(root));
+    if explicit_override == Some(LibOverrideMode::Native) {
+        return None;
+    }
+    if explicit_override != Some(LibOverrideMode::Macho) {
+        if let Ok(filter) = std::env::var("MACRUN_OVERRIDE_DYLIBS") {
+            let filter = filter.trim();
+            if !filter.is_empty() {
+                let base = Path::new(install_name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(install_name);
+                let allowed = filter.split(',').any(|tok| {
+                    let t = tok.trim();
+                    !t.is_empty() && (install_name.contains(t) || base.eq_ignore_ascii_case(t))
+                });
+                if !allowed {
+                    return None;
+                }
             }
         }
-    }
-    if is_core_boundary_dylib(install_name)
-        && std::env::var_os("MACRUN_OVERRIDE_CORE_SYSTEM").is_none()
-    {
-        return None;
+        if is_core_boundary_dylib(install_name)
+            && std::env::var_os("MACRUN_OVERRIDE_CORE_SYSTEM").is_none()
+        {
+            return None;
+        }
     }
     if let Some(stripped) = install_name.strip_prefix('/') {
         let candidate = root.join(stripped);
@@ -1253,6 +1330,47 @@ mod tests {
         assert_eq!(
             resolve_prefix_system_macho("/usr/lib/swift/libswiftos.dylib", Some(&root)),
             Some(local_lib.canonicalize().unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lib_override_swaps_between_native_and_macho() {
+        let root = std::env::temp_dir().join(format!(
+            "macrun_lib_override_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("usr/lib/swift")).unwrap();
+
+        let swift_core = root.join("usr/lib/swift/libswiftCore.dylib");
+        fs::write(&swift_core, b"\xcf\xfa\xed\xfe\x07\x00\x00\x01").unwrap();
+        let core_sys = root.join("usr/lib/libSystem.B.dylib");
+        fs::write(&core_sys, b"\xcf\xfa\xed\xfe\x07\x00\x00\x01").unwrap();
+
+        // Force libswiftCore -> native (Rust) and libSystem.B -> macho (Apple/prefix)
+        fs::write(
+            root.join("macrun_lib_overrides.conf"),
+            "libswiftCore=native\nlibSystem.B=macho\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            lookup_lib_override("/usr/lib/swift/libswiftCore.dylib", Some(&root)),
+            Some(LibOverrideMode::Native)
+        );
+        assert_eq!(
+            resolve_prefix_system_macho("/usr/lib/swift/libswiftCore.dylib", Some(&root)),
+            None
+        );
+        assert_eq!(
+            lookup_lib_override("/usr/lib/libSystem.B.dylib", Some(&root)),
+            Some(LibOverrideMode::Macho)
+        );
+        assert_eq!(
+            resolve_prefix_system_macho("/usr/lib/libSystem.B.dylib", Some(&root)),
+            Some(core_sys.canonicalize().unwrap())
         );
 
         let _ = fs::remove_dir_all(&root);

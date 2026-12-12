@@ -594,6 +594,7 @@ impl ExecutionBackend for X86_64NativeBackend {
 
         let argc = c_args.len() as c_int;
         let argv = argv_ptrs.as_ptr();
+        darwin_libs::set_darwin_argc_argv(argc, argv as *mut *const c_char);
         let envp = envp_ptrs.as_ptr();
         let apple = apple_ptrs.as_ptr();
 

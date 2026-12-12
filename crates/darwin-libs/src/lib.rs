@@ -5168,6 +5168,17 @@ static DARWIN_ARGV0: &CStr = c"macrun";
 static mut DARWIN_ARGV_STORAGE: [*const c_char; 2] = [DARWIN_ARGV0.as_ptr(), core::ptr::null()];
 static mut DARWIN_ARGV_PTR: *mut *const c_char = &raw mut DARWIN_ARGV_STORAGE as *mut *const c_char;
 
+/// Populate `_NSGetArgc()` / `_NSGetArgv()` with the guest executable's real `argc`/`argv`
+/// before entering `LC_MAIN` (required by Rust `std::env::args()` and Swift `CommandLine.arguments`).
+pub fn set_darwin_argc_argv(argc: c_int, argv: *mut *const c_char) {
+    unsafe {
+        DARWIN_ARGC_CELL = argc;
+        if !argv.is_null() {
+            DARWIN_ARGV_PTR = argv;
+        }
+    }
+}
+
 extern "C" fn darwin_ns_get_argc() -> *mut c_int {
     &raw mut DARWIN_ARGC_CELL
 }

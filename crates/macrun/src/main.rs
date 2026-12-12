@@ -172,6 +172,61 @@ fn cmd_tiers(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_iso(args: Vec<String>) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!("usage: macrun iso <inspect|list> <macos.iso> [filter]");
+        return ExitCode::FAILURE;
+    }
+    let sub = args[0].as_str();
+    let iso = PathBuf::from(&args[1]);
+    match sub {
+        "inspect" => match darwin_prefix::tiers::inspect_macos_iso(&iso) {
+            Some(info) => {
+                println!("ISO:           {}", info.path);
+                println!("Size:          {:.2} GiB", (info.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
+                println!("Installer App: {}", info.installer_app.as_deref().unwrap_or("(not detected)"));
+                println!("SharedSupport: {}", if info.has_shared_support_dmg { "present (SharedSupport.dmg)" } else { "not found" });
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("failed to inspect ISO '{}' (ensure 7z is installed)", iso.display());
+                ExitCode::FAILURE
+            }
+        },
+        "list" => {
+            let filter = args.get(2).map(|s| s.to_ascii_lowercase());
+            match std::process::Command::new("7z").args(["l"]).arg(&iso).output() {
+                Ok(out) if out.status.success() => {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let mut shown = 0usize;
+                    for line in txt.lines() {
+                        if let Some(ref f) = filter {
+                            if !line.to_ascii_lowercase().contains(f) {
+                                continue;
+                            }
+                        }
+                        println!("{line}");
+                        shown += 1;
+                        if shown >= 100 {
+                            println!("... (truncated at 100 matching lines)");
+                            break;
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                _ => {
+                    eprintln!("failed to list ISO '{}' via 7z", iso.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: macrun iso <inspect|list> <macos.iso> [filter]");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_doctor(args: Vec<String>) -> ExitCode {
     let mut explicit_prefix: Option<PathBuf> = None;
     let mut target: Option<String> = None;
@@ -528,8 +583,75 @@ fn cmd_libs(mut args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        "override" | "overrides" => {
+            let cfg_path = prefix.root.join("macrun_lib_overrides.conf");
+            let mut entries: Vec<(String, String)> = std::fs::read_to_string(&cfg_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| {
+                    let t = l.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        return None;
+                    }
+                    let (k, v) = t.split_once('=')?;
+                    Some((k.trim().to_string(), v.trim().to_string()))
+                })
+                .collect();
+
+            if positional.is_empty() || positional[0] == "list" {
+                println!("Library overrides in {} ({}):", cfg_path.display(), entries.len());
+                if entries.is_empty() {
+                    println!("  (none — auto: prefix Mach-O for Swift/3rd-party, Rust native for system ABI)");
+                } else {
+                    for (k, v) in &entries {
+                        println!("  {k:<32} = {v}");
+                    }
+                }
+                println!("\nTip: swap any library with `macrun libs override [--prefix <dir>] <lib> <native|macho|auto>`");
+                println!("     or per-run via `MACRUN_LIB_OVERRIDES=\"libswiftCore=native,Foundation=macho\"`");
+                return ExitCode::SUCCESS;
+            }
+
+            let (lib, mode) = if positional[0] == "set" && positional.len() >= 3 {
+                (positional[1].clone(), positional[2].to_ascii_lowercase())
+            } else if positional.len() >= 2 {
+                (positional[0].clone(), positional[1].to_ascii_lowercase())
+            } else {
+                eprintln!("usage: macrun libs override [--prefix <dir>] [list | <lib> <native|macho|auto>]");
+                return ExitCode::FAILURE;
+            };
+
+            entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&lib));
+            match mode.as_str() {
+                "auto" | "default" | "reset" | "remove" => {
+                    println!("Reset override for '{lib}' to auto");
+                }
+                "native" | "rust" | "builtin" | "thunk" => {
+                    entries.push((lib.clone(), "native".to_string()));
+                    println!("Set '{lib}' -> native (macrun Rust/host-bridge)");
+                }
+                "macho" | "apple" | "prefix" => {
+                    entries.push((lib.clone(), "macho".to_string()));
+                    println!("Set '{lib}' -> macho (prefix Apple/open-source Mach-O)");
+                }
+                _ => {
+                    eprintln!("invalid override mode '{mode}' (expected native, macho, or auto)");
+                    return ExitCode::FAILURE;
+                }
+            }
+            let _ = std::fs::create_dir_all(&prefix.root);
+            let mut out = String::from("# macrun per-library swap overrides (native = Rust, macho = prefix Mach-O)\n");
+            for (k, v) in &entries {
+                out.push_str(&format!("{k}={v}\n"));
+            }
+            if let Err(e) = std::fs::write(&cfg_path, out) {
+                eprintln!("failed to write {}: {e}", cfg_path.display());
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!("usage: macrun libs <list|install|remove> [--prefix <dir>] [--from-file <path>] [<lib-id>]");
+            eprintln!("usage: macrun libs <list|install|remove|override> [--prefix <dir>] [--from-file <path>] [<lib-id>]");
             ExitCode::FAILURE
         }
     }
@@ -2225,6 +2347,7 @@ fn main() -> ExitCode {
     match sub.as_str() {
         "doctor" => cmd_doctor(args),
         "tiers" => cmd_tiers(args),
+        "iso" => cmd_iso(args),
         "analyze" => cmd_analyze(args),
         "settings" => cmd_settings(args),
         "ui" => cmd_ui(args),

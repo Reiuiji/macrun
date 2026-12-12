@@ -678,6 +678,94 @@ pub fn pipewire_available() -> bool {
     *AVAIL.get_or_init(|| !dlopen_any(&[c"libpipewire-0.3.so.0", c"libpipewire-0.3.so"]).is_null())
 }
 
+/// Decode a single video frame at `time_secs` into BGRA8888 pixels via host `ffmpeg`.
+pub fn decode_video_frame_bgra(path: &str, time_secs: f64, width: u32, height: u32) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            &format!("{:.3}", time_secs.max(0.0)),
+            "-i",
+            path,
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={width}:{height}"),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < expected {
+        return None;
+    }
+    Some(out.stdout[..expected].to_vec())
+}
+
+/// Decode a video frame directly into a `CGImageRef` for `AVAssetImageGenerator` / video cue thumbnails.
+pub fn decode_video_frame_to_cgimage(path: &str, time_secs: f64, width: u32, height: u32) -> *mut c_void {
+    let Some(bgra) = decode_video_frame_bgra(path, time_secs, width, height) else {
+        return core::ptr::null_mut();
+    };
+    darwin_gui::coregraphics::cg_image_create_from_bgra(width, height, &bgra)
+}
+
+/// Enumerate Linux host audio output devices from `/proc/asound/cards` + PipeWire.
+pub fn list_host_audio_devices() -> Vec<String> {
+    let mut devs = Vec::new();
+    if pipewire_available() {
+        devs.push("PipeWire Default Audio Output".to_string());
+    }
+    if let Ok(cards) = std::fs::read_to_string("/proc/asound/cards") {
+        for line in cards.lines() {
+            let t = line.trim();
+            if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if let Some((_, rest)) = t.split_once("]: ") {
+                    devs.push(rest.trim().to_string());
+                }
+            }
+        }
+    }
+    devs
+}
+
+/// Enumerate Linux host ALSA sequencer MIDI ports from `/proc/asound/seq/clients`.
+pub fn list_host_midi_ports() -> Vec<String> {
+    let mut ports = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/asound/seq/clients") {
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("Port ") {
+                if let Some(q1) = rest.find('"') {
+                    if let Some(q2) = rest[q1 + 1..].find('"') {
+                        ports.push(rest[q1 + 1..q1 + 1 + q2].to_string());
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// Returns true when opt-in Metal->Vulkan GPU bridging is enabled (`MACRUN_ENABLE_METAL_VULKAN=1`).
+pub fn metal_vulkan_enabled() -> bool {
+    std::env::var("MACRUN_ENABLE_METAL_VULKAN")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Return the primary Vulkan GPU name for `-[MTLDevice name]` when Vulkan is available.
+pub fn default_metal_gpu_name() -> Option<String> {
+    enumerate_vulkan_gpus().into_iter().next().map(|g| g.name)
+}
+
 // ============================================================================
 // Tier 4: Accelerate BLAS / LAPACK (`cblas_dgemm`, `dgesv_`)
 // ============================================================================
@@ -1083,10 +1171,71 @@ pub extern "C" fn darwin_nw_retain(obj: *mut c_void) -> *mut c_void {
 }
 pub extern "C" fn darwin_nw_release(_obj: *mut c_void) {}
 
+// ============================================================================
+// Tier 0: Darwin libSystem math/locale helpers (`___isfinited`, `___fpclassifyd`, `___mb_cur_max`, `_getprogname`)
+// ============================================================================
+
+pub extern "C" fn darwin_isfinited(x: f64) -> c_int {
+    if x.is_finite() { 1 } else { 0 }
+}
+
+pub extern "C" fn darwin_isfinitef(x: f32) -> c_int {
+    if x.is_finite() { 1 } else { 0 }
+}
+
+pub extern "C" fn darwin_fpclassifyd(x: f64) -> c_int {
+    use core::num::FpCategory;
+    match x.classify() {
+        FpCategory::Nan => 1,       // FP_NAN
+        FpCategory::Infinite => 2,  // FP_INFINITE
+        FpCategory::Zero => 3,      // FP_ZERO
+        FpCategory::Normal => 4,    // FP_NORMAL
+        FpCategory::Subnormal => 5, // FP_SUBNORMAL
+    }
+}
+
+pub extern "C" fn darwin_fpclassifyf(x: f32) -> c_int {
+    use core::num::FpCategory;
+    match x.classify() {
+        FpCategory::Nan => 1,
+        FpCategory::Infinite => 2,
+        FpCategory::Zero => 3,
+        FpCategory::Normal => 4,
+        FpCategory::Subnormal => 5,
+    }
+}
+
+pub extern "C" fn darwin_mb_cur_max() -> c_int {
+    4 // UTF-8 max multibyte length
+}
+
+pub extern "C" fn darwin_mb_cur_max_l(_loc: *const c_void) -> c_int {
+    4
+}
+
+pub extern "C" fn darwin_getprogname() -> *const c_char {
+    static PROG: OnceLock<std::ffi::CString> = OnceLock::new();
+    PROG.get_or_init(|| {
+        let name = std::env::args()
+            .next()
+            .and_then(|s| std::path::Path::new(&s).file_name().map(|f| f.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "macrun".to_string());
+        std::ffi::CString::new(name).unwrap_or_else(|_| std::ffi::CString::new("macrun").unwrap())
+    })
+    .as_ptr()
+}
+
 pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
     reg.insert("_CC_SHA1", darwin_cc_sha1 as *const () as usize);
     reg.insert("_CC_SHA512", darwin_cc_sha512 as *const () as usize);
     reg.insert("_SecRandomCopyBytes", darwin_sec_random_copy_bytes as *const () as usize);
+    reg.insert("___isfinited", darwin_isfinited as *const () as usize);
+    reg.insert("___isfinitef", darwin_isfinitef as *const () as usize);
+    reg.insert("___fpclassifyd", darwin_fpclassifyd as *const () as usize);
+    reg.insert("___fpclassifyf", darwin_fpclassifyf as *const () as usize);
+    reg.insert("___mb_cur_max", darwin_mb_cur_max as *const () as usize);
+    reg.insert("____mb_cur_max_l", darwin_mb_cur_max_l as *const () as usize);
+    reg.insert("_getprogname", darwin_getprogname as *const () as usize);
     reg.insert("_cblas_dgemm", darwin_cblas_dgemm as *const () as usize);
     reg.insert("_dgesv_", darwin_dgesv as *const () as usize);
     reg.insert("_CGImageSourceCreateWithData", darwin_cg_image_source_create_with_data as *const () as usize);
@@ -1384,5 +1533,34 @@ mod tests {
         let mon = darwin_nw_path_monitor_create();
         assert!(!mon.is_null());
         assert_eq!(darwin_nw_path_get_status(mon), 1);
+    }
+
+    #[test]
+    fn next_wave_ffmpeg_video_frame_decode_and_audio_midi_discovery() {
+        let tmp = std::env::temp_dir().join(format!("macrun_vid_test_{}.mp4", std::process::id()));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=32x24:d=0.2",
+                "-pix_fmt", "yuv420p",
+                tmp.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                let probe = probe_media_file(tmp.to_str().unwrap()).expect("ffprobe duration");
+                assert!(probe.duration_secs > 0.0);
+                assert!(probe.nb_streams >= 1);
+                let cg = decode_video_frame_to_cgimage(tmp.to_str().unwrap(), 0.0, 32, 24);
+                assert!(!cg.is_null(), "FFmpeg frame should decode into CGImageRef");
+                assert_eq!(darwin_gui::coregraphics::cg_image_get_width(cg), 32);
+                assert_eq!(darwin_gui::coregraphics::cg_image_get_height(cg), 24);
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+
+        let audio = list_host_audio_devices();
+        assert!(!audio.is_empty(), "should discover at least PipeWire or ALSA audio device");
+        let _midi = list_host_midi_ports();
     }
 }
