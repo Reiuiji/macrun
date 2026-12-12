@@ -5252,19 +5252,16 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
             parent_h
         };
 
-        // Fit oversized dynamically-inserted nib subtrees (e.g. QLab's 1514x632 editView inside 880x590).
+        // Fit oversized dynamically-inserted nib subtrees horizontally, but never squish vertically:
+        // keep 1:1 vertical scale and top-align oversized containers so top decks/toolbars/headers
+        // never compress or overlap when the window is tiled or resized shorter.
         let (local_sx, local_sy) = if depth > 0 && parent_w > 40.0 && parent_h > 40.0 {
             let fx = if raw_w * sx > parent_w * 1.05 {
                 parent_w / raw_w
             } else {
                 sx
             };
-            let fy = if raw_h * sy > parent_h * 1.05 {
-                parent_h / raw_h
-            } else {
-                sy
-            };
-            (fx, fy)
+            (fx, sy)
         } else {
             (sx, sy)
         };
@@ -5272,6 +5269,8 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
         let ax = ox + rect.origin.x * sx;
         let ay = if is_table_doc && raw_h >= parent_h - 1.0 {
             oy
+        } else if depth > 0 && !parent_flipped && parent_h > 40.0 && raw_h * local_sy > parent_h * 1.05 {
+            oy + parent_h - raw_h * local_sy
         } else if parent_flipped {
             oy + parent_h - (rect.origin.y * sy + raw_h * local_sy)
         } else {
@@ -5355,7 +5354,10 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                         visited,
                         depth + 1,
                     );
+                    let tab_x = ax + (ti as f64) * tab_w;
                     for entry in &mut out[prev_len..] {
+                        entry.x = tab_x;
+                        entry.w = tab_w;
                         entry.y = ay;
                         entry.h = ah;
                     }
