@@ -68,3 +68,7 @@ macrun inspect --prefix ~/mac-bottles/atem "C:\macrun-apps\ATEM Software Control
 # Run a Mach-O binary, .app bundle, or .macrun.exe shortcut
 macrun run --prefix ~/mac-bottles/atem --verbose "C:\macrun-apps\ATEM Software Control.macrun.exe"
 ```
+
+## License
+
+This project is licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE.txt).

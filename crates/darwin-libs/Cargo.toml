@@ -2,6 +2,7 @@
 name = "darwin-libs"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Native ABI thunks for macOS libSystem.B.dylib and umbrella libraries"
 
 [dependencies]

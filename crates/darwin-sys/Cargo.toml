@@ -2,6 +2,7 @@
 name = "darwin-sys"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Pure-userspace Darwin BSD syscall, Mach trap, port table, sysctl, and path translation layer"
 
 [dependencies]

@@ -2,6 +2,7 @@
 name = "darwin-exec"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Execution backends (x86_64 native via Linux Syscall User Dispatch, arm64 seam)"
 
 [dependencies]
