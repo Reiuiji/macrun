@@ -4006,42 +4006,8 @@ fn is_cue_list_outline_view(tv: usize) -> bool {
     if tv == 0 || !is_valid_ptr(tv) {
         return false;
     }
-    if let Some(meta) = NIB_VIEW_META.lock().unwrap().as_ref().and_then(|m| m.get(&tv).cloned()) {
-        if meta.class_name.contains("Toolbox") || meta.class_name.contains("Settings") {
-            return false;
-        }
-        if meta.class_name.contains("CueList") || meta.class_name == "NSOutlineView" {
-            return true;
-        }
-    }
-    let ds = TABLE_DATASOURCES
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&tv).copied())
-        .unwrap_or(0);
-    if ds != 0 && is_valid_ptr(ds) {
-        let dcls = unsafe { *(ds as *const *const ObjcClass) } as usize;
-        if let Some(dname) = macho_class_name(dcls) {
-            if dname.contains("Toolbox")
-                || dname.contains("Settings")
-                || dname.contains("Launcher")
-                || dname.contains("Warnings")
-                || dname.contains("LightPatch")
-                || dname.contains("LightDefinition")
-                || dname.contains("NetworkPatch")
-            {
-                return false;
-            }
-        }
-    }
-    let cls = unsafe { *(tv as *const *const ObjcClass) } as usize;
-    if let Some(name) = macho_class_name(cls) {
-        if name.contains("Toolbox") || name.contains("Settings") {
-            return false;
-        }
-    }
-    true
+    let sel = sel_register_name(c"cueForIndex:".as_ptr());
+    resolve_macho_imp(tv as *mut c_void, sel) != 0
 }
 
 fn looks_like_qlab_toolbox_rows(rows: &[OutlineRowDisplay]) -> bool {
@@ -4210,6 +4176,78 @@ fn draw_qlab_cue_inspector(
 
 /// Populate `OUTLINE_ROW_ITEMS` and `OUTLINE_ROW_DISPLAY` from an `NSOutlineView`'s real dataSource.
 fn reload_outline_view_rows(tv: usize) -> bool {
+    if tv != 0 && is_valid_ptr(tv) {
+        let cfi_sel = sel_register_name(c"cueForIndex:".as_ptr());
+        let cfi_imp = resolve_macho_imp(tv as *mut c_void, cfi_sel);
+        if cfi_imp != 0 {
+            let cfi_fn: extern "C" fn(*mut c_void, *const c_char, isize) -> *mut c_void =
+                unsafe { core::mem::transmute(cfi_imp) };
+            let mut items = Vec::new();
+            let mut rows = Vec::new();
+            for i in 0..256isize {
+                let item = cfi_fn(tv as *mut c_void, cfi_sel, i) as usize;
+                if item == 0 || !is_valid_ptr(item) {
+                    break;
+                }
+                items.push(item);
+                let qnum = read_guest_string_prop(item, c"qNumber");
+                let qname = {
+                    let n = read_guest_string_prop(item, c"displayName");
+                    if !n.is_empty() { n } else { read_guest_string_prop(item, c"listName") }
+                };
+                let qtype = read_guest_string_prop(item, c"qType");
+                let pre_w = read_guest_f64_prop(item, c"preWait");
+                let dur = read_guest_f64_prop(item, c"duration");
+                let post_w = read_guest_f64_prop(item, c"postWait");
+                rows.push(OutlineRowDisplay {
+                    number: if qnum.is_empty() { format!("{}", i + 1) } else { qnum },
+                    name: qname,
+                    target: String::new(),
+                    pre_wait: format_cue_time(pre_w),
+                    duration: format_cue_time(dur),
+                    post_wait: format_cue_time(post_w),
+                    is_group: qtype.eq_ignore_ascii_case("Group"),
+                });
+            }
+            let count = items.len();
+            if std::env::var_os("MACRUN_TRACE_OUTLINE").is_some() {
+                eprintln!("[macrun-outline] CueListOutlineView tv=0x{tv:x} cueForIndex count={count}");
+            }
+            // Sync QLab's real selectedCue if available
+            let sc_sel = sel_register_name(c"selectedCue".as_ptr());
+            let sc_imp = resolve_macho_imp(tv as *mut c_void, sc_sel);
+            if sc_imp != 0 {
+                let sc_fn: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+                    unsafe { core::mem::transmute(sc_imp) };
+                let sel_cue = sc_fn(tv as *mut c_void, sc_sel) as usize;
+                if sel_cue != 0 {
+                    if let Some(idx) = items.iter().position(|&it| it == sel_cue) {
+                        TABLE_SELECTED_ROW
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(HashMap::new)
+                            .insert(tv, idx as isize);
+                    }
+                }
+            }
+            TABLE_ROW_COUNT
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(tv, count);
+            OUTLINE_ROW_ITEMS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(tv, items);
+            OUTLINE_ROW_DISPLAY
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(tv, rows);
+            return true;
+        }
+    }
     let ds = TABLE_DATASOURCES
         .lock()
         .unwrap()
@@ -6911,6 +6949,22 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                     unsafe { core::mem::transmute(objc_msg_send as *const ()) };
                 f(target_tv as *mut c_void, sel_rows, iset, 0);
                 let is_outline = tbl.class_name.contains("OutlineView");
+                if is_cue_list_outline_view(target_tv) {
+                    let cfi_sel = sel_register_name(c"cueForIndex:".as_ptr());
+                    let cfi_imp = resolve_macho_imp(target_tv as *mut c_void, cfi_sel);
+                    let sc_sel = sel_register_name(c"selectCue:".as_ptr());
+                    let sc_imp = resolve_macho_imp(target_tv as *mut c_void, sc_sel);
+                    if cfi_imp != 0 && sc_imp != 0 {
+                        let cfi_fn: extern "C" fn(*mut c_void, *const c_char, isize) -> *mut c_void =
+                            unsafe { core::mem::transmute(cfi_imp) };
+                        let cue = cfi_fn(target_tv as *mut c_void, cfi_sel, row as isize);
+                        if !cue.is_null() {
+                            let sc_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                                unsafe { core::mem::transmute(sc_imp) };
+                            sc_fn(target_tv as *mut c_void, sc_sel, cue);
+                        }
+                    }
+                }
                 notify_table_selection_changed(target_tv, is_outline);
                 dispatch_control_action(tbl.action, tbl.target, target_tv);
                 mark_window_dirty(nswin);
@@ -8134,12 +8188,19 @@ pub fn pump_x11_events() -> usize {
                         .map(|m| m.values().sum())
                         .unwrap_or(0);
                     dispatch_view_event(down_view, sel, ev_ptr);
-                    let all_tvs: Vec<usize> = TABLE_DATASOURCES
+                    let mut all_tvs: Vec<usize> = TABLE_DATASOURCES
                         .lock()
                         .unwrap()
                         .as_ref()
                         .map(|m| m.keys().copied().collect())
                         .unwrap_or_default();
+                    if let Some(m) = NIB_VIEW_META.lock().unwrap().as_ref() {
+                        for (&v, md) in m {
+                            if md.class_name == "CueListOutlineView" && !all_tvs.contains(&v) {
+                                all_tvs.push(v);
+                            }
+                        }
+                    }
                     let tvs: Vec<usize> = all_tvs
                         .into_iter()
                         .filter(|&tv| is_cue_list_outline_view(tv))
