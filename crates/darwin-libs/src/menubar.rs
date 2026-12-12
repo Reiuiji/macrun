@@ -417,6 +417,48 @@ pub fn menu_item_with_tag(menu_ptr: usize, tag: isize) -> usize {
     0
 }
 
+pub fn menu_item_with_title(menu_ptr: usize, title: &str) -> usize {
+    let items = menu_items(menu_ptr);
+    let ig = MENU_ITEMS.lock().unwrap();
+    let Some(imap) = ig.as_ref() else {
+        return 0;
+    };
+    for item_ptr in items {
+        if imap.get(&item_ptr).is_some_and(|it| it.title == title) {
+            return item_ptr;
+        }
+    }
+    0
+}
+
+pub fn menu_index_of_item_with_title(menu_ptr: usize, title: &str) -> isize {
+    let items = menu_items(menu_ptr);
+    let ig = MENU_ITEMS.lock().unwrap();
+    let Some(imap) = ig.as_ref() else {
+        return -1;
+    };
+    for (idx, item_ptr) in items.into_iter().enumerate() {
+        if imap.get(&item_ptr).is_some_and(|it| it.title == title) {
+            return idx as isize;
+        }
+    }
+    -1
+}
+
+pub fn menu_index_of_item_with_represented_object(menu_ptr: usize, obj: usize) -> isize {
+    let items = menu_items(menu_ptr);
+    let ig = MENU_ITEMS.lock().unwrap();
+    let Some(imap) = ig.as_ref() else {
+        return -1;
+    };
+    for (idx, item_ptr) in items.into_iter().enumerate() {
+        if imap.get(&item_ptr).is_some_and(|it| it.represented_object == obj) {
+            return idx as isize;
+        }
+    }
+    -1
+}
+
 pub fn menu_index_of_item_with_submenu(menu_ptr: usize, submenu_ptr: usize) -> isize {
     if submenu_ptr == 0 {
         return -1;

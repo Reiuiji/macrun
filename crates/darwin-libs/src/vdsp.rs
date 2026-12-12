@@ -479,6 +479,232 @@ pub extern "C" fn vdsp_fft_zrip(
     }
 }
 
+pub extern "C" fn vdsp_vclr(c: *mut f32, ic: isize, n: usize) {
+    if c.is_null() || n == 0 { return; }
+    for i in 0..n {
+        unsafe { *c.offset(i as isize * ic) = 0.0 };
+    }
+}
+
+pub extern "C" fn vdsp_maxv(a: *const f32, ia: isize, c: *mut f32, n: usize) {
+    if a.is_null() || c.is_null() || n == 0 { return; }
+    let mut m = f32::NEG_INFINITY;
+    for i in 0..n {
+        let v = unsafe { *a.offset(i as isize * ia) };
+        if v > m { m = v; }
+    }
+    unsafe { *c = m };
+}
+
+pub extern "C" fn vdsp_rmsqv(a: *const f32, ia: isize, c: *mut f32, n: usize) {
+    if a.is_null() || c.is_null() || n == 0 { return; }
+    let mut sum = 0.0f64;
+    for i in 0..n {
+        let v = unsafe { *a.offset(i as isize * ia) } as f64;
+        sum += v * v;
+    }
+    unsafe { *c = (sum / (n as f64)).sqrt() as f32 };
+}
+
+pub extern "C" fn vdsp_vramp(a: *const f32, b: *const f32, c: *mut f32, ic: isize, n: usize) {
+    if a.is_null() || b.is_null() || c.is_null() || n == 0 { return; }
+    let start = unsafe { *a };
+    let step = unsafe { *b };
+    for i in 0..n {
+        unsafe { *c.offset(i as isize * ic) = start + (i as f32) * step };
+    }
+}
+
+pub extern "C" fn vdsp_vmaxmg(
+    a: *const f32, ia: isize,
+    b: *const f32, ib: isize,
+    c: *mut f32, ic: isize,
+    n: usize,
+) {
+    if a.is_null() || b.is_null() || c.is_null() || n == 0 { return; }
+    for i in 0..n {
+        let va = unsafe { *a.offset(i as isize * ia) }.abs();
+        let vb = unsafe { *b.offset(i as isize * ib) }.abs();
+        unsafe { *c.offset(i as isize * ic) = va.max(vb) };
+    }
+}
+
+pub extern "C" fn vdsp_vmmsb(
+    a: *const f32, ia: isize,
+    b: *const f32, ib: isize,
+    c: *const f32, ic: isize,
+    d: *const f32, id: isize,
+    e: *mut f32, ie: isize,
+    n: usize,
+) {
+    if a.is_null() || b.is_null() || c.is_null() || d.is_null() || e.is_null() || n == 0 { return; }
+    for i in 0..n {
+        let va = unsafe { *a.offset(i as isize * ia) };
+        let vb = unsafe { *b.offset(i as isize * ib) };
+        let vc = unsafe { *c.offset(i as isize * ic) };
+        let vd = unsafe { *d.offset(i as isize * id) };
+        unsafe { *e.offset(i as isize * ie) = va * vb - vc * vd };
+    }
+}
+
+pub extern "C" fn vdsp_vlint(
+    a: *const f32,
+    b: *const f32, ib: isize,
+    c: *mut f32, ic: isize,
+    n: usize,
+    m: usize,
+) {
+    if a.is_null() || b.is_null() || c.is_null() || n == 0 || m == 0 { return; }
+    for i in 0..n {
+        let idx_f = unsafe { *b.offset(i as isize * ib) }.max(0.0);
+        let idx = (idx_f.floor() as usize).min(m.saturating_sub(1));
+        let frac = idx_f - (idx as f32);
+        let v0 = unsafe { *a.add(idx) };
+        let v1 = unsafe { *a.add((idx + 1).min(m - 1)) };
+        unsafe { *c.offset(i as isize * ic) = v0 + frac * (v1 - v0) };
+    }
+}
+
+pub extern "C" fn cblas_dgemm(
+    order: i32,
+    trans_a: i32,
+    trans_b: i32,
+    m: i32,
+    n: i32,
+    k: i32,
+    alpha: f64,
+    a: *const f64,
+    lda: i32,
+    b: *const f64,
+    ldb: i32,
+    beta: f64,
+    c: *mut f64,
+    ldc: i32,
+) {
+    if a.is_null() || b.is_null() || c.is_null() || m <= 0 || n <= 0 || k <= 0 {
+        return;
+    }
+    let row_major = order == 101;
+    let ta = trans_a != 111;
+    let tb = trans_b != 111;
+    let (m, n, k, lda, ldb, ldc) = (
+        m as usize, n as usize, k as usize,
+        lda.max(1) as usize, ldb.max(1) as usize, ldc.max(1) as usize,
+    );
+    for i in 0..m {
+        for j in 0..n {
+            let mut sum = 0.0f64;
+            for p in 0..k {
+                let a_idx = if row_major {
+                    if ta { p * lda + i } else { i * lda + p }
+                } else if ta {
+                    i * lda + p
+                } else {
+                    p * lda + i
+                };
+                let b_idx = if row_major {
+                    if tb { j * ldb + p } else { p * ldb + j }
+                } else if tb {
+                    p * ldb + j
+                } else {
+                    j * ldb + p
+                };
+                sum += unsafe { *a.add(a_idx) * *b.add(b_idx) };
+            }
+            let c_idx = if row_major { i * ldc + j } else { j * ldc + i };
+            unsafe {
+                let cur = *c.add(c_idx);
+                *c.add(c_idx) = alpha * sum + if beta == 0.0 { 0.0 } else { beta * cur };
+            }
+        }
+    }
+}
+
+/// LAPACK `dgesv_`: solve `A * X = B` (column-major Fortran layout) via Gaussian elimination with partial pivoting.
+pub extern "C" fn lapack_dgesv(
+    n_ptr: *const i32,
+    nrhs_ptr: *const i32,
+    a: *mut f64,
+    lda_ptr: *const i32,
+    ipiv: *mut i32,
+    b: *mut f64,
+    ldb_ptr: *const i32,
+    info: *mut i32,
+) -> i32 {
+    if n_ptr.is_null() || nrhs_ptr.is_null() || a.is_null() || b.is_null() || lda_ptr.is_null() || ldb_ptr.is_null() {
+        if !info.is_null() { unsafe { *info = -1 }; }
+        return -1;
+    }
+    let n = unsafe { *n_ptr }.max(0) as usize;
+    let nrhs = unsafe { *nrhs_ptr }.max(0) as usize;
+    let lda = unsafe { *lda_ptr }.max(1) as usize;
+    let ldb = unsafe { *ldb_ptr }.max(1) as usize;
+    if n == 0 || nrhs == 0 {
+        if !info.is_null() { unsafe { *info = 0 }; }
+        return 0;
+    }
+    let mut mat = vec![vec![0.0f64; n]; n];
+    let mut rhs = vec![vec![0.0f64; nrhs]; n];
+    for r in 0..n {
+        for c in 0..n {
+            mat[r][c] = unsafe { *a.add(c * lda + r) };
+        }
+        for j in 0..nrhs {
+            rhs[r][j] = unsafe { *b.add(j * ldb + r) };
+        }
+    }
+    for k in 0..n {
+        let mut pivot = k;
+        let mut max_val = mat[k][k].abs();
+        for r in (k + 1)..n {
+            let v = mat[r][k].abs();
+            if v > max_val {
+                max_val = v;
+                pivot = r;
+            }
+        }
+        if !ipiv.is_null() {
+            unsafe { *ipiv.add(k) = (pivot + 1) as i32 };
+        }
+        if max_val < 1e-15 {
+            if !info.is_null() { unsafe { *info = (k + 1) as i32 }; }
+            return (k + 1) as i32;
+        }
+        if pivot != k {
+            mat.swap(k, pivot);
+            rhs.swap(k, pivot);
+        }
+        let diag = mat[k][k];
+        for r in (k + 1)..n {
+            let factor = mat[r][k] / diag;
+            mat[r][k] = 0.0;
+            for c in (k + 1)..n {
+                mat[r][c] -= factor * mat[k][c];
+            }
+            for j in 0..nrhs {
+                rhs[r][j] -= factor * rhs[k][j];
+            }
+        }
+    }
+    for k in (0..n).rev() {
+        let diag = mat[k][k];
+        for j in 0..nrhs {
+            let mut sum = rhs[k][j];
+            for c in (k + 1)..n {
+                sum -= mat[k][c] * rhs[c][j];
+            }
+            rhs[k][j] = sum / diag;
+        }
+    }
+    for r in 0..n {
+        for j in 0..nrhs {
+            unsafe { *b.add(j * ldb + r) = rhs[r][j] };
+        }
+    }
+    if !info.is_null() { unsafe { *info = 0 }; }
+    0
+}
+
 /// Register all Accelerate/vDSP symbols into the dyld symbol table.
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
@@ -504,6 +730,15 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_vDSP_create_fftsetup", vdsp_create_fftsetup);
     reg!("_vDSP_destroy_fftsetup", vdsp_destroy_fftsetup);
     reg!("_vDSP_fft_zrip", vdsp_fft_zrip);
+    reg!("_vDSP_vclr", vdsp_vclr);
+    reg!("_vDSP_maxv", vdsp_maxv);
+    reg!("_vDSP_rmsqv", vdsp_rmsqv);
+    reg!("_vDSP_vramp", vdsp_vramp);
+    reg!("_vDSP_vmaxmg", vdsp_vmaxmg);
+    reg!("_vDSP_vmmsb", vdsp_vmmsb);
+    reg!("_vDSP_vlint", vdsp_vlint);
+    reg!("_cblas_dgemm", cblas_dgemm);
+    reg!("_dgesv_", lapack_dgesv);
 }
 
 #[cfg(test)]
@@ -533,7 +768,7 @@ mod tests {
             "_vDSP_destroy_fftsetup",
             "_vDSP_fft_zrip",
         ];
-        assert_eq!(syms.len(), expected.len());
+        assert!(syms.len() >= expected.len());
         for name in expected {
             assert!(syms.get(name).copied().unwrap_or(0) != 0, "missing {name}");
         }

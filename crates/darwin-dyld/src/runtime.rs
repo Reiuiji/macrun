@@ -12,7 +12,7 @@ use darwin_macho::MachO;
 
 use crate::loader::{
     ExecRange, LoadedProcess, MappedImage, SymbolResolver, apply_fixups_and_protect_pub,
-    is_system_dylib, map_segments_rw_pub, resolve_dylib_path_pub,
+    is_system_dylib, map_segments_rw_pub, resolve_dylib_path_pub, resolve_prefix_system_macho,
 };
 
 // Handle tag namespaces so Mach-O handles, virtual system-dylib handles, and RTLD_* pseudo-handles never collide.
@@ -189,17 +189,28 @@ pub fn rt_dlopen(path: Option<&str>, mode: c_int) -> usize {
     }
 
     // Virtual system dylibs (e.g. /usr/lib/libSystem.B.dylib, /System/Library/Frameworks/...)
+    // If a real third-party Mach-O override is installed in the prefix (e.g. `/usr/lib/swift/libswiftCore.dylib`),
+    // load it natively instead of returning a virtual thunk handle.
     if is_system_dylib(raw_path) {
-        let mut guard = RUNTIME.lock().unwrap();
-        if let Some(ref mut rt) = *guard {
-            if let Some(pos) = rt.sys_dylib_handles.iter().position(|p| p == raw_path) {
-                return SYSDYLIB_HANDLE_TAG | pos;
+        let has_prefix_macho = {
+            let guard = RUNTIME.lock().unwrap();
+            guard
+                .as_ref()
+                .and_then(|rt| resolve_prefix_system_macho(raw_path, rt.prefix_root.as_deref()))
+                .is_some()
+        };
+        if !has_prefix_macho {
+            let mut guard = RUNTIME.lock().unwrap();
+            if let Some(ref mut rt) = *guard {
+                if let Some(pos) = rt.sys_dylib_handles.iter().position(|p| p == raw_path) {
+                    return SYSDYLIB_HANDLE_TAG | pos;
+                }
+                let idx = rt.sys_dylib_handles.len();
+                rt.sys_dylib_handles.push(raw_path.to_string());
+                return SYSDYLIB_HANDLE_TAG | idx;
             }
-            let idx = rt.sys_dylib_handles.len();
-            rt.sys_dylib_handles.push(raw_path.to_string());
-            return SYSDYLIB_HANDLE_TAG | idx;
+            return SYSDYLIB_HANDLE_TAG;
         }
-        return SYSDYLIB_HANDLE_TAG;
     }
 
     // Resolve path on disk (prefix-aware, @rpath / @executable_path / @loader_path)
@@ -219,13 +230,17 @@ pub fn rt_dlopen(path: Option<&str>, mode: c_int) -> usize {
             return 0;
         };
 
-        let resolved = resolve_dylib_path_pub(
-            raw_path,
-            &rt.exe_dir,
-            &rt.exe_dir,
-            &rt.rpaths,
-            rt.prefix_root.as_deref(),
-        );
+        let resolved = if is_system_dylib(raw_path) {
+            resolve_prefix_system_macho(raw_path, rt.prefix_root.as_deref())
+        } else {
+            resolve_dylib_path_pub(
+                raw_path,
+                &rt.exe_dir,
+                &rt.exe_dir,
+                &rt.rpaths,
+                rt.prefix_root.as_deref(),
+            )
+        };
         let Some(p) = resolved else {
             set_dlerror(format!("dlopen({raw_path}): image not found"));
             return 0;
@@ -295,16 +310,18 @@ pub fn rt_dlopen(path: Option<&str>, mode: c_int) -> usize {
         }
         let loader_dir = cur_path.parent().unwrap_or(&exe_dir).to_path_buf();
         for dep in &macho.dylibs {
-            if is_system_dylib(&dep.name) {
-                continue;
-            }
-            if let Some(dp) = resolve_dylib_path_pub(
-                &dep.name,
-                &exe_dir,
-                &loader_dir,
-                &local_rpaths,
-                prefix_root.as_deref(),
-            ) {
+            let dp_opt = if is_system_dylib(&dep.name) {
+                resolve_prefix_system_macho(&dep.name, prefix_root.as_deref())
+            } else {
+                resolve_dylib_path_pub(
+                    &dep.name,
+                    &exe_dir,
+                    &loader_dir,
+                    &local_rpaths,
+                    prefix_root.as_deref(),
+                )
+            };
+            if let Some(dp) = dp_opt {
                 if visited.insert(dp.clone()) {
                     queue.push_back(dp);
                 }

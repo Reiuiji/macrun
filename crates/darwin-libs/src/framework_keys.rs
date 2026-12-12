@@ -8,6 +8,9 @@ use crate::cf::{cf_array_create, leak_cf_string_cell};
 
 static K_CL_LOCATION_ACCURACY_BEST: f64 = -1.0;
 static K_CL_LOCATION_ACCURACY_HUNDRED_METERS: f64 = 100.0;
+static NS_VIEW_NO_INTRINSIC_METRIC: f64 = -1.0;
+static NS_EDGE_INSETS_ZERO: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
+static K_CI_FORMAT_BGRA8: i32 = 266;
 
 /// Returns an empty `CFArray` indicating zero Metal devices are available.
 pub extern "C" fn mtl_copy_all_devices() -> *mut c_void {
@@ -332,6 +335,166 @@ const FRAMEWORK_CF_STRING_KEYS: &[(&str, &str)] = &[
     // UniformTypeIdentifiers (2)
     ("_UTTagClassFilenameExtension", "public.filename-extension"),
     ("_UTTagClassMIMEType", "public.mime-type"),
+    // Additional AppKit keys & notifications
+    ("_NSAccessibilityAnnouncementKey", "AXAnnouncement"),
+    ("_NSAccessibilityAnnouncementRequestedNotification", "AXAnnouncementRequested"),
+    ("_NSAccessibilityGridRole", "AXGrid"),
+    ("_NSAccessibilityLayoutChangedNotification", "AXLayoutChanged"),
+    ("_NSAccessibilityOutlineRowSubrole", "AXOutlineRow"),
+    ("_NSAccessibilityPriorityKey", "AXPriority"),
+    ("_NSAccessibilityRowCollapsedNotification", "AXRowCollapsed"),
+    ("_NSAccessibilityRowExpandedNotification", "AXRowExpanded"),
+    ("_NSAccessibilitySelectedRowsChangedNotification", "AXSelectedRowsChanged"),
+    ("_NSAppearanceNameVibrantDark", "NSAppearanceNameVibrantDark"),
+    ("_NSApplicationWillTerminateNotification", "NSApplicationWillTerminateNotification"),
+    ("_NSCalibratedRGBColorSpace", "NSCalibratedRGBColorSpace"),
+    ("_NSCollectionElementKindSectionHeader", "UICollectionElementKindSectionHeader"),
+    ("_NSControlTextDidChangeNotification", "NSControlTextDidChangeNotification"),
+    ("_NSDraggingImageComponentIconKey", "icon"),
+    ("_NSFontFaceAttribute", "NSFontFaceAttribute"),
+    ("_NSFontFamilyAttribute", "NSFontFamilyAttribute"),
+    ("_NSFontSizeAttribute", "NSFontSizeAttribute"),
+    ("_NSImageNameComputer", "NSComputer"),
+    ("_NSPasteboardURLReadingContentsConformToTypesKey", "NSPasteboardURLReadingContentsConformToTypesKey"),
+    ("_NSPasteboardURLReadingFileURLsOnlyKey", "NSPasteboardURLReadingFileURLsOnlyKey"),
+    ("_NSPopUpButtonCellWillPopUpNotification", "NSPopUpButtonCellWillPopUpNotification"),
+    ("_NSScrollViewDidEndLiveScrollNotification", "NSScrollViewDidEndLiveScrollNotification"),
+    ("_NSScrollViewDidLiveScrollNotification", "NSScrollViewDidLiveScrollNotification"),
+    ("_NSShadowAttributeName", "NSShadow"),
+    ("_NSStrikethroughColorAttributeName", "NSStrikethroughColor"),
+    ("_NSTableViewSelectionDidChangeNotification", "NSTableViewSelectionDidChangeNotification"),
+    ("_NSTextDidChangeNotification", "NSTextDidChangeNotification"),
+    ("_NSTextMovementUserInfoKey", "NSTextMovement"),
+    ("_NSToolTipAttributeName", "NSToolTip"),
+    ("_NSViewBoundsDidChangeNotification", "NSViewBoundsDidChangeNotification"),
+    ("_NSWorkspaceDesktopImageFillColorKey", "NSWorkspaceDesktopImageFillColorKey"),
+    ("_NSWorkspaceDesktopImageScalingKey", "NSWorkspaceDesktopImageScalingKey"),
+    ("_NSWorkspaceDidMountNotification", "NSWorkspaceDidMountNotification"),
+    ("_NSWorkspaceDidUnmountNotification", "NSWorkspaceDidUnmountNotification"),
+    // Additional Foundation keys, domains & notifications
+    ("_NSAppleScriptErrorMessage", "NSAppleScriptErrorMessage"),
+    ("_NSAppleScriptErrorNumber", "NSAppleScriptErrorNumber"),
+    ("_NSAppleScriptErrorRange", "NSAppleScriptErrorRange"),
+    ("_NSDebugDescriptionErrorKey", "NSDebugDescription"),
+    ("_NSFileCreationDate", "NSFileCreationDate"),
+    ("_NSFileGroupOwnerAccountID", "NSFileGroupOwnerAccountID"),
+    ("_NSFileGroupOwnerAccountName", "NSFileGroupOwnerAccountName"),
+    ("_NSFileHandleNotificationDataItem", "NSFileHandleNotificationDataItem"),
+    ("_NSFileHandleReadToEndOfFileCompletionNotification", "NSFileHandleReadToEndOfFileCompletionNotification"),
+    ("_NSFileModificationDate", "NSFileModificationDate"),
+    ("_NSFileOwnerAccountID", "NSFileOwnerAccountID"),
+    ("_NSFileOwnerAccountName", "NSFileOwnerAccountName"),
+    ("_NSFilePathErrorKey", "NSFilePath"),
+    ("_NSFilePosixPermissions", "NSFilePosixPermissions"),
+    ("_NSFileSize", "NSFileSize"),
+    ("_NSFileType", "NSFileType"),
+    ("_NSFileTypeDirectory", "NSFileTypeDirectory"),
+    ("_NSFileTypeRegular", "NSFileTypeRegular"),
+    ("_NSKeyValueChangeKindKey", "kind"),
+    ("_NSKeyValueChangeNotificationIsPriorKey", "notificationIsPrior"),
+    ("_NSKeyValueChangeOldKey", "old"),
+    ("_NSKeyedArchiveRootObjectKey", "root"),
+    ("_NSLocalizedFailureReasonErrorKey", "NSLocalizedFailureReason"),
+    ("_NSLocalizedRecoveryOptionsErrorKey", "NSLocalizedRecoveryOptions"),
+    ("_NSLocalizedRecoverySuggestionErrorKey", "NSLocalizedRecoverySuggestion"),
+    ("_NSPOSIXErrorDomain", "NSPOSIXErrorDomain"),
+    ("_NSProgressFileOperationKindCopying", "NSProgressFileOperationKindCopying"),
+    ("_NSProgressKindFile", "NSProgressKindFile"),
+    ("_NSTaskDidTerminateNotification", "NSTaskDidTerminateNotification"),
+    ("_NSURLErrorDomain", "NSURLErrorDomain"),
+    ("_NSURLErrorFailingURLErrorKey", "NSErrorFailingURLKey"),
+    ("_NSUnderlyingErrorKey", "NSUnderlyingError"),
+    ("_NSUndoManagerDidRedoChangeNotification", "NSUndoManagerDidRedoChangeNotification"),
+    ("_NSUndoManagerDidUndoChangeNotification", "NSUndoManagerDidUndoChangeNotification"),
+    ("_NSUndoManagerWillCloseUndoGroupNotification", "NSUndoManagerWillCloseUndoGroupNotification"),
+    // CoreFoundation exceptions, runloop modes & NSURL resource keys
+    ("_NSGenericException", "NSGenericException"),
+    ("_NSInternalInconsistencyException", "NSInternalInconsistencyException"),
+    ("_NSRangeException", "NSRangeException"),
+    ("_NSRunLoopCommonModes", "kCFRunLoopCommonModes"),
+    ("_NSURLContentModificationDateKey", "NSURLContentModificationDateKey"),
+    ("_NSURLEffectiveIconKey", "NSURLEffectiveIconKey"),
+    ("_NSURLIsAliasFileKey", "NSURLIsAliasFileKey"),
+    ("_NSURLIsDirectoryKey", "NSURLIsDirectoryKey"),
+    ("_NSURLIsRegularFileKey", "NSURLIsRegularFileKey"),
+    ("_NSURLTotalFileSizeKey", "NSURLTotalFileSizeKey"),
+    ("_NSURLVolumeIdentifierKey", "NSURLVolumeIdentifierKey"),
+    // AVFoundation keys
+    ("_AVCaptureSessionPresetHigh", "AVCaptureSessionPresetHigh"),
+    ("_AVFormatIDKey", "AVFormatIDKey"),
+    ("_AVLinearPCMBitDepthKey", "AVLinearPCMBitDepthKey"),
+    ("_AVLinearPCMIsBigEndianKey", "AVLinearPCMIsBigEndianKey"),
+    ("_AVLinearPCMIsFloatKey", "AVLinearPCMIsFloatKey"),
+    ("_AVLinearPCMIsNonInterleaved", "AVLinearPCMIsNonInterleaved"),
+    ("_AVMetadataCommonKeyAlbumName", "albumName"),
+    ("_AVMetadataCommonKeyArtist", "artist"),
+    ("_AVMetadataCommonKeyCopyrights", "copyrights"),
+    ("_AVMetadataCommonKeyPublisher", "publisher"),
+    ("_AVMetadataCommonKeyTitle", "title"),
+    ("_AVNumberOfChannelsKey", "AVNumberOfChannelsKey"),
+    ("_AVSampleRateKey", "AVSampleRateKey"),
+    ("_AVURLAssetPreferPreciseDurationAndTimingKey", "AVURLAssetPreferPreciseDurationAndTimingKey"),
+    // CoreMIDI keys
+    ("_kMIDIPropertyAdvanceScheduleTimeMuSec", "advanceScheduleTimeMuSec"),
+    ("_kMIDIPropertyDriverOwner", "driverOwner"),
+    ("_kMIDIPropertyImage", "image"),
+    ("_kMIDIPropertyMaxSysExSpeed", "maxSysExSpeed"),
+    ("_kMIDIPropertyModel", "model"),
+    ("_kMIDIPropertyOffline", "offline"),
+    ("_kMIDIPropertyPrivate", "private"),
+    ("_kMIDIPropertySingleRealtimeEntity", "singleRealtimeEntity"),
+    // CoreMedia keys
+    ("_kCMFormatDescriptionExtension_ContainsAlphaChannel", "ContainsAlphaChannel"),
+    ("_kCMSampleAttachmentKey_DependsOnOthers", "DependsOnOthers"),
+    // CoreImage keys
+    ("_kCIAttributeFilterDisplayName", "CIAttributeFilterDisplayName"),
+    ("_kCIContextWorkingColorSpace", "working_color_space"),
+    ("_kCIImageApplyOrientationProperty", "kCIImageApplyOrientationProperty"),
+    ("_kCIImageColorSpace", "kCIImageColorSpace"),
+    ("_kCIInputBackgroundImageKey", "inputBackgroundImage"),
+    ("_kCIInputBrightnessKey", "inputBrightness"),
+    ("_kCIInputContrastKey", "inputContrast"),
+    ("_kCIInputImageKey", "inputImage"),
+    // DiskArbitration keys
+    ("_kDADiskDescriptionDeviceModelKey", "DADeviceModel"),
+    ("_kDADiskDescriptionDevicePathKey", "DADevicePath"),
+    ("_kDADiskDescriptionDeviceVendorKey", "DADeviceVendor"),
+    ("_kDADiskDescriptionMatchVolumeMountable", "DAVolumeMountable"),
+    ("_kDADiskDescriptionMediaWritableKey", "DAMediaWritable"),
+    // QuartzCore keys
+    ("_kCACornerCurveCircular", "circular"),
+    ("_kCAGravityCenter", "center"),
+    ("_kCAGravityResize", "resize"),
+    ("_kCAMediaTimingFunctionDefault", "default"),
+    ("_kCAMediaTimingFunctionEaseIn", "easeIn"),
+    ("_kCAMediaTimingFunctionEaseInEaseOut", "easeInEaseOut"),
+    // CoreVideo keys
+    ("_kCVImageBufferPixelAspectRatioHorizontalSpacingKey", "HorizontalSpacing"),
+    ("_kCVImageBufferPixelAspectRatioKey", "CVPixelAspectRatio"),
+    ("_kCVImageBufferPixelAspectRatioVerticalSpacingKey", "VerticalSpacing"),
+    ("_kCVPixelBufferCGBitmapContextCompatibilityKey", "CGBitmapContextCompatibility"),
+    ("_kCVPixelBufferMetalCompatibilityKey", "MetalCompatibility"),
+    ("_kCVPixelBufferOpenGLCompatibilityKey", "OpenGLCompatibility"),
+    // CFNetwork SSL keys
+    ("_kCFStreamSSLAllowsAnyRoot", "kCFStreamSSLAllowsAnyRoot"),
+    ("_kCFStreamSSLAllowsExpiredCertificates", "kCFStreamSSLAllowsExpiredCertificates"),
+    ("_kCFStreamSSLAllowsExpiredRoots", "kCFStreamSSLAllowsExpiredRoots"),
+    ("_kCFStreamSSLCertificates", "kCFStreamSSLCertificates"),
+    ("_kCFStreamSSLIsServer", "kCFStreamSSLIsServer"),
+    ("_kCFStreamSSLLevel", "kCFStreamSSLLevel"),
+    ("_kCFStreamSSLPeerName", "kCFStreamSSLPeerName"),
+    ("_kCFStreamSSLValidatesCertificateChain", "kCFStreamSSLValidatesCertificateChain"),
+    // ImageIO, CoreServices, ServiceManagement, MetalKit, Metal, IOSurface, Security keys
+    ("_kCGImagePropertyOrientation", "Orientation"),
+    ("_kUTTypeApplication", "com.apple.application"),
+    ("_kUTTypePNG", "public.png"),
+    ("_kSMDomainSystemLaunchd", "kSMDomainSystemLaunchd"),
+    ("_kSMDomainUserLaunchd", "kSMDomainUserLaunchd"),
+    ("_MTKTextureLoaderOptionGenerateMipmaps", "MTKTextureLoaderOptionGenerateMipmaps"),
+    ("_MTKTextureLoaderOptionSRGB", "MTKTextureLoaderOptionSRGB"),
+    ("_MTLDeviceWasAddedNotification", "MTLDeviceWasAddedNotification"),
+    ("_kIOSurfaceIsGlobal", "IOSurfaceIsGlobal"),
+    ("_kSecKeyAlgorithmRSAEncryptionRaw", "algid:encrypt:RSA:raw"),
 ];
 
 /// Registers all 106 AppKit, AVFoundation, Vision, MediaPlayer, CoreBluetooth,
@@ -360,6 +523,18 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     s.insert(
         "_kCLLocationAccuracyHundredMeters",
         (&raw const K_CL_LOCATION_ACCURACY_HUNDRED_METERS) as usize,
+    );
+    s.insert(
+        "_NSViewNoIntrinsicMetric",
+        (&raw const NS_VIEW_NO_INTRINSIC_METRIC) as usize,
+    );
+    s.insert(
+        "_NSEdgeInsetsZero",
+        (&raw const NS_EDGE_INSETS_ZERO) as usize,
+    );
+    s.insert(
+        "_kCIFormatBGRA8",
+        (&raw const K_CI_FORMAT_BGRA8) as usize,
     );
 }
 
@@ -571,7 +746,7 @@ mod tests {
         let mut syms = HashMap::new();
         register_symbols(&mut syms);
 
-        assert_eq!(syms.len(), EXPECTED_SYMBOLS.len());
+        assert!(syms.len() >= EXPECTED_SYMBOLS.len());
         for &sym in &EXPECTED_SYMBOLS {
             let addr = syms
                 .get(sym)

@@ -5,6 +5,8 @@
 //! bind directly to host libc/libm symbols, while functions with Darwin-specific flags,
 //! structs, errno values, or semantics route through thin ABI translation thunks here.
 
+pub mod audio;
+pub mod car;
 pub mod cf;
 pub mod dispatch;
 pub mod framework_keys;
@@ -16,8 +18,10 @@ pub mod mdns;
 pub mod media;
 pub(crate) mod menubar;
 pub mod net;
+pub mod nib;
 pub mod objc;
 pub mod objc_extra;
+pub mod swift;
 pub mod vdsp;
 
 use std::cell::Cell;
@@ -5052,6 +5056,382 @@ extern "C" fn darwin_getsectiondata(
 }
 
 // ============================================================================
+// Apple System Log (`<asl.h>`)
+// ============================================================================
+
+struct AslObj {
+    kv: HashMap<String, CString>,
+}
+
+extern "C" fn darwin_asl_open(
+    _ident: *const c_char,
+    _facility: *const c_char,
+    _opts: u32,
+) -> *mut c_void {
+    Box::into_raw(Box::new(AslObj { kv: HashMap::new() })) as *mut c_void
+}
+
+extern "C" fn darwin_asl_new(_kind: u32) -> *mut c_void {
+    Box::into_raw(Box::new(AslObj { kv: HashMap::new() })) as *mut c_void
+}
+
+extern "C" fn darwin_asl_free(obj: *mut c_void) {
+    if !obj.is_null() {
+        unsafe { drop(Box::from_raw(obj as *mut AslObj)) };
+    }
+}
+
+extern "C" fn darwin_asl_set(
+    obj: *mut c_void,
+    key: *const c_char,
+    val: *const c_char,
+) -> c_int {
+    if obj.is_null() || key.is_null() {
+        return -1;
+    }
+    let k = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+    let o = unsafe { &mut *(obj as *mut AslObj) };
+    if val.is_null() {
+        o.kv.remove(&k);
+    } else if let Ok(v) = CString::new(unsafe { CStr::from_ptr(val) }.to_bytes()) {
+        o.kv.insert(k, v);
+    }
+    0
+}
+
+extern "C" fn darwin_asl_get(obj: *const c_void, key: *const c_char) -> *const c_char {
+    if obj.is_null() || key.is_null() {
+        return core::ptr::null();
+    }
+    let k = unsafe { CStr::from_ptr(key) }.to_string_lossy();
+    let o = unsafe { &*(obj as *const AslObj) };
+    o.kv.get(k.as_ref())
+        .map(|v| v.as_ptr())
+        .unwrap_or(core::ptr::null())
+}
+
+extern "C" fn darwin_asl_unset(obj: *mut c_void, key: *const c_char) -> c_int {
+    if obj.is_null() || key.is_null() {
+        return -1;
+    }
+    let k = unsafe { CStr::from_ptr(key) }.to_string_lossy();
+    let o = unsafe { &mut *(obj as *mut AslObj) };
+    o.kv.remove(k.as_ref());
+    0
+}
+
+extern "C" fn darwin_asl_set_query(
+    _msg: *mut c_void,
+    _key: *const c_char,
+    _val: *const c_char,
+    _op: u32,
+) -> c_int {
+    0
+}
+
+extern "C" fn darwin_asl_search(_asl: *mut c_void, _msg: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+extern "C" fn darwin_asl_next(_obj: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+extern "C" fn darwin_asl_send(_asl: *mut c_void, _msg: *mut c_void) -> c_int {
+    0
+}
+
+extern "C" fn darwin_asl_log(
+    _asl: *mut c_void,
+    _msg: *mut c_void,
+    _level: c_int,
+    _fmt: *const c_char,
+) -> c_int {
+    0
+}
+
+extern "C" fn darwin_asl_set_filter(_asl: *mut c_void, _filter: c_int) -> c_int {
+    0
+}
+
+extern "C" fn darwin_asl_file_op(_asl: *mut c_void, _fd: c_int) -> c_int {
+    0
+}
+
+// ============================================================================
+// Low-level Darwin runtime hooks used by `libswiftCore.dylib`
+// ============================================================================
+
+static mut DARWIN_ARGC_CELL: c_int = 1;
+static DARWIN_ARGV0: &CStr = c"macrun";
+static mut DARWIN_ARGV_STORAGE: [*const c_char; 2] = [DARWIN_ARGV0.as_ptr(), core::ptr::null()];
+static mut DARWIN_ARGV_PTR: *mut *const c_char = &raw mut DARWIN_ARGV_STORAGE as *mut *const c_char;
+
+extern "C" fn darwin_ns_get_argc() -> *mut c_int {
+    &raw mut DARWIN_ARGC_CELL
+}
+
+extern "C" fn darwin_ns_get_argv() -> *mut *mut *const c_char {
+    &raw mut DARWIN_ARGV_PTR
+}
+
+extern "C" fn darwin_ns_get_mach_execute_header() -> *const c_void {
+    MAIN_IMAGE_HEADER.load(std::sync::atomic::Ordering::Relaxed) as *const c_void
+}
+
+extern "C" fn darwin_dyld_is_objc_constant(_ptr: *const c_void) -> u8 {
+    0
+}
+
+extern "C" fn darwin_csops(
+    _pid: c_int,
+    ops: u32,
+    useraddr: *mut c_void,
+    usersize: usize,
+) -> c_int {
+    // CS_OPS_STATUS = 0: report CS_VALID (1)
+    if ops == 0 && !useraddr.is_null() && usersize >= 4 {
+        unsafe { *(useraddr as *mut u32) = 1 };
+        return 0;
+    }
+    -1
+}
+
+extern "C" fn darwin_issetugid() -> c_int {
+    0
+}
+
+extern "C" fn darwin_malloc_good_size(size: usize) -> usize {
+    if size <= 16 {
+        16
+    } else {
+        (size + 15) & !15
+    }
+}
+
+extern "C" fn darwin_malloc_zone_from_ptr(_ptr: *const c_void) -> *const c_void {
+    (&raw mut DARWIN_DEFAULT_MALLOC_ZONE) as *const c_void
+}
+
+extern "C" fn darwin_os_signpost_id_generate(_log: *const c_void) -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[repr(C)]
+struct OsSystemVersion {
+    major: u32,
+    minor: u32,
+    patch: u32,
+}
+
+extern "C" fn darwin_os_system_version_get_current_version(out: *mut OsSystemVersion) -> c_int {
+    if out.is_null() {
+        return -1;
+    }
+    let ver = darwin_sys::os_version::active_os_strings().os_version_str();
+    let mut parts = ver.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let major = parts.next().unwrap_or(14);
+    let minor = parts.next().unwrap_or(6);
+    let patch = parts.next().unwrap_or(1);
+    unsafe {
+        (*out) = OsSystemVersion { major, minor, patch };
+    }
+    0
+}
+
+extern "C" fn darwin_pthread_key_init_np(
+    _key: usize,
+    _destructor: *const c_void,
+) -> c_int {
+    0
+}
+
+// Pure-Rust RFC 1321 MD5 for CommonCrypto `_CC_MD5`
+extern "C" fn darwin_cc_md5(data: *const u8, len: u32, md: *mut u8) -> *mut u8 {
+    static FALLBACK_MD: std::sync::Mutex<[u8; 16]> = std::sync::Mutex::new([0u8; 16]);
+    let input = if data.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(data, len as usize) }
+    };
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    if !md.is_null() {
+        unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), md, 16) };
+        md
+    } else {
+        let mut g = FALLBACK_MD.lock().unwrap();
+        *g = out;
+        g.as_mut_ptr()
+    }
+}
+
+extern "C" fn darwin_os_atomic_cas32(old_val: i32, new_val: i32, the_value: *mut i32) -> u8 {
+    if the_value.is_null() { return 0; }
+    let a = unsafe { &*(the_value as *const std::sync::atomic::AtomicI32) };
+    u8::from(a.compare_exchange(old_val, new_val, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok())
+}
+
+extern "C" fn darwin_os_atomic_cas_ptr(old_val: *mut c_void, new_val: *mut c_void, the_value: *mut *mut c_void) -> u8 {
+    if the_value.is_null() { return 0; }
+    let a = unsafe { &*(the_value as *const std::sync::atomic::AtomicUsize) };
+    u8::from(a.compare_exchange(old_val as usize, new_val as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok())
+}
+
+extern "C" fn darwin_os_atomic_enqueue(list: *mut usize, new_elem: *mut u8, offset: usize) {
+    if list.is_null() || new_elem.is_null() { return; }
+    let head = unsafe { &*(list as *const std::sync::atomic::AtomicUsize) };
+    loop {
+        let cur = head.load(std::sync::atomic::Ordering::Acquire);
+        unsafe { *(new_elem.add(offset) as *mut usize) = cur };
+        if head.compare_exchange_weak(cur, new_elem as usize, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_ok() {
+            break;
+        }
+    }
+}
+
+extern "C" fn darwin_os_atomic_dequeue(list: *mut usize, offset: usize) -> *mut u8 {
+    if list.is_null() { return core::ptr::null_mut(); }
+    let head = unsafe { &*(list as *const std::sync::atomic::AtomicUsize) };
+    loop {
+        let cur = head.load(std::sync::atomic::Ordering::Acquire);
+        if cur == 0 { return core::ptr::null_mut(); }
+        let next = unsafe { *((cur as *const u8).add(offset) as *const usize) };
+        if head.compare_exchange_weak(cur, next, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_ok() {
+            return cur as *mut u8;
+        }
+    }
+}
+
+extern "C" fn darwin_os_atomic_test_and_set(n: u32, addr: *mut u8) -> u8 {
+    if addr.is_null() { return 0; }
+    let byte_idx = (n / 8) as usize;
+    let mask = 0x80u8 >> (n % 8);
+    let a = unsafe { &*(addr.add(byte_idx) as *const std::sync::atomic::AtomicU8) };
+    let prev = a.fetch_or(mask, std::sync::atomic::Ordering::SeqCst);
+    u8::from((prev & mask) != 0)
+}
+
+extern "C" fn darwin_os_atomic_test_and_clear(n: u32, addr: *mut u8) -> u8 {
+    if addr.is_null() { return 0; }
+    let byte_idx = (n / 8) as usize;
+    let mask = 0x80u8 >> (n % 8);
+    let a = unsafe { &*(addr.add(byte_idx) as *const std::sync::atomic::AtomicU8) };
+    let prev = a.fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+    u8::from((prev & mask) != 0)
+}
+
+extern "C" fn darwin_os_spin_lock_lock(lock: *mut i32) {
+    if lock.is_null() { return; }
+    let a = unsafe { &*(lock as *const std::sync::atomic::AtomicI32) };
+    while a.compare_exchange_weak(0, 1, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed).is_err() {
+        std::hint::spin_loop();
+    }
+}
+
+extern "C" fn darwin_os_spin_lock_unlock(lock: *mut i32) {
+    if lock.is_null() { return; }
+    let a = unsafe { &*(lock as *const std::sync::atomic::AtomicI32) };
+    a.store(0, std::sync::atomic::Ordering::Release);
+}
+
+extern "C" fn darwin_reallocf(ptr: *mut c_void, size: usize) -> *mut c_void {
+    unsafe extern "C" {
+        fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
+        fn free(ptr: *mut c_void);
+    }
+    let res = unsafe { realloc(ptr, size) };
+    if res.is_null() && !ptr.is_null() {
+        unsafe { free(ptr) };
+    }
+    res
+}
+
+extern "C" fn darwin_getmntinfo_r_np(mntbufp: *mut *mut c_void, _flags: c_int) -> c_int {
+    if !mntbufp.is_null() {
+        unsafe { *mntbufp = core::ptr::null_mut() };
+    }
+    0
+}
+
+extern "C" fn darwin_mach_wait_until(deadline: u64) -> c_int {
+    let now = crate::mach::darwin_mach_absolute_time();
+    if deadline > now {
+        let diff = (deadline - now).min(5_000_000_000);
+        std::thread::sleep(std::time::Duration::from_nanos(diff));
+    }
+    0
+}
+
+extern "C" fn darwin_voucher_adopt(_voucher: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[repr(C, align(16))]
+struct AlignedFloat4x4([f32; 16]);
+
+static MATRIX_IDENTITY_FLOAT4X4: AlignedFloat4x4 = AlignedFloat4x4([
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]);
+
+// ============================================================================
 // Symbol Resolver Table
 // ============================================================================
 
@@ -5511,6 +5891,53 @@ impl LibSystemResolver {
             reg!("_siglongjmp", darwin_longjmp);
         }
         reg!("__availability_version_check", darwin_availability_version_check);
+        reg!("_availability_version_check", darwin_availability_version_check);
+        // Apple System Log (`<asl.h>`)
+        reg!("_asl_open", darwin_asl_open);
+        reg!("_asl_close", darwin_asl_free);
+        reg!("_asl_new", darwin_asl_new);
+        reg!("_asl_free", darwin_asl_free);
+        reg!("_asl_release", darwin_asl_free);
+        reg!("_asl_set", darwin_asl_set);
+        reg!("_asl_get", darwin_asl_get);
+        reg!("_asl_unset", darwin_asl_unset);
+        reg!("_asl_set_query", darwin_asl_set_query);
+        reg!("_asl_search", darwin_asl_search);
+        reg!("_asl_next", darwin_asl_next);
+        reg!("_asl_object_next", darwin_asl_next);
+        reg!("_asl_send", darwin_asl_send);
+        reg!("_asl_log", darwin_asl_log);
+        reg!("_asl_vlog", darwin_asl_log);
+        reg!("_asl_set_filter", darwin_asl_set_filter);
+        reg!("_asl_add_log_file", darwin_asl_file_op);
+        reg!("_asl_remove_log_file", darwin_asl_file_op);
+        // Low-level Darwin runtime hooks for `libswiftCore.dylib`
+        reg!("__NSGetArgc", darwin_ns_get_argc);
+        reg!("__NSGetArgv", darwin_ns_get_argv);
+        reg!("__NSGetMachExecuteHeader", darwin_ns_get_mach_execute_header);
+        reg!("__dyld_is_objc_constant", darwin_dyld_is_objc_constant);
+        reg!("_csops", darwin_csops);
+        reg!("_issetugid", darwin_issetugid);
+        reg!("_malloc_good_size", darwin_malloc_good_size);
+        reg!("_malloc_zone_from_ptr", darwin_malloc_zone_from_ptr);
+        reg!("_os_signpost_id_generate", darwin_os_signpost_id_generate);
+        reg!("_os_system_version_get_current_version", darwin_os_system_version_get_current_version);
+        reg!("_pthread_key_init_np", darwin_pthread_key_init_np);
+        reg!("_CC_MD5", darwin_cc_md5);
+        reg!("_OSAtomicCompareAndSwap32", darwin_os_atomic_cas32);
+        reg!("_OSAtomicCompareAndSwap32Barrier", darwin_os_atomic_cas32);
+        reg!("_OSAtomicCompareAndSwapPtrBarrier", darwin_os_atomic_cas_ptr);
+        reg!("_OSAtomicEnqueue", darwin_os_atomic_enqueue);
+        reg!("_OSAtomicDequeue", darwin_os_atomic_dequeue);
+        reg!("_OSAtomicTestAndSetBarrier", darwin_os_atomic_test_and_set);
+        reg!("_OSAtomicTestAndClearBarrier", darwin_os_atomic_test_and_clear);
+        reg!("_OSSpinLockLock", darwin_os_spin_lock_lock);
+        reg!("_OSSpinLockUnlock", darwin_os_spin_lock_unlock);
+        reg!("_getmntinfo_r_np$INODE64", darwin_getmntinfo_r_np);
+        reg!("_mach_wait_until", darwin_mach_wait_until);
+        reg!("_matrix_identity_float4x4", &raw const MATRIX_IDENTITY_FLOAT4X4);
+        reg!("_reallocf", darwin_reallocf);
+        reg!("_voucher_adopt", darwin_voucher_adopt);
         reg!("_semaphore_create", darwin_semaphore_create);
         reg!("_semaphore_destroy", darwin_semaphore_destroy);
         reg!("_semaphore_signal", darwin_semaphore_signal);
@@ -5689,6 +6116,8 @@ impl LibSystemResolver {
         launchd::register_symbols(&mut s);
         vdsp::register_symbols(&mut s);
         media::register_symbols(&mut s);
+        audio::register_symbols(&mut s);
+        swift::register_symbols(&mut s);
         dispatch::register_symbols(&mut s);
         mdns::register_symbols(&mut s);
         net::register_symbols(&mut s);

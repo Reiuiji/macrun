@@ -1593,6 +1593,184 @@ pub extern "C" fn vt_session_copy_supported_property_dict(
 // Symbol Registration
 // ============================================================================
 
+static K_CM_TIME_POSITIVE_INFINITY: CMTime = CMTime {
+    value: 0,
+    timescale: 0,
+    flags: 0x5, // kCMTimeFlags_Valid | kCMTimeFlags_PositiveInfinity
+    epoch: 0,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CMTimeRange {
+    pub start: CMTime,
+    pub duration: CMTime,
+}
+
+fn cm_time_to_secs(t: CMTime) -> f64 {
+    if (t.flags & 1) == 0 || t.timescale == 0 {
+        0.0
+    } else {
+        (t.value as f64) / (t.timescale as f64)
+    }
+}
+
+pub extern "C" fn cm_time_make_with_seconds(seconds: f64, preferred_timescale: i32) -> CMTime {
+    let ts = if preferred_timescale <= 0 { 600 } else { preferred_timescale };
+    CMTime {
+        value: (seconds * (ts as f64)).round() as i64,
+        timescale: ts,
+        flags: 1,
+        epoch: 0,
+    }
+}
+
+pub extern "C" fn cm_time_add(lhs: CMTime, rhs: CMTime) -> CMTime {
+    let ts = if lhs.timescale > 0 { lhs.timescale } else if rhs.timescale > 0 { rhs.timescale } else { 600 };
+    cm_time_make_with_seconds(cm_time_to_secs(lhs) + cm_time_to_secs(rhs), ts)
+}
+
+pub extern "C" fn cm_time_subtract(lhs: CMTime, rhs: CMTime) -> CMTime {
+    let ts = if lhs.timescale > 0 { lhs.timescale } else if rhs.timescale > 0 { rhs.timescale } else { 600 };
+    cm_time_make_with_seconds(cm_time_to_secs(lhs) - cm_time_to_secs(rhs), ts)
+}
+
+pub extern "C" fn cm_time_compare(t1: CMTime, t2: CMTime) -> i32 {
+    let a = cm_time_to_secs(t1);
+    let b = cm_time_to_secs(t2);
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+pub extern "C" fn cm_time_multiply(t: CMTime, multiplier: i32) -> CMTime {
+    CMTime {
+        value: t.value.saturating_mul(multiplier as i64),
+        timescale: t.timescale,
+        flags: t.flags,
+        epoch: t.epoch,
+    }
+}
+
+pub extern "C" fn cm_time_multiply_by_float64(t: CMTime, multiplier: f64) -> CMTime {
+    let ts = if t.timescale > 0 { t.timescale } else { 600 };
+    cm_time_make_with_seconds(cm_time_to_secs(t) * multiplier, ts)
+}
+
+pub extern "C" fn cm_time_range_make(start: CMTime, duration: CMTime) -> CMTimeRange {
+    CMTimeRange { start, duration }
+}
+
+pub extern "C" fn cm_time_range_get_end(range: CMTimeRange) -> CMTime {
+    cm_time_add(range.start, range.duration)
+}
+
+pub extern "C" fn cm_time_copy_description(_alloc: *const c_void, t: CMTime) -> *mut c_void {
+    let s = format!("{{value: {}, timescale: {}}}", t.value, t.timescale);
+    crate::cf::create_cf_string_from_str(&s)
+}
+
+pub extern "C" fn cm_return_null() -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn cm_return_zero_isize() -> isize {
+    0
+}
+
+pub extern "C" fn cm_return_one_u8() -> u8 {
+    1
+}
+
+pub extern "C" fn cm_sample_buffer_get_duration(_sbuf: *const c_void) -> CMTime {
+    CMTime { value: 0, timescale: 600, flags: 1, epoch: 0 }
+}
+
+pub extern "C" fn cm_sample_buffer_get_audio_buffer_list(
+    _sbuf: *const c_void,
+    out_size_needed: *mut usize,
+    _buf_list: *mut c_void,
+    _buf_list_size: usize,
+    _struct_alloc: *const c_void,
+    _block_alloc: *const c_void,
+    _flags: u32,
+    out_block_buf: *mut *mut c_void,
+) -> i32 {
+    if !out_size_needed.is_null() { unsafe { *out_size_needed = 0 }; }
+    if !out_block_buf.is_null() { unsafe { *out_block_buf = core::ptr::null_mut() }; }
+    -12731 // kCMSampleBufferError_RequiredParameterMissing
+}
+
+pub extern "C" fn cm_video_format_get_presentation_dims(
+    desc: *const c_void,
+    _use_par: u8,
+    _use_clean: u8,
+) -> darwin_gui::coregraphics::CGSize {
+    let dims = cm_video_format_description_get_dimensions(desc);
+    darwin_gui::coregraphics::CGSize {
+        width: dims.width as f64,
+        height: dims.height as f64,
+    }
+}
+
+pub extern "C" fn cv_metal_texture_cache_create(
+    _alloc: *const c_void,
+    _cache_attrs: *const c_void,
+    _metal_dev: *const c_void,
+    _tex_attrs: *const c_void,
+    out_cache: *mut *mut c_void,
+) -> i32 {
+    if !out_cache.is_null() {
+        unsafe { *out_cache = core::ptr::null_mut() };
+    }
+    -6660 // kCVReturnError
+}
+
+pub extern "C" fn cv_metal_texture_cache_create_tex(
+    _alloc: *const c_void,
+    _cache: *const c_void,
+    _src_img: *const c_void,
+    _tex_attrs: *const c_void,
+    _pixel_fmt: usize,
+    _w: usize,
+    _h: usize,
+    _plane: usize,
+    out_tex: *mut *mut c_void,
+) -> i32 {
+    if !out_tex.is_null() {
+        unsafe { *out_tex = core::ptr::null_mut() };
+    }
+    -6660
+}
+
+pub extern "C" fn cv_metal_texture_cache_flush(_cache: *const c_void, _opts: u64) {}
+
+pub extern "C" fn cv_pixel_buffer_create_with_bytes(
+    alloc: *const c_void,
+    width: usize,
+    height: usize,
+    pixel_format_type: u32,
+    _base_addr: *mut c_void,
+    _bytes_per_row: usize,
+    _release_cb: *const c_void,
+    _release_refcon: *mut c_void,
+    pixel_buffer_attrs: *const c_void,
+    out_pb: *mut *mut c_void,
+) -> i32 {
+    cv_pixel_buffer_create(alloc, width, height, pixel_format_type, pixel_buffer_attrs, out_pb)
+}
+
+pub extern "C" fn vt_decompression_decode_with_handler(
+    _session: *const c_void,
+    _sample_buf: *const c_void,
+    _decode_flags: u32,
+    info_flags_out: *mut u32,
+    _output_handler: *const c_void,
+) -> i32 {
+    if !info_flags_out.is_null() {
+        unsafe { *info_flags_out = 0 };
+    }
+    -12909 // kVTVideoDecoderBadDataErr
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -1781,10 +1959,33 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         "_VTDecompressionSessionCreate",
         vt_decompression_session_create
     );
-    reg!(
-        "_VTDecompressionSessionDecodeFrame",
-        vt_decompression_session_decode_frame
-    );
+    reg!("_VTDecompressionSessionDecodeFrame", vt_decompression_session_decode_frame);
+    reg!("_VTDecompressionSessionDecodeFrameWithOutputHandler", vt_decompression_decode_with_handler);
+    // Additional CoreMedia & CoreVideo
+    reg!("_kCMTimePositiveInfinity", &raw const K_CM_TIME_POSITIVE_INFINITY);
+    reg!("_CMTimeAdd", cm_time_add);
+    reg!("_CMTimeSubtract", cm_time_subtract);
+    reg!("_CMTimeCompare", cm_time_compare);
+    reg!("_CMTimeMakeWithSeconds", cm_time_make_with_seconds);
+    reg!("_CMTimeMultiply", cm_time_multiply);
+    reg!("_CMTimeMultiplyByFloat64", cm_time_multiply_by_float64);
+    reg!("_CMTimeRangeMake", cm_time_range_make);
+    reg!("_CMTimeRangeGetEnd", cm_time_range_get_end);
+    reg!("_CMTimeCopyDescription", cm_time_copy_description);
+    reg!("_CMAudioFormatDescriptionGetChannelLayout", cm_return_null);
+    reg!("_CMAudioFormatDescriptionGetStreamBasicDescription", cm_return_null);
+    reg!("_CMFormatDescriptionGetExtensions", cm_return_null);
+    reg!("_CMSampleBufferCallForEachSample", cm_return_zero_isize);
+    reg!("_CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer", cm_sample_buffer_get_audio_buffer_list);
+    reg!("_CMSampleBufferGetDuration", cm_sample_buffer_get_duration);
+    reg!("_CMSampleBufferGetNumSamples", cm_return_zero_isize);
+    reg!("_CMSampleBufferIsValid", cm_return_one_u8);
+    reg!("_CMVideoFormatDescriptionGetPresentationDimensions", cm_video_format_get_presentation_dims);
+    reg!("_CVMetalTextureCacheCreate", cv_metal_texture_cache_create);
+    reg!("_CVMetalTextureCacheCreateTextureFromImage", cv_metal_texture_cache_create_tex);
+    reg!("_CVMetalTextureCacheFlush", cv_metal_texture_cache_flush);
+    reg!("_CVMetalTextureGetTexture", cm_return_null);
+    reg!("_CVPixelBufferCreateWithBytes", cv_pixel_buffer_create_with_bytes);
     reg!(
         "_VTDecompressionSessionWaitForAsynchronousFrames",
         vt_session_ok

@@ -237,6 +237,44 @@ fn install_dmg(
         return Ok(());
     }
 
+    // Fallback for single-partition HFS/APFS DMGs where `7z l` only lists the partition image
+    // (e.g. `4.hfs`) and `7z x` transparently unpacks the filesystem contents.
+    eprintln!(
+        "[macrun-install] extracting DMG filesystem {}...",
+        dmg_path.display()
+    );
+    let st = Command::new("7z")
+        .arg("x")
+        .arg("-y")
+        .arg(format!("-o{}", dmg_out.display()))
+        .arg(dmg_path)
+        .stdout(if opts.verbose {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .status()
+        .map_err(|e| format!("failed to run 7z: {e}"))?;
+    if !st.success() {
+        return Err(format!("7z failed extracting DMG {}", dmg_path.display()));
+    }
+
+    let mut found_any = false;
+    for entry in find_installable_items(&dmg_out, 3) {
+        if entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("uninstall"))
+        {
+            continue;
+        }
+        found_any = true;
+        dispatch_install(prefix, &entry, staging, opts, installed_packages)?;
+    }
+    if found_any {
+        return Ok(());
+    }
+
     Err(format!(
         "no .pkg or .app found inside DMG {}",
         dmg_path.display()
@@ -426,7 +464,7 @@ fn stream_extract_payload(
 }
 
 /// Pure-Rust Apple `pbzx` container decoder (pipes xz chunks through `xz -dc`).
-fn decode_pbzx_to_writer<R: Read, W: Write>(src: &mut R, dst: &mut W) -> io::Result<()> {
+pub(crate) fn decode_pbzx_to_writer<R: Read, W: Write>(src: &mut R, dst: &mut W) -> io::Result<()> {
     // 8-byte flags follow the 4-byte "pbzx" magic
     let mut flags_buf = [0u8; 8];
     src.read_exact(&mut flags_buf)?;
@@ -503,8 +541,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))?;
     for entry in entries.flatten() {
+        let fname = entry.file_name();
+        if fname
+            .to_str()
+            .is_some_and(|n| n.contains(":com.apple."))
+        {
+            continue;
+        }
         let p = entry.path();
-        let target = dst.join(entry.file_name());
+        let target = dst.join(fname);
         let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&p).map_err(|e| e.to_string())?;
@@ -517,4 +562,230 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_macho_header(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        magic,
+        [0xcf, 0xfa, 0xed, 0xfe]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xca, 0xfe, 0xba, 0xbe]
+            | [0xbe, 0xba, 0xfe, 0xca]
+            | [0xca, 0xfe, 0xba, 0xbf]
+            | [0xbf, 0xba, 0xfe, 0xca]
+    )
+}
+
+/// Install third-party Darwin Mach-O runtime libraries (such as open-source Swift `libswift*.dylib`
+/// or `.framework` bundles) into a prefix so `darwin-dyld` loads them natively ahead of thunks.
+///
+/// `source` may be a single `.dylib`, a `.framework` directory, a directory of `.dylib`s (e.g. a
+/// Swift toolchain's `usr/lib/swift/macosx/`), or a `.pkg`/`.dmg`/`.zip` containing them.
+/// When `dest_rel` is `None`, `libswift*.dylib` installs to `usr/lib/swift`, `.framework` to
+/// `Library/Frameworks`, and other `.dylib`s to `usr/local/lib`.
+pub fn install_runtime_libs(
+    prefix: &PrefixLayout,
+    source: &Path,
+    dest_rel: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    prefix.init()?;
+    if !source.exists() {
+        return Err(format!("library source not found: {}", source.display()));
+    }
+
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut installed = Vec::new();
+    let root = prefix.macos_root();
+
+    if ext == "framework" && source.is_dir() {
+        let name = source
+            .file_name()
+            .ok_or_else(|| format!("invalid framework path: {}", source.display()))?;
+        let dst = match dest_rel {
+            Some(rel) => root.join(rel.trim_start_matches('/')).join(name),
+            None => root.join("Library").join("Frameworks").join(name),
+        };
+        copy_dir_recursive(source, &dst)?;
+        installed.push(dst);
+        return Ok(installed);
+    }
+
+    if source.is_file() && ext == "dylib" {
+        if !is_macho_header(source) {
+            return Err(format!(
+                "{} is not a 64-bit/Universal Darwin Mach-O library",
+                source.display()
+            ));
+        }
+        let fname = source
+            .file_name()
+            .ok_or_else(|| format!("invalid dylib path: {}", source.display()))?;
+        let fname_str = fname.to_string_lossy();
+        let target_dir = match dest_rel {
+            Some(rel) => root.join(rel.trim_start_matches('/')),
+            None if fname_str.starts_with("libswift") => root.join("usr/lib/swift"),
+            None => root.join("usr/local/lib"),
+        };
+        fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        let dst = target_dir.join(fname);
+        fs::copy(source, &dst).map_err(|e| format!("failed to copy {}: {e}", source.display()))?;
+        installed.push(dst);
+        return Ok(installed);
+    }
+
+    if source.is_dir() {
+        collect_and_install_dylibs_from_dir(source, &root, dest_rel, &mut installed)?;
+        if installed.is_empty() {
+            return Err(format!(
+                "no Darwin Mach-O .dylib files found under {}",
+                source.display()
+            ));
+        }
+        return Ok(installed);
+    }
+
+    // Archive/installer container (.pkg, .dmg, .zip): extract to staging and install all Mach-O .dylibs
+    if matches!(ext.as_str(), "pkg" | "dmg" | "zip") {
+        let staging = std::env::temp_dir().join(format!(
+            "macrun_lib_install_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        let res = (|| -> Result<(), String> {
+            let st = Command::new("7z")
+                .arg("x")
+                .arg("-y")
+                .arg(format!("-o{}", staging.display()))
+                .arg(source)
+                .stdout(Stdio::null())
+                .status()
+                .map_err(|e| format!("failed to run 7z: {e}"))?;
+            if !st.success() {
+                return Err(format!("7z failed extracting {}", source.display()));
+            }
+            // If a .pkg was extracted or provided, also unpack any Payload files via install_pkg into prefix
+            if ext == "pkg" {
+                let mut pkgs = Vec::new();
+                install_pkg(
+                    prefix,
+                    source,
+                    &staging,
+                    &InstallOptions::default(),
+                    &mut pkgs,
+                )?;
+                if root.join("usr/lib/swift").is_dir() {
+                    for e in fs::read_dir(root.join("usr/lib/swift")).into_iter().flatten().flatten() {
+                        let p = e.path();
+                        if p.is_file() && is_macho_header(&p) {
+                            installed.push(p);
+                        }
+                    }
+                }
+            } else {
+                collect_and_install_dylibs_from_dir(&staging, &root, dest_rel, &mut installed)?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        res?;
+        if installed.is_empty() {
+            return Err(format!(
+                "no Darwin Mach-O .dylib files found inside {}",
+                source.display()
+            ));
+        }
+        return Ok(installed);
+    }
+
+    Err(format!(
+        "unsupported library source '{}' (expected .dylib, .framework, directory, .pkg, .dmg, or .zip)",
+        source.display()
+    ))
+}
+
+fn collect_and_install_dylibs_from_dir(
+    dir: &Path,
+    macos_root: &Path,
+    dest_rel: Option<&str>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if fname_str.contains(":com.apple.") {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            collect_and_install_dylibs_from_dir(&p, macos_root, dest_rel, out)?;
+        } else if fname_str.ends_with(".dylib") {
+            let target_dir = match dest_rel {
+                Some(rel) => macos_root.join(rel.trim_start_matches('/')),
+                None if fname_str.starts_with("libswift") => macos_root.join("usr/lib/swift"),
+                None => macos_root.join("usr/local/lib"),
+            };
+            if meta.file_type().is_symlink() {
+                if let Ok(link_target) = fs::read_link(&p) {
+                    fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+                    let dst = target_dir.join(&fname);
+                    let _ = fs::remove_file(&dst);
+                    let _ = std::os::unix::fs::symlink(&link_target, &dst);
+                    out.push(dst);
+                }
+            } else if is_macho_header(&p) {
+                fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+                let dst = target_dir.join(&fname);
+                fs::copy(&p, &dst).map_err(|e| format!("failed to copy {}: {e}", p.display()))?;
+                out.push(dst);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_runtime_libs_places_swift_and_local_dylibs() {
+        let root = std::env::temp_dir().join(format!(
+            "macrun_install_rt_libs_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let prefix = PrefixLayout::new(root.join("prefix"));
+        let src_dir = root.join("src_libs");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        fs::write(src_dir.join("libswiftCore.dylib"), b"\xcf\xfa\xed\xfe\x07\x00\x00\x01").unwrap();
+        fs::write(src_dir.join("libcustom.dylib"), b"\xca\xfe\xba\xbe\x00\x00\x00\x02").unwrap();
+        fs::write(src_dir.join("not_macho.dylib"), b"plain text").unwrap();
+
+        let installed = install_runtime_libs(&prefix, &src_dir, None).unwrap();
+        assert_eq!(installed.len(), 2);
+        assert!(prefix.macos_root().join("usr/lib/swift/libswiftCore.dylib").is_file());
+        assert!(prefix.macos_root().join("usr/local/lib/libcustom.dylib").is_file());
+        assert!(!prefix.macos_root().join("usr/local/lib/not_macho.dylib").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

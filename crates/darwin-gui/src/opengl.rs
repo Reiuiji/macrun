@@ -48,6 +48,7 @@ const EGL_WINDOW_BIT: c_int = 0x0004;
 const EGL_OPENGL_BIT: c_int = 0x0008;
 const EGL_OPENGL_API: u32 = 0x30A2;
 const EGL_PLATFORM_X11_KHR: u32 = 0x31D5;
+const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
 
 type FnEglGetDisplay = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type FnEglGetPlatformDisplay =
@@ -132,8 +133,12 @@ fn gl_libs() -> &'static GlLibs {
 }
 
 fn init_egl() -> Option<EglApi> {
-    let x11_dpy = x11_backend::x11_display_ptr()?;
-    if x11_dpy.is_null() {
+    let native = x11_backend::native_display()?;
+    let (egl_platform, native_dpy) = match native {
+        x11_backend::NativeDisplay::Wayland(p) => (EGL_PLATFORM_WAYLAND_KHR, p),
+        x11_backend::NativeDisplay::X11(p) => (EGL_PLATFORM_X11_KHR, p),
+    };
+    if native_dpy.is_null() {
         return None;
     }
     const RTLD_LAZY: c_int = 1;
@@ -167,10 +172,10 @@ fn init_egl() -> Option<EglApi> {
 
         let mut display = core::ptr::null_mut();
         if let Some(get_plat) = egl_get_platform_display {
-            display = get_plat(EGL_PLATFORM_X11_KHR, x11_dpy, core::ptr::null());
+            display = get_plat(egl_platform, native_dpy, core::ptr::null());
         }
         if display.is_null() {
-            display = egl_get_display(x11_dpy);
+            display = egl_get_display(native_dpy);
         }
         if display.is_null() {
             return None;

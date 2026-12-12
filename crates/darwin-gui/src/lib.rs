@@ -1,10 +1,11 @@
-//! macOS GUI translation layer (CoreGraphics, CoreText, IOSurface, Pasteboard, CoreVideo, IOKit, X11 backend).
+//! macOS GUI translation layer (CoreGraphics, CoreText, IOSurface, Pasteboard, CoreVideo, IOKit, Wayland & X11 backends).
 
 pub mod audio_hw;
 pub mod coregraphics;
 pub mod coretext;
 pub mod opengl;
 pub mod pasteboard;
+pub mod wayland_backend;
 pub mod x11_backend;
 
 use std::collections::HashMap;

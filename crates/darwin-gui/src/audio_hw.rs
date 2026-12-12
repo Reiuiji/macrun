@@ -297,12 +297,16 @@ pub extern "C" fn ff_effect_stop(_effect_ref: *mut c_void) -> i32 {
 pub extern "C" fn io_bluetooth_preference_set_controller_power_state(_state: c_int) {}
 
 pub extern "C" fn midi_object_get_integer_property(
-    _obj: u32,
+    obj: u32,
     _prop: *const c_void,
     out_val: *mut i32,
 ) -> i32 {
-    write_out(out_val, 0);
-    K_MIDI_UNKNOWN_PROPERTY
+    if obj == 0 {
+        write_out(out_val, 0);
+        return K_MIDI_UNKNOWN_PROPERTY;
+    }
+    write_out(out_val, obj as i32);
+    0
 }
 
 // ============================================================================

@@ -67,6 +67,14 @@ mod tests {
         assert_eq!(rt.state.tab, ActiveTab::Apps);
         assert!(rt.find("app-card-0").is_some());
 
+        let (lx, ly) = find_by_label(&rt, "Libraries");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert_eq!(rt.state.tab, ActiveTab::Libraries);
+        assert!(rt.find("libraries-tab").is_some());
+        assert!(rt.find("library-card-0").is_some());
+
         let (sx, sy) = find_by_label(&rt, "System Settings");
         rt.pointer_down(sx, sy);
         rt.pointer_up(sx, sy);
@@ -135,8 +143,39 @@ mod tests {
             rt.state.current().unwrap().security.code_signing,
             CodeSigningMode::Strict
         );
-        let reloaded = darwin_prefix::PrefixLayout::new(mac_root).read_security_settings();
+        let reloaded = darwin_prefix::PrefixLayout::new(mac_root.clone()).read_security_settings();
         assert_eq!(reloaded.code_signing, CodeSigningMode::Strict);
+
+        // Toggle Display Backend: Wayland -> X11 -> Auto and verify persistence in macrun.toml
+        assert_eq!(
+            rt.state.current().unwrap().display_backend,
+            darwin_prefix::DisplayBackendMode::Auto
+        );
+        let (wx, wy) = find_by_label(&rt, "Wayland");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.current().unwrap().display_backend,
+            darwin_prefix::DisplayBackendMode::Wayland
+        );
+        assert_eq!(
+            darwin_prefix::PrefixLayout::new(mac_root.clone()).read_display_backend(),
+            darwin_prefix::DisplayBackendMode::Wayland
+        );
+
+        let (xx, xy) = find_by_label(&rt, "X11");
+        rt.pointer_down(xx, xy);
+        rt.pointer_up(xx, xy);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.current().unwrap().display_backend,
+            darwin_prefix::DisplayBackendMode::X11
+        );
+        assert_eq!(
+            darwin_prefix::PrefixLayout::new(mac_root.clone()).read_display_backend(),
+            darwin_prefix::DisplayBackendMode::X11
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

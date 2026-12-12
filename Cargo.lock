@@ -1589,6 +1589,7 @@ dependencies = [
  "darwin-abi",
  "darwin-dyld",
  "darwin-exec",
+ "darwin-gui",
  "darwin-libs",
  "darwin-macho",
  "darwin-prefix",

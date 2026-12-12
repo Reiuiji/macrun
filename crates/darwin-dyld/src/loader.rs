@@ -418,6 +418,90 @@ pub fn is_system_dylib(name: &str) -> bool {
         || name == "libSystem.B.dylib"
 }
 
+/// Core Darwin syscall / ObjC / dyld boundary libraries that must stay on native `macrun` thunks
+/// unless `MACRUN_OVERRIDE_CORE_SYSTEM=1` is explicitly set.
+fn is_core_boundary_dylib(name: &str) -> bool {
+    name == "libSystem.B.dylib"
+        || name == "/usr/lib/libSystem.B.dylib"
+        || name.starts_with("/usr/lib/system/")
+        || name == "/usr/lib/libobjc.A.dylib"
+        || name == "/usr/lib/libdyld.dylib"
+}
+
+/// Returns true if `path` starts with a 64-bit Mach-O or Universal/Fat Mach-O magic number.
+/// Used to distinguish real installed Mach-O dylibs (e.g. `/usr/lib/swift/libswiftCore.dylib`)
+/// from abstract text marker files created by `macrun version create`.
+pub fn is_macho_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        magic,
+        [0xcf, 0xfa, 0xed, 0xfe] // MH_MAGIC_64 (LE)
+            | [0xfe, 0xed, 0xfa, 0xcf] // MH_CIGAM_64 (BE)
+            | [0xca, 0xfe, 0xba, 0xbe] // FAT_MAGIC
+            | [0xbe, 0xba, 0xfe, 0xca] // FAT_CIGAM
+            | [0xca, 0xfe, 0xba, 0xbf] // FAT_MAGIC_64
+            | [0xbf, 0xba, 0xfe, 0xca] // FAT_CIGAM_64
+    )
+}
+
+/// Resolve a system/runtime library (such as `/usr/lib/swift/libswiftCore.dylib` or a third-party
+/// open-source Darwin Mach-O library) if a real Mach-O binary is installed inside `prefix_root`.
+/// Abstract text markers and missing files return `None` so execution falls back to native thunks.
+pub fn resolve_prefix_system_macho(
+    install_name: &str,
+    prefix_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if std::env::var_os("MACRUN_DISABLE_PREFIX_DYLIBS").is_some() {
+        return None;
+    }
+    let root = prefix_root?;
+    if !is_system_dylib(install_name) {
+        return None;
+    }
+    if let Ok(filter) = std::env::var("MACRUN_OVERRIDE_DYLIBS") {
+        let filter = filter.trim();
+        if !filter.is_empty() {
+            let base = Path::new(install_name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(install_name);
+            let allowed = filter.split(',').any(|tok| {
+                let t = tok.trim();
+                !t.is_empty() && (install_name.contains(t) || base.eq_ignore_ascii_case(t))
+            });
+            if !allowed {
+                return None;
+            }
+        }
+    }
+    if is_core_boundary_dylib(install_name)
+        && std::env::var_os("MACRUN_OVERRIDE_CORE_SYSTEM").is_none()
+    {
+        return None;
+    }
+    if let Some(stripped) = install_name.strip_prefix('/') {
+        let candidate = root.join(stripped);
+        if candidate.is_file() && is_macho_file(&candidate) {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+    }
+    // Also allow dropping third-party Mach-O dylibs into `<prefix>/usr/local/lib/<basename>`
+    if let Some(base) = Path::new(install_name).file_name() {
+        let local_candidate = root.join("usr").join("local").join("lib").join(base);
+        if local_candidate.is_file() && is_macho_file(&local_candidate) {
+            return Some(local_candidate.canonicalize().unwrap_or(local_candidate));
+        }
+    }
+    None
+}
+
 fn resolve_dylib_path(
     install_name: &str,
     exe_dir: &Path,
@@ -528,19 +612,34 @@ fn collect_transitive_images(
         }
 
         for dname in dylib_names {
-            if is_system_dylib(&dname) {
-                continue;
-            }
-            if let Some(dpath) =
+            let is_sys = is_system_dylib(&dname);
+            let resolved_path = if is_sys {
+                match resolve_prefix_system_macho(&dname, prefix_root) {
+                    Some(p) => Some(p),
+                    None => continue,
+                }
+            } else {
                 resolve_dylib_path(&dname, exe_dir, &loader_dir, &combined_rpaths, prefix_root)
-            {
+            };
+            if let Some(dpath) = resolved_path {
                 if !visited.insert(dpath.clone()) {
                     continue;
                 }
                 let raw = fs::read(&dpath)
                     .map_err(|e| format!("failed to read dylib {}: {e}", dpath.display()))?;
-                let dmacho = MachO::parse_for_cpu(&raw, cpu_type)
-                    .map_err(|e| format!("failed to parse dylib {}: {e}", dpath.display()))?;
+                let dmacho = match MachO::parse_for_cpu(&raw, cpu_type) {
+                    Ok(m) => m,
+                    Err(e) if is_sys => {
+                        eprintln!(
+                            "[macrun-dyld] skipping incompatible prefix override {} ({e}); falling back to native thunks",
+                            dpath.display()
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!("failed to parse dylib {}: {e}", dpath.display()));
+                    }
+                };
                 for rp in &dmacho.rpaths {
                     if !all_rpaths.contains(rp) {
                         all_rpaths.push(rp.clone());
@@ -1105,4 +1204,57 @@ fn apply_fixups_and_protect(
         img.eh_frame_buf = Some(buf);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_system_macho_loads_real_swift_and_ignores_markers_and_core_boundary() {
+        let root = std::env::temp_dir().join(format!(
+            "macrun_dyld_prefix_macho_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("usr/lib/swift")).unwrap();
+        fs::create_dir_all(root.join("usr/local/lib")).unwrap();
+
+        // 1. Real Mach-O 64-bit header in usr/lib/swift/libswiftCore.dylib -> resolved!
+        let swift_core = root.join("usr/lib/swift/libswiftCore.dylib");
+        fs::write(&swift_core, b"\xcf\xfa\xed\xfe\x07\x00\x00\x01").unwrap();
+        assert!(is_macho_file(&swift_core));
+        assert_eq!(
+            resolve_prefix_system_macho("/usr/lib/swift/libswiftCore.dylib", Some(&root)),
+            Some(swift_core.canonicalize().unwrap())
+        );
+
+        // 2. Abstract text marker file (as created by `macrun version create`) -> ignored!
+        let marker = root.join("usr/lib/swift/libswiftFoundation.dylib");
+        fs::write(&marker, b"dylib=/usr/lib/swift/libswiftFoundation.dylib\n").unwrap();
+        assert!(!is_macho_file(&marker));
+        assert_eq!(
+            resolve_prefix_system_macho("/usr/lib/swift/libswiftFoundation.dylib", Some(&root)),
+            None
+        );
+
+        // 3. Core boundary (libSystem.B.dylib) -> stays on native thunks even if Mach-O present!
+        let core_sys = root.join("usr/lib/libSystem.B.dylib");
+        fs::write(&core_sys, b"\xcf\xfa\xed\xfe\x07\x00\x00\x01").unwrap();
+        assert_eq!(
+            resolve_prefix_system_macho("/usr/lib/libSystem.B.dylib", Some(&root)),
+            None
+        );
+
+        // 4. Third-party Mach-O dropped in usr/local/lib -> resolved!
+        let local_lib = root.join("usr/local/lib/libswiftos.dylib");
+        fs::write(&local_lib, b"\xca\xfe\xba\xbe\x00\x00\x00\x02").unwrap();
+        assert!(is_macho_file(&local_lib));
+        assert_eq!(
+            resolve_prefix_system_macho("/usr/lib/swift/libswiftos.dylib", Some(&root)),
+            Some(local_lib.canonicalize().unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -9,8 +9,8 @@ pub mod unwind;
 pub use bundle::{AppBundleInfo, resolve_app_bundle};
 pub use loader::{
     ExecRange, LoadedProcess, MappedImage, SymbolResolver, TransitiveAudit,
-    audit_transitive_symbols, darwin_tlv_get_addr, is_system_dylib, load_macho_process,
-    load_macho_process_with_prefix,
+    audit_transitive_symbols, darwin_tlv_get_addr, is_macho_file, is_system_dylib,
+    load_macho_process, load_macho_process_with_prefix, resolve_prefix_system_macho,
 };
 pub use runtime::{
     DarwinDlInfo, init_runtime, rt_dladdr, rt_dlclose, rt_dlerror, rt_dlopen, rt_dlsym,

@@ -1955,6 +1955,114 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CTLineDraw", ct_line_draw);
     reg!("_CTLineGetTypographicBounds", ct_line_get_typographic_bounds);
     reg!("_CTLineGetBoundsWithOptions", ct_line_get_bounds_with_options);
+    reg!("_CTLineGetGlyphRuns", ct_frame_get_lines);
+    reg!("_CTLineGetImageBounds", ct_line_get_image_bounds);
+    reg!("_CTFramesetterCreateWithAttributedString", ct_framesetter_create_with_attr_str);
+    reg!("_CTFramesetterCreateFrame", ct_framesetter_create_frame);
+    reg!("_CTFramesetterSuggestFrameSizeWithConstraints", ct_framesetter_suggest_frame_size);
+    reg!("_CTFrameGetLines", ct_frame_get_lines);
+    reg!("_CTFrameGetLineOrigins", ct_frame_get_line_origins);
+    reg!("_CTRunDraw", ct_run_draw);
+    reg!("_CTRunGetAttributes", ct_return_null);
+    reg!("_CTRunGetStringRange", ct_run_get_string_range);
+    reg!("_CTRunGetTypographicBounds", ct_run_get_typographic_bounds);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CFRangeCt {
+    pub location: isize,
+    pub length: isize,
+}
+
+pub extern "C" fn ct_framesetter_create_with_attr_str(attr_str: *const c_void) -> *mut c_void {
+    ct_line_create_with_attributed_string(attr_str)
+}
+
+pub extern "C" fn ct_framesetter_create_frame(
+    framesetter: *const c_void,
+    _range: CFRangeCt,
+    _path: *const c_void,
+    _frame_attrs: *const c_void,
+) -> *mut c_void {
+    framesetter as *mut c_void
+}
+
+pub extern "C" fn ct_framesetter_suggest_frame_size(
+    framesetter: *const c_void,
+    _range: CFRangeCt,
+    _frame_attrs: *const c_void,
+    constraints: CGSize,
+    fit_range: *mut CFRangeCt,
+) -> CGSize {
+    let mut ascent = 0.0f64;
+    let mut descent = 0.0f64;
+    let mut leading = 0.0f64;
+    let w = ct_line_get_typographic_bounds(
+        framesetter,
+        &raw mut ascent,
+        &raw mut descent,
+        &raw mut leading,
+    );
+    if !fit_range.is_null() {
+        unsafe { *fit_range = CFRangeCt { location: 0, length: 0 } };
+    }
+    CGSize {
+        width: w.min(if constraints.width > 0.0 { constraints.width } else { w }),
+        height: (ascent + descent + leading).max(16.0),
+    }
+}
+
+pub extern "C" fn ct_frame_get_lines(_frame: *const c_void) -> *mut c_void {
+    // Return null/empty safely (callers check count == 0)
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn ct_frame_get_line_origins(
+    _frame: *const c_void,
+    range: CFRangeCt,
+    origins: *mut crate::coregraphics::CGPoint,
+) {
+    if origins.is_null() || range.length <= 0 {
+        return;
+    }
+    for i in 0..range.length as usize {
+        unsafe {
+            *origins.add(i) = crate::coregraphics::CGPoint { x: 0.0, y: 0.0 };
+        }
+    }
+}
+
+pub extern "C" fn ct_line_get_image_bounds(
+    line: *const c_void,
+    _ctx: *const c_void,
+) -> CGRect {
+    ct_line_get_bounds_with_options(line, 0)
+}
+
+pub extern "C" fn ct_run_draw(_run: *const c_void, _ctx: *mut c_void, _range: CFRangeCt) {}
+
+pub extern "C" fn ct_run_get_string_range(_run: *const c_void) -> CFRangeCt {
+    CFRangeCt { location: 0, length: 0 }
+}
+
+pub extern "C" fn ct_run_get_typographic_bounds(
+    _run: *const c_void,
+    _range: CFRangeCt,
+    ascent: *mut f64,
+    descent: *mut f64,
+    leading: *mut f64,
+) -> f64 {
+    if !ascent.is_null() {
+        unsafe { *ascent = 11.0 };
+    }
+    if !descent.is_null() {
+        unsafe { *descent = 3.0 };
+    }
+    if !leading.is_null() {
+        unsafe { *leading = 0.0 };
+    }
+    0.0
 }
 
 #[cfg(test)]

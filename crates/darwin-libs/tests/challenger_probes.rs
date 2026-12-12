@@ -258,6 +258,10 @@ fn probe_m1_concurrent_enable_wakeup_with_next_event_matching_mask() {
         0,
         0,
         0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
         CGRect::default(),
     );
     let nsdate_cls = objc_look_up_class(c"NSDate".as_ptr()) as *mut c_void;
@@ -268,6 +272,10 @@ fn probe_m1_concurrent_enable_wakeup_with_next_event_matching_mask() {
         0,
         0,
         0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
         CGRect::default(),
     ) as usize;
     let next_sel = sel_register_name(c"nextEventMatchingMask:untilDate:inMode:dequeue:".as_ptr());
@@ -300,6 +308,10 @@ fn probe_m1_concurrent_enable_wakeup_with_next_event_matching_mask() {
             distant_future,
             0,
             1,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
             CGRect::default(),
         );
     }

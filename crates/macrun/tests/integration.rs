@@ -783,7 +783,7 @@ fn test_unresolved_symbol_diagnostic_stub() {
     binds.push(BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 2);
     encode_uleb128(0x00, &mut binds);
     binds.push(BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM);
-    binds.extend_from_slice(b"_NSApplicationMain\0");
+    binds.extend_from_slice(b"_MacrunUnimplementedTestSymbol\0");
     binds.push(BIND_OPCODE_DO_BIND);
     binds.push(BIND_OPCODE_DONE);
 
@@ -807,7 +807,7 @@ fn test_unresolved_symbol_diagnostic_stub() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(127));
     assert!(
-        stderr.contains("called unimplemented macOS symbol '_NSApplicationMain'"),
+        stderr.contains("called unimplemented macOS symbol '_MacrunUnimplementedTestSymbol'"),
         "stderr={stderr}"
     );
 

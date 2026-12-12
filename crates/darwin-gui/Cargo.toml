@@ -2,6 +2,6 @@
 name = "darwin-gui"
 version.workspace = true
 edition.workspace = true
-description = "macOS CoreGraphics, IOSurface, CoreText, Pasteboard, and AppKit windowing bridge over Linux X11/XWayland"
+description = "macOS CoreGraphics, IOSurface, CoreText, Pasteboard, and AppKit windowing bridge over Linux Wayland and X11/XWayland"
 
 [dependencies]

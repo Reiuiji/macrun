@@ -5,7 +5,129 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+use crate::wayland_backend;
+
+/// Active host graphics backend selected for windowing and presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayBackend {
+    Wayland,
+    X11,
+    Headless,
+}
+
+/// User-configured display backend preference (`MACRUN_BACKEND` / `MACRUN_DISPLAY_BACKEND`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPreference {
+    Auto,
+    Wayland,
+    X11,
+    Headless,
+}
+
+/// Native display handle passed to EGL initialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDisplay {
+    Wayland(*mut c_void),
+    X11(*mut c_void),
+}
+
+pub fn parse_backend_preference(val: Option<&str>) -> BackendPreference {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("wayland") | Some("wl") => BackendPreference::Wayland,
+        Some("x11") | Some("xwayland") => BackendPreference::X11,
+        Some("headless") | Some("none") => BackendPreference::Headless,
+        _ => BackendPreference::Auto,
+    }
+}
+
+static DEFAULT_BACKEND_PREF: Mutex<Option<BackendPreference>> = Mutex::new(None);
+static ACTIVE_BACKEND: OnceLock<DisplayBackend> = OnceLock::new();
+
+/// Configure a fallback display backend preference (for example, from a prefix's `macrun.toml`)
+/// before the display backend is initialized. Explicit `MACRUN_BACKEND` / `MACRUN_DISPLAY_BACKEND`
+/// environment variables still take precedence.
+pub fn set_default_backend_preference(pref: BackendPreference) {
+    if let Ok(mut g) = DEFAULT_BACKEND_PREF.lock() {
+        *g = Some(pref);
+    }
+}
+
+/// Determine and cache the active graphics backend.
+///
+/// Honors `MACRUN_BACKEND` (or `MACRUN_DISPLAY_BACKEND`), falling back to any preference
+/// configured via [`set_default_backend_preference`]:
+/// - `wayland`: force native Wayland (falls back to `Headless` if unavailable)
+/// - `x11`: force X11/XWayland (falls back to `Headless` if unavailable)
+/// - `headless` / `none`: disable display connection
+/// - `auto` (default): prefer native Wayland when `WAYLAND_DISPLAY` is available,
+///   otherwise fall back to X11/XWayland, then `Headless`.
+pub fn active_backend() -> DisplayBackend {
+    *ACTIVE_BACKEND.get_or_init(|| {
+        let env_val = std::env::var("MACRUN_BACKEND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("MACRUN_DISPLAY_BACKEND")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let pref = if env_val.is_some() {
+            parse_backend_preference(env_val.as_deref())
+        } else {
+            DEFAULT_BACKEND_PREF
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or(BackendPreference::Auto)
+        };
+        let chosen = match pref {
+            BackendPreference::Headless => DisplayBackend::Headless,
+            BackendPreference::Wayland => {
+                if wayland_backend::is_available() {
+                    DisplayBackend::Wayland
+                } else {
+                    DisplayBackend::Headless
+                }
+            }
+            BackendPreference::X11 => {
+                if with_x11(|_| true).unwrap_or(false) {
+                    DisplayBackend::X11
+                } else {
+                    DisplayBackend::Headless
+                }
+            }
+            BackendPreference::Auto => {
+                if wayland_backend::is_available() {
+                    DisplayBackend::Wayland
+                } else if with_x11(|_| true).unwrap_or(false) {
+                    DisplayBackend::X11
+                } else {
+                    DisplayBackend::Headless
+                }
+            }
+        };
+        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+            eprintln!("[macrun-gui] selected display backend: {chosen:?} (pref={pref:?})");
+        }
+        chosen
+    })
+}
+
+#[inline]
+fn use_wayland() -> bool {
+    active_backend() == DisplayBackend::Wayland
+}
+
+/// Return the native display handle for EGL initialization (`wl_display*` or X11 `Display*`).
+pub fn native_display() -> Option<NativeDisplay> {
+    match active_backend() {
+        DisplayBackend::Wayland => wayland_backend::wayland_display_ptr().map(NativeDisplay::Wayland),
+        DisplayBackend::X11 => with_x11(|api| api.display).map(NativeDisplay::X11),
+        DisplayBackend::Headless => None,
+    }
+}
 
 #[link(name = "dl")]
 unsafe extern "C" {
@@ -534,6 +656,12 @@ fn with_x11<R>(f: impl FnOnce(&mut X11Api) -> R) -> Option<R> {
 
 /// Query host primary screen dimensions (falls back to 1920x1080 when headless).
 pub fn screen_dimensions() -> (f64, f64) {
+    if use_wayland() {
+        return wayland_backend::screen_dimensions();
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return (1920.0, 1080.0);
+    }
     with_x11(|x| (x.width as f64, x.height as f64)).unwrap_or((1920.0, 1080.0))
 }
 
@@ -574,6 +702,20 @@ pub fn create_window_ex(
     override_redirect: bool,
     top_inset: u32,
 ) -> u64 {
+    if use_wayland() {
+        return wayland_backend::create_window_ex(
+            x,
+            y,
+            content_w,
+            content_h,
+            title,
+            override_redirect,
+            top_inset,
+        );
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return 0;
+    }
     with_x11(|api| unsafe {
         const KEY_PRESS_MASK: isize = 1 << 0;
         const KEY_RELEASE_MASK: isize = 1 << 1;
@@ -675,6 +817,13 @@ pub fn create_window_ex(
 }
 
 pub fn show_window(win_id: u64) {
+    if use_wayland() {
+        wayland_backend::show_window(win_id);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             let is_or = api.win_override_redirect.get(&win_id).copied() == Some(true);
@@ -699,6 +848,13 @@ pub fn show_window(win_id: u64) {
 }
 
 pub fn hide_window(win_id: u64) {
+    if use_wayland() {
+        wayland_backend::hide_window(win_id);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             (api.x_unmap_window)(api.display, win);
@@ -708,6 +864,13 @@ pub fn hide_window(win_id: u64) {
 }
 
 pub fn resize_window(win_id: u64, w: u32, h: u32) {
+    if use_wayland() {
+        wayland_backend::resize_window(win_id, w, h);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             let inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
@@ -724,6 +887,13 @@ pub fn resize_window(win_id: u64, w: u32, h: u32) {
 }
 
 pub fn set_window_frame(win_id: u64, x: i32, y: i32, content_w: u32, content_h: u32) {
+    if use_wayland() {
+        wayland_backend::set_window_frame(win_id, x, y, content_w, content_h);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             let inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
@@ -751,6 +921,13 @@ pub fn set_window_frame(win_id: u64, x: i32, y: i32, content_w: u32, content_h: 
 }
 
 pub fn set_transient_for(win_id: u64, parent_win_id: u64) {
+    if use_wayland() {
+        wayland_backend::set_transient_for(win_id, parent_win_id);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let (Some(&win), Some(&parent)) =
             (api.windows.get(&win_id), api.windows.get(&parent_win_id))
@@ -764,6 +941,13 @@ pub fn set_transient_for(win_id: u64, parent_win_id: u64) {
 }
 
 pub fn set_window_top_inset(win_id: u64, top_inset: u32) {
+    if use_wayland() {
+        wayland_backend::set_window_top_inset(win_id, top_inset);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             let old = api.win_top_inset.insert(win_id, top_inset).unwrap_or(0);
@@ -777,14 +961,32 @@ pub fn set_window_top_inset(win_id: u64, top_inset: u32) {
 }
 
 pub fn window_top_inset(win_id: u64) -> u32 {
+    if use_wayland() {
+        return wayland_backend::window_top_inset(win_id);
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return 0;
+    }
     with_x11(|api| api.win_top_inset.get(&win_id).copied().unwrap_or(0)).unwrap_or(0)
 }
 
 pub fn window_content_size(win_id: u64) -> Option<(u32, u32)> {
+    if use_wayland() {
+        return wayland_backend::window_content_size(win_id);
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return None;
+    }
     with_x11(|api| api.win_sizes.get(&win_id).copied()).flatten()
 }
 
 pub fn get_window_root_pos(win_id: u64) -> Option<(i32, i32)> {
+    if use_wayland() {
+        return wayland_backend::get_window_root_pos(win_id);
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return None;
+    }
     with_x11(|api| unsafe {
         let &win = api.windows.get(&win_id)?;
         let mut rx: c_int = 0;
@@ -811,6 +1013,13 @@ pub fn get_window_root_pos(win_id: u64) -> Option<(i32, i32)> {
 }
 
 pub fn set_window_title(win_id: u64, title: &str) {
+    if use_wayland() {
+        wayland_backend::set_window_title(win_id, title);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             if std::env::var("MACRUN_TRACE_GUI").is_ok() {
@@ -825,6 +1034,13 @@ pub fn set_window_title(win_id: u64, title: &str) {
 }
 
 pub fn destroy_window(win_id: u64) {
+    if use_wayland() {
+        wayland_backend::destroy_window(win_id);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         if let Some(win) = api.windows.remove(&win_id) {
             api.xwin_to_id.remove(&win);
@@ -841,10 +1057,13 @@ pub fn destroy_window(win_id: u64) {
 
 /// Return the raw X11 `Display*` pointer when X11 is initialized.
 pub fn x11_display_ptr() -> Option<*mut c_void> {
+    if active_backend() != DisplayBackend::X11 {
+        return None;
+    }
     with_x11(|api| api.display)
 }
 
-/// Create an unmapped child X11 `InputOutput` window matching `visual_id` under `parent_win_id`.
+/// Create an unmapped child X11 `InputOutput` window (or Wayland GL subsurface) matching `visual_id` under `parent_win_id`.
 pub fn create_gl_child_window(
     parent_win_id: u64,
     visual_id: u32,
@@ -853,6 +1072,12 @@ pub fn create_gl_child_window(
     w: u32,
     h: u32,
 ) -> Option<u64> {
+    if use_wayland() {
+        return wayland_backend::create_gl_child_window(parent_win_id, visual_id, x, y, w, h);
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return None;
+    }
     with_x11(|api| unsafe {
         let &parent_xwin = api.windows.get(&parent_win_id)?;
         let top_inset = api.win_top_inset.get(&parent_win_id).copied().unwrap_or(0);
@@ -942,6 +1167,13 @@ pub fn map_gl_child_window(xwin_child: u64) {
     if xwin_child == 0 {
         return;
     }
+    if use_wayland() {
+        wayland_backend::map_gl_child_window(xwin_child);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         (api.x_map_window)(api.display, xwin_child as c_ulong);
         (api.x_flush)(api.display);
@@ -950,6 +1182,13 @@ pub fn map_gl_child_window(xwin_child: u64) {
 
 pub fn unmap_gl_child_window(xwin_child: u64) {
     if xwin_child == 0 {
+        return;
+    }
+    if use_wayland() {
+        wayland_backend::unmap_gl_child_window(xwin_child);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
         return;
     }
     let _ = with_x11(|api| unsafe {
@@ -967,6 +1206,13 @@ pub fn update_gl_child_window(
     h: u32,
 ) {
     if xwin_child == 0 {
+        return;
+    }
+    if use_wayland() {
+        wayland_backend::update_gl_child_window(xwin_child, parent_win_id, x, y, w, h);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
         return;
     }
     let _ = with_x11(|api| unsafe {
@@ -987,6 +1233,13 @@ pub fn destroy_gl_child_window(xwin_child: u64) {
     if xwin_child == 0 {
         return;
     }
+    if use_wayland() {
+        wayland_backend::destroy_gl_child_window(xwin_child);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
     let _ = with_x11(|api| unsafe {
         let parent_alive = api.gl_child_parents.remove(&xwin_child).is_some();
         if parent_alive {
@@ -1003,6 +1256,12 @@ pub fn destroy_gl_child_window(xwin_child: u64) {
 
 /// Capture the visible content region of `win_id` as tightly packed 32-bit BGRA bytes.
 pub fn capture_window_bgra(win_id: u64) -> Option<(u32, u32, Vec<u8>)> {
+    if use_wayland() {
+        return wayland_backend::capture_window_bgra(win_id);
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return None;
+    }
     with_x11(|api| unsafe {
         let &xwin = api.windows.get(&win_id)?;
         let top_inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
@@ -1135,7 +1394,7 @@ unsafe fn put_bgra_ximage(
     }
 }
 
-/// Blit a 32-bit BGRA pixel buffer at an explicit `(dest_x, dest_y)` offset inside an X11 window.
+/// Blit a 32-bit BGRA pixel buffer at an explicit `(dest_x, dest_y)` offset inside a window.
 pub fn present_bgra_region(
     win_id: u64,
     dest_x: i32,
@@ -1146,6 +1405,21 @@ pub fn present_bgra_region(
     pixels: *mut u8,
 ) {
     if pixels.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    if use_wayland() {
+        wayland_backend::present_bgra_region(
+            win_id,
+            dest_x,
+            dest_y,
+            width,
+            height,
+            bytes_per_row,
+            pixels,
+        );
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
         return;
     }
     let _ = with_x11(|api| unsafe {
@@ -1164,9 +1438,16 @@ pub fn present_bgra_region(
     });
 }
 
-/// Blit a 32-bit BGRA pixel buffer directly to an X11/XWayland window below any top menu inset.
+/// Blit a 32-bit BGRA pixel buffer directly to a window below any top menu inset.
 pub fn present_bgra(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pixels: *mut u8) {
     if pixels.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    if use_wayland() {
+        wayland_backend::present_bgra(win_id, width, height, bytes_per_row, pixels);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
         return;
     }
     let _ = with_x11(|api| unsafe {
@@ -1252,8 +1533,14 @@ pub fn present_bgra(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pi
     });
 }
 
-/// Drain pending X11 events without blocking and translate them into `X11Event`s.
+/// Drain pending display events without blocking and translate them into `X11Event`s.
 pub fn pump_events() -> Vec<X11Event> {
+    if use_wayland() {
+        return wayland_backend::pump_events();
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return Vec::new();
+    }
     with_x11(|api| unsafe {
         let mut events = Vec::new();
         let mut ev_buf = [0u64; 24]; // sizeof(XEvent) on x86_64 is 192 bytes, 8-byte aligned

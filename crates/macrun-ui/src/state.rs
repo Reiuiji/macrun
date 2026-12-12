@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use darwin_prefix::{
-    InstallOptions, InstalledApp, PrefixLayout, PrefixSummary, create_native_prefix,
-    delete_prefix, install_package, list_prefixes,
+    DisplayBackendMode, InstallOptions, InstalledApp, PrefixLayout, PrefixSummary,
+    create_native_prefix, delete_prefix, install_package, list_prefixes,
 };
 use darwin_sys::mounts::{MacFilesystemSettings, MountEntry, UserDirsMode};
 use darwin_sys::os_version::MacOsVersionProfile;
@@ -23,6 +23,7 @@ const MAX_SESSION_LOG_LINES: usize = 4000;
 pub enum ActiveTab {
     #[default]
     Apps,
+    Libraries,
     Settings,
     Console,
 }
@@ -219,6 +220,7 @@ impl AppState {
                     }],
                 },
                 custom_cert_count: 1,
+                display_backend: DisplayBackendMode::Auto,
                 frameworks: vec!["Sparkle.framework".to_string()],
             },
             PrefixSummary {
@@ -233,6 +235,7 @@ impl AppState {
                     ..MacSecuritySettings::default()
                 },
                 filesystem: MacFilesystemSettings::default(),
+                display_backend: DisplayBackendMode::Auto,
                 custom_cert_count: 0,
                 frameworks: Vec::new(),
             },
@@ -598,6 +601,28 @@ impl AppState {
         }
     }
 
+    pub fn set_display_backend(&mut self, mode: DisplayBackendMode) {
+        let Some(root) = self.current_root() else {
+            return;
+        };
+        if self.prefixes_root.is_none() {
+            // Demo / in-memory state (no backing prefix directory)
+            if let Some(p) = self.prefixes.get_mut(self.selected) {
+                p.display_backend = mode;
+            }
+            self.set_banner(false, format!("Display backend set to '{mode}'."));
+            return;
+        }
+        let layout = PrefixLayout::new(root);
+        match layout.set_display_backend(mode) {
+            Ok(()) => {
+                self.refresh_prefixes();
+                self.set_banner(false, format!("Display backend set to '{mode}'."));
+            }
+            Err(e) => self.set_banner(true, e),
+        }
+    }
+
     pub fn set_trust_certs(&mut self, mode: TrustCertsMode) {
         self.update_security(|sec| sec.trust_certs = mode, &format!("Trust Certs set to '{mode}'."));
     }
@@ -711,6 +736,115 @@ impl AppState {
         });
     }
 
+    pub fn install_catalog_library(&mut self, id: &'static str) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before installing libraries.");
+            return;
+        };
+        let Some(handle) = self.app_handle.clone() else {
+            self.set_banner(false, format!("Library install requested for {id}."));
+            return;
+        };
+        self.busy_label = Some(format!("Installing {id} runtime library..."));
+        self.log_line(format!("[libs] Installing {id} into {}...", root.display()));
+        let handle_progress = handle.clone();
+        let _ = rune::task::spawn("macrun install library", move || {
+            let layout = PrefixLayout::new(root);
+            let res = darwin_prefix::install_library_into_prefix(
+                &layout,
+                id,
+                None,
+                &mut |msg| {
+                    let line = format!("[libs] {msg}");
+                    let _ = handle_progress.update(move |s, tx| {
+                        s.log_line(line);
+                        tx.instant();
+                    });
+                },
+            );
+            let _ = handle.update(move |s, tx| {
+                s.busy_label = None;
+                match res {
+                    Ok(files) => {
+                        s.status_banner = Some((
+                            false,
+                            format!("Installed {id} ({} Mach-O dylibs).", files.len()),
+                        ));
+                    }
+                    Err(e) => {
+                        s.log_line(format!("[error] {id}: {e}"));
+                        s.status_banner = Some((true, format!("Library install failed: {e}")));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn remove_catalog_library(&mut self, id: &'static str) {
+        let Some(root) = self.current_root() else {
+            return;
+        };
+        let layout = PrefixLayout::new(root);
+        match darwin_prefix::remove_library_from_prefix(&layout, id) {
+            Ok(n) => {
+                self.log_line(format!("[libs] Removed {n} file(s) for {id}."));
+                self.set_banner(false, format!("Removed {id} ({n} file(s)) from prefix."));
+            }
+            Err(e) => {
+                self.set_banner(true, format!("Failed to remove {id}: {e}"));
+            }
+        }
+    }
+
+    pub fn install_local_library(&mut self, path: PathBuf) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before installing libraries.");
+            return;
+        };
+        let Some(handle) = self.app_handle.clone() else {
+            let layout = PrefixLayout::new(root);
+            match darwin_prefix::install_runtime_libs(&layout, &path, None) {
+                Ok(files) => self.set_banner(
+                    false,
+                    format!("Installed {} Mach-O library file(s).", files.len()),
+                ),
+                Err(e) => self.set_banner(true, e),
+            }
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.busy_label = Some(format!("Installing library {name}..."));
+        self.log_line(format!("[libs] Installing local library {name}..."));
+        let _ = rune::task::spawn("macrun install local lib", move || {
+            let layout = PrefixLayout::new(root);
+            let res = darwin_prefix::install_runtime_libs(&layout, &path, None);
+            let _ = handle.update(move |s, tx| {
+                s.busy_label = None;
+                match res {
+                    Ok(files) => {
+                        s.log_line(format!(
+                            "[libs] Installed {name} ({} Mach-O item(s)).",
+                            files.len()
+                        ));
+                        s.status_banner = Some((
+                            false,
+                            format!("Installed {name} ({} Mach-O item(s)).", files.len()),
+                        ));
+                    }
+                    Err(e) => {
+                        s.log_line(format!("[error] {name}: {e}"));
+                        s.status_banner = Some((true, format!("Library install failed: {e}")));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
     pub fn launch_app(&mut self, app_name: String, bundle_path: PathBuf) {
         self.run_macrun_subcommand("run", app_name, bundle_path);
     }
@@ -749,6 +883,10 @@ impl AppState {
             self.busy_label = Some(format!("Analyzing '{app_name}' (15s crash monitor)..."));
         }
         let task_name = format!("macrun analyze {app_name}");
+        let backend_env = match self.current().map(|p| p.display_backend).unwrap_or_default() {
+            DisplayBackendMode::Auto => None,
+            other => Some(other.as_str()),
+        };
         spawn_streaming_macrun(
             handle,
             task_id,
@@ -756,6 +894,7 @@ impl AppState {
             task_name,
             macrun_exe,
             args,
+            backend_env,
             move |s, exit_code, ok, report| {
                 s.last_report = report.clone();
                 if ok {
@@ -811,6 +950,7 @@ impl AppState {
             "macrun doctor".to_string(),
             macrun_exe,
             args,
+            None,
             move |s, exit_code, ok, report| {
                 s.last_report = report;
                 if ok {
@@ -823,6 +963,54 @@ impl AppState {
                 }
             },
         );
+    }
+
+    pub fn is_app_running(&self, prefix_root: &Path, app_name: &str) -> Option<u32> {
+        let active = self.active_session.as_ref()?;
+        if active.prefix_root == prefix_root && active.app_name == app_name {
+            Some(active.pid)
+        } else {
+            None
+        }
+    }
+
+    pub fn close_active_session(&mut self) {
+        self.stop_active_session(false);
+    }
+
+    pub fn kill_active_session(&mut self) {
+        self.stop_active_session(true);
+    }
+
+    pub fn stop_active_session(&mut self, force: bool) {
+        let Some(active) = self.active_session.clone() else {
+            self.set_banner(false, "No app is currently running.");
+            return;
+        };
+        let (sig, sig_name, verb) = if force {
+            (9, "SIGKILL", "Killed")
+        } else {
+            (15, "SIGTERM", "Closing")
+        };
+        let signaled = signal_process_tree(active.pid, sig);
+        self.log_line(format!(
+            "[ui] sent {sig_name} to '{}' (PID {}, {} process(es) signaled)",
+            active.app_name, active.pid, signaled
+        ));
+        if signaled > 0 {
+            self.set_banner(
+                false,
+                format!("{verb} '{}' (PID {})...", active.app_name, active.pid),
+            );
+        } else {
+            // Process already gone; clear stale active session if needed.
+            self.active_session = None;
+            self.busy_label = None;
+            self.set_banner(
+                false,
+                format!("'{}' (PID {}) is no longer running.", active.app_name, active.pid),
+            );
+        }
     }
 
     fn run_macrun_subcommand(&mut self, verb: &'static str, app_name: String, bundle_path: PathBuf) {
@@ -875,6 +1063,10 @@ impl AppState {
             ));
         }
 
+        let backend_env = match summary.display_backend {
+            DisplayBackendMode::Auto => None,
+            other => Some(other.as_str()),
+        };
         spawn_streaming_macrun(
             handle,
             task_id,
@@ -882,6 +1074,7 @@ impl AppState {
             format!("macrun {verb}"),
             macrun_exe,
             args,
+            backend_env,
             move |s, exit_code, ok, report| {
                 if let Some(r) = report {
                     if r.contains("--- BEGIN MACRUN CRASH REPORT ---") {
@@ -910,6 +1103,59 @@ struct PendingSessionInfo {
     prefix_name: String,
     prefix_root: PathBuf,
     command: String,
+}
+
+/// Send `sig` (e.g. `SIGTERM` = 15 or `SIGKILL` = 9) to `root_pid` and any child processes
+/// discovered in `/proc/<pid>/task/*/children`. Returns the number of processes successfully signaled.
+fn signal_process_tree(root_pid: u32, sig: i32) -> usize {
+    #[cfg(unix)]
+    {
+        let mut pids = vec![root_pid];
+        let mut idx = 0;
+        while idx < pids.len() && pids.len() < 128 {
+            let pid = pids[idx];
+            idx += 1;
+            let task_dir = format!("/proc/{pid}/task");
+            if let Ok(entries) = std::fs::read_dir(&task_dir) {
+                for entry in entries.flatten() {
+                    let children_path = entry.path().join("children");
+                    if let Ok(text) = std::fs::read_to_string(&children_path) {
+                        for tok in text.split_whitespace() {
+                            if let Ok(child) = tok.parse::<u32>() {
+                                if !pids.contains(&child) {
+                                    pids.push(child);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Signal children first, then root_pid (100% safe Rust; macrun-ui forbids unsafe).
+        let sig_arg = format!("-{sig}");
+        let mut count = 0usize;
+        for pid in pids.into_iter().rev() {
+            if pid > 0 {
+                if let Ok(st) = Command::new("kill")
+                    .arg(&sig_arg)
+                    .arg(pid.to_string())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                {
+                    if st.success() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root_pid, sig);
+        0
+    }
 }
 
 fn spawn_pipe_streamer<R: Read + Send + 'static>(
@@ -985,17 +1231,21 @@ fn spawn_streaming_macrun<F>(
     task_name: String,
     macrun_exe: PathBuf,
     args: Vec<String>,
+    display_backend_env: Option<&'static str>,
     on_done: F,
 ) where
     F: FnOnce(&mut AppState, i32, bool, Option<String>) + Send + 'static,
 {
     let is_app_run = pending_session.is_some();
     let _ = rune::task::spawn(task_name, move || {
-        let spawn_res = Command::new(&macrun_exe)
-            .args(&args)
+        let mut cmd = Command::new(&macrun_exe);
+        cmd.args(&args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        if let Some(backend) = display_backend_env {
+            cmd.env("MACRUN_BACKEND", backend);
+        }
+        let spawn_res = cmd.spawn();
 
         match spawn_res {
             Ok(mut child) => {
@@ -1258,5 +1508,33 @@ mod tests {
         assert!(err.contains("Failed saving debug snapshot"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stop_and_kill_active_session_terminates_live_child() {
+        let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+        let pid = child.id();
+        let prefix_root = PathBuf::from("/tmp/macrun-stop-test");
+        let mut state = AppState::default();
+        state.active_session = Some(ActiveSession {
+            session_id: 1,
+            pid,
+            app_name: "QLab".into(),
+            prefix_name: "streaming".into(),
+            prefix_root: prefix_root.clone(),
+            command: "sleep 30".into(),
+            started_at: "2026-12-11T00:00:00Z".into(),
+            started_instant: Instant::now(),
+        });
+        assert_eq!(state.is_app_running(&prefix_root, "QLab"), Some(pid));
+        assert_eq!(state.is_app_running(&prefix_root, "OtherApp"), None);
+
+        state.kill_active_session();
+        let status = child.wait().expect("wait killed child");
+        assert!(!status.success());
+        assert!(state
+            .console_lines
+            .iter()
+            .any(|l| l.contains("sent SIGKILL to 'QLab'")));
     }
 }

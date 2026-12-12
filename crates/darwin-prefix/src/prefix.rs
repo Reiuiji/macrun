@@ -1,6 +1,7 @@
 //! macOS Prefix ("Bottle") layout compatible with both native `macrun` and Wine/Bottles/Lutris prefixes.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,69 @@ pub struct InstalledApp {
     pub shortcut_exe: Option<PathBuf>,
 }
 
+/// Host display server backend preference for GUI apps in a prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayBackendMode {
+    #[default]
+    Auto,
+    Wayland,
+    X11,
+}
+
+impl DisplayBackendMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wayland" | "wl" => Self::Wayland,
+            "x11" | "xwayland" => Self::X11,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_toml(text: &str) -> Self {
+        let mut in_graphics = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_graphics = line == "[graphics]";
+                continue;
+            }
+            if in_graphics {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim() == "backend" {
+                        return Self::from_str_lossy(v.trim().trim_matches('"'));
+                    }
+                }
+            }
+        }
+        Self::Auto
+    }
+
+    pub fn to_toml_section(self) -> String {
+        format!("[graphics]\nbackend = \"{}\"\n", self.as_str())
+    }
+}
+
+impl fmt::Display for DisplayBackendMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("Auto"),
+            Self::Wayland => f.write_str("Wayland"),
+            Self::X11 => f.write_str("X11"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PrefixSummary {
     pub name: String,
@@ -31,6 +95,7 @@ pub struct PrefixSummary {
     pub apps: Vec<InstalledApp>,
     pub security: MacSecuritySettings,
     pub filesystem: MacFilesystemSettings,
+    pub display_backend: DisplayBackendMode,
     pub custom_cert_count: usize,
     pub frameworks: Vec<String>,
 }
@@ -279,7 +344,8 @@ impl PrefixLayout {
         if profile_override.is_some() || !meta.exists() {
             let security = self.read_security_settings();
             let fs_cfg = self.read_filesystem_settings();
-            let _ = self.write_macrun_toml(&profile, None, &security, &fs_cfg);
+            let display_backend = self.read_display_backend();
+            let _ = self.write_macrun_toml(&profile, None, &security, &fs_cfg, display_backend);
         }
 
         let _ = self.sync_volume_mounts(&self.read_filesystem_settings());
@@ -343,7 +409,8 @@ impl PrefixLayout {
 
         let security = self.read_security_settings();
         let fs_cfg = self.read_filesystem_settings();
-        self.write_macrun_toml(&env_ver.profile, Some(&env_ver.root), &security, &fs_cfg)?;
+        let display_backend = self.read_display_backend();
+        self.write_macrun_toml(&env_ver.profile, Some(&env_ver.root), &security, &fs_cfg, display_backend)?;
         if self.has_wine_compat() {
             self.write_system_reg(&env_ver.profile, true);
         }
@@ -372,7 +439,8 @@ impl PrefixLayout {
             .map_err(|e| format!("failed to write {}: {e}", plist.display()))?;
         let security = self.read_security_settings();
         let fs_cfg = self.read_filesystem_settings();
-        self.write_macrun_toml(profile, None, &security, &fs_cfg)?;
+        let display_backend = self.read_display_backend();
+        self.write_macrun_toml(profile, None, &security, &fs_cfg, display_backend)?;
         if self.has_wine_compat() {
             self.write_system_reg(profile, true);
         }
@@ -402,7 +470,8 @@ impl PrefixLayout {
         let profile = self.read_version_profile();
         let linked = self.read_linked_version_dir();
         let fs_cfg = self.read_filesystem_settings();
-        self.write_macrun_toml(&profile, linked.as_deref(), settings, &fs_cfg)
+        let display_backend = self.read_display_backend();
+        self.write_macrun_toml(&profile, linked.as_deref(), settings, &fs_cfg, display_backend)
     }
 
     pub fn read_filesystem_settings(&self) -> MacFilesystemSettings {
@@ -419,8 +488,27 @@ impl PrefixLayout {
         let profile = self.read_version_profile();
         let linked = self.read_linked_version_dir();
         let security = self.read_security_settings();
-        self.write_macrun_toml(&profile, linked.as_deref(), &security, fs_cfg)?;
+        let display_backend = self.read_display_backend();
+        self.write_macrun_toml(&profile, linked.as_deref(), &security, fs_cfg, display_backend)?;
         self.sync_volume_mounts(fs_cfg)
+    }
+
+    pub fn read_display_backend(&self) -> DisplayBackendMode {
+        let meta = self.root.join("macrun.toml");
+        if let Ok(text) = fs::read_to_string(&meta) {
+            return DisplayBackendMode::from_toml(&text);
+        }
+        DisplayBackendMode::Auto
+    }
+
+    pub fn set_display_backend(&self, backend: DisplayBackendMode) -> Result<(), String> {
+        fs::create_dir_all(&self.root)
+            .map_err(|e| format!("failed to create {}: {e}", self.root.display()))?;
+        let profile = self.read_version_profile();
+        let linked = self.read_linked_version_dir();
+        let security = self.read_security_settings();
+        let fs_cfg = self.read_filesystem_settings();
+        self.write_macrun_toml(&profile, linked.as_deref(), &security, &fs_cfg, backend)
     }
 
     pub fn sync_volume_mounts(&self, fs_cfg: &MacFilesystemSettings) -> Result<(), String> {
@@ -481,6 +569,7 @@ impl PrefixLayout {
         version_dir: Option<&Path>,
         security: &MacSecuritySettings,
         fs_cfg: &MacFilesystemSettings,
+        display_backend: DisplayBackendMode,
     ) -> Result<(), String> {
         let mut toml = profile.to_toml();
         if let Some(vdir) = version_dir {
@@ -490,6 +579,8 @@ impl PrefixLayout {
         toml.push_str(&security.to_toml_section());
         toml.push('\n');
         toml.push_str(&fs_cfg.to_toml_section());
+        toml.push('\n');
+        toml.push_str(&display_backend.to_toml_section());
         fs::write(self.root.join("macrun.toml"), toml)
             .map_err(|e| format!("failed to write macrun.toml: {e}"))
     }
@@ -695,6 +786,7 @@ pub fn inspect_prefix(root: &Path) -> PrefixSummary {
     let apps = layout.sync_and_list_apps().unwrap_or_default();
     let security = layout.read_security_settings();
     let filesystem = layout.read_filesystem_settings();
+    let display_backend = layout.read_display_backend();
 
     let custom_cert_count = fs::read_dir(layout.custom_certs_dir())
         .map(|rd| {
@@ -733,6 +825,7 @@ pub fn inspect_prefix(root: &Path) -> PrefixSummary {
         apps,
         security,
         filesystem,
+        display_backend,
         custom_cert_count,
         frameworks,
     }

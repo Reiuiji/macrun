@@ -252,7 +252,40 @@ pub extern "C" fn cv_display_link_create(
     if !out_link.is_null() {
         unsafe { *out_link = core::ptr::null_mut() };
     }
-    -6660 // kCVReturnError (causes Qt to use standard QTimer fallback!)
+    -6660 // kCVReturnError (causes Qt/AppKit to use standard timer fallback)
+}
+
+pub extern "C" fn cv_display_link_create_with_active_displays(
+    out_link: *mut *mut c_void,
+) -> c_int {
+    if !out_link.is_null() {
+        unsafe { *out_link = core::ptr::null_mut() };
+    }
+    -6660
+}
+
+pub extern "C" fn cv_get_current_host_time() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t0 = START.get_or_init(std::time::Instant::now);
+    1_000_000_000_000u64.saturating_add(t0.elapsed().as_nanos() as u64)
+}
+
+pub extern "C" fn cv_get_host_clock_frequency() -> f64 {
+    1_000_000_000.0
+}
+
+pub extern "C" fn cv_get_host_clock_min_delta() -> u32 {
+    1
+}
+
+pub extern "C" fn cv_buffer_retain(buf: *mut c_void) -> *mut c_void {
+    buf
+}
+
+pub extern "C" fn cv_buffer_release(_buf: *mut c_void) {}
+
+pub extern "C" fn audio_identity_u64(v: u64) -> u64 {
+    v
 }
 
 pub extern "C" fn cv_display_link_noop() -> c_int {
@@ -376,6 +409,44 @@ pub extern "C" fn iopm_assertion_declare_user_activity(
     0
 }
 
+pub extern "C" fn io_object_is_equal_to(a: u32, b: u32) -> u8 {
+    u8::from(a == b)
+}
+
+pub extern "C" fn iopm_assertion_create_with_desc(
+    _assertion_type: *const c_void,
+    _name: *const c_void,
+    _details: *const c_void,
+    _human_readable: *const c_void,
+    _loc_path: *const c_void,
+    _timeout: f64,
+    _timeout_action: *const c_void,
+    assertion_id: *mut u32,
+) -> c_int {
+    if !assertion_id.is_null() {
+        unsafe { *assertion_id = 1 };
+    }
+    0
+}
+
+pub extern "C" fn iopm_copy_assertions_by_process(out_dict: *mut *mut c_void) -> c_int {
+    if !out_dict.is_null() {
+        unsafe { *out_dict = core::ptr::null_mut() };
+    }
+    0
+}
+
+pub extern "C" fn midi_object_get_properties(
+    _obj: u32,
+    out_props: *mut *mut c_void,
+    _deep: u8,
+) -> i32 {
+    if !out_props.is_null() {
+        unsafe { *out_props = core::ptr::null_mut() };
+    }
+    K_MIDI_OBJECT_NOT_FOUND
+}
+
 pub extern "C" fn midi_get_endpoint(_index: usize) -> u32 {
     0
 }
@@ -419,13 +490,40 @@ pub extern "C" fn midi_object_get_cf_property(
     K_MIDI_UNKNOWN_PROPERTY
 }
 
+static NEXT_MIDI_HANDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+pub extern "C" fn midi_client_create(
+    _name: *const c_void,
+    _notify_proc: *const c_void,
+    _notify_ref_con: *mut c_void,
+    out_client: *mut u32,
+) -> i32 {
+    if !out_client.is_null() {
+        unsafe { *out_client = NEXT_MIDI_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+    }
+    0
+}
+
+pub extern "C" fn midi_input_port_create(
+    _client: u32,
+    _port_name: *const c_void,
+    _read_proc: *const c_void,
+    _ref_con: *mut c_void,
+    out_port: *mut u32,
+) -> i32 {
+    if !out_port.is_null() {
+        unsafe { *out_port = NEXT_MIDI_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+    }
+    0
+}
+
 pub extern "C" fn midi_source_create(
     _client: u32,
     _name: *const c_void,
     out_src: *mut u32,
 ) -> i32 {
     if !out_src.is_null() {
-        unsafe { *out_src = 1 };
+        unsafe { *out_src = NEXT_MIDI_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
     }
     0
 }
@@ -493,7 +591,111 @@ pub extern "C" fn iokit_register_for_system_power(
 #[unsafe(no_mangle)]
 pub static K_IO_MASTER_PORT_DEFAULT: u32 = 0;
 
+/// Non-null Mach port name handed out by `IOMasterPort` / `IOMainPort`.
+/// Callers (e.g. Blackmagic `BMDUsb_InstallDeviceNotification`) treat a
+/// `MACH_PORT_NULL` out-param as failure even when `KERN_SUCCESS` is returned.
+pub const IOKIT_MAIN_PORT: u32 = 0x0000_0b03;
+
+/// `kern_return_t IOMasterPort(mach_port_t bootstrap, mach_port_t *masterPort)`
+/// (and its macOS 12+ alias `IOMainPort`).
+pub extern "C" fn iokit_master_port(_bootstrap: u32, out_port: *mut u32) -> c_int {
+    if out_port.is_null() {
+        return 0x2c2; // kIOReturnBadArgument
+    }
+    unsafe { *out_port = IOKIT_MAIN_PORT };
+    0 // KERN_SUCCESS
+}
+
+/// Opaque, non-null `IONotificationPortRef` so callers that null-check the
+/// result continue arming notifications. No devices are ever reported.
+#[repr(C)]
+struct IoNotificationPort {
+    magic: u64,
+    _master_port: u32,
+}
+
+const IO_NOTIFICATION_PORT_MAGIC: u64 = 0x494f_4e4f_5446_5954; // "IONOTFYT"
+
+pub extern "C" fn iokit_notification_port_create(master_port: u32) -> *mut c_void {
+    Box::into_raw(Box::new(IoNotificationPort {
+        magic: IO_NOTIFICATION_PORT_MAGIC,
+        _master_port: master_port,
+    })) as *mut c_void
+}
+
+pub extern "C" fn iokit_notification_port_destroy(port: *mut c_void) {
+    if port.is_null() {
+        return;
+    }
+    let p = port as *mut IoNotificationPort;
+    unsafe {
+        if (*p).magic == IO_NOTIFICATION_PORT_MAGIC {
+            (*p).magic = 0;
+            drop(Box::from_raw(p));
+        }
+    }
+}
+
+/// `IOServiceAddMatchingNotification(notifyPort, type, matching, callback, refCon, *iterator)`:
+/// arm successfully with an empty iterator (`IO_OBJECT_NULL`), so `IOIteratorNext` ends at once.
+pub extern "C" fn iokit_service_add_matching_notification(
+    _notify_port: *mut c_void,
+    _notification_type: *const c_char,
+    _matching: *const c_void,
+    _callback: *const c_void,
+    _ref_con: *mut c_void,
+    out_iterator: *mut u32,
+) -> c_int {
+    if !out_iterator.is_null() {
+        unsafe { *out_iterator = 0 };
+    }
+    0
+}
+
+/// `IOServiceGetMatchingServices(mainPort, matching, *existing)`: no matching devices.
+pub extern "C" fn iokit_service_get_matching_services(
+    _main_port: u32,
+    _matching: *const c_void,
+    out_iterator: *mut u32,
+) -> c_int {
+    if !out_iterator.is_null() {
+        unsafe { *out_iterator = 0 };
+    }
+    0
+}
+
 static K_MISC_TOKENS: [usize; 8] = [201, 202, 203, 204, 205, 206, 207, 208];
+
+extern "C" fn audio_object_get_property_data_size(
+    _object_id: u32,
+    _address: *const c_void,
+    _qual_size: u32,
+    _qual_data: *const c_void,
+    out_data_size: *mut u32,
+) -> i32 {
+    if !out_data_size.is_null() {
+        unsafe { *out_data_size = 0 };
+    }
+    0
+}
+
+extern "C" fn audio_object_get_property_data(
+    _object_id: u32,
+    _address: *const c_void,
+    _qual_size: u32,
+    _qual_data: *const c_void,
+    io_data_size: *mut u32,
+    out_data: *mut c_void,
+) -> i32 {
+    if !io_data_size.is_null() {
+        let sz = unsafe { *io_data_size } as usize;
+        if !out_data.is_null() && sz > 0 && sz <= 4096 {
+            unsafe { core::ptr::write_bytes(out_data as *mut u8, 0, sz) };
+        }
+        unsafe { *io_data_size = 0 };
+    }
+    0
+}
 
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
@@ -514,6 +716,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_PasteboardSetPromiseKeeper", pasteboard_put_item_flavor);
     reg!("_PasteboardGetItemIdentifier", pasteboard_put_item_flavor);
     reg!("_PasteboardGetPasteLocation", pasteboard_put_item_flavor);
+    reg!("_PasteboardCopyPasteLocation", pasteboard_put_item_flavor);
     reg!("_PasteboardResolvePromises", pasteboard_put_item_flavor);
     reg!("_PasteboardCopyItemFlavorFlags", pasteboard_put_item_flavor);
     reg!("_PasteboardGetItemFlavorFlags", pasteboard_get_item_flavor_flags);
@@ -533,29 +736,39 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 
     // CoreVideo
     reg!("_CVDisplayLinkCreateWithCGDisplay", cv_display_link_create);
-    reg!("_CVDisplayLinkCreateWithActiveCGDisplays", cv_display_link_create);
+    reg!("_CVDisplayLinkCreateWithActiveCGDisplays", cv_display_link_create_with_active_displays);
     reg!("_CVDisplayLinkSetOutputCallback", cv_display_link_noop);
     reg!("_CVDisplayLinkStart", cv_display_link_noop);
     reg!("_CVDisplayLinkStop", cv_display_link_noop);
     reg!("_CVDisplayLinkIsRunning", cv_display_link_noop);
     reg!("_CVDisplayLinkRelease", cv_display_link_noop);
     reg!("_CVDisplayLinkGetCurrentCGDisplay", cv_display_link_noop);
+    reg!("_CVGetCurrentHostTime", cv_get_current_host_time);
+    reg!("_CVGetHostClockFrequency", cv_get_host_clock_frequency);
+    reg!("_CVGetHostClockMinimumTimeDelta", cv_get_host_clock_min_delta);
+    reg!("_CVBufferRetain", cv_buffer_retain);
+    reg!("_CVBufferRelease", cv_buffer_release);
+    reg!("_AudioGetCurrentHostTime", cv_get_current_host_time);
+    reg!("_AudioGetHostClockFrequency", cv_get_host_clock_frequency);
+    reg!("_AudioConvertNanosToHostTime", audio_identity_u64);
+    reg!("_AudioConvertHostTimeToNanos", audio_identity_u64);
 
     // IOKit / IOHID / CoreMIDI / CoreAudio / Carbon / ImageIO basics
     reg!("_kIOMasterPortDefault", &raw const K_IO_MASTER_PORT_DEFAULT);
     reg!("_IOServiceMatching", iokit_return_null);
     reg!("_IOServiceGetMatchingService", iokit_return_zero);
-    reg!("_IOServiceGetMatchingServices", iokit_return_zero);
-    reg!("_IOServiceAddMatchingNotification", iokit_return_zero);
+    reg!("_IOServiceGetMatchingServices", iokit_service_get_matching_services);
+    reg!("_IOServiceAddMatchingNotification", iokit_service_add_matching_notification);
     reg!("_IOIteratorNext", iokit_return_zero);
-    reg!("_IONotificationPortCreate", iokit_return_null);
-    reg!("_IONotificationPortDestroy", iokit_noop_void);
+    reg!("_IONotificationPortCreate", iokit_notification_port_create);
+    reg!("_IONotificationPortDestroy", iokit_notification_port_destroy);
     reg!("_IONotificationPortGetRunLoopSource", iokit_return_null);
     reg!("_IOCreatePlugInInterfaceForService", iokit_return_zero);
     reg!("_IORegistryEntryFromPath", iokit_return_zero);
     reg!("_IORegistryEntryCreateCFProperty", iokit_return_null);
     reg!("_IOObjectRelease", iokit_return_zero);
-    reg!("_IOMasterPort", iokit_return_zero);
+    reg!("_IOMasterPort", iokit_master_port);
+    reg!("_IOMainPort", iokit_master_port);
     reg!("_IOAllowPowerChange", iokit_return_zero);
     reg!("_IORegisterForSystemPower", iokit_register_for_system_power);
     reg!("_IODeregisterForSystemPower", iokit_return_zero);
@@ -584,8 +797,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_ExtAudioFileSetProperty", iokit_return_zero);
     reg!("_ExtAudioFileRead", iokit_return_zero);
     reg!("_ExtAudioFileDispose", iokit_return_zero);
-    reg!("_AudioObjectGetPropertyData", iokit_return_zero);
-    reg!("_AudioObjectGetPropertyDataSize", iokit_return_zero);
+    reg!("_AudioObjectGetPropertyData", audio_object_get_property_data);
+    reg!("_AudioObjectGetPropertyDataSize", audio_object_get_property_data_size);
     reg!("_AudioObjectHasProperty", iokit_return_zero);
     reg!("_AudioObjectAddPropertyListener", iokit_return_zero);
     reg!("_AudioObjectRemovePropertyListener", iokit_return_zero);
@@ -599,30 +812,47 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_IOHIDManagerRegisterDeviceMatchingCallback", iokit_noop_void);
     reg!("_IOHIDManagerRegisterDeviceRemovalCallback", iokit_noop_void);
     reg!("_IOHIDManagerCopyDevices", iokit_return_null);
-    reg!("_MIDIClientCreate", iokit_return_zero);
+    reg!("_MIDIClientCreate", midi_client_create);
     reg!("_MIDIClientDispose", iokit_return_zero);
-    reg!("_MIDIInputPortCreate", iokit_return_zero);
-    reg!("_MIDIOutputPortCreate", iokit_return_zero);
-    reg!("_MIDIDestinationCreate", iokit_return_zero);
+    reg!("_MIDIInputPortCreate", midi_input_port_create);
+    reg!("_MIDIOutputPortCreate", midi_source_create);
+    reg!("_MIDIDestinationCreate", midi_input_port_create);
     reg!("_MIDIEndpointDispose", iokit_return_zero);
     reg!("_MIDIGetNumberOfSources", iokit_return_zero);
     reg!("_MIDIGetNumberOfDestinations", iokit_return_zero);
     reg!("_MIDIGetNumberOfDevices", iokit_return_zero);
+    reg!("_MIDIGetNumberOfExternalDevices", iokit_return_zero);
     reg!("_MIDIDeviceGetNumberOfEntities", iokit_return_zero);
+    reg!("_MIDIDeviceGetEntity", midi_get_endpoint);
+    reg!("_MIDIEntityGetNumberOfSources", iokit_return_zero);
+    reg!("_MIDIEntityGetNumberOfDestinations", iokit_return_zero);
+    reg!("_MIDIEntityGetSource", midi_get_endpoint);
+    reg!("_MIDIEntityGetDestination", midi_get_endpoint);
+    reg!("_MIDIGetDevice", midi_get_endpoint);
+    reg!("_MIDIGetExternalDevice", midi_get_endpoint);
     reg!("_MIDIGetSource", midi_get_endpoint);
     reg!("_MIDIGetDestination", midi_get_endpoint);
     reg!("_MIDIEndpointGetEntity", midi_endpoint_get_entity);
     reg!("_MIDIEntityGetDevice", midi_entity_get_device);
     reg!("_MIDIObjectFindByUniqueID", midi_object_find_by_unique_id);
+    reg!("_MIDIObjectGetProperties", midi_object_get_properties);
     reg!("_MIDIObjectGetStringProperty", midi_object_get_cf_property);
     reg!("_MIDIObjectGetDataProperty", midi_object_get_cf_property);
+    reg!("_MIDIObjectSetIntegerProperty", iokit_return_zero);
+    reg!("_MIDIObjectSetStringProperty", iokit_return_zero);
     reg!("_MIDIPortConnectSource", iokit_return_zero);
+    reg!("_MIDIPortDisconnectSource", iokit_return_zero);
     reg!("_MIDIPortDispose", iokit_return_zero);
     reg!("_MIDISourceCreate", midi_source_create);
     reg!("_MIDISend", iokit_return_zero);
+    reg!("_MIDISendSysex", iokit_return_zero);
+    reg!("_MIDIFlushOutput", iokit_return_zero);
     reg!("_MIDIReceived", iokit_return_zero);
     reg!("_MIDIPacketListInit", midi_packet_list_init);
     reg!("_MIDIPacketListAdd", midi_packet_list_add);
+    reg!("_IOObjectIsEqualTo", io_object_is_equal_to);
+    reg!("_IOPMAssertionCreateWithDescription", iopm_assertion_create_with_desc);
+    reg!("_IOPMCopyAssertionsByProcess", iopm_copy_assertions_by_process);
     reg!("_AudioGetCurrentHostTime", audio_get_current_host_time);
     reg!("_AudioConvertHostTimeToNanos", audio_convert_host_time_to_nanos);
     reg!("_kTISPropertyLocalizedName", &raw const K_MISC_TOKENS[0]);
@@ -709,6 +939,43 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn iokit_master_port_and_usb_notification_arming_succeed() {
+        // IOMasterPort must hand back a non-null port (BMDUsb treats MACH_PORT_NULL as failure).
+        let mut port = 0u32;
+        assert_eq!(iokit_master_port(0, &raw mut port), 0);
+        assert_ne!(port, 0);
+        assert_ne!(iokit_master_port(0, core::ptr::null_mut()), 0);
+
+        // IONotificationPortCreate returns a non-null handle that can be destroyed safely.
+        let notify = iokit_notification_port_create(port);
+        assert!(!notify.is_null());
+
+        // Arming a matching notification succeeds with an empty iterator.
+        let mut iter = 0xdead_beefu32;
+        assert_eq!(
+            iokit_service_add_matching_notification(
+                notify,
+                c"IOServiceFirstMatch".as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut iter,
+            ),
+            0
+        );
+        assert_eq!(iter, 0);
+
+        let mut existing = 0xdead_beefu32;
+        assert_eq!(
+            iokit_service_get_matching_services(port, core::ptr::null(), &raw mut existing),
+            0
+        );
+        assert_eq!(existing, 0);
+
+        iokit_notification_port_destroy(notify);
+        iokit_notification_port_destroy(core::ptr::null_mut());
+    }
     #[test]
     fn midi_packet_list_and_iopm_activity_work() {
         let mut assertion_id = 0u32;

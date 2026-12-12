@@ -754,7 +754,7 @@ fn monitor_captures_unresolved_signal_abort_ok_and_timeout_sessions() {
     unres_b
         .dylibs
         .push("/System/Library/Frameworks/AppKit.framework/AppKit".to_string());
-    unres_b.bind_opcodes = encode_single_bind_seg(2, "_NSApplicationMain");
+    unres_b.bind_opcodes = encode_single_bind_seg(2, "_MacrunUnimplementedTestSymbol");
     let unres_bin = dir.join("unres_target");
     fs::write(&unres_bin, unres_b.build()).unwrap();
 
@@ -774,7 +774,7 @@ fn monitor_captures_unresolved_signal_abort_ok_and_timeout_sessions() {
     assert!(s_unres.contains("--- BEGIN MACRUN CRASH REPORT ---"), "out={s_unres}");
     assert!(s_unres.contains("--- END MACRUN CRASH REPORT ---"), "out={s_unres}");
     assert!(s_unres.contains("Verdict:          UNIMPLEMENTED_SYMBOL"), "out={s_unres}");
-    assert!(s_unres.contains("_NSApplicationMain"), "out={s_unres}");
+    assert!(s_unres.contains("_MacrunUnimplementedTestSymbol"), "out={s_unres}");
 
     let file_unres = fs::read_to_string(&out_unres_file).unwrap();
     assert_eq!(file_unres, s_unres);

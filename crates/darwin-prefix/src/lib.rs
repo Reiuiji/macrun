@@ -1,14 +1,20 @@
 //! macOS prefix ("bottle") manager, `.zip`/`.dmg`/`.pkg`/`.app` installer, and Lutris/Bottles runner integration.
 
 pub mod installer;
+pub mod libraries;
 pub mod prefix;
 pub mod runners;
 pub mod versions;
 
-pub use installer::{InstallOptions, InstallReport, install_package};
+pub use installer::{InstallOptions, InstallReport, install_package, install_runtime_libs};
+pub use libraries::{
+    LibraryEntry, LibraryStatus, default_libraries_dir, find_library, install_library_into_prefix,
+    library_catalog, list_installed_macho_dylibs, list_prefix_libraries,
+    remove_library_from_prefix,
+};
 pub use prefix::{
-    InstalledApp, PrefixLayout, PrefixSummary, create_native_prefix, default_prefixes_dir,
-    delete_prefix, inspect_prefix, list_prefixes,
+    DisplayBackendMode, InstalledApp, PrefixLayout, PrefixSummary, create_native_prefix,
+    default_prefixes_dir, delete_prefix, inspect_prefix, list_prefixes,
 };
 pub use runners::{
     RUNNER_NAME, RunnerInstallResult, detect_runner_parents, detect_runner_targets,

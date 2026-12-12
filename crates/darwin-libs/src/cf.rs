@@ -14,6 +14,164 @@ const CF_EPOCH_DELTA: f64 = 978_307_200.0;
 #[unsafe(no_mangle)]
 pub static K_CF_ABSOLUTE_TIME_INTERVAL_SINCE_1970: f64 = CF_EPOCH_DELTA;
 
+pub extern "C" fn cf_allocator_allocate(
+    _allocator: *const c_void,
+    size: isize,
+    _hint: usize,
+) -> *mut c_void {
+    unsafe extern "C" {
+        fn calloc(nmemb: usize, size: usize) -> *mut c_void;
+    }
+    let sz = if size <= 0 { 1 } else { size as usize };
+    unsafe { calloc(1, sz) }
+}
+
+pub extern "C" fn cf_allocator_deallocate(_allocator: *const c_void, ptr: *mut c_void) {
+    unsafe extern "C" {
+        fn free(ptr: *mut c_void);
+    }
+    if !ptr.is_null() {
+        unsafe { free(ptr) };
+    }
+}
+
+pub extern "C" fn cf_array_exchange_values_at_indices(
+    arr: *mut c_void,
+    idx1: isize,
+    idx2: isize,
+) {
+    if arr.is_null() || idx1 < 0 || idx2 < 0 || idx1 == idx2 {
+        return;
+    }
+    let obj = unsafe { &mut *(arr as *mut CfObject) };
+    if let CfPayload::Array(ref mut v) = obj.payload {
+        let (i, j) = (idx1 as usize, idx2 as usize);
+        if i < v.len() && j < v.len() {
+            v.swap(i, j);
+        }
+    }
+}
+
+pub extern "C" fn cf_uuid_create_string(_alloc: *const c_void, uuid: *const c_void) -> *mut c_void {
+    let b = cf_uuid_get_uuid_bytes(uuid).bytes;
+    let s = format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    );
+    create_cf_string_from_str(&s)
+}
+
+pub extern "C" fn cf_string_create_with_format(
+    _alloc: *const c_void,
+    _opts: *const c_void,
+    fmt: *const c_void,
+) -> *mut c_void {
+    let s = read_cf_string(fmt).unwrap_or_default();
+    create_cf_string_from_str(&s)
+}
+
+pub extern "C" fn cf_message_port_send_request(
+    _remote: *const c_void,
+    _msgid: i32,
+    _data: *const c_void,
+    _send_timeout: f64,
+    _rcv_timeout: f64,
+    _reply_mode: *const c_void,
+    return_data: *mut *mut c_void,
+) -> i32 {
+    if !return_data.is_null() {
+        unsafe { *return_data = core::ptr::null_mut() };
+    }
+    -2 // kCFMessagePortReceiveTimeout
+}
+
+pub extern "C" fn ut_create_string_for_ostype(ostype: u32) -> *mut c_void {
+    let b = ostype.to_be_bytes();
+    let s: String = b.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
+    create_cf_string_from_str(&s)
+}
+
+pub extern "C" fn ssl_create_context(_alloc: *const c_void, _side: i32, _type: i32) -> *mut c_void {
+    cf_run_loop_create_obj()
+}
+
+pub extern "C" fn ssl_copy_peer_trust(_ctx: *const c_void, out_trust: *mut *mut c_void) -> i32 {
+    if !out_trust.is_null() {
+        unsafe { *out_trust = core::ptr::null_mut() };
+    }
+    -9800 // errSSLProtocol
+}
+
+pub extern "C" fn ssl_get_buffered_read_size(_ctx: *const c_void, out_len: *mut usize) -> i32 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    0
+}
+
+pub extern "C" fn ssl_read_write(
+    _ctx: *const c_void,
+    _data: *mut c_void,
+    _data_len: usize,
+    processed: *mut usize,
+) -> i32 {
+    if !processed.is_null() {
+        unsafe { *processed = 0 };
+    }
+    -9806 // errSSLClosedAbort
+}
+
+pub extern "C" fn sec_out_ptr_arg3_err(
+    _a0: *const c_void,
+    _a1: u32,
+    out_ptr: *mut *mut c_void,
+) -> i32 {
+    if !out_ptr.is_null() {
+        unsafe { *out_ptr = core::ptr::null_mut() };
+    }
+    -67062 // errSecCSUnsigned
+}
+
+pub extern "C" fn sec_item_import(
+    _imported_data: *const c_void,
+    _file_name_or_ext: *const c_void,
+    _input_format: *mut u32,
+    _item_type: *mut u32,
+    _flags: u32,
+    _key_params: *const c_void,
+    _import_keychain: *const c_void,
+    out_items: *mut *mut c_void,
+) -> i32 {
+    if !out_items.is_null() {
+        unsafe { *out_items = core::ptr::null_mut() };
+    }
+    -25299 // errSecItemNotFound / unsupported
+}
+
+pub extern "C" fn sec_key_create_decrypted_data(
+    _key: *const c_void,
+    _alg: *const c_void,
+    _ciphertext: *const c_void,
+    out_err: *mut *mut c_void,
+) -> *mut c_void {
+    if !out_err.is_null() {
+        unsafe { *out_err = core::ptr::null_mut() };
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn auth_right_get(_right_name: *const c_char, out_dict: *mut *mut c_void) -> i32 {
+    if !out_dict.is_null() {
+        unsafe { *out_dict = core::ptr::null_mut() };
+    }
+    -60003 // errAuthorizationDenied
+}
+
+pub extern "C" fn sm_job_noop() -> u8 {
+    0
+}
+
 pub extern "C" fn fs_events_get_current_event_id() -> u64 {
     1
 }
@@ -23,6 +181,46 @@ pub extern "C" fn sc_network_reachability_get_flags(_target: *const c_void, flag
         unsafe { *flags = 2 }; // kSCNetworkReachabilityFlagsReachable
     }
     1
+}
+
+pub extern "C" fn sc_dynamic_store_copy_console_user(
+    _store: *const c_void,
+    uid: *mut u32,
+    gid: *mut u32,
+) -> *const c_void {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn getgid() -> u32;
+    }
+    if !uid.is_null() {
+        unsafe { *uid = getuid() };
+    }
+    if !gid.is_null() {
+        unsafe { *gid = getgid() };
+    }
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    create_cf_string_from_str(&user)
+}
+
+pub extern "C" fn sc_dynamic_store_copy_computer_name(
+    _store: *const c_void,
+    name_encoding: *mut u32,
+) -> *const c_void {
+    unsafe extern "C" {
+        fn gethostname(name: *mut c_char, len: usize) -> c_int;
+    }
+    if !name_encoding.is_null() {
+        unsafe { *name_encoding = 0x0800_0100 }; // kCFStringEncodingUTF8
+    }
+    let mut buf = [0u8; 256];
+    let host = if unsafe { gethostname(buf.as_mut_ptr() as *mut c_char, buf.len()) } == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() { "Mac".to_string() } else { s }
+    } else {
+        "Mac".to_string()
+    };
+    create_cf_string_from_str(&host)
 }
 
 #[inline]
@@ -1247,6 +1445,37 @@ pub extern "C" fn cf_bundle_copy_executable_url(bundle: *const c_void) -> *mut c
 pub extern "C" fn cf_bundle_copy_resources_url(bundle: *const c_void) -> *mut c_void {
     let root = bundle_path_of(bundle);
     alloc_cf(CfKind::Url, CfPayload::Url(format!("{root}/Contents/Resources")))
+}
+
+pub extern "C" fn cf_bundle_copy_info_dictionary_in_directory(
+    bundle_url: *const c_void,
+) -> *mut c_void {
+    let Some(raw) = read_cf_url_path(bundle_url) else {
+        return core::ptr::null_mut();
+    };
+    let mut dir = std::path::PathBuf::from(&raw);
+    if !dir.exists() {
+        dir = std::path::PathBuf::from(darwin_sys::vfs::translate_path_str(&raw));
+    }
+    let candidates = [
+        dir.join("Contents").join("Info.plist"),
+        dir.join("Resources").join("Info.plist"),
+        dir.join("Versions").join("Current").join("Resources").join("Info.plist"),
+        dir.join("Info.plist"),
+    ];
+    let Some(xml) = candidates
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+    else {
+        return core::ptr::null_mut();
+    };
+    let parsed = parse_prefs_plist(&xml);
+    let mut m = HashMap::with_capacity(parsed.len());
+    for (k, v) in parsed {
+        let cf_k = create_cf_string_from_str(&k) as usize;
+        m.insert(cf_k, v);
+    }
+    alloc_cf(CfKind::Dictionary, CfPayload::Dictionary(m))
 }
 
 pub extern "C" fn cf_bundle_get_value_for_info_key(
@@ -3139,6 +3368,35 @@ pub extern "C" fn cf_preferences_set_multiple(
     }
 }
 
+static REGISTERED_DEFAULTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// `-[NSUserDefaults registerDefaults:]` — stores fallback values in the registration domain
+/// without overwriting persisted user preferences.
+pub fn register_user_defaults(dict: *const c_void) {
+    if dict.is_null() {
+        return;
+    }
+    let count = cf_dictionary_get_count(dict);
+    if count <= 0 || count > 4096 {
+        return;
+    }
+    let n = count as usize;
+    let mut keys = vec![core::ptr::null::<c_void>(); n];
+    let mut vals = vec![core::ptr::null::<c_void>(); n];
+    cf_dictionary_get_keys_and_values(dict, keys.as_mut_ptr(), vals.as_mut_ptr());
+    let mut guard = REGISTERED_DEFAULTS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    for i in 0..n {
+        if let Some(kstr) = read_cf_string(keys[i]) {
+            let v = vals[i];
+            if !v.is_null() {
+                cf_retain(v as *mut c_void);
+                map.insert(kstr, v as usize);
+            }
+        }
+    }
+}
+
 pub extern "C" fn cf_preferences_copy_value(
     key: *const c_void,
     app_id: *const c_void,
@@ -3149,13 +3407,23 @@ pub extern "C" fn cf_preferences_copy_value(
         return core::ptr::null_mut();
     };
     let domain = normalize_pref_app_id(app_id);
-    let mut guard = CF_PREFS.lock().unwrap();
-    let prefs = guard.get_or_insert_with(HashMap::new);
-    ensure_pref_domain_loaded_locked(&domain, prefs);
-    let Some(val) = prefs.get(&domain).and_then(|dom| dom.get(&kstr).copied()) else {
-        return core::ptr::null_mut();
-    };
-    cf_retain(val as *mut c_void)
+    {
+        let mut guard = CF_PREFS.lock().unwrap();
+        let prefs = guard.get_or_insert_with(HashMap::new);
+        ensure_pref_domain_loaded_locked(&domain, prefs);
+        if let Some(val) = prefs.get(&domain).and_then(|dom| dom.get(&kstr).copied()) {
+            return cf_retain(val as *mut c_void);
+        }
+    }
+    if let Some(val) = REGISTERED_DEFAULTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|reg| reg.get(&kstr).copied())
+    {
+        return cf_retain(val as *mut c_void);
+    }
+    core::ptr::null_mut()
 }
 
 pub extern "C" fn cf_preferences_copy_app_value(
@@ -4804,6 +5072,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFArrayCreateMutable", cf_array_create_mutable);
     reg!("_CFAbsoluteTimeGetCurrent", cf_absolute_time_get_current);
     reg!("_CFStringCreateWithCString", cf_string_create_with_cstring);
+    reg!("_CFStringCreateWithCStringNoCopy", cf_string_create_with_cstring);
     reg!("_CFStringCreateCopy", cf_string_create_copy);
     reg!("_CFStringGetLength", cf_string_get_length);
     reg!("_CFStringGetMaximumSizeForEncoding", cf_string_get_maximum_size_for_encoding);
@@ -4843,6 +5112,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFMachPortCreateRunLoopSource", cf_run_loop_create_obj);
     reg!("_CFPropertyListCreateData", cf_return_null);
     reg!("_CFPropertyListCreateWithData", cf_return_null);
+    reg!("_CFPropertyListCreateFromXMLData", cf_return_null);
     reg!("_CFLocaleCopyCurrent", cf_locale_copy_current);
     reg!("_CFLocaleGetSystem", cf_locale_copy_current);
     reg!("_CFLocaleGetIdentifier", cf_locale_get_identifier);
@@ -4899,7 +5169,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFBundleCopyExecutableURL", cf_bundle_copy_executable_url);
     reg!("_CFBundleCopyResourcesDirectoryURL", cf_bundle_copy_resources_url);
     reg!("_CFBundleCopyResourceURL", cf_return_null);
-    reg!("_CFBundleCopyInfoDictionaryForURL", cf_return_null);
+    reg!("_CFBundleCopyInfoDictionaryForURL", cf_bundle_copy_info_dictionary_in_directory);
+    reg!("_CFBundleCopyInfoDictionaryInDirectory", cf_bundle_copy_info_dictionary_in_directory);
     reg!("_CFBundleGetPackageInfoInDirectory", cf_return_zero_u8);
     reg!("_CFBundleGetValueForInfoDictionaryKey", cf_bundle_get_value_for_info_key);
     reg!("_CFURLCopyAbsoluteURL", cf_url_copy_absolute_url);
@@ -4947,6 +5218,59 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFNumberGetType", cf_number_get_type);
     reg!("_CFUUIDCreate", cf_uuid_create);
     reg!("_CFUUIDGetUUIDBytes", cf_uuid_get_uuid_bytes);
+    reg!("_CFUUIDCreateString", cf_uuid_create_string);
+    reg!("_CFAllocatorAllocate", cf_allocator_allocate);
+    reg!("_CFAllocatorDeallocate", cf_allocator_deallocate);
+    reg!("_CFArrayExchangeValuesAtIndices", cf_array_exchange_values_at_indices);
+    reg!("_CFStringCreateWithFormat", cf_string_create_with_format);
+    reg!("_CFMessagePortCreateLocal", cf_run_loop_create_obj);
+    reg!("_CFMessagePortCreateRemote", cf_return_null);
+    reg!("_CFMessagePortInvalidate", cf_run_loop_noop);
+    reg!("_CFMessagePortIsValid", cf_return_zero_isize);
+    reg!("_CFMessagePortSendRequest", cf_message_port_send_request);
+    reg!("_CFMessagePortSetDispatchQueue", cf_run_loop_noop);
+    reg!("_LSCopyApplicationURLsForURL", cf_return_null);
+    reg!("_UTCreateStringForOSType", ut_create_string_for_ostype);
+    // Security (Authorization, SecureTransport SSL, SecCode/SecItem/SecKey)
+    reg!("_AuthorizationRightGet", auth_right_get);
+    reg!("_AuthorizationRightSet", cf_return_param_err);
+    reg!("_SSLCreateContext", ssl_create_context);
+    reg!("_SSLClose", cf_return_zero_isize);
+    reg!("_SSLCopyPeerTrust", ssl_copy_peer_trust);
+    reg!("_SSLGetBufferedReadSize", ssl_get_buffered_read_size);
+    reg!("_SSLHandshake", cf_return_param_err);
+    reg!("_SSLRead", ssl_read_write);
+    reg!("_SSLWrite", ssl_read_write);
+    reg!("_SSLSetALPNProtocols", cf_return_zero_isize);
+    reg!("_SSLSetCertificate", cf_return_zero_isize);
+    reg!("_SSLSetConnection", cf_return_zero_isize);
+    reg!("_SSLSetDiffieHellmanParams", cf_return_zero_isize);
+    reg!("_SSLSetEnabledCiphers", cf_return_zero_isize);
+    reg!("_SSLSetIOFuncs", cf_return_zero_isize);
+    reg!("_SSLSetPeerDomainName", cf_return_zero_isize);
+    reg!("_SSLSetPeerID", cf_return_zero_isize);
+    reg!("_SSLSetProtocolVersionMax", cf_return_zero_isize);
+    reg!("_SSLSetProtocolVersionMin", cf_return_zero_isize);
+    reg!("_SSLSetSessionOption", cf_return_zero_isize);
+    reg!("_SecCodeCopyDesignatedRequirement", sec_out_ptr_arg3_err);
+    reg!("_SecCodeCopySigningInformation", sec_out_ptr_arg3_err);
+    reg!("_SecRequirementCopyString", sec_out_ptr_arg3_err);
+    reg!("_SecItemImport", sec_item_import);
+    reg!("_SecKeyCreateDecryptedData", sec_key_create_decrypted_data);
+    // DiskArbitration
+    reg!("_DAApprovalSessionCreate", cf_run_loop_create_obj);
+    reg!("_DAApprovalSessionScheduleWithRunLoop", cf_run_loop_noop);
+    reg!("_DAApprovalSessionUnscheduleFromRunLoop", cf_run_loop_noop);
+    reg!("_DADiskCopyDescription", cf_return_null);
+    reg!("_DADiskCopyWholeDisk", cf_return_null);
+    reg!("_DADiskCreateFromVolumePath", cf_return_null);
+    reg!("_DADissenterCreate", cf_run_loop_create_obj);
+    reg!("_DARegisterDiskEjectApprovalCallback", cf_run_loop_noop);
+    reg!("_DARegisterDiskUnmountApprovalCallback", cf_run_loop_noop);
+    reg!("_DAUnregisterApprovalCallback", cf_run_loop_noop);
+    // ServiceManagement
+    reg!("_SMJobRemove", sm_job_noop);
+    reg!("_SMJobSubmit", sm_job_noop);
     reg!("_kCFAbsoluteTimeIntervalSince1970", &raw const K_CF_ABSOLUTE_TIME_INTERVAL_SINCE_1970);
 
     // FSEvents, SystemConfiguration, CFNetwork, LaunchServices & UTType shims
@@ -4967,6 +5291,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_SCDynamicStoreCreate", cf_run_loop_create_obj);
     reg!("_SCDynamicStoreCreateRunLoopSource", cf_run_loop_create_obj);
     reg!("_SCDynamicStoreSetNotificationKeys", cf_return_one_isize);
+    reg!("_SCDynamicStoreSetDispatchQueue", cf_return_one_isize);
+    reg!("_SCDynamicStoreCopyConsoleUser", sc_dynamic_store_copy_console_user);
+    reg!("_SCDynamicStoreCopyComputerName", sc_dynamic_store_copy_computer_name);
+    reg!("_SCDynamicStoreCopyValue", cf_return_null);
     reg!("_SCDynamicStoreCopyProxies", cf_network_copy_system_proxy_settings);
     reg!("_SCDynamicStoreKeyCreateNetworkGlobalEntity", sc_dynamic_store_key_create_network_global_entity);
     reg!("_SCDynamicStoreKeyCreateProxies", sc_dynamic_store_key_create_proxies);
@@ -4974,6 +5302,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_SCErrorString", sc_error_string);
     reg!("_SCNetworkReachabilityCreateWithAddress", cf_run_loop_create_obj);
     reg!("_SCNetworkReachabilityCreateWithAddressPair", cf_run_loop_create_obj);
+    reg!("_SCNetworkReachabilityCreateWithName", cf_run_loop_create_obj);
     reg!("_SCNetworkReachabilityGetFlags", sc_network_reachability_get_flags);
     reg!("_SCNetworkReachabilitySetCallback", cf_return_one_isize);
     reg!("_SCNetworkReachabilitySetDispatchQueue", cf_return_one_isize);

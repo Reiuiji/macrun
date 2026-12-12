@@ -764,6 +764,62 @@ fn append_host_and_prefix_section(
         fs_cfg.user_dirs,
         fs_cfg.mounts.len()
     ));
+    let env_backend = env::var("MACRUN_BACKEND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|v| ("MACRUN_BACKEND", v))
+        .or_else(|| {
+            env::var("MACRUN_DISPLAY_BACKEND")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|v| ("MACRUN_DISPLAY_BACKEND", v))
+        });
+    out.push_str(&format!(
+        "  Display Backend:  {}\n",
+        describe_display_backend(
+            prefix.read_display_backend(),
+            env_backend.as_ref().map(|(k, v)| (*k, v.as_str())),
+            env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            env::var("DISPLAY").ok().as_deref(),
+        )
+    ));
+}
+
+/// Describe the display backend the launched app is expected to use, mirroring
+/// `darwin_gui::x11_backend::active_backend()` precedence: explicit env var, then
+/// the prefix's `[graphics] backend`, then auto-detection (Wayland -> X11 -> headless).
+fn describe_display_backend(
+    prefix_setting: darwin_prefix::DisplayBackendMode,
+    env_override: Option<(&str, &str)>,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+) -> String {
+    let wl = wayland_display.filter(|s| !s.is_empty());
+    let x11 = x11_display.filter(|s| !s.is_empty());
+    let (requested, source) = match env_override {
+        Some((key, val)) => (val.trim().to_ascii_lowercase(), key.to_string()),
+        None => (prefix_setting.as_str().to_string(), "prefix".to_string()),
+    };
+    let effective = match requested.as_str() {
+        "wayland" | "wl" => if wl.is_some() { "wayland" } else { "headless (no WAYLAND_DISPLAY)" },
+        "x11" | "xwayland" => if x11.is_some() { "x11" } else { "headless (no DISPLAY)" },
+        "headless" | "none" => "headless",
+        _ => {
+            if wl.is_some() {
+                "wayland"
+            } else if x11.is_some() {
+                "x11"
+            } else {
+                "headless"
+            }
+        }
+    };
+    format!(
+        "{effective} (requested={requested}, source={source}, prefix={}; WAYLAND_DISPLAY={}, DISPLAY={})",
+        prefix_setting.as_str(),
+        wl.unwrap_or("unset"),
+        x11.unwrap_or("unset"),
+    )
 }
 
 fn append_audit_section(out: &mut String, audit: &BundleDeepAudit) {
@@ -2042,5 +2098,32 @@ pub fn run_doctor_extended(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_display_backend;
+    use darwin_prefix::DisplayBackendMode;
+
+    #[test]
+    fn display_backend_description_follows_env_then_prefix_then_auto() {
+        let auto_wl = describe_display_backend(DisplayBackendMode::Auto, None, Some("wayland-1"), Some(":0"));
+        assert!(auto_wl.starts_with("wayland (requested=auto, source=prefix, prefix=auto;"), "{auto_wl}");
+
+        let auto_x11 = describe_display_backend(DisplayBackendMode::Auto, None, None, Some(":0"));
+        assert!(auto_x11.starts_with("x11 (requested=auto"), "{auto_x11}");
+
+        let prefix_x11 = describe_display_backend(DisplayBackendMode::X11, None, Some("wayland-1"), Some(":0"));
+        assert!(prefix_x11.starts_with("x11 (requested=x11, source=prefix, prefix=x11;"), "{prefix_x11}");
+
+        let env_wl = describe_display_backend(DisplayBackendMode::X11, Some(("MACRUN_BACKEND", "Wayland")), Some("wayland-1"), Some(":0"));
+        assert!(env_wl.starts_with("wayland (requested=wayland, source=MACRUN_BACKEND, prefix=x11;"), "{env_wl}");
+
+        let missing = describe_display_backend(DisplayBackendMode::Wayland, None, None, Some(":0"));
+        assert!(missing.starts_with("headless (no WAYLAND_DISPLAY)"), "{missing}");
+
+        let none = describe_display_backend(DisplayBackendMode::Auto, None, Some(""), None);
+        assert!(none.starts_with("headless (requested=auto") && none.contains("WAYLAND_DISPLAY=unset, DISPLAY=unset"), "{none}");
     }
 }

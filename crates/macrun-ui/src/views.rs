@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use darwin_prefix::{InstalledApp, PrefixSummary};
+use darwin_prefix::{DisplayBackendMode, InstalledApp, PrefixSummary};
 use darwin_sys::mounts::UserDirsMode;
 use darwin_sys::os_version::MacOsVersionProfile;
 use darwin_sys::security::{CodeSigningMode, KeychainMode, TrustCertsMode};
@@ -155,6 +155,16 @@ fn sidebar(s: &AppState, kit: &Kit, pal: Palette) -> El {
                         .font(type_::LABEL)
                         .color(pal.t.text),
                 );
+            if s.active_session
+                .as_ref()
+                .is_some_and(|a| a.prefix_root == p.root)
+            {
+                top_row = top_row.child(
+                    Badge::new("Running")
+                        .variant(BadgeVariant::Success)
+                        .build(kit),
+                );
+            }
             if legacy {
                 top_row = top_row.child(
                     Badge::new("Legacy")
@@ -260,20 +270,22 @@ fn detail_pane(s: &AppState, kit: &Kit, pal: Palette) -> El {
 
     let tab_idx = match s.tab {
         ActiveTab::Apps => 0,
-        ActiveTab::Settings => 1,
-        ActiveTab::Console => 2,
+        ActiveTab::Libraries => 1,
+        ActiveTab::Settings => 2,
+        ActiveTab::Console => 3,
     };
 
     let tabs = SegmentedControl::new(
-        &["Applications", "System Settings", "Console"],
+        &["Applications", "Libraries", "System Settings", "Console"],
         Some(tab_idx),
     )
     .fit()
     .as_tabs()
     .on_pick(|s: &mut AppState, idx, _| {
         s.tab = match idx {
-            1 => ActiveTab::Settings,
-            2 => ActiveTab::Console,
+            1 => ActiveTab::Libraries,
+            2 => ActiveTab::Settings,
+            3 => ActiveTab::Console,
             _ => ActiveTab::Apps,
         };
     })
@@ -289,7 +301,9 @@ fn detail_pane(s: &AppState, kit: &Kit, pal: Palette) -> El {
         .gap(SPACE_4)
         .child(prefix_header(&summary, kit, pal));
 
-    if let Some(ref busy) = s.busy_label {
+    if let Some(ref active) = s.active_session {
+        content = content.child(running_session_bar(active, kit, pal));
+    } else if let Some(ref busy) = s.busy_label {
         content = content.child(banner(pal, false, busy));
     }
     if let Some((is_err, ref msg)) = s.status_banner {
@@ -316,6 +330,7 @@ fn detail_pane(s: &AppState, kit: &Kit, pal: Palette) -> El {
 
     let body = match s.tab {
         ActiveTab::Apps => apps_tab(s, &summary, kit, pal),
+        ActiveTab::Libraries => libraries_tab(s, &summary, kit, pal),
         ActiveTab::Settings => settings_tab(s, &summary, kit, pal),
         ActiveTab::Console => console_tab(s, kit, pal),
     };
@@ -496,6 +511,64 @@ fn banner(pal: Palette, is_err: bool, msg: &str) -> El {
         .child(text(msg.to_string()).w_full().wrap().font(type_::LABEL).color(pal.t.text))
 }
 
+fn running_session_bar(active: &crate::state::ActiveSession, kit: &Kit, pal: Palette) -> El {
+    let green = Color { r: 0.22, g: 0.78, b: 0.45, a: 1.0 };
+    row()
+        .key("running-session-bar")
+        .w_full()
+        .px(SPACE_4)
+        .py(space::S2)
+        .gap(space::S3)
+        .radius(radius::MD)
+        .justify_between()
+        .center_y()
+        .fill(green.alpha(0.14))
+        .border(pal.hair, green.alpha(0.55))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    Badge::new("Running")
+                        .variant(BadgeVariant::Success)
+                        .build(kit),
+                )
+                .child(
+                    text(format!(
+                        "Running '{}'... (PID {}) in {}",
+                        active.app_name, active.pid, active.prefix_name
+                    ))
+                    .truncate()
+                    .font(type_::LABEL)
+                    .color(pal.t.text),
+                ),
+        )
+        .child(
+            row()
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    Button::new("Close")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut AppState| s.close_active_session())
+                        .build(kit)
+                        .key("running-close-btn"),
+                )
+                .child(
+                    Button::new("Kill")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut AppState| s.kill_active_session())
+                        .build(kit)
+                        .key("running-kill-btn"),
+                ),
+        )
+}
+
 fn apps_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) -> El {
     let drop_zone = row()
         .key("drop-zone")
@@ -562,7 +635,7 @@ fn apps_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) -> E
         );
     } else {
         for (idx, app) in summary.apps.iter().enumerate() {
-            list = list.child(app_card(idx, summary, app, kit, pal));
+            list = list.child(app_card(s, idx, summary, app, kit, pal));
         }
     }
 
@@ -574,7 +647,192 @@ fn apps_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) -> E
         .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
+fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) -> El {
+    let layout = darwin_prefix::PrefixLayout::new(summary.root.clone());
+    let statuses = darwin_prefix::list_prefix_libraries(&layout);
+    let active_dylibs = darwin_prefix::list_installed_macho_dylibs(&layout);
+    let busy = s.busy_label.is_some();
+
+    let header = row()
+        .w_full()
+        .px(SPACE_4)
+        .py(space::S3)
+        .radius(radius::MD)
+        .justify_between()
+        .center_y()
+        .gap(space::S3)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Open-Source Darwin Runtime Libraries")
+                        .font(type_::LABEL)
+                        .color(pal.t.text),
+                )
+                .child(
+                    text("Install real Mach-O runtimes (like Swift from swift.org) into this Mac's /usr/lib/swift/ so apps run them natively on top of macrun's system ABI.")
+                        .w_full()
+                        .wrap()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
+        )
+        .child(
+            Button::new("Install Local .dylib / .pkg...")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(busy)
+                .on_press(|_s: &mut AppState, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "Select Darwin Mach-O .dylib, .pkg, .dmg, or .zip".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(options, |s: &mut AppState, result, _| match result {
+                        Ok(Some(files)) => {
+                            if let Some(first) = files.into_iter().next() {
+                                s.install_local_library(first);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => s.set_banner(true, format!("File dialog error: {e}")),
+                    });
+                })
+                .build(kit),
+        );
+
+    let mut list = col().key("libraries-list").w_full().gap(space::S2);
+    for (idx, st) in statuses.iter().enumerate() {
+        let id = st.entry.id;
+        let status_badge = if st.installed_in_prefix {
+            Badge::new(format!("Installed ({} dylibs)", st.installed_files))
+                .variant(BadgeVariant::Success)
+                .build(kit)
+        } else if st.cached {
+            Badge::new("Cached").variant(BadgeVariant::Subtle).build(kit)
+        } else {
+            Badge::new(format!("~{} MB", st.entry.approx_download_mb))
+                .variant(BadgeVariant::Neutral)
+                .build(kit)
+        };
+
+        let action_btn = if st.installed_in_prefix {
+            Button::new("Remove")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(busy)
+                .on_press(move |s: &mut AppState| s.remove_catalog_library(id))
+                .build(kit)
+        } else {
+            Button::new(if st.cached { "Install (Cached)" } else { "Download & Install" })
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .disabled(busy)
+                .on_press(move |s: &mut AppState| s.install_catalog_library(id))
+                .build(kit)
+        };
+
+        let card = row()
+            .key(format!("library-card-{idx}"))
+            .w_full()
+            .px(SPACE_4)
+            .py(space::S3)
+            .radius(radius::MD)
+            .justify_between()
+            .center_y()
+            .gap(space::S3)
+            .fill(pal.t.card)
+            .border(pal.hair, pal.t.card_border)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(space::S2)
+                            .child(text(st.entry.name).font(type_::LABEL).color(pal.t.text))
+                            .child(status_badge),
+                    )
+                    .child(
+                        text(st.entry.description)
+                            .w_full()
+                            .wrap()
+                            .font(CAPTION_FONT)
+                            .color(pal.t.text_secondary),
+                    )
+                    .child(
+                        text(format!("Source: {}  ->  /{}", st.entry.homepage, st.entry.dest_rel))
+                            .font(MONO_FONT)
+                            .color(pal.t.text_secondary),
+                    ),
+            )
+            .child(action_btn);
+
+        list = list.child(card);
+    }
+
+    let mut overrides_card = col()
+        .w_full()
+        .px(SPACE_4)
+        .py(space::S3)
+        .radius(radius::MD)
+        .gap(4.0)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border)
+        .child(
+            text(format!(
+                "Active Mach-O Runtime Overrides in Prefix ({})",
+                active_dylibs.len()
+            ))
+            .font(type_::LABEL)
+            .color(pal.t.text),
+        );
+
+    if active_dylibs.is_empty() {
+        overrides_card = overrides_card.child(
+            text("None installed yet — using built-in macrun native thunks.")
+                .font(CAPTION_FONT)
+                .color(pal.t.text_secondary),
+        );
+    } else {
+        for p in active_dylibs.iter().take(12) {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            overrides_card = overrides_card.child(
+                text(format!("• {name}"))
+                    .font(MONO_FONT)
+                    .color(pal.t.text_secondary),
+            );
+        }
+        if active_dylibs.len() > 12 {
+            overrides_card = overrides_card.child(
+                text(format!("… and {} more", active_dylibs.len() - 12))
+                    .font(CAPTION_FONT)
+                    .color(pal.t.text_secondary),
+            );
+        }
+    }
+
+    list = list.child(overrides_card);
+
+    col()
+        .key("libraries-tab")
+        .w_full()
+        .h_full()
+        .gap(space::S3)
+        .child(header)
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
 fn app_card(
+    s: &AppState,
     idx: usize,
     summary: &PrefixSummary,
     app: &InstalledApp,
@@ -589,12 +847,65 @@ fn app_card(
     let app_path_analyze = app.bundle_path.clone();
     let app_path_rev = app.bundle_path.clone();
 
+    let running_pid = s.is_app_running(&summary.root, &app.name);
+    let green = Color { r: 0.22, g: 0.78, b: 0.45, a: 1.0 };
+
     let bid = app
         .bundle_id
         .as_deref()
         .unwrap_or("unknown bundle id")
         .to_string();
     let path_str = virtual_app_path(summary, &app.bundle_path);
+
+    let mut title_row = row()
+        .w_full()
+        .center_y()
+        .gap(space::S2)
+        .child(
+            text(app.name.clone())
+                .truncate()
+                .font(type_::LABEL)
+                .color(pal.t.text),
+        );
+    if let Some(pid) = running_pid {
+        title_row = title_row.child(
+            Badge::new(format!("Running · PID {pid}"))
+                .variant(BadgeVariant::Success)
+                .build(kit),
+        );
+    }
+
+    let mut action_row = row().gap(space::S2).center_y();
+    if running_pid.is_some() {
+        action_row = action_row
+            .child(
+                Button::new("Stop")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState| s.close_active_session())
+                    .build(kit)
+                    .key(format!("app-stop-{idx}")),
+            )
+            .child(
+                Button::new("Kill")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState| s.kill_active_session())
+                    .build(kit)
+                    .key(format!("app-kill-{idx}")),
+            );
+    } else {
+        action_row = action_row.child(
+            Button::new("▶ Play")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut AppState| {
+                    s.launch_app(app_name_run.clone(), app_path_run.clone());
+                })
+                .build(kit)
+                .key(format!("app-play-{idx}")),
+        );
+    }
 
     row()
         .key(format!("app-card-{idx}"))
@@ -603,8 +914,19 @@ fn app_card(
         .py(space::S3)
         .gap(space::S3)
         .radius(radius::MD)
-        .fill(pal.t.card)
-        .border(pal.hair, pal.t.card_border)
+        .fill(if running_pid.is_some() {
+            green.alpha(0.08)
+        } else {
+            pal.t.card
+        })
+        .border(
+            pal.hair,
+            if running_pid.is_some() {
+                green.alpha(0.55)
+            } else {
+                pal.t.card_border
+            },
+        )
         .justify_between()
         .center_y()
         .child(
@@ -613,13 +935,7 @@ fn app_card(
                 .shrink()
                 .min_w(0.0)
                 .gap(3.0)
-                .child(
-                    text(app.name.clone())
-                        .w_full()
-                        .truncate()
-                        .font(type_::LABEL)
-                        .color(pal.t.text),
-                )
+                .child(title_row)
                 .child(
                     text(bid)
                         .w_full()
@@ -636,18 +952,7 @@ fn app_card(
                 ),
         )
         .child(
-            row()
-                .gap(space::S2)
-                .center_y()
-                .child(
-                    Button::new("Launch")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut AppState| {
-                            s.launch_app(app_name_run.clone(), app_path_run.clone());
-                        })
-                        .build(kit),
-                )
+            action_row
                 .child(
                     Button::new("Inspect")
                         .variant(ButtonVariant::Outline)
@@ -727,6 +1032,24 @@ fn settings_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) 
         )
     };
 
+    let backend_idx = match summary.display_backend {
+        DisplayBackendMode::Auto => 0,
+        DisplayBackendMode::Wayland => 1,
+        DisplayBackendMode::X11 => 2,
+    };
+    let backend_picker = SegmentedControl::new(&["Auto", "Wayland", "X11"], Some(backend_idx))
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _| {
+            let mode = match idx {
+                1 => DisplayBackendMode::Wayland,
+                2 => DisplayBackendMode::X11,
+                _ => DisplayBackendMode::Auto,
+            };
+            s.set_display_backend(mode);
+        })
+        .build(kit)
+        .key("display-backend-seg");
+
     let general_card = settings_section(
         pal,
         "General -> About",
@@ -736,6 +1059,12 @@ fn settings_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) 
                 "macOS Version",
                 "Emulated OS identity in SystemVersion.plist, sysctl & uname",
                 os_picker,
+            ),
+            setting_row(
+                pal,
+                "Display Backend",
+                "Host graphics backend for macOS windows & OpenGL (Wayland native or X11/XWayland)",
+                backend_picker,
             ),
             setting_row(
                 pal,

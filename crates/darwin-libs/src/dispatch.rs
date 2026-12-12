@@ -1581,16 +1581,213 @@ pub extern "C" fn dispatch_group_notify(
     ));
 }
 
+static DISPATCH_DATA_BYTES: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
+static QUEUE_SPECIFICS: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(None);
+static DISPATCH_IO_FDS: Mutex<Option<HashMap<usize, c_int>>> = Mutex::new(None);
+
+pub extern "C" fn dispatch_queue_set_specific(
+    queue: *mut c_void,
+    key: *const c_void,
+    context: *mut c_void,
+    _destructor: *const c_void,
+) {
+    if queue.is_null() || key.is_null() {
+        return;
+    }
+    let mut guard = QUEUE_SPECIFICS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if context.is_null() {
+        map.remove(&(queue as usize, key as usize));
+    } else {
+        map.insert((queue as usize, key as usize), context as usize);
+    }
+}
+
+pub extern "C" fn dispatch_queue_get_specific(
+    queue: *const c_void,
+    key: *const c_void,
+) -> *mut c_void {
+    if queue.is_null() || key.is_null() {
+        return core::ptr::null_mut();
+    }
+    QUEUE_SPECIFICS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(queue as usize, key as usize)).copied())
+        .map(|p| p as *mut c_void)
+        .unwrap_or(core::ptr::null_mut())
+}
+
+pub extern "C" fn dispatch_get_specific(key: *const c_void) -> *mut c_void {
+    if key.is_null() {
+        return core::ptr::null_mut();
+    }
+    let cur = dispatch_get_current_queue();
+    dispatch_queue_get_specific(cur, key)
+}
+
+pub extern "C" fn dispatch_apply(
+    iterations: usize,
+    _queue: *mut c_void,
+    block: *mut c_void,
+) {
+    if block.is_null() || iterations == 0 {
+        return;
+    }
+    let invoke = unsafe { *((block as usize + 16) as *const usize) };
+    if invoke == 0 {
+        return;
+    }
+    let f: extern "C" fn(*mut c_void, usize) = unsafe { core::mem::transmute(invoke) };
+    for i in 0..iterations {
+        f(block, i);
+    }
+}
+
 pub extern "C" fn dispatch_data_create(
-    _buffer: *const c_void,
-    _size: usize,
+    buffer: *const c_void,
+    size: usize,
     _queue: *mut c_void,
     _destructor: *const c_void,
 ) -> *mut c_void {
-    Box::into_raw(Box::new(DispatchData {
+    let ptr = Box::into_raw(Box::new(DispatchData {
         header: DispatchHeader::new(DispatchKind::Data),
-    })) as *mut c_void
+    })) as *mut c_void;
+    let bytes = if !buffer.is_null() && size > 0 {
+        unsafe { core::slice::from_raw_parts(buffer as *const u8, size) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    DISPATCH_DATA_BYTES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(ptr as usize, bytes);
+    ptr
 }
+
+pub extern "C" fn dispatch_data_get_size(data: *const c_void) -> usize {
+    if data.is_null() {
+        return 0;
+    }
+    DISPATCH_DATA_BYTES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(data as usize)).map(|v| v.len()))
+        .unwrap_or(0)
+}
+
+pub extern "C" fn dispatch_data_create_concat(
+    data1: *const c_void,
+    data2: *const c_void,
+) -> *mut c_void {
+    let mut combined = Vec::new();
+    {
+        let guard = DISPATCH_DATA_BYTES.lock().unwrap();
+        if let Some(m) = guard.as_ref() {
+            if let Some(v1) = m.get(&(data1 as usize)) {
+                combined.extend_from_slice(v1);
+            }
+            if let Some(v2) = m.get(&(data2 as usize)) {
+                combined.extend_from_slice(v2);
+            }
+        }
+    }
+    let ptr = Box::into_raw(Box::new(DispatchData {
+        header: DispatchHeader::new(DispatchKind::Data),
+    })) as *mut c_void;
+    DISPATCH_DATA_BYTES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(ptr as usize, combined);
+    ptr
+}
+
+pub extern "C" fn dispatch_data_create_map(
+    data: *const c_void,
+    buffer_ptr: *mut *const c_void,
+    size_ptr: *mut usize,
+) -> *mut c_void {
+    let bytes = DISPATCH_DATA_BYTES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(data as usize)).cloned())
+        .unwrap_or_default();
+    let len = bytes.len();
+    let leaked = if len > 0 {
+        Box::into_raw(bytes.clone().into_boxed_slice()) as *const c_void
+    } else {
+        core::ptr::null()
+    };
+    if !buffer_ptr.is_null() {
+        unsafe { *buffer_ptr = leaked };
+    }
+    if !size_ptr.is_null() {
+        unsafe { *size_ptr = len };
+    }
+    let ptr = Box::into_raw(Box::new(DispatchData {
+        header: DispatchHeader::new(DispatchKind::Data),
+    })) as *mut c_void;
+    DISPATCH_DATA_BYTES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(ptr as usize, bytes);
+    ptr
+}
+
+pub extern "C" fn dispatch_io_create(
+    _io_type: usize,
+    fd: c_int,
+    _queue: *mut c_void,
+    _cleanup_handler: *mut c_void,
+) -> *mut c_void {
+    let ptr = Box::into_raw(Box::new(DispatchData {
+        header: DispatchHeader::new(DispatchKind::Data),
+    })) as *mut c_void;
+    DISPATCH_IO_FDS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(ptr as usize, fd);
+    ptr
+}
+
+pub extern "C" fn dispatch_io_get_descriptor(channel: *const c_void) -> c_int {
+    if channel.is_null() {
+        return -1;
+    }
+    DISPATCH_IO_FDS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(channel as usize)).copied())
+        .unwrap_or(-1)
+}
+
+pub extern "C" fn dispatch_io_read(
+    _channel: *mut c_void,
+    _offset: i64,
+    _length: usize,
+    _queue: *mut c_void,
+    _io_handler: *mut c_void,
+) {
+}
+
+pub extern "C" fn dispatch_io_write(
+    _channel: *mut c_void,
+    _offset: i64,
+    _data: *mut c_void,
+    _queue: *mut c_void,
+    _io_handler: *mut c_void,
+) {
+}
+
+pub extern "C" fn dispatch_io_close(_channel: *mut c_void, _flags: usize) {}
 
 // ============================================================================
 // `dispatch_source_*` & Epoll Reactor
@@ -2552,6 +2749,18 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_dispatch_source_create", dispatch_source_create);
     reg!("_dispatch_source_merge_data", dispatch_source_merge_data);
     reg!("_dispatch_data_create", dispatch_data_create);
+    reg!("_dispatch_data_get_size", dispatch_data_get_size);
+    reg!("_dispatch_data_create_concat", dispatch_data_create_concat);
+    reg!("_dispatch_data_create_map", dispatch_data_create_map);
+    reg!("_dispatch_queue_set_specific", dispatch_queue_set_specific);
+    reg!("_dispatch_queue_get_specific", dispatch_queue_get_specific);
+    reg!("_dispatch_get_specific", dispatch_get_specific);
+    reg!("_dispatch_apply", dispatch_apply);
+    reg!("_dispatch_io_create", dispatch_io_create);
+    reg!("_dispatch_io_get_descriptor", dispatch_io_get_descriptor);
+    reg!("_dispatch_io_read", dispatch_io_read);
+    reg!("_dispatch_io_write", dispatch_io_write);
+    reg!("_dispatch_io_close", dispatch_io_close);
     reg!("_dispatch_source_set_event_handler", dispatch_source_set_event_handler);
     reg!("_dispatch_source_set_event_handler_f", dispatch_source_set_event_handler_f);
     reg!("_dispatch_source_set_cancel_handler", dispatch_source_set_cancel_handler);
@@ -2577,8 +2786,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CCRandomGenerateBytes", cc_random_generate_bytes);
     reg!("__os_log_default", &raw const OS_LOG_DEFAULT);
     reg!("_os_log_create", os_log_create);
+    reg!("__os_log_create", os_log_create);
     reg!("_os_log_type_enabled", os_log_type_enabled);
     reg!("__os_log_impl", os_log_noop);
+    reg!("__os_log_internal", os_log_noop);
     reg!("__os_log_error_impl", os_log_noop);
     reg!("__os_log_fault_impl", os_log_noop);
     reg!("__os_log_debug_impl", os_log_noop);

@@ -13,6 +13,7 @@ darwin-macho.workspace = true
 darwin-abi.workspace = true
 darwin-sys.workspace = true
 darwin-dyld.workspace = true
+darwin-gui.workspace = true
 darwin-libs.workspace = true
 darwin-exec.workspace = true
 darwin-prefix.workspace = true

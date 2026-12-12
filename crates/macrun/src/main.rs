@@ -53,6 +53,8 @@ fn usage() {
          \tmacrun prefix set-version [--prefix <dir>] <ver>\n\
          \tmacrun prefix set-security [--prefix <dir>] [--trust-certs <system|prefix|none>] [--ca-bundle <path>] [--code-signing <allow|strict>] [--keychain <prefix|memory|disabled>]\n\
          \tmacrun prefix mount <list|add|remove|user|host> [--prefix <dir>] [args...] [--ro|--rw]\n\
+         \tmacrun prefix install-lib [--prefix <dir>] [--dest <rel-dir>] <lib.dylib|dir|pkg|dmg|zip>\n\
+         \tmacrun libs <list|install|remove> [--prefix <dir>] [--from-file <path>] [<lib-id>]\n\
          \tmacrun prefix set-user-dirs [--prefix <dir>] <isolated|host|host-ro> [--home <dir>]\n\
          \tmacrun prefix info [--prefix <dir>]\n\
          \tmacrun prefix list [--prefix <dir>]\n\
@@ -359,6 +361,114 @@ fn print_filesystem_summary(fs_cfg: &MacFilesystemSettings) {
     }
 }
 
+fn cmd_libs(mut args: Vec<String>) -> ExitCode {
+    let sub = if args.is_empty() {
+        "list".to_string()
+    } else {
+        args.remove(0)
+    };
+    let mut explicit_prefix: Option<PathBuf> = None;
+    let mut from_file: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix" if i + 1 < args.len() => {
+                explicit_prefix = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--from-file" if i + 1 < args.len() => {
+                from_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let prefix = PrefixLayout::resolve(explicit_prefix.as_deref());
+    match sub.as_str() {
+        "list" => {
+            println!(
+                "macrun Library Manager (cache: {}, prefix: {}):",
+                darwin_prefix::default_libraries_dir().display(),
+                prefix.root.display()
+            );
+            for st in darwin_prefix::list_prefix_libraries(&prefix) {
+                let state = if st.installed_in_prefix {
+                    format!("installed ({} dylibs)", st.installed_files)
+                } else if st.cached {
+                    "cached (ready to install)".to_string()
+                } else {
+                    format!("available (~{} MB download)", st.entry.approx_download_mb)
+                };
+                println!("  - {:<14} {}  [{}]", st.entry.id, st.entry.name, state);
+                println!("      {}", st.entry.description);
+                println!("      source: {}", st.entry.homepage);
+            }
+            let dylibs = darwin_prefix::list_installed_macho_dylibs(&prefix);
+            println!(
+                "\nActive Mach-O runtime overrides in prefix ({}):",
+                dylibs.len()
+            );
+            for p in dylibs.iter().take(20) {
+                println!("  * {}", p.display());
+            }
+            if dylibs.len() > 20 {
+                println!("  ... and {} more", dylibs.len() - 20);
+            }
+            ExitCode::SUCCESS
+        }
+        "install" => {
+            let Some(id) = positional.first() else {
+                eprintln!("usage: macrun libs install [--prefix <dir>] [--from-file <pkg|dir>] <lib-id>");
+                return ExitCode::FAILURE;
+            };
+            match darwin_prefix::install_library_into_prefix(
+                &prefix,
+                id,
+                from_file.as_deref(),
+                &mut |msg| eprintln!("[macrun-libs] {msg}"),
+            ) {
+                Ok(installed) => {
+                    println!(
+                        "Installed '{}' ({} Mach-O dylibs) into {}",
+                        id,
+                        installed.len(),
+                        prefix.root.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("macrun libs install failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "remove" | "uninstall" => {
+            let Some(id) = positional.first() else {
+                eprintln!("usage: macrun libs remove [--prefix <dir>] <lib-id>");
+                return ExitCode::FAILURE;
+            };
+            match darwin_prefix::remove_library_from_prefix(&prefix, id) {
+                Ok(n) => {
+                    println!("Removed {n} file(s) for '{id}' from {}", prefix.root.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("macrun libs remove failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: macrun libs <list|install|remove> [--prefix <dir>] [--from-file <path>] [<lib-id>]");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
     if args.is_empty() {
         usage();
@@ -374,6 +484,7 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
     let mut keychain_flag: Option<String> = None;
     let mut source_flag: Option<String> = None;
     let mut home_flag: Option<String> = None;
+    let mut dest_flag: Option<String> = None;
     let mut ro_flag: Option<bool> = None;
     let mut wine_compat = false;
     let mut positional: Vec<String> = Vec::new();
@@ -406,6 +517,10 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
             }
             "--keychain" if i + 1 < args.len() => {
                 keychain_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dest" if i + 1 < args.len() => {
+                dest_flag = Some(args[i + 1].clone());
                 i += 2;
             }
             "--source" if i + 1 < args.len() => {
@@ -745,6 +860,30 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
             print_filesystem_summary(&fs_cfg);
             println!("  Apps installed: {app_count}");
             ExitCode::SUCCESS
+        }
+        "install-lib" => {
+            let Some(src_arg) = positional.first() else {
+                eprintln!("usage: macrun prefix install-lib [--prefix <dir>] [--dest <rel-dir>] <lib.dylib|dir|pkg|dmg|zip>");
+                return ExitCode::FAILURE;
+            };
+            let src = PathBuf::from(src_arg);
+            match darwin_prefix::install_runtime_libs(&prefix, &src, dest_flag.as_deref()) {
+                Ok(installed) => {
+                    println!(
+                        "Installed {} Darwin Mach-O library item(s) into {}:",
+                        installed.len(),
+                        prefix.root.display()
+                    );
+                    for p in &installed {
+                        println!("  + {}", p.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("macrun prefix install-lib failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         "list" => match prefix.sync_and_list_apps() {
             Ok(apps) => {
@@ -1349,10 +1488,21 @@ fn cmd_inspect(args: Vec<String>) -> ExitCode {
         );
     }
 
+    let macos_root = prefix.macos_root();
+    let prefix_opt = if macos_root.is_dir() {
+        Some(macos_root.as_path())
+    } else {
+        None
+    };
+
     println!("\nLinked Dylibs ({}):", macho.dylibs.len());
     for d in &macho.dylibs {
         let tag = if is_system_dylib(&d.name) {
-            "system/thunked"
+            if darwin_dyld::resolve_prefix_system_macho(&d.name, prefix_opt).is_some() {
+                "prefix/macho"
+            } else {
+                "system/thunked"
+            }
         } else {
             "external"
         };
@@ -1360,12 +1510,6 @@ fn cmd_inspect(args: Vec<String>) -> ExitCode {
     }
 
     let resolver = LibSystemResolver::new();
-    let macos_root = prefix.macos_root();
-    let prefix_opt = if macos_root.is_dir() {
-        Some(macos_root.as_path())
-    } else {
-        None
-    };
 
     match audit_transitive_symbols(&target, preferred, &resolver, prefix_opt) {
         Ok(audit) => {
@@ -1396,9 +1540,17 @@ fn cmd_inspect(args: Vec<String>) -> ExitCode {
                 let mut groups: Vec<_> = audit.unresolved_by_dylib.iter().collect();
                 groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
                 println!("  Unresolved symbols by framework/dylib:");
+                let show_all = std::env::var_os("MACRUN_INSPECT_ALL").is_some();
                 for (dylib, syms) in groups {
-                    let preview: Vec<_> = syms.iter().take(5).map(|s| s.as_str()).collect();
-                    println!("    {:>4}  {}  (e.g. {})", syms.len(), dylib, preview.join(", "));
+                    if show_all {
+                        println!("    {:>4}  {}", syms.len(), dylib);
+                        for sym in syms {
+                            println!("          {sym}");
+                        }
+                    } else {
+                        let preview: Vec<_> = syms.iter().take(5).map(|s| s.as_str()).collect();
+                        println!("    {:>4}  {}  (e.g. {})", syms.len(), dylib, preview.join(", "));
+                    }
                 }
             }
         }
@@ -1537,7 +1689,18 @@ fn cmd_run(mut args: Vec<String>) -> ExitCode {
     active_fs.apply_env_overrides();
     set_filesystem_settings(&active_fs);
 
+    let prefix_backend = prefix.read_display_backend();
+    darwin_gui::x11_backend::set_default_backend_preference(match prefix_backend {
+        darwin_prefix::DisplayBackendMode::Auto => darwin_gui::x11_backend::BackendPreference::Auto,
+        darwin_prefix::DisplayBackendMode::Wayland => darwin_gui::x11_backend::BackendPreference::Wayland,
+        darwin_prefix::DisplayBackendMode::X11 => darwin_gui::x11_backend::BackendPreference::X11,
+    });
+
     if verbose {
+        eprintln!(
+            "[macrun] graphics: backend={}",
+            prefix_backend
+        );
         eprintln!(
             "[macrun] os=macOS {} {} (Darwin {}, Build {})",
             active_profile.product_version(),
@@ -1999,6 +2162,7 @@ fn main() -> ExitCode {
         "settings" => cmd_settings(args),
         "ui" => cmd_ui(args),
         "prefix" => cmd_prefix(args),
+        "libs" | "library" => cmd_libs(args),
         "version" => cmd_version(args),
         "install" => cmd_install(args),
         "integrate" => cmd_integrate(args),

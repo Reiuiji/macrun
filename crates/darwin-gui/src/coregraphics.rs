@@ -252,6 +252,36 @@ pub extern "C" fn cg_display_screen_size(_display: u32) -> CGSize {
     }
 }
 
+pub extern "C" fn cg_display_pixels_wide(_display: u32) -> usize {
+    let (w, _) = x11_backend::screen_dimensions();
+    w as usize
+}
+
+pub extern "C" fn cg_display_pixels_high(_display: u32) -> usize {
+    let (_, h) = x11_backend::screen_dimensions();
+    h as usize
+}
+
+pub extern "C" fn cg_display_serial_number(display: u32) -> u32 {
+    if display == 0 { 1 } else { display }
+}
+
+pub extern "C" fn cg_display_vendor_number(_display: u32) -> u32 {
+    0x0610 // Apple display vendor ID
+}
+
+pub extern "C" fn cg_display_model_number(_display: u32) -> u32 {
+    0xA001
+}
+
+pub extern "C" fn cg_display_unit_number(_display: u32) -> u32 {
+    0
+}
+
+pub extern "C" fn cg_display_primary_display(display: u32) -> u32 {
+    if display == 0 { MAIN_DISPLAY_ID } else { display }
+}
+
 struct CGDisplayModeObj {
     width: usize,
     height: usize,
@@ -900,6 +930,93 @@ pub extern "C" fn cg_context_fill_rect(ctx: *mut c_void, rect: CGRect) {
     for y in mem_y0..mem_y1 {
         for x in x0..x1 {
             blend_ctx_pixel(c, x, y, 255);
+        }
+    }
+}
+
+pub extern "C" fn cg_context_stroke_rect(ctx: *mut c_void, rect: CGRect) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() {
+        return;
+    }
+    let tr = cg_rect_apply_affine_transform(rect, c.ctm);
+    let x0 = (tr.origin.x.floor() as isize).max(0) as usize;
+    let x1 = ((tr.origin.x + tr.size.width).ceil() as isize).min(c.width as isize).max(0) as usize;
+    let y0 = ((c.height as f64 - (tr.origin.y + tr.size.height)).floor() as isize).max(0) as usize;
+    let y1 = ((c.height as f64 - tr.origin.y).ceil() as isize).min(c.height as isize).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    for x in x0..x1 {
+        blend_ctx_pixel(c, x, y0, 255);
+        blend_ctx_pixel(c, x, y1 - 1, 255);
+    }
+    for y in y0..y1 {
+        blend_ctx_pixel(c, x0, y, 255);
+        blend_ctx_pixel(c, x1 - 1, y, 255);
+    }
+}
+
+pub extern "C" fn cg_context_fill_ellipse_in_rect(ctx: *mut c_void, rect: CGRect) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() {
+        return;
+    }
+    let tr = cg_rect_apply_affine_transform(rect, c.ctm);
+    let rx = tr.size.width * 0.5;
+    let ry = tr.size.height * 0.5;
+    if rx <= 0.5 || ry <= 0.5 {
+        return;
+    }
+    let cx = tr.origin.x + rx;
+    let cy = (c.height as f64 - (tr.origin.y + tr.size.height)) + ry;
+    let x0 = (tr.origin.x.floor() as isize).max(0) as usize;
+    let x1 = ((tr.origin.x + tr.size.width).ceil() as isize).min(c.width as isize).max(0) as usize;
+    let y0 = ((c.height as f64 - (tr.origin.y + tr.size.height)).floor() as isize).max(0) as usize;
+    let y1 = ((c.height as f64 - tr.origin.y).ceil() as isize).min(c.height as isize).max(0) as usize;
+    for y in y0..y1 {
+        let dy = ((y as f64 + 0.5) - cy) / ry;
+        for x in x0..x1 {
+            let dx = ((x as f64 + 0.5) - cx) / rx;
+            if dx * dx + dy * dy <= 1.0 {
+                blend_ctx_pixel(c, x, y, 255);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cg_context_stroke_ellipse_in_rect(ctx: *mut c_void, rect: CGRect) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() {
+        return;
+    }
+    let tr = cg_rect_apply_affine_transform(rect, c.ctm);
+    let rx = tr.size.width * 0.5;
+    let ry = tr.size.height * 0.5;
+    if rx <= 0.5 || ry <= 0.5 {
+        return;
+    }
+    let cx = tr.origin.x + rx;
+    let cy = (c.height as f64 - (tr.origin.y + tr.size.height)) + ry;
+    let x0 = (tr.origin.x.floor() as isize).max(0) as usize;
+    let x1 = ((tr.origin.x + tr.size.width).ceil() as isize).min(c.width as isize).max(0) as usize;
+    let y0 = ((c.height as f64 - (tr.origin.y + tr.size.height)).floor() as isize).max(0) as usize;
+    let y1 = ((c.height as f64 - tr.origin.y).ceil() as isize).min(c.height as isize).max(0) as usize;
+    let tol = (1.5 / rx.min(ry)).clamp(0.05, 0.35);
+    for y in y0..y1 {
+        let dy = ((y as f64 + 0.5) - cy) / ry;
+        for x in x0..x1 {
+            let dx = ((x as f64 + 0.5) - cx) / rx;
+            let d = dx * dx + dy * dy;
+            if d <= 1.0 && d >= (1.0 - tol) * (1.0 - tol) {
+                blend_ctx_pixel(c, x, y, 255);
+            }
         }
     }
 }
@@ -1919,6 +2036,29 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGDisplayCreateImage", cg_return_null);
     reg!("_CGDisplayCreateImageForRect", cg_return_null);
     reg!("_CGDisplayIsBuiltin", cg_return_one_i32);
+    reg!("_CGDisplayIsActive", cg_display_is_online);
+    reg!("_CGDisplayIsInMirrorSet", cg_return_zero_i32);
+    reg!("_CGDisplayIsAlwaysInMirrorSet", cg_return_zero_i32);
+    reg!("_CGDisplayIsInHWMirrorSet", cg_return_zero_i32);
+    reg!("_CGDisplayIsStereo", cg_return_zero_i32);
+    reg!("_CGDisplayIsCaptured", cg_return_zero_i32);
+    reg!("_CGDisplayCapture", cg_return_zero_i32);
+    reg!("_CGDisplayRelease", cg_return_zero_i32);
+    reg!("_CGDisplayHideCursor", cg_return_zero_i32);
+    reg!("_CGDisplayShowCursor", cg_return_zero_i32);
+    reg!("_CGDisplayMoveCursorToPoint", cg_return_zero_i32);
+    reg!("_CGAssociateMouseAndMouseCursorPosition", cg_return_zero_i32);
+    reg!("_CGDisplaySerialNumber", cg_display_serial_number);
+    reg!("_CGDisplayVendorNumber", cg_display_vendor_number);
+    reg!("_CGDisplayModelNumber", cg_display_model_number);
+    reg!("_CGDisplayUnitNumber", cg_display_unit_number);
+    reg!("_CGDisplayPrimaryDisplay", cg_display_primary_display);
+    reg!("_CGDisplayPixelsWide", cg_display_pixels_wide);
+    reg!("_CGDisplayPixelsHigh", cg_display_pixels_high);
+    reg!("_CGDisplayIOServicePort", cg_return_zero_u32);
+    reg!("_CGDisplayUsesOpenGLAcceleration", cg_return_one_i32);
+    reg!("_CGDisplayCopyAllDisplayModes", cg_return_null);
+    reg!("_CGDisplaySetDisplayMode", cg_return_zero_i32);
     reg!("_CGDisplayRotation", cg_display_rotation);
     reg!("_CGDisplayUsesForceToGray", cg_return_zero_u8);
     reg!("_CGDisplayStreamCreate", cg_return_null);
@@ -2054,21 +2194,82 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGImageGetBitmapInfo", cg_image_get_bitmap_info);
     reg!("_CGImageGetAlphaInfo", cg_image_get_alpha_info);
     reg!("_CGImageDestinationAddImage", cg_noop_void);
+    reg!("_CGImageDestinationAddImageFromSource", cg_noop_void);
     reg!("_CGImageDestinationCreateWithData", cg_return_null);
+    reg!("_CGImageDestinationCreateWithURL", cg_return_null);
     reg!("_CGImageDestinationFinalize", cg_return_one_u8);
     reg!("_CGImageSourceCreateImageAtIndex", cg_return_null);
     reg!("_CGImageSourceCreateWithData", cg_return_null);
+    reg!("_CGImageSourceCreateWithURL", cg_return_null);
+    reg!("_CGImageSourceCopyPropertiesAtIndex", cg_return_null);
+    reg!("_CGImageSourceGetCount", cg_return_zero_usize);
+    // Additional CoreGraphics geometry, context drawing, paths & gradients
+    reg!("_CGRectContainsPoint", cg_rect_contains_point);
+    reg!("_CGRectIntegral", cg_rect_integral);
+    reg!("_CGRectIntersection", cg_rect_intersection);
+    reg!("_CGRectIntersectsRect", cg_rect_intersects_rect);
+    reg!("_CGRectIsEmpty", cg_rect_is_empty);
+    reg!("_CGRectUnion", cg_rect_union);
+    reg!("_CGWarpMouseCursorPosition", cg_warp_mouse_cursor_position);
+    reg!("_CGDirectDisplayCopyCurrentMetalDevice", cg_return_null);
+    reg!("_CGGradientCreateWithColorComponents", cg_return_null);
+    reg!("_CGGradientRelease", cg_noop_void);
+    reg!("_CGContextAddArc", cg_noop_void);
+    reg!("_CGContextAddArcToPoint", cg_noop_void);
+    reg!("_CGContextAddCurveToPoint", cg_noop_void);
+    reg!("_CGContextAddLineToPoint", cg_noop_void);
+    reg!("_CGContextAddLines", cg_noop_void);
+    reg!("_CGContextClosePath", cg_noop_void);
+    reg!("_CGContextDrawLinearGradient", cg_noop_void);
+    reg!("_CGContextDrawPath", cg_noop_void);
+    reg!("_CGContextEOFillPath", cg_noop_void);
+    reg!("_CGContextFillEllipseInRect", cg_context_fill_ellipse_in_rect);
+    reg!("_CGContextGetClipBoundingBox", cg_context_get_clip_bounding_box);
+    reg!("_CGContextMoveToPoint", cg_noop_void);
+    reg!("_CGContextSetGrayStrokeColor", cg_noop_void);
+    reg!("_CGContextSetLineCap", cg_noop_void);
+    reg!("_CGContextSetLineDash", cg_noop_void);
+    reg!("_CGContextSetLineJoin", cg_noop_void);
+    reg!("_CGContextSetLineWidth", cg_noop_void);
+    reg!("_CGContextSetRGBStrokeColor", cg_noop_void);
+    reg!("_CGContextSetShadowWithColor", cg_noop_void);
+    reg!("_CGContextSetStrokeColorWithColor", cg_noop_void);
+    reg!("_CGContextStrokeEllipseInRect", cg_context_stroke_ellipse_in_rect);
+    reg!("_CGContextStrokeLineSegments", cg_noop_void);
+    reg!("_CGContextStrokePath", cg_noop_void);
+    reg!("_CGContextStrokeRect", cg_context_stroke_rect);
     reg!("_CGPathCreateMutable", cg_return_null);
+    reg!("_CGPathCreateCopy", cg_return_null);
+    reg!("_CGPathCreateWithEllipseInRect", cg_return_null);
+    reg!("_CGPathCreateWithRect", cg_return_null);
     reg!("_CGPathCreateWithRoundedRect", cg_return_null);
     reg!("_CGPathIsEmpty", cg_path_is_empty);
+    reg!("_CGPathContainsPoint", cg_return_zero_u8);
+    reg!("_CGPathMoveToPoint", cg_noop_void);
+    reg!("_CGPathAddLineToPoint", cg_noop_void);
+    reg!("_CGPathAddCurveToPoint", cg_noop_void);
+    reg!("_CGPathAddEllipseInRect", cg_noop_void);
+    reg!("_CGPathAddRoundedRect", cg_noop_void);
     reg!("_CGPathAddRect", cg_noop_void);
+    reg!("_CGPathCloseSubpath", cg_noop_void);
     reg!("_CGPathApply", cg_path_apply);
     reg!("_CGPathRetain", cg_path_retain);
     reg!("_CGPathRelease", cg_path_release);
+    // QuartzCore 3D transform math
+    reg!("_CATransform3DConcat", ca_transform3d_concat);
+    reg!("_CATransform3DRotate", ca_transform3d_rotate);
+    reg!("_CATransform3DScale", ca_transform3d_scale);
+    reg!("_CATransform3DTranslate", ca_transform3d_translate);
+    // GLKit identity globals & quaternion slerp
+    reg!("_GLKMatrix4Identity", &raw const GLK_MATRIX4_IDENTITY);
+    reg!("_GLKQuaternionIdentity", &raw const GLK_QUATERNION_IDENTITY);
+    reg!("_GLKQuaternionSlerp", glk_quaternion_slerp);
 
     // IOSurface
     reg!("_IOSurfaceCreate", io_surface_create);
     reg!("_IOSurfaceGetID", io_surface_get_id);
+    reg!("_IOSurfaceGetSeed", cg_return_one_i32);
+    reg!("_IOSurfaceLookup", cg_return_null);
     reg!("_IOSurfaceGetWidth", io_surface_get_width);
     reg!("_IOSurfaceGetHeight", io_surface_get_height);
     reg!("_IOSurfaceGetBytesPerRow", io_surface_get_bpr);
@@ -2100,6 +2301,495 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_kIOSurfacePixelFormat", &raw const K_IOSURFACE_KEY_PTRS[4]);
     reg!("_kIOSurfaceWidth", &raw const K_IOSURFACE_KEY_PTRS[5]);
     reg!("_kIOSurfaceColorSpace", &raw const K_IOSURFACE_KEY_PTRS[6]);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CATransform3D {
+    pub m11: f64, pub m12: f64, pub m13: f64, pub m14: f64,
+    pub m21: f64, pub m22: f64, pub m23: f64, pub m24: f64,
+    pub m31: f64, pub m32: f64, pub m33: f64, pub m34: f64,
+    pub m41: f64, pub m42: f64, pub m43: f64, pub m44: f64,
+}
+
+impl CATransform3D {
+    const IDENTITY: Self = Self {
+        m11: 1.0, m12: 0.0, m13: 0.0, m14: 0.0,
+        m21: 0.0, m22: 1.0, m23: 0.0, m24: 0.0,
+        m31: 0.0, m32: 0.0, m33: 1.0, m34: 0.0,
+        m41: 0.0, m42: 0.0, m43: 0.0, m44: 1.0,
+    };
+    fn to_arr(self) -> [[f64; 4]; 4] {
+        [
+            [self.m11, self.m12, self.m13, self.m14],
+            [self.m21, self.m22, self.m23, self.m24],
+            [self.m31, self.m32, self.m33, self.m34],
+            [self.m41, self.m42, self.m43, self.m44],
+        ]
+    }
+    fn from_arr(a: [[f64; 4]; 4]) -> Self {
+        Self {
+            m11: a[0][0], m12: a[0][1], m13: a[0][2], m14: a[0][3],
+            m21: a[1][0], m22: a[1][1], m23: a[1][2], m24: a[1][3],
+            m31: a[2][0], m32: a[2][1], m33: a[2][2], m34: a[2][3],
+            m41: a[3][0], m42: a[3][1], m43: a[3][2], m44: a[3][3],
+        }
+    }
+}
+
+pub extern "C" fn ca_transform3d_concat(a: CATransform3D, b: CATransform3D) -> CATransform3D {
+    let ma = a.to_arr();
+    let mb = b.to_arr();
+    let mut out = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = ma[i][0] * mb[0][j]
+                + ma[i][1] * mb[1][j]
+                + ma[i][2] * mb[2][j]
+                + ma[i][3] * mb[3][j];
+        }
+    }
+    CATransform3D::from_arr(out)
+}
+
+pub extern "C" fn ca_transform3d_translate(
+    t: CATransform3D,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> CATransform3D {
+    let mut tr = CATransform3D::IDENTITY;
+    tr.m41 = tx;
+    tr.m42 = ty;
+    tr.m43 = tz;
+    ca_transform3d_concat(tr, t)
+}
+
+pub extern "C" fn ca_transform3d_scale(
+    t: CATransform3D,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+) -> CATransform3D {
+    let mut sc = CATransform3D::IDENTITY;
+    sc.m11 = sx;
+    sc.m22 = sy;
+    sc.m33 = sz;
+    ca_transform3d_concat(sc, t)
+}
+
+pub extern "C" fn ca_transform3d_rotate(
+    t: CATransform3D,
+    angle: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> CATransform3D {
+    let len = (x * x + y * y + z * z).sqrt();
+    if len < 1e-12 {
+        return t;
+    }
+    let (ux, uy, uz) = (x / len, y / len, z / len);
+    let c = angle.cos();
+    let s = angle.sin();
+    let omc = 1.0 - c;
+    let rot = CATransform3D {
+        m11: c + ux * ux * omc,
+        m12: ux * uy * omc + uz * s,
+        m13: ux * uz * omc - uy * s,
+        m14: 0.0,
+        m21: uy * ux * omc - uz * s,
+        m22: c + uy * uy * omc,
+        m23: uy * uz * omc + ux * s,
+        m24: 0.0,
+        m31: uz * ux * omc + uy * s,
+        m32: uz * uy * omc - ux * s,
+        m33: c + uz * uz * omc,
+        m34: 0.0,
+        m41: 0.0,
+        m42: 0.0,
+        m43: 0.0,
+        m44: 1.0,
+    };
+    ca_transform3d_concat(rot, t)
+}
+
+#[repr(C, align(16))]
+struct AlignedMatrix4([f32; 16]);
+
+#[repr(C, align(16))]
+struct AlignedQuat([f32; 4]);
+
+static GLK_MATRIX4_IDENTITY: AlignedMatrix4 = AlignedMatrix4([
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]);
+static GLK_QUATERNION_IDENTITY: AlignedQuat = AlignedQuat([0.0, 0.0, 0.0, 1.0]);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GLKQuaternion {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+pub extern "C" fn glk_quaternion_slerp(
+    q0: GLKQuaternion,
+    mut q1: GLKQuaternion,
+    t: f32,
+) -> GLKQuaternion {
+    let mut dot = q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w;
+    if dot < 0.0 {
+        dot = -dot;
+        q1.x = -q1.x;
+        q1.y = -q1.y;
+        q1.z = -q1.z;
+        q1.w = -q1.w;
+    }
+    if dot > 0.9995 {
+        let x = q0.x + t * (q1.x - q0.x);
+        let y = q0.y + t * (q1.y - q0.y);
+        let z = q0.z + t * (q1.z - q0.z);
+        let w = q0.w + t * (q1.w - q0.w);
+        let inv = 1.0 / (x * x + y * y + z * z + w * w).sqrt().max(1e-12);
+        return GLKQuaternion { x: x * inv, y: y * inv, z: z * inv, w: w * inv };
+    }
+    let theta0 = dot.clamp(-1.0, 1.0).acos();
+    let theta = theta0 * t;
+    let sin_t0 = theta0.sin();
+    let s0 = (theta0 - theta).sin() / sin_t0;
+    let s1 = theta.sin() / sin_t0;
+    GLKQuaternion {
+        x: s0 * q0.x + s1 * q1.x,
+        y: s0 * q0.y + s1 * q1.y,
+        z: s0 * q0.z + s1 * q1.z,
+        w: s0 * q0.w + s1 * q1.w,
+    }
+}
+
+pub extern "C" fn cg_rect_is_empty(rect: CGRect) -> u8 {
+    u8::from(rect.size.width <= 0.0 || rect.size.height <= 0.0)
+}
+
+pub extern "C" fn cg_rect_contains_point(rect: CGRect, pt: CGPoint) -> u8 {
+    if cg_rect_is_empty(rect) != 0 {
+        return 0;
+    }
+    u8::from(
+        pt.x >= rect.origin.x
+            && pt.x < rect.origin.x + rect.size.width
+            && pt.y >= rect.origin.y
+            && pt.y < rect.origin.y + rect.size.height,
+    )
+}
+
+pub extern "C" fn cg_rect_integral(rect: CGRect) -> CGRect {
+    if cg_rect_is_empty(rect) != 0 {
+        return CG_RECT_NULL;
+    }
+    let min_x = rect.origin.x.floor();
+    let min_y = rect.origin.y.floor();
+    let max_x = (rect.origin.x + rect.size.width).ceil();
+    let max_y = (rect.origin.y + rect.size.height).ceil();
+    CGRect {
+        origin: CGPoint { x: min_x, y: min_y },
+        size: CGSize { width: max_x - min_x, height: max_y - min_y },
+    }
+}
+
+pub extern "C" fn cg_rect_intersection(a: CGRect, b: CGRect) -> CGRect {
+    if cg_rect_is_empty(a) != 0 || cg_rect_is_empty(b) != 0 {
+        return CG_RECT_NULL;
+    }
+    let min_x = a.origin.x.max(b.origin.x);
+    let min_y = a.origin.y.max(b.origin.y);
+    let max_x = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let max_y = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    if max_x <= min_x || max_y <= min_y {
+        CG_RECT_NULL
+    } else {
+        CGRect {
+            origin: CGPoint { x: min_x, y: min_y },
+            size: CGSize { width: max_x - min_x, height: max_y - min_y },
+        }
+    }
+}
+
+pub extern "C" fn cg_rect_intersects_rect(a: CGRect, b: CGRect) -> u8 {
+    u8::from(cg_rect_is_empty(cg_rect_intersection(a, b)) == 0)
+}
+
+pub extern "C" fn cg_rect_union(a: CGRect, b: CGRect) -> CGRect {
+    if cg_rect_is_empty(a) != 0 {
+        return b;
+    }
+    if cg_rect_is_empty(b) != 0 {
+        return a;
+    }
+    let min_x = a.origin.x.min(b.origin.x);
+    let min_y = a.origin.y.min(b.origin.y);
+    let max_x = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let max_y = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    CGRect {
+        origin: CGPoint { x: min_x, y: min_y },
+        size: CGSize { width: max_x - min_x, height: max_y - min_y },
+    }
+}
+
+pub extern "C" fn cg_context_get_clip_bounding_box(ctx: *const c_void) -> CGRect {
+    if ctx.is_null() {
+        return CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 1024.0, height: 768.0 },
+        };
+    }
+    let (w, h) = (
+        cg_bitmap_context_get_width(ctx) as f64,
+        cg_bitmap_context_get_height(ctx) as f64,
+    );
+    CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize {
+            width: if w > 0.0 { w } else { 1024.0 },
+            height: if h > 0.0 { h } else { 768.0 },
+        },
+    }
+}
+
+pub extern "C" fn cg_return_zero_usize() -> usize {
+    0
+}
+
+pub extern "C" fn cg_warp_mouse_cursor_position(_pt: CGPoint) -> c_int {
+    0
+}
+
+/// Draw UTF-8 text into a `CGBitmapContext` at user-space `(x, y)` using its active CTM.
+pub fn cg_context_draw_text(
+    ctx: *mut c_void,
+    x: f64,
+    y: f64,
+    font_size: f64,
+    rgba: [f64; 4],
+    text: &str,
+) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() || text.is_empty() || c.width == 0 || c.height == 0 {
+        return;
+    }
+    let pt = CGPoint {
+        x: c.ctm.a * x + c.ctm.c * y + c.ctm.tx,
+        y: c.ctm.b * x + c.ctm.d * y + c.ctm.ty,
+    };
+    let px = pt.x.round() as i32;
+    let baseline_y = (c.height as f64 - pt.y).round() as i32;
+    let bgra = [
+        (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+    let buf = unsafe { core::slice::from_raw_parts_mut(c.data_ptr, c.bytes_per_row * c.height) };
+    crate::coretext::draw_text_bgra(
+        buf,
+        c.width,
+        c.height,
+        px,
+        baseline_y,
+        font_size.clamp(8.0, 72.0),
+        bgra,
+        text,
+    );
+}
+
+#[repr(C)]
+struct PngImage {
+    opaque: *mut c_void,
+    version: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    colormap_entries: u32,
+    warning_or_error: u32,
+    message: [u8; 64],
+}
+
+type PngBeginReadMemFn = unsafe extern "C" fn(*mut PngImage, *const c_void, usize) -> c_int;
+type PngFinishReadFn = unsafe extern "C" fn(*mut PngImage, *const c_void, *mut c_void, i32, *mut c_void) -> c_int;
+type PngFreeFn = unsafe extern "C" fn(*mut PngImage);
+
+struct LibPngFns {
+    begin_read_mem: PngBeginReadMemFn,
+    finish_read: PngFinishReadFn,
+    free: PngFreeFn,
+}
+
+fn load_libpng() -> Option<&'static LibPngFns> {
+    static LIBPNG: std::sync::OnceLock<Option<LibPngFns>> = std::sync::OnceLock::new();
+    LIBPNG
+        .get_or_init(|| unsafe {
+            unsafe extern "C" {
+                fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            }
+            let h = dlopen(c"libpng16.so.16".as_ptr(), 1);
+            let h = if h.is_null() {
+                dlopen(c"libpng16.so".as_ptr(), 1)
+            } else {
+                h
+            };
+            if h.is_null() {
+                return None;
+            }
+            let s1 = dlsym(h, c"png_image_begin_read_from_memory".as_ptr());
+            let s2 = dlsym(h, c"png_image_finish_read".as_ptr());
+            let s3 = dlsym(h, c"png_image_free".as_ptr());
+            if s1.is_null() || s2.is_null() || s3.is_null() {
+                return None;
+            }
+            Some(LibPngFns {
+                begin_read_mem: core::mem::transmute(s1),
+                finish_read: core::mem::transmute(s2),
+                free: core::mem::transmute(s3),
+            })
+        })
+        .as_ref()
+}
+
+/// Decode a PNG image from memory into `(width, height, bgra_pixels)` using host `libpng16`.
+pub fn decode_png_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let fns = load_libpng()?;
+    let mut img = PngImage {
+        opaque: core::ptr::null_mut(),
+        version: 1, // PNG_IMAGE_VERSION
+        width: 0,
+        height: 0,
+        format: 0,
+        flags: 0,
+        colormap_entries: 0,
+        warning_or_error: 0,
+        message: [0u8; 64],
+    };
+    let ok = unsafe { (fns.begin_read_mem)(&raw mut img, bytes.as_ptr() as *const c_void, bytes.len()) };
+    if ok == 0 || img.width == 0 || img.height == 0 || img.width > 4096 || img.height > 4096 {
+        unsafe { (fns.free)(&raw mut img) };
+        return None;
+    }
+    img.format = 19; // PNG_FORMAT_BGRA
+    let mut out = vec![0u8; (img.width as usize) * (img.height as usize) * 4];
+    let ok2 = unsafe {
+        (fns.finish_read)(
+            &raw mut img,
+            core::ptr::null(),
+            out.as_mut_ptr() as *mut c_void,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok2 == 0 {
+        unsafe { (fns.free)(&raw mut img) };
+        return None;
+    }
+    Some((img.width, img.height, out))
+}
+
+/// Extract and decode the largest embedded PNG chunk from a macOS `.icns` file into BGRA pixels.
+pub fn decode_icns_bgra(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if data.len() < 16 || &data[0..4] != b"icns" {
+        return None;
+    }
+    let mut off = 8usize;
+    let mut best_png: Option<&[u8]> = None;
+    while off + 8 <= data.len() {
+        let sz = u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
+            as usize;
+        if sz < 8 || off + sz > data.len() {
+            break;
+        }
+        let payload = &data[off + 8..off + sz];
+        if payload.len() >= 8 && &payload[0..8] == b"\x89PNG\r\n\x1a\n" {
+            if best_png.map_or(true, |b| payload.len() > b.len()) {
+                best_png = Some(payload);
+            }
+        }
+        off += sz;
+    }
+    decode_png_bgra(best_png?)
+}
+
+/// Bilinear-scaled alpha-blended BGRA blit into a destination BGRA framebuffer.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_bgra_scaled_alpha(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+) {
+    if dw <= 0 || dh <= 0 || src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return;
+    }
+    let x0 = dx.max(0);
+    let y0 = dy.max(0);
+    let x1 = (dx + dw).min(dst_w as i32);
+    let y1 = (dy + dh).min(dst_h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    for y in y0..y1 {
+        let sy = (((y - dy) as f64 + 0.5) * sh / (dh as f64) - 0.5).clamp(0.0, sh - 1.0);
+        let sy0 = sy.floor() as usize;
+        let sy1 = (sy0 + 1).min(src_h as usize - 1);
+        let fy = sy - (sy0 as f64);
+        for x in x0..x1 {
+            let sx = (((x - dx) as f64 + 0.5) * sw / (dw as f64) - 0.5).clamp(0.0, sw - 1.0);
+            let sx0 = sx.floor() as usize;
+            let sx1 = (sx0 + 1).min(src_w as usize - 1);
+            let fx = sx - (sx0 as f64);
+            let sample = |ix: usize, iy: usize| -> [f64; 4] {
+                let i = (iy * (src_w as usize) + ix) * 4;
+                [src[i] as f64, src[i + 1] as f64, src[i + 2] as f64, src[i + 3] as f64]
+            };
+            let c00 = sample(sx0, sy0);
+            let c10 = sample(sx1, sy0);
+            let c01 = sample(sx0, sy1);
+            let c11 = sample(sx1, sy1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let sb = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+            let sg = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+            let sr = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+            let sa = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) / 255.0;
+            if sa <= 0.002 {
+                continue;
+            }
+            let di = ((y as usize) * dst_w + (x as usize)) * 4;
+            let inv = 1.0 - sa;
+            dst[di] = (sb * sa + (dst[di] as f64) * inv).clamp(0.0, 255.0) as u8;
+            dst[di + 1] = (sg * sa + (dst[di + 1] as f64) * inv).clamp(0.0, 255.0) as u8;
+            dst[di + 2] = (sr * sa + (dst[di + 2] as f64) * inv).clamp(0.0, 255.0) as u8;
+            dst[di + 3] = 255;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2152,9 +2842,6 @@ mod tests {
         // row 1 (bottom): Blue,  White
         let src: [u8; 16] = [
             0, 0, 255, 255, 0, 255, 0, 255, // top-left Red, top-right Green
-}
-
-pub extern "C" fn cg_bitmap_context_get_bpr(ctx: *const c_void) -> usiz
             255, 0, 0, 255, 255, 255, 255, 255, // bottom-left Blue, bottom-right White
         ];
         let dp = cg_data_provider_create_with_data(
