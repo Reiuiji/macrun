@@ -1041,11 +1041,23 @@ impl AppState {
     }
 
     pub fn launch_app(&mut self, app_name: String, bundle_path: PathBuf) {
-        self.run_macrun_subcommand("run", app_name, bundle_path);
+        self.run_macrun_subcommand("run", app_name, bundle_path, Vec::new());
+    }
+
+    pub fn trace_app(&mut self, app_name: String, bundle_path: PathBuf) {
+        self.run_macrun_subcommand(
+            "run",
+            app_name,
+            bundle_path,
+            vec![
+                ("MACRUN_TRACE_OUTLINE", "1"),
+                ("MACRUN_TRACE_GUI", "1"),
+            ],
+        );
     }
 
     pub fn inspect_app(&mut self, app_name: String, bundle_path: PathBuf) {
-        self.run_macrun_subcommand("inspect", app_name, bundle_path);
+        self.run_macrun_subcommand("inspect", app_name, bundle_path, Vec::new());
     }
 
     pub fn analyze_app(&mut self, app_name: String, bundle_path: PathBuf) {
@@ -1090,6 +1102,7 @@ impl AppState {
             macrun_exe,
             args,
             backend_env,
+            Vec::new(),
             move |s, exit_code, ok, report| {
                 s.last_report = report.clone();
                 if ok {
@@ -1146,6 +1159,7 @@ impl AppState {
             macrun_exe,
             args,
             None,
+            Vec::new(),
             move |s, exit_code, ok, report| {
                 s.last_report = report;
                 if ok {
@@ -1208,7 +1222,13 @@ impl AppState {
         }
     }
 
-    fn run_macrun_subcommand(&mut self, verb: &'static str, app_name: String, bundle_path: PathBuf) {
+    fn run_macrun_subcommand(
+        &mut self,
+        verb: &'static str,
+        app_name: String,
+        bundle_path: PathBuf,
+        extra_env: Vec<(&'static str, &'static str)>,
+    ) {
         let Some(summary) = self.current().cloned() else {
             return;
         };
@@ -1221,11 +1241,23 @@ impl AppState {
             prefix_root.display().to_string(),
             bundle_path.display().to_string(),
         ];
-        let command_line = format!("{} {}", macrun_exe.display(), args.join(" "));
+        let env_prefix = if extra_env.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{} ",
+                extra_env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let command_line = format!("{env_prefix}{} {}", macrun_exe.display(), args.join(" "));
         if verb == "run" {
             self.session_logs.clear();
         }
-        if verb == "inspect" {
+        if verb == "inspect" || !extra_env.is_empty() {
             self.tab = ActiveTab::Console;
         }
         self.log_line(format!("[exec] {command_line}"));
@@ -1270,6 +1302,7 @@ impl AppState {
             macrun_exe,
             args,
             backend_env,
+            extra_env,
             move |s, exit_code, ok, report| {
                 if let Some(r) = report {
                     if r.contains("--- BEGIN MACRUN CRASH REPORT ---") {
@@ -1427,6 +1460,7 @@ fn spawn_streaming_macrun<F>(
     macrun_exe: PathBuf,
     args: Vec<String>,
     display_backend_env: Option<&'static str>,
+    extra_env: Vec<(&'static str, &'static str)>,
     on_done: F,
 ) where
     F: FnOnce(&mut AppState, i32, bool, Option<String>) + Send + 'static,
@@ -1439,6 +1473,9 @@ fn spawn_streaming_macrun<F>(
             .stderr(Stdio::piped());
         if let Some(backend) = display_backend_env {
             cmd.env("MACRUN_BACKEND", backend);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         let spawn_res = cmd.spawn();
 

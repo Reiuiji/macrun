@@ -1101,6 +1101,8 @@ fn app_card(
 ) -> El {
     let app_name_run = app.name.clone();
     let app_path_run = app.bundle_path.clone();
+    let app_name_trace = app.name.clone();
+    let app_path_trace = app.bundle_path.clone();
     let app_name_insp = app.name.clone();
     let app_path_insp = app.bundle_path.clone();
     let app_name_analyze = app.name.clone();
@@ -1213,6 +1215,16 @@ fn app_card(
         )
         .child(
             action_row
+                .child(
+                    Button::new("Trace")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |s: &mut AppState| {
+                            s.trace_app(app_name_trace.clone(), app_path_trace.clone());
+                        })
+                        .build(kit)
+                        .key(format!("app-trace-{idx}")),
+                )
                 .child(
                     Button::new("Inspect")
                         .variant(ButtonVariant::Outline)
