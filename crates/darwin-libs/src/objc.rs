@@ -4001,6 +4001,139 @@ fn read_guest_f64_prop(obj: usize, sel_cstr: &CStr) -> f64 {
     f(obj as *mut c_void, sel)
 }
 
+
+/// Helper to fetch the currently selected cue row (if any) from `OUTLINE_ROW_DISPLAY`.
+fn active_selected_outline_row() -> Option<OutlineRowDisplay> {
+    OUTLINE_ROW_DISPLAY.lock().unwrap().as_ref().and_then(|m| {
+        m.iter().find_map(|(&tv, rows)| {
+            if rows.is_empty() {
+                return None;
+            }
+            let sr = TABLE_SELECTED_ROW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|sm| sm.get(&tv).copied())
+                .unwrap_or((rows.len() - 1) as isize);
+            rows.get(sr.max(0) as usize).or_else(|| rows.last()).cloned()
+        })
+    })
+}
+
+/// Render QLab's Basics Cue Inspector panel inside `InspectorContainerView` when a cue is selected.
+fn draw_qlab_cue_inspector(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    irx: i32,
+    iry: i32,
+    irw: i32,
+    irh: i32,
+    cue: &OutlineRowDisplay,
+) {
+    if irw < 260 || irh < 90 {
+        return;
+    }
+    // Tab bar (Basics | Triggers | Mode | Timeline)
+    let tab_h = 26;
+    fill_rect_bgra(pixels, w, h, irx, iry, irw, tab_h, [0x26, 0x24, 0x24, 0xFF]);
+    fill_rect_bgra(pixels, w, h, irx, iry + tab_h, irw, 1, [0x44, 0x40, 0x40, 0xFF]);
+    let tabs = ["Basics", "Triggers", "Mode", "Timeline"];
+    let mut tx = irx + 6;
+    for (idx, tab) in tabs.iter().enumerate() {
+        let tw = 64;
+        if idx == 0 {
+            fill_rect_bgra(pixels, w, h, tx, iry + 2, tw, tab_h - 2, [0x36, 0x33, 0x33, 0xFF]);
+            stroke_rect_bgra(pixels, w, h, tx, iry + 2, tw, tab_h - 1, [0x4E, 0x4A, 0x4A, 0xFF]);
+        }
+        let tcol = if idx == 0 { [0xF2, 0xF2, 0xF5, 0xFF] } else { [0xA4, 0xA0, 0xA0, 0xFF] };
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, tx + 10, iry + 18, 12.0, tcol, tab);
+        tx += tw + 4;
+    }
+
+    let body_y = iry + tab_h + 10;
+    if body_y + 24 >= iry + irh {
+        return;
+    }
+    let lbl_col = [0xAE, 0xAA, 0xAA, 0xFF];
+    let val_col = [0xEC, 0xEC, 0xF0, 0xFF];
+    let box_fill = [0x1D, 0x1B, 0x1B, 0xFF];
+    let box_bdr = [0x4C, 0x48, 0x48, 0xFF];
+
+    // Left column: Number, Duration, Pre-Wait, Post-Wait, Continue
+    let left_fields = [
+        ("Number:", cue.number.as_str()),
+        ("Duration:", cue.duration.as_str()),
+        ("Pre-Wait:", cue.pre_wait.as_str()),
+        ("Post-Wait:", cue.post_wait.as_str()),
+        ("Continue:", "Do not continue"),
+    ];
+    for (i, (label, val)) in left_fields.iter().enumerate() {
+        let fy = body_y + (i as i32) * 26;
+        if fy + 20 > iry + irh - 4 {
+            break;
+        }
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 12, fy + 14, 11.5, lbl_col, label);
+        let bx = irx + 78;
+        let bw = 112;
+        fill_rect_bgra(pixels, w, h, bx, fy, bw, 20, box_fill);
+        stroke_rect_bgra(pixels, w, h, bx, fy, bw, 20, box_bdr);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, bx + 8, fy + 14, 11.5, val_col, val);
+    }
+
+    // Middle column: Name, Target, Notes
+    let mx = irx + 208;
+    let mw = (irw - 390).max(160);
+    if mx + mw < irx + irw - 40 {
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, body_y + 14, 11.5, lbl_col, "Name:");
+        fill_rect_bgra(pixels, w, h, mx + 46, body_y, mw - 46, 20, box_fill);
+        stroke_rect_bgra(pixels, w, h, mx + 46, body_y, mw - 46, 20, box_bdr);
+        let nm = if cue.name.is_empty() {
+            if cue.is_group { "(Untitled Group Cue)" } else { "(Untitled Cue)" }
+        } else {
+            cue.name.as_str()
+        };
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx + 52, body_y + 14, 11.5, val_col, nm);
+
+        let ty = body_y + 26;
+        if ty + 18 < iry + irh - 4 {
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, ty + 14, 11.5, lbl_col, "Target:");
+            let tgt = if cue.target.is_empty() { "(not applicable)" } else { cue.target.as_str() };
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx + 46, ty + 14, 11.5, lbl_col, tgt);
+        }
+
+        let ny = body_y + 52;
+        let nh = (iry + irh - ny - 10).min(78);
+        if nh >= 22 {
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, ny + 14, 11.5, lbl_col, "Notes:");
+            fill_rect_bgra(pixels, w, h, mx + 46, ny, mw - 46, nh, box_fill);
+            stroke_rect_bgra(pixels, w, h, mx + 46, ny, mw - 46, nh, box_bdr);
+        }
+    }
+
+    // Right column: Color, Flagged, Auto-load, Armed, Skip if disarmed
+    let rx_col = (irx + irw - 156).max(mx + mw + 14);
+    if rx_col + 120 <= irx + irw {
+        let checks = [
+            ("Color:", false),
+            ("Flagged:", false),
+            ("Auto-load:", false),
+            ("Armed:", true),
+            ("Skip if disarmed:", false),
+        ];
+        for (i, (label, checked)) in checks.iter().enumerate() {
+            let cy = body_y + (i as i32) * 24;
+            if cy + 16 > iry + irh - 4 {
+                break;
+            }
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, rx_col, cy + 13, 11.5, lbl_col, label);
+            let cbx = irx + irw - 28;
+            fill_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, if *checked { [0xE0, 0x7A, 0x20, 0xFF] } else { box_fill });
+            stroke_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, box_bdr);
+        }
+    }
+}
+
 /// Populate `OUTLINE_ROW_ITEMS` and `OUTLINE_ROW_DISPLAY` from an `NSOutlineView`'s real dataSource.
 fn reload_outline_view_rows(tv: usize) -> bool {
     let ds = TABLE_DATASOURCES
@@ -4021,6 +4154,9 @@ fn reload_outline_view_rows(tv: usize) -> bool {
     let nf: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> isize =
         unsafe { core::mem::transmute(num_imp) };
     let count = nf(ds as *mut c_void, num_sel, tv as *mut c_void, core::ptr::null_mut()).clamp(0, 256) as usize;
+    if std::env::var_os("MACRUN_TRACE_OUTLINE").is_some() {
+        eprintln!("[macrun-outline] reload tv=0x{tv:x} ds=0x{ds:x} count={count}");
+    }
     let child_sel = sel_register_name(c"outlineView:child:ofItem:".as_ptr());
     let child_imp = resolve_macho_imp(ds as *mut c_void, child_sel);
     let mut items = Vec::with_capacity(count);
@@ -5475,20 +5611,29 @@ fn render_dirty_nib_windows() {
                         && c.class_name == "InspectorContainerView"
                         && rw >= 200
                         && rh >= 80
-                        && !controls.iter().any(|x| x.title == "No Cue Selected")
                     {
-                        let msg = "No Cue Selected";
-                        let approx_w = (msg.len() as i32) * 10;
-                        darwin_gui::coretext::draw_text_bgra(
-                            &mut pixels,
-                            w,
-                            h,
-                            rx + (rw - approx_w) / 2,
-                            ry + rh / 2 + 6,
-                            18.0,
-                            [0x9A, 0x96, 0x96, 0xFF],
-                            msg,
-                        );
+                        let custom_sy = WORKSPACE_SPLIT_Y.lock().unwrap().as_ref().and_then(|m| m.get(&nswin).copied());
+                        let (irx, iry, irw, irh) = if let Some(sy) = custom_sy {
+                            (0, sy + 5, w as i32, ((h as i32) - 34 - (sy + 5)).max(48))
+                        } else {
+                            (rx, ry, rw, rh)
+                        };
+                        if let Some(cue) = active_selected_outline_row() {
+                            draw_qlab_cue_inspector(&mut pixels, w, h, irx, iry, irw, irh, &cue);
+                        } else if !controls.iter().any(|x| x.title == "No Cue Selected") {
+                            let msg = "No Cue Selected";
+                            let approx_w = (msg.len() as i32) * 10;
+                            darwin_gui::coretext::draw_text_bgra(
+                                &mut pixels,
+                                w,
+                                h,
+                                irx + (irw - approx_w) / 2,
+                                iry + irh / 2 + 6,
+                                18.0,
+                                [0x9A, 0x96, 0x96, 0xFF],
+                                msg,
+                            );
+                        }
                     }
                 }
                 crate::nib::NibViewKind::Panel => {
@@ -5735,20 +5880,23 @@ fn render_dirty_nib_windows() {
                         && c.class_name == "InspectorContainerView"
                         && rw >= 200
                         && rh >= 80
-                        && !controls.iter().any(|x| x.title == "No Cue Selected")
                     {
-                        let msg = "No Cue Selected";
-                        let approx_w = (msg.len() as i32) * 10;
-                        darwin_gui::coretext::draw_text_bgra(
-                            &mut pixels,
-                            w,
-                            h,
-                            rx + (rw - approx_w) / 2,
-                            ry + rh / 2 + 6,
-                            18.0,
-                            [0x9A, 0x96, 0x96, 0xFF],
-                            msg,
-                        );
+                        if let Some(cue) = active_selected_outline_row() {
+                            draw_qlab_cue_inspector(&mut pixels, w, h, prx, pry, prw, prh, &cue);
+                        } else if !controls.iter().any(|x| x.title == "No Cue Selected") {
+                            let msg = "No Cue Selected";
+                            let approx_w = (msg.len() as i32) * 10;
+                            darwin_gui::coretext::draw_text_bgra(
+                                &mut pixels,
+                                w,
+                                h,
+                                prx + (prw - approx_w) / 2,
+                                pry + prh / 2 + 6,
+                                18.0,
+                                [0x9A, 0x96, 0x96, 0xFF],
+                                msg,
+                            );
+                        }
                     }
                 }
                 crate::nib::NibViewKind::ImageView => {
@@ -5881,7 +6029,9 @@ fn render_dirty_nib_windows() {
                 crate::nib::NibViewKind::Label => {
                     if !c.title.is_empty() {
                         if has_cue_list && c.title == "No Cue Selected" {
-                            if let Some((ix, iy, iw, ih)) = inspector_rect {
+                            if active_selected_outline_row().is_some() {
+                                // Cue Inspector is rendered by InspectorContainerView
+                            } else if let Some((ix, iy, iw, ih)) = inspector_rect {
                                 let custom_sy = WORKSPACE_SPLIT_Y.lock().unwrap().as_ref().and_then(|m| m.get(&nswin).copied());
                                 let irx = if custom_sy.is_some() { 0 } else { ix.round() as i32 };
                                 let iry = custom_sy.map(|sy| sy + 5).unwrap_or_else(|| (h as f64 - (iy + ih)).round() as i32);
@@ -7630,17 +7780,6 @@ pub fn pump_x11_events() -> usize {
                 CURRENT_PRESSED_BUTTONS.fetch_or(btn_bit, Ordering::Relaxed);
 
                 let frame = window_frame_or_default(nswin);
-                if *ACTIVE_SPLIT_DRAG.lock().unwrap() == Some(nswin) {
-                    let max_y = (frame.size.height as i32 - 90).max(190);
-                    let clamped = y.clamp(165, max_y);
-                    WORKSPACE_SPLIT_Y
-                        .lock()
-                        .unwrap()
-                        .get_or_insert_with(HashMap::new)
-                        .insert(nswin, clamped);
-                    mark_window_dirty(nswin);
-                    continue;
-                }
                 let cocoa_y = (frame.size.height - y as f64).max(0.0);
                 *LAST_SCREEN_MOUSE.lock().unwrap() = darwin_gui::coregraphics::CGPoint {
                     x: frame.origin.x + x as f64,
@@ -7679,6 +7818,7 @@ pub fn pump_x11_events() -> usize {
                         .is_some_and(|sy| (y - sy).abs() <= 16);
                     if hit_split {
                         *ACTIVE_SPLIT_DRAG.lock().unwrap() = Some(nswin);
+                        mark_window_dirty(nswin);
                         continue;
                     }
                 }
@@ -7746,6 +7886,8 @@ pub fn pump_x11_events() -> usize {
                     let mut drag = ACTIVE_SPLIT_DRAG.lock().unwrap();
                     if *drag == Some(nswin) {
                         *drag = None;
+                        drop(drag);
+                        mark_window_dirty(nswin);
                         continue;
                     }
                 }
@@ -7788,6 +7930,18 @@ pub fn pump_x11_events() -> usize {
                 let mods = map_x11_modifiers(state);
                 CURRENT_MODIFIER_FLAGS.store(mods, Ordering::Relaxed);
                 let pressed = CURRENT_PRESSED_BUTTONS.load(Ordering::Relaxed);
+                if (pressed & 1) != 0 && *ACTIVE_SPLIT_DRAG.lock().unwrap() == Some(nswin) {
+                    let frame = window_frame_or_default(nswin);
+                    let max_y = (frame.size.height as i32 - 90).max(190);
+                    let clamped = y.clamp(165, max_y);
+                    WORKSPACE_SPLIT_Y
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(nswin, clamped);
+                    mark_window_dirty(nswin);
+                    continue;
+                }
                 let (ev_type, btn_num, sel): (usize, isize, &CStr) = if (pressed & 1) != 0 {
                     (6, 0, c"mouseDragged:")
                 } else if (pressed & 4) != 0 {
@@ -15639,6 +15793,19 @@ fn connect_nib_outlet(src: *mut c_void, label: &str, dst: *mut c_void) -> bool {
     if let Some(off) = find_ivar_offset(cls, &[label, underscored.as_str()]) {
         if off >= core::mem::size_of::<usize>() && off < macho_instance_size(cls) {
             unsafe { *((src as usize + off) as *mut *mut c_void) = dst };
+            if label == "dataSource" {
+                TABLE_DATASOURCES
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(src as usize, dst as usize);
+            } else if label == "delegate" {
+                WINDOW_DELEGATES
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(src as usize, dst as usize);
+            }
             return true;
         }
     }
