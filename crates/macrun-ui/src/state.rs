@@ -853,8 +853,91 @@ impl AppState {
         }
     }
 
-    /// One-click swap for all installed prefix Mach-O libraries between macrun Rust (`native`)
-    /// and Apple/prefix Mach-O (`macho` / `auto`).
+    pub fn read_font_mode(root: &Path) -> String {
+        let cfg = root.join("macrun_font_mode.conf");
+        match std::fs::read_to_string(cfg)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "apple" => "apple".to_string(),
+            _ => "oss".to_string(),
+        }
+    }
+
+    pub fn list_installed_apple_fonts(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for rel in ["System/Library/Fonts", "Library/Fonts"] {
+            if let Ok(rd) = std::fs::read_dir(root.join(rel)) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let ext = p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    if matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc")) {
+                        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                            out.push(n.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn set_font_mode(&mut self, mode: &str) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before changing font mode.");
+            return;
+        };
+        let norm = if mode.eq_ignore_ascii_case("apple") { "apple" } else { "oss" };
+        let _ = std::fs::create_dir_all(&root);
+        let cfg = root.join("macrun_font_mode.conf");
+        match std::fs::write(&cfg, format!("{norm}\n")) {
+            Ok(()) => {
+                let msg = if norm == "apple" {
+                    "Swapped font engine to Apple System Fonts (uses user-supplied fonts in /System/Library/Fonts, fallback to OSS)."
+                } else {
+                    "Swapped font engine to Open-Source Fonts (Noto Sans / Liberation Sans)."
+                };
+                self.log_line(format!("[fonts] {msg}"));
+                self.set_banner(false, msg);
+            }
+            Err(e) => self.set_banner(true, format!("Failed to save font mode: {e}")),
+        }
+    }
+
+    pub fn install_local_apple_font(&mut self, src: PathBuf) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before installing fonts.");
+            return;
+        };
+        let Some(fname) = src.file_name().map(|s| s.to_owned()) else {
+            self.set_banner(true, "Invalid font file path.");
+            return;
+        };
+        let dst_dir = root.join("System/Library/Fonts");
+        if let Err(e) = std::fs::create_dir_all(&dst_dir) {
+            self.set_banner(true, format!("Failed to create Fonts directory: {e}"));
+            return;
+        }
+        let dst = dst_dir.join(&fname);
+        match std::fs::copy(&src, &dst) {
+            Ok(_) => {
+                let msg = format!(
+                    "Installed font '{}' into /System/Library/Fonts/.",
+                    fname.to_string_lossy()
+                );
+                self.log_line(format!("[fonts] {msg}"));
+                self.set_banner(false, msg);
+            }
+            Err(e) => self.set_banner(true, format!("Failed to copy font: {e}")),
+        }
+    }
+
     pub fn swap_all_installed_libs(&mut self, use_rust_native: bool) {
         let Some(root) = self.current_root() else {
             self.set_banner(true, "Create or select a Mac before swapping library variants.");
@@ -906,6 +989,8 @@ impl AppState {
             Err(e) => self.set_banner(true, e),
         }
     }
+
+
 
     pub fn install_local_library(&mut self, path: PathBuf) {
         let Some(root) = self.current_root() else {

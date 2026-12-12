@@ -938,6 +938,150 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
 
     list = list.child(overrides_card);
 
+    // --- Font Variant Testing (OSS Font vs. User-Supplied Apple System Font) ---
+    let font_mode = AppState::read_font_mode(&summary.root);
+    let installed_fonts = AppState::list_installed_apple_fonts(&summary.root);
+    let is_apple_font = font_mode == "apple";
+    let mut font_card = col()
+        .key("font-variant-swap-card")
+        .w_full()
+        .px(SPACE_4)
+        .py(space::S3)
+        .radius(radius::MD)
+        .gap(space::S2)
+        .fill(pal.t.card)
+        .border(pal.hair, pal.t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .center_y()
+                                .gap(space::S2)
+                                .child(
+                                    text("System Fonts — OSS Font vs. Apple System Font")
+                                        .font(type_::LABEL)
+                                        .color(pal.t.text),
+                                )
+                                .child(
+                                    Badge::new(if is_apple_font {
+                                        "Apple Font"
+                                    } else {
+                                        "OSS Font (Noto / Liberation)"
+                                    })
+                                    .variant(if is_apple_font {
+                                        BadgeVariant::Success
+                                    } else {
+                                        BadgeVariant::Subtle
+                                    })
+                                    .build(kit),
+                                ),
+                        )
+                        .child(
+                            text("Swap between crisp open-source Linux fonts (Noto Sans / Liberation Sans) and user-supplied Apple fonts (SF Pro / Helvetica Neue).")
+                                .w_full()
+                                .wrap()
+                                .font(CAPTION_FONT)
+                                .color(pal.t.text_secondary),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            Button::new("Use OSS Font")
+                                .variant(if !is_apple_font {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Regular)
+                                .disabled(busy)
+                                .on_press(|s: &mut AppState| s.set_font_mode("oss"))
+                                .build(kit),
+                        )
+                        .child(
+                            Button::new("Use Apple Font")
+                                .variant(if is_apple_font {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Regular)
+                                .disabled(busy)
+                                .on_press(|s: &mut AppState| s.set_font_mode("apple"))
+                                .build(kit),
+                        )
+                        .child(
+                            Button::new("Install Apple Font...")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Regular)
+                                .disabled(busy)
+                                .on_press(|_s: &mut AppState, tx: &mut Tx| {
+                                    let options = FileDialogOptions {
+                                        title: "Select Apple Font (.ttf, .otf, or .ttc)".into(),
+                                        ..Default::default()
+                                    };
+                                    tx.open_files(options, |s: &mut AppState, result, _| match result {
+                                        Ok(Some(files)) => {
+                                            for f in files {
+                                                s.install_local_apple_font(f);
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => s.set_banner(true, format!("File dialog error: {e}")),
+                                    });
+                                })
+                                .build(kit),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .px(space::S3)
+                .py(space::S2)
+                .radius(radius::SM)
+                .fill(pal.t.bg)
+                .border(pal.hair, pal.t.card_border)
+                .child(
+                    text("Note (Bring Your Own Apple Fonts): macrun does not bundle proprietary Apple fonts (SF Pro, Helvetica Neue). Anyone testing Apple font mode must provide their own .ttf/.otf/.ttc files into /System/Library/Fonts/ using 'Install Apple Font...'.")
+                        .w_full()
+                        .wrap()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
+        );
+
+    if installed_fonts.is_empty() {
+        font_card = font_card.child(
+            text("No user-supplied Apple fonts installed in /System/Library/Fonts/ yet (OSS fallback active).")
+                .font(CAPTION_FONT)
+                .color(pal.t.text_secondary),
+        );
+    } else {
+        font_card = font_card.child(
+            text(format!(
+                "Installed prefix fonts ({}): {}",
+                installed_fonts.len(),
+                installed_fonts.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+            ))
+            .font(MONO_FONT)
+            .color(pal.t.text_secondary),
+        );
+    }
+
+    list = list.child(font_card);
+
     col()
         .key("libraries-tab")
         .w_full()

@@ -177,19 +177,89 @@ static FONT_REGISTRY: Mutex<FontRegistry> = Mutex::new(FontRegistry {
     faces: Vec::new(),
 });
 
+// Static crisp OSS fonts first (avoid uninstantiated variable fonts like AdwaitaSans whose default master is Thin!)
 const HOST_FALLBACK_FONTS: &[&str] = &[
-    "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/noto/NotoSans-Italic.ttf",
+    "/usr/share/fonts/noto/NotoSans-BoldItalic.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
     "/usr/share/fonts/liberation/LiberationSans-BoldItalic.ttf",
-    "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
-    "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
 ];
+
+/// Read the active font mode (`"apple"` or `"oss"`, default `"oss"`) from
+/// `MACRUN_FONT_MODE` or `<MACRUN_PREFIX>/macrun_font_mode.conf`.
+pub fn active_font_mode() -> String {
+    if let Ok(v) = std::env::var("MACRUN_FONT_MODE") {
+        let t = v.trim().to_ascii_lowercase();
+        if t == "apple" || t == "oss" {
+            return t;
+        }
+    }
+    if let Ok(prefix) = std::env::var("MACRUN_PREFIX") {
+        let cfg = std::path::Path::new(&prefix).join("macrun_font_mode.conf");
+        if let Ok(txt) = std::fs::read_to_string(cfg) {
+            let t = txt.trim().to_ascii_lowercase();
+            if t == "apple" || t == "oss" {
+                return t;
+            }
+        }
+    }
+    "oss".to_string()
+}
+
+fn load_user_apple_fonts_locked(reg: &mut FontRegistry) {
+    let mut dirs = Vec::new();
+    if let Ok(d) = std::env::var("MACRUN_APPLE_FONT_DIR") {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    if let Ok(prefix) = std::env::var("MACRUN_PREFIX") {
+        let p = std::path::PathBuf::from(prefix);
+        dirs.push(p.join("System/Library/Fonts"));
+        dirs.push(p.join("Library/Fonts"));
+    }
+    // Prefer San Francisco / Helvetica Neue user-supplied binaries first
+    const PREFERRED: &[&str] = &[
+        "SFNS.ttf",
+        "SF-Pro.ttf",
+        "SFPro.ttf",
+        "SF-Pro-Text-Regular.otf",
+        "SF-Pro-Display-Regular.otf",
+        "SFNSDisplay.ttf",
+        "SFNSText.ttf",
+        "HelveticaNeue.ttc",
+        "Helvetica.ttc",
+    ];
+    for dir in &dirs {
+        for name in PREFERRED {
+            let path = dir.join(name);
+            if let Ok(bytes) = std::fs::read(&path) {
+                let _ = add_font_bytes_locked(reg, bytes);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let path = ent.path();
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc")) {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        let _ = add_font_bytes_locked(reg, bytes);
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn add_font_bytes_locked(reg: &mut FontRegistry, bytes: Vec<u8>) -> Option<usize> {
     if bytes.is_empty() {
@@ -255,6 +325,9 @@ fn ensure_registry_init(reg: &mut FontRegistry) {
         return;
     }
     reg.initialized = true;
+    if active_font_mode() == "apple" {
+        load_user_apple_fonts_locked(reg);
+    }
     for path in HOST_FALLBACK_FONTS {
         if let Ok(bytes) = std::fs::read(path) {
             let _ = add_font_bytes_locked(reg, bytes);

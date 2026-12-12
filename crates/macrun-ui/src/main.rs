@@ -133,6 +133,20 @@ mod tests {
             "clicking 'Use Apple / Prefix Mach-O' should persist macho override"
         );
 
+        assert!(rt.find("font-variant-swap-card").is_some());
+        assert_eq!(AppState::read_font_mode(&tmp), "oss");
+        let (afx, afy) = find_by_label(&rt, "Use Apple Font");
+        rt.pointer_down(afx, afy);
+        rt.pointer_up(afx, afy);
+        rt.frame(0.0);
+        assert_eq!(AppState::read_font_mode(&tmp), "apple");
+
+        let (ofx, ofy) = find_by_label(&rt, "Use OSS Font");
+        rt.pointer_down(ofx, ofy);
+        rt.pointer_up(ofx, ofy);
+        rt.frame(0.0);
+        assert_eq!(AppState::read_font_mode(&tmp), "oss");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

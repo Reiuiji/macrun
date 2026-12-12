@@ -3941,6 +3941,7 @@ static TABLE_DATASOURCES: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None
 static TABLE_ROW_COUNT: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static TABLE_ROW_TEXTS: Mutex<Option<HashMap<usize, Vec<String>>>> = Mutex::new(None);
 static TABLE_SELECTED_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
+static TABLE_CLICKED_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 static CELL_TEXT_FIELDS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static CELL_SMALL_LABELS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static CELL_IMAGE_VIEWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
@@ -5797,19 +5798,38 @@ fn notify_table_selection_changed(table_ptr: usize, is_outline: bool) {
     } else {
         c"tableViewSelectionDidChange:"
     };
+    let mut candidates = Vec::new();
     if del != 0 {
-        let sel = sel_register_name(sel_cstr.as_ptr());
-        let imp = resolve_macho_imp(del as *mut c_void, sel);
-        if imp != 0 {
-            let notif = NsNotificationObj {
-                isa: &raw const OBJC_CLASS_NSNOTIFICATION,
-                name: cf::create_cf_string_from_str(notif_name),
-                object: table_ptr as *mut c_void,
-                user_info: core::ptr::null_mut(),
-            };
-            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
-                unsafe { core::mem::transmute(imp) };
-            f(del as *mut c_void, sel, (&raw const notif) as *mut c_void);
+        candidates.push(del);
+    }
+    if let Some(win) = VIEW_TO_WINDOW.lock().unwrap().as_ref().and_then(|m| m.get(&table_ptr).copied()) {
+        if let Some(wdel) = WINDOW_DELEGATES.lock().unwrap().as_ref().and_then(|m| m.get(&win).copied()) {
+            if wdel != 0 && !candidates.contains(&wdel) {
+                candidates.push(wdel);
+            }
+        }
+    }
+    let sels = if is_outline {
+        [sel_cstr, c"tableViewSelectionDidChange:"]
+    } else {
+        [sel_cstr, c"outlineViewSelectionDidChange:"]
+    };
+    'outer: for cand in candidates {
+        for cand_sel in sels {
+            let sel = sel_register_name(cand_sel.as_ptr());
+            let imp = resolve_macho_imp(cand as *mut c_void, sel);
+            if imp != 0 {
+                let notif = NsNotificationObj {
+                    isa: &raw const OBJC_CLASS_NSNOTIFICATION,
+                    name: cf::create_cf_string_from_str(notif_name),
+                    object: table_ptr as *mut c_void,
+                    user_info: core::ptr::null_mut(),
+                };
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                    unsafe { core::mem::transmute(imp) };
+                f(cand as *mut c_void, sel, (&raw const notif) as *mut c_void);
+                break 'outer;
+            }
         }
     }
     post_ns_notification(notif_name, table_ptr as *mut c_void);
@@ -5821,12 +5841,12 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
     let h = (frame.size.height.round() as usize).clamp(60, 4096) as f64;
     let controls = collect_live_controls_for_window(nswin, w, h);
 
-    // 1. Check TextField / TextView first -> focus for live keyboard editing
+    // 1. Check editable TextField (bordered) / TextView first -> focus for live keyboard editing
+    //    (skip unbordered static labels so they never intercept Settings sidebar table clicks!)
     if let Some(tf) = controls.iter().rev().find(|c| {
-        matches!(
-            c.kind,
-            crate::nib::NibViewKind::TextField | crate::nib::NibViewKind::TextView
-        ) && !c.class_name.contains("ListTextField")
+        (c.kind == crate::nib::NibViewKind::TextView
+            || (c.kind == crate::nib::NibViewKind::TextField && c.bordered))
+            && !c.class_name.contains("ListTextField")
             && x >= c.x
             && x <= c.x + c.w
             && cocoa_y >= c.y
@@ -5944,13 +5964,26 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
         let offset_from_top = top_y - cocoa_y;
         if offset_from_top >= 0.0 {
             let row = (offset_from_top / 24.0).floor() as usize;
-            let row_count = TABLE_ROW_COUNT
+            let mut row_count = TABLE_ROW_COUNT
                 .lock()
                 .unwrap()
                 .as_ref()
                 .and_then(|m| m.get(&tbl.view).copied())
                 .unwrap_or(0);
+            if row_count == 0 {
+                row_count = TABLE_ROW_TEXTS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&tbl.view).map(|v| v.len()))
+                    .unwrap_or(0);
+            }
             if row < row_count {
+                TABLE_CLICKED_ROW
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(tbl.view, row as isize);
                 let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
                 INDEX_SETS
                     .lock()
@@ -11358,6 +11391,22 @@ pub extern "C" fn objc_msg_send_builtin(
             .as_ref()
             .and_then(|m| m.get(&(self_obj as usize)).copied())
             .unwrap_or(0) as *mut c_void,
+        "clickedRow" => {
+            let r = TABLE_CLICKED_ROW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .or_else(|| {
+                    TABLE_SELECTED_ROW
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&(self_obj as usize)).copied())
+                })
+                .unwrap_or(-1);
+            r as *mut c_void
+        }
         "selectedRow" => {
             let r = TABLE_SELECTED_ROW
                 .lock()
@@ -13809,6 +13858,25 @@ pub extern "C" fn objc_msg_send_builtin(
                 .and_then(|m| m.get(&(self_obj as usize)).copied());
             remove_from_superview_impl(self_obj as usize);
             if let Some(win) = win_opt {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "replaceSubview:with:" => {
+            let old_v = a1 as usize;
+            let new_v = a2;
+            if old_v != 0 {
+                remove_from_superview_impl(old_v);
+            }
+            if new_v != 0 {
+                add_subview_impl(self_obj as usize, new_v, None);
+            }
+            if let Some(win) = VIEW_TO_WINDOW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+            {
                 mark_window_dirty(win);
             }
             core::ptr::null_mut()
