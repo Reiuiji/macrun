@@ -8268,7 +8268,7 @@ pub fn pump_x11_events() -> usize {
                         .unwrap()
                         .as_ref()
                         .and_then(|m| m.get(&nswin).copied())
-                        .is_some_and(|sy| (y - sy).abs() <= 16);
+                        .is_some_and(|sy| y >= sy - 5 && y <= sy + 4);
                     if hit_split {
                         *ACTIVE_SPLIT_DRAG.lock().unwrap() = Some(nswin);
                         mark_window_dirty(nswin);
