@@ -5269,7 +5269,7 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
         let ax = ox + rect.origin.x * sx;
         let ay = if is_table_doc && raw_h >= parent_h - 1.0 {
             oy
-        } else if depth == 1 && !parent_flipped && parent_h > 40.0 && raw_h * local_sy > parent_h * 1.05 {
+        } else if depth > 0 && !parent_flipped && parent_h > 40.0 && raw_h * local_sy > parent_h * 1.05 {
             oy + parent_h - raw_h * local_sy
         } else if parent_flipped {
             oy + parent_h - (rect.origin.y * sy + raw_h * local_sy)
@@ -5575,7 +5575,29 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                         cur_top = ch_y;
                     }
                 } else {
+                    let tab_bar_bottom_in_parent: Option<f64> = children.iter().find_map(|&ch| {
+                        if hidden_map.get(&ch).copied().unwrap_or(false) {
+                            return None;
+                        }
+                        let is_tb = meta_map.get(&ch).is_some_and(|m| m.class_name.contains("TabBarView"));
+                        if !is_tb {
+                            return None;
+                        }
+                        let r = frames_map.get(&ch)?;
+                        let tb_y = r.origin.y * local_sy;
+                        if tb_y > 40.0 && tb_y < ah {
+                            Some(tb_y)
+                        } else {
+                            None
+                        }
+                    });
                     for &ch in children {
+                        let is_tb = meta_map.get(&ch).is_some_and(|m| m.class_name.contains("TabBarView"));
+                        let child_parent_h = if !is_tb {
+                            tab_bar_bottom_in_parent.unwrap_or(ah)
+                        } else {
+                            ah
+                        };
                         walk(
                             ch,
                             ax,
@@ -5583,7 +5605,7 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                             local_sx,
                             local_sy,
                             aw,
-                            ah,
+                            child_parent_h,
                             is_flipped,
                             subviews_map,
                             frames_map,
