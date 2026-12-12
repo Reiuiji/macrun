@@ -776,44 +776,160 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
         list = list.child(card);
     }
 
+    let overrides_map = AppState::read_lib_overrides(&summary.root);
+    let override_for = |lib_name: &str| -> Option<&str> {
+        let base_no_ext = lib_name.strip_suffix(".dylib").unwrap_or(lib_name);
+        overrides_map.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(lib_name) || k.eq_ignore_ascii_case(base_no_ext) {
+                Some(v.as_str())
+            } else {
+                None
+            }
+        })
+    };
+    let all_forced_native = !active_dylibs.is_empty()
+        && active_dylibs.iter().all(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(&override_for)
+                == Some("native")
+        });
+
     let mut overrides_card = col()
+        .key("library-variant-swap-card")
         .w_full()
         .px(SPACE_4)
         .py(space::S3)
         .radius(radius::MD)
-        .gap(4.0)
+        .gap(space::S2)
         .fill(pal.t.card)
         .border(pal.hair, pal.t.card_border)
         .child(
-            text(format!(
-                "Active Mach-O Runtime Overrides in Prefix ({})",
-                active_dylibs.len()
-            ))
-            .font(type_::LABEL)
-            .color(pal.t.text),
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!(
+                                "Library Variant Testing — macrun Rust vs. Apple / Prefix Mach-O ({})",
+                                active_dylibs.len()
+                            ))
+                            .font(type_::LABEL)
+                            .color(pal.t.text),
+                        )
+                        .child(
+                            text("Swap between macrun's built-in Rust libraries and user-supplied Apple/Mach-O binaries for A/B compatibility testing.")
+                                .w_full()
+                                .wrap()
+                                .font(CAPTION_FONT)
+                                .color(pal.t.text_secondary),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            Button::new("Use macrun Rust")
+                                .variant(if all_forced_native {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Regular)
+                                .disabled(busy)
+                                .on_press(|s: &mut AppState| s.swap_all_installed_libs(true))
+                                .build(kit),
+                        )
+                        .child(
+                            Button::new("Use Apple / Prefix Mach-O")
+                                .variant(if !all_forced_native && !active_dylibs.is_empty() {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Regular)
+                                .disabled(busy)
+                                .on_press(|s: &mut AppState| s.swap_all_installed_libs(false))
+                                .build(kit),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .px(space::S3)
+                .py(space::S2)
+                .radius(radius::SM)
+                .fill(pal.t.bg)
+                .border(pal.hair, pal.t.card_border)
+                .child(
+                    text("Note (Bring Your Own Apple Binaries): Anyone who wants to test with Apple library variants must provide their own macOS binaries (e.g., from their own macOS installation/ISO) using 'Install Local .dylib / .pkg...'. macrun does not bundle or redistribute proprietary Apple binaries — macrun's Rust implementations and open-source runtimes (like Swift) work out of the box.")
+                        .w_full()
+                        .wrap()
+                        .font(CAPTION_FONT)
+                        .color(pal.t.text_secondary),
+                ),
         );
 
     if active_dylibs.is_empty() {
         overrides_card = overrides_card.child(
-            text("None installed yet — using built-in macrun native thunks.")
+            text("No Mach-O binaries installed in this prefix yet — currently running 100% on macrun Rust native libraries.")
                 .font(CAPTION_FONT)
                 .color(pal.t.text_secondary),
         );
     } else {
-        for p in active_dylibs.iter().take(12) {
+        for (i, p) in active_dylibs.iter().take(12).enumerate() {
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string());
+            let is_native = override_for(&name) == Some("native");
+            let badge = if is_native {
+                Badge::new("macrun Rust").variant(BadgeVariant::Subtle).build(kit)
+            } else {
+                Badge::new("Apple / Mach-O").variant(BadgeVariant::Success).build(kit)
+            };
+            let name_for_btn = name.clone();
+            let toggle_btn = Button::new(if is_native {
+                "Swap -> Apple Mach-O"
+            } else {
+                "Swap -> macrun Rust"
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .disabled(busy)
+            .on_press(move |s: &mut AppState| {
+                s.set_lib_override(name_for_btn.clone(), if is_native { "macho" } else { "native" });
+            })
+            .build(kit);
+
             overrides_card = overrides_card.child(
-                text(format!("• {name}"))
-                    .font(MONO_FONT)
-                    .color(pal.t.text_secondary),
+                row()
+                    .key(format!("override-row-{i}"))
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(space::S2)
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(space::S2)
+                            .child(text(format!("• {name}")).font(MONO_FONT).color(pal.t.text))
+                            .child(badge),
+                    )
+                    .child(toggle_btn),
             );
         }
         if active_dylibs.len() > 12 {
             overrides_card = overrides_card.child(
-                text(format!("… and {} more", active_dylibs.len() - 12))
+                text(format!("… and {} more (use the top buttons to swap all)", active_dylibs.len() - 12))
                     .font(CAPTION_FONT)
                     .color(pal.t.text_secondary),
             );

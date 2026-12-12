@@ -797,6 +797,116 @@ impl AppState {
         }
     }
 
+    pub fn read_lib_overrides(root: &Path) -> Vec<(String, String)> {
+        let cfg_path = root.join("macrun_lib_overrides.conf");
+        std::fs::read_to_string(&cfg_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    return None;
+                }
+                let (k, v) = t.split_once('=')?;
+                Some((k.trim().to_string(), v.trim().to_ascii_lowercase()))
+            })
+            .collect()
+    }
+
+    fn write_lib_overrides(root: &Path, entries: &[(String, String)]) -> Result<(), String> {
+        let cfg_path = root.join("macrun_lib_overrides.conf");
+        let _ = std::fs::create_dir_all(root);
+        let mut out = String::from(
+            "# macrun per-library swap overrides (native = macrun Rust, macho = user-supplied Apple/prefix Mach-O)\n",
+        );
+        for (k, v) in entries {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+        std::fs::write(&cfg_path, out).map_err(|e| format!("failed to write {}: {e}", cfg_path.display()))
+    }
+
+    /// Toggle a single library between `native` (macrun Rust) and `macho` (Apple/prefix Mach-O).
+    pub fn set_lib_override(&mut self, lib_name: String, mode: &str) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before changing library overrides.");
+            return;
+        };
+        let mut entries = Self::read_lib_overrides(&root);
+        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&lib_name));
+        let msg = match mode {
+            "native" => {
+                entries.push((lib_name.clone(), "native".to_string()));
+                format!("Swapped {lib_name} -> macrun Rust (native).")
+            }
+            "macho" => {
+                entries.push((lib_name.clone(), "macho".to_string()));
+                format!("Swapped {lib_name} -> Apple / prefix Mach-O (user-supplied binary).")
+            }
+            _ => format!("Reset {lib_name} override to Auto."),
+        };
+        match Self::write_lib_overrides(&root, &entries) {
+            Ok(()) => {
+                self.log_line(format!("[libs] {msg}"));
+                self.set_banner(false, msg);
+            }
+            Err(e) => self.set_banner(true, e),
+        }
+    }
+
+    /// One-click swap for all installed prefix Mach-O libraries between macrun Rust (`native`)
+    /// and Apple/prefix Mach-O (`macho` / `auto`).
+    pub fn swap_all_installed_libs(&mut self, use_rust_native: bool) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before swapping library variants.");
+            return;
+        };
+        let layout = PrefixLayout::new(root.clone());
+        let dylibs = darwin_prefix::list_installed_macho_dylibs(&layout);
+        let mut entries = Self::read_lib_overrides(&root);
+        if use_rust_native {
+            for p in &dylibs {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                    entries.push((name.to_string(), "native".to_string()));
+                }
+            }
+            // Also ensure common Apple framework names default to native when no prefix dylibs exist yet
+            if dylibs.is_empty() {
+                entries.retain(|(k, _)| !k.eq_ignore_ascii_case("libswiftCore.dylib"));
+                entries.push(("libswiftCore.dylib".to_string(), "native".to_string()));
+            }
+        } else {
+            for p in &dylibs {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                    entries.push((name.to_string(), "macho".to_string()));
+                }
+            }
+            if dylibs.is_empty() {
+                entries.retain(|(k, _)| !k.eq_ignore_ascii_case("libswiftCore.dylib"));
+                entries.push(("libswiftCore.dylib".to_string(), "macho".to_string()));
+            }
+        }
+        let msg = if use_rust_native {
+            format!(
+                "Swapped {} prefix library override(s) to macrun Rust (native).",
+                dylibs.len().max(1)
+            )
+        } else {
+            format!(
+                "Swapped {} prefix library override(s) to Apple / prefix Mach-O (provide your own Apple binaries).",
+                dylibs.len().max(1)
+            )
+        };
+        match Self::write_lib_overrides(&root, &entries) {
+            Ok(()) => {
+                self.log_line(format!("[libs] {msg}"));
+                self.set_banner(false, msg);
+            }
+            Err(e) => self.set_banner(true, e),
+        }
+    }
+
     pub fn install_local_library(&mut self, path: PathBuf) {
         let Some(root) = self.current_root() else {
             self.set_banner(true, "Create or select a Mac before installing libraries.");

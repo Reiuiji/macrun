@@ -91,6 +91,52 @@ mod tests {
     }
 
     #[test]
+    fn headless_library_variant_swap_buttons_and_notice() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macrun_ui_lib_swap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("usr/lib/swift")).unwrap();
+        std::fs::write(
+            tmp.join("usr/lib/swift/libswiftCore.dylib"),
+            b"\xcf\xfa\xed\xfe\x07\x00\x00\x01",
+        )
+        .unwrap();
+
+        let mut st = AppState::demo_state();
+        st.prefixes[0].root = tmp.clone();
+        st.tab = ActiveTab::Libraries;
+        let mut rt = Runtime::new(st, view, (1080.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("library-variant-swap-card").is_some());
+        let (rx, ry) = find_by_label(&rt, "Use macrun Rust");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+
+        let overrides = AppState::read_lib_overrides(&tmp);
+        assert!(
+            overrides.iter().any(|(k, v)| k == "libswiftCore.dylib" && v == "native"),
+            "clicking 'Use macrun Rust' should persist native override"
+        );
+
+        let (ax, ay) = find_by_label(&rt, "Use Apple / Prefix Mach-O");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.0);
+
+        let overrides = AppState::read_lib_overrides(&tmp);
+        assert!(
+            overrides.iter().any(|(k, v)| k == "libswiftCore.dylib" && v == "macho"),
+            "clicking 'Use Apple / Prefix Mach-O' should persist macho override"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn headless_create_native_mac_modal_and_security_toggle() {
         let tmp = std::env::temp_dir().join(format!(
             "macrun_ui_headless_test_{}",
