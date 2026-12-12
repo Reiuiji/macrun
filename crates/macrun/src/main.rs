@@ -106,6 +106,72 @@ fn resolve_target_binary(prefix: &PrefixLayout, raw_arg: &str) -> Result<PathBuf
     }
 }
 
+fn cmd_tiers(args: Vec<String>) -> ExitCode {
+    let mut prefix_path: Option<std::path::PathBuf> = None;
+    let mut iso_path: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix" => {
+                if i + 1 < args.len() {
+                    prefix_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    eprintln!("macrun tiers: --prefix requires a path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--iso" => {
+                if i + 1 < args.len() {
+                    iso_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    eprintln!("macrun tiers: --iso requires a path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            other => {
+                eprintln!("macrun tiers: unknown option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let layout = prefix_path.map(darwin_prefix::PrefixLayout::new);
+    let items = darwin_prefix::tiers::audit_tiers(layout.as_ref());
+    let mut cur_tier: Option<darwin_prefix::tiers::Tier> = None;
+    for item in &items {
+        if cur_tier != Some(item.tier) {
+            if cur_tier.is_some() {
+                println!();
+            }
+            println!("=== {} ===", item.tier.label());
+            cur_tier = Some(item.tier);
+        }
+        println!(
+            "  [{:7}] {:42} | {}  ({})",
+            item.state.as_str(),
+            item.darwin_lib,
+            item.detail,
+            item.open_source_ref
+        );
+    }
+    if let Some(iso) = iso_path {
+        println!("\n=== macOS Installer ISO Inspection ===");
+        match darwin_prefix::tiers::inspect_macos_iso(&iso) {
+            Some(info) => {
+                println!("  ISO:              {}", info.path);
+                println!("  Size:             {:.2} GiB", (info.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
+                println!("  Installer App:    {}", info.installer_app.as_deref().unwrap_or("(not detected)"));
+                println!("  SharedSupport:    {}", if info.has_shared_support_dmg { "present (SharedSupport.dmg)" } else { "not found" });
+            }
+            None => {
+                println!("  Failed to inspect ISO '{}' (ensure 7z is installed and file exists)", iso.display());
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_doctor(args: Vec<String>) -> ExitCode {
     let mut explicit_prefix: Option<PathBuf> = None;
     let mut target: Option<String> = None;
@@ -2158,6 +2224,7 @@ fn main() -> ExitCode {
     let sub = args.remove(0);
     match sub.as_str() {
         "doctor" => cmd_doctor(args),
+        "tiers" => cmd_tiers(args),
         "analyze" => cmd_analyze(args),
         "settings" => cmd_settings(args),
         "ui" => cmd_ui(args),

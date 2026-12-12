@@ -10,6 +10,7 @@ pub mod car;
 pub mod cf;
 pub mod dispatch;
 pub mod framework_keys;
+pub mod host_bridges;
 pub mod kqueue;
 pub mod launchd;
 pub mod libcxx_sync;
@@ -6120,6 +6121,7 @@ impl LibSystemResolver {
         swift::register_symbols(&mut s);
         dispatch::register_symbols(&mut s);
         mdns::register_symbols(&mut s);
+        host_bridges::register_symbols(&mut s);
         net::register_symbols(&mut s);
         libcxx_sync::register_symbols(&mut s);
         darwin_gui::register_symbols(&mut s);

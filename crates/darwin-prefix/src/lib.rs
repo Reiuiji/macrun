@@ -4,6 +4,7 @@ pub mod installer;
 pub mod libraries;
 pub mod prefix;
 pub mod runners;
+pub mod tiers;
 pub mod versions;
 
 pub use installer::{InstallOptions, InstallReport, install_package, install_runtime_libs};

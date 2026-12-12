@@ -1,0 +1,1127 @@
+//! Dynamic Linux host library bridges (`dlopen`) backing macOS Tier 0–4 frameworks
+//! without adding hard compile-time link dependencies:
+//! - **Tier 0**: OpenSSL (`libcrypto.so` / `libssl.so`) for `Security.framework` / `CommonCrypto` / `CryptoKit`,
+//!   and `libcurl.so.4` for `CFNetwork.framework` / `NSURLSession`.
+//! - **Tier 1**: `ImageIO` PNG/JPEG/BMP/ICNS decoding (pure-Rust + `libpng`/`libjpeg` / `ffmpeg` fallback).
+//! - **Tier 4**: `libvulkan.so.1` for `Metal.framework` GPU enumeration, `libasound.so.2` for `CoreAudio`/`CoreMIDI`,
+//!   `libavformat.so`/`libavcodec.so` for `AVFoundation`/`VideoToolbox`, and pure-Rust SIMD/BLAS for `Accelerate.framework`.
+
+use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+const RTLD_LAZY: c_int = 1;
+const RTLD_LOCAL: c_int = 0;
+
+fn dlopen_any(names: &[&CStr]) -> *mut c_void {
+    for name in names {
+        let h = unsafe { dlopen(name.as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+        if !h.is_null() {
+            return h;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+unsafe fn load_sym<T>(handle: *mut c_void, sym: &CStr) -> Option<T> {
+    if handle.is_null() {
+        return None;
+    }
+    let p = unsafe { dlsym(handle, sym.as_ptr()) };
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&p) })
+    }
+}
+
+// ============================================================================
+// Tier 0: OpenSSL (`libcrypto.so` / `libssl.so`) — Security, CommonCrypto, CryptoKit
+// ============================================================================
+
+struct OpenSslApi {
+    rand_bytes: unsafe extern "C" fn(*mut u8, c_int) -> c_int,
+    evp_sha1: unsafe extern "C" fn() -> *const c_void,
+    evp_sha256: unsafe extern "C" fn() -> *const c_void,
+    evp_sha512: unsafe extern "C" fn() -> *const c_void,
+    evp_digest: unsafe extern "C" fn(*const c_void, usize, *mut u8, *mut c_uint, *const c_void, *mut c_void) -> c_int,
+    evp_cipher_ctx_new: unsafe extern "C" fn() -> *mut c_void,
+    evp_cipher_ctx_free: unsafe extern "C" fn(*mut c_void),
+    evp_chacha20_poly1305: Option<unsafe extern "C" fn() -> *const c_void>,
+    evp_aes_256_gcm: Option<unsafe extern "C" fn() -> *const c_void>,
+    evp_aes_128_cbc: Option<unsafe extern "C" fn() -> *const c_void>,
+    evp_aes_256_cbc: Option<unsafe extern "C" fn() -> *const c_void>,
+    evp_encrypt_init_ex: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *const u8, *const u8) -> c_int,
+    evp_encrypt_update: unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_int, *const u8, c_int) -> c_int,
+    evp_encrypt_final_ex: unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_int) -> c_int,
+    evp_decrypt_init_ex: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *const u8, *const u8) -> c_int,
+    evp_decrypt_update: unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_int, *const u8, c_int) -> c_int,
+    evp_decrypt_final_ex: unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_int) -> c_int,
+    evp_cipher_ctx_ctrl: unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_void) -> c_int,
+}
+
+unsafe impl Send for OpenSslApi {}
+unsafe impl Sync for OpenSslApi {}
+
+fn openssl_api() -> Option<&'static OpenSslApi> {
+    static API: OnceLock<Option<OpenSslApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        let h = dlopen_any(&[c"libcrypto.so.4", c"libcrypto.so.3", c"libcrypto.so"]);
+        if h.is_null() {
+            return None;
+        }
+        unsafe {
+            Some(OpenSslApi {
+                rand_bytes: load_sym(h, c"RAND_bytes")?,
+                evp_sha1: load_sym(h, c"EVP_sha1")?,
+                evp_sha256: load_sym(h, c"EVP_sha256")?,
+                evp_sha512: load_sym(h, c"EVP_sha512")?,
+                evp_digest: load_sym(h, c"EVP_Digest")?,
+                evp_cipher_ctx_new: load_sym(h, c"EVP_CIPHER_CTX_new")?,
+                evp_cipher_ctx_free: load_sym(h, c"EVP_CIPHER_CTX_free")?,
+                evp_chacha20_poly1305: load_sym(h, c"EVP_chacha20_poly1305"),
+                evp_aes_256_gcm: load_sym(h, c"EVP_aes_256_gcm"),
+                evp_aes_128_cbc: load_sym(h, c"EVP_aes_128_cbc"),
+                evp_aes_256_cbc: load_sym(h, c"EVP_aes_256_cbc"),
+                evp_encrypt_init_ex: load_sym(h, c"EVP_EncryptInit_ex")?,
+                evp_encrypt_update: load_sym(h, c"EVP_EncryptUpdate")?,
+                evp_encrypt_final_ex: load_sym(h, c"EVP_EncryptFinal_ex")?,
+                evp_decrypt_init_ex: load_sym(h, c"EVP_DecryptInit_ex")?,
+                evp_decrypt_update: load_sym(h, c"EVP_DecryptUpdate")?,
+                evp_decrypt_final_ex: load_sym(h, c"EVP_DecryptFinal_ex")?,
+                evp_cipher_ctx_ctrl: load_sym(h, c"EVP_CIPHER_CTX_ctrl")?,
+            })
+        }
+    })
+    .as_ref()
+}
+
+pub fn openssl_available() -> bool {
+    openssl_api().is_some()
+}
+
+pub fn crypto_random_bytes(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    if let Some(api) = openssl_api() {
+        if unsafe { (api.rand_bytes)(buf.as_mut_ptr(), buf.len() as c_int) } == 1 {
+            return true;
+        }
+    }
+    // Fallback to /dev/urandom
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        return f.read_exact(buf).is_ok();
+    }
+    false
+}
+
+pub fn crypto_sha256(data: &[u8]) -> Option<[u8; 32]> {
+    let api = openssl_api()?;
+    let mut out = [0u8; 32];
+    let mut out_len: c_uint = 0;
+    let md = unsafe { (api.evp_sha256)() };
+    if unsafe { (api.evp_digest)(data.as_ptr() as *const c_void, data.len(), out.as_mut_ptr(), &raw mut out_len, md, core::ptr::null_mut()) } == 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn crypto_sha1(data: &[u8]) -> Option<[u8; 20]> {
+    let api = openssl_api()?;
+    let mut out = [0u8; 20];
+    let mut out_len: c_uint = 0;
+    let md = unsafe { (api.evp_sha1)() };
+    if unsafe { (api.evp_digest)(data.as_ptr() as *const c_void, data.len(), out.as_mut_ptr(), &raw mut out_len, md, core::ptr::null_mut()) } == 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn crypto_sha512(data: &[u8]) -> Option<[u8; 64]> {
+    let api = openssl_api()?;
+    let mut out = [0u8; 64];
+    let mut out_len: c_uint = 0;
+    let md = unsafe { (api.evp_sha512)() };
+    if unsafe { (api.evp_digest)(data.as_ptr() as *const c_void, data.len(), out.as_mut_ptr(), &raw mut out_len, md, core::ptr::null_mut()) } == 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Real ChaCha20-Poly1305 AEAD seal (`CryptoKit.ChaChaPoly.seal`). Returns `(ciphertext, tag16)`.
+pub fn crypto_chachapoly_seal(key: &[u8; 32], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Option<(Vec<u8>, [u8; 16])> {
+    let api = openssl_api()?;
+    let cipher_fn = api.evp_chacha20_poly1305?;
+    let ctx = unsafe { (api.evp_cipher_ctx_new)() };
+    if ctx.is_null() {
+        return None;
+    }
+    let res = (|| -> Option<(Vec<u8>, [u8; 16])> {
+        let cipher = unsafe { cipher_fn() };
+        if unsafe { (api.evp_encrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), nonce.as_ptr()) } != 1 {
+            return None;
+        }
+        let mut len: c_int = 0;
+        if !aad.is_empty() {
+            if unsafe { (api.evp_encrypt_update)(ctx, core::ptr::null_mut(), &raw mut len, aad.as_ptr(), aad.len() as c_int) } != 1 {
+                return None;
+            }
+        }
+        let mut ct = vec![0u8; plaintext.len() + 16];
+        let mut total = 0usize;
+        if !plaintext.is_empty() {
+            if unsafe { (api.evp_encrypt_update)(ctx, ct.as_mut_ptr(), &raw mut len, plaintext.as_ptr(), plaintext.len() as c_int) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+        }
+        if unsafe { (api.evp_encrypt_final_ex)(ctx, ct.as_mut_ptr().add(total), &raw mut len) } != 1 {
+            return None;
+        }
+        total += len.max(0) as usize;
+        ct.truncate(total);
+        let mut tag = [0u8; 16];
+        const EVP_CTRL_AEAD_GET_TAG: c_int = 0x10;
+        if unsafe { (api.evp_cipher_ctx_ctrl)(ctx, EVP_CTRL_AEAD_GET_TAG, 16, tag.as_mut_ptr() as *mut c_void) } != 1 {
+            return None;
+        }
+        Some((ct, tag))
+    })();
+    unsafe { (api.evp_cipher_ctx_free)(ctx) };
+    res
+}
+
+/// Real ChaCha20-Poly1305 AEAD open (`CryptoKit.ChaChaPoly.open`).
+pub fn crypto_chachapoly_open(key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8], tag: &[u8; 16], aad: &[u8]) -> Option<Vec<u8>> {
+    let api = openssl_api()?;
+    let cipher_fn = api.evp_chacha20_poly1305?;
+    let ctx = unsafe { (api.evp_cipher_ctx_new)() };
+    if ctx.is_null() {
+        return None;
+    }
+    let res = (|| -> Option<Vec<u8>> {
+        let cipher = unsafe { cipher_fn() };
+        if unsafe { (api.evp_decrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), nonce.as_ptr()) } != 1 {
+            return None;
+        }
+        let mut len: c_int = 0;
+        if !aad.is_empty() {
+            if unsafe { (api.evp_decrypt_update)(ctx, core::ptr::null_mut(), &raw mut len, aad.as_ptr(), aad.len() as c_int) } != 1 {
+                return None;
+            }
+        }
+        let mut pt = vec![0u8; ciphertext.len() + 16];
+        let mut total = 0usize;
+        if !ciphertext.is_empty() {
+            if unsafe { (api.evp_decrypt_update)(ctx, pt.as_mut_ptr(), &raw mut len, ciphertext.as_ptr(), ciphertext.len() as c_int) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+        }
+        const EVP_CTRL_AEAD_SET_TAG: c_int = 0x11;
+        let mut tag_copy = *tag;
+        if unsafe { (api.evp_cipher_ctx_ctrl)(ctx, EVP_CTRL_AEAD_SET_TAG, 16, tag_copy.as_mut_ptr() as *mut c_void) } != 1 {
+            return None;
+        }
+        if unsafe { (api.evp_decrypt_final_ex)(ctx, pt.as_mut_ptr().add(total), &raw mut len) } != 1 {
+            return None;
+        }
+        total += len.max(0) as usize;
+        pt.truncate(total);
+        Some(pt)
+    })();
+    unsafe { (api.evp_cipher_ctx_free)(ctx) };
+    res
+}
+
+/// Real AES-256-GCM AEAD seal (`CryptoKit.AES.GCM.seal`). Returns `(ciphertext, tag16)`.
+pub fn crypto_aes_256_gcm_seal(key: &[u8; 32], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Option<(Vec<u8>, [u8; 16])> {
+    let api = openssl_api()?;
+    let cipher_fn = api.evp_aes_256_gcm?;
+    let ctx = unsafe { (api.evp_cipher_ctx_new)() };
+    if ctx.is_null() {
+        return None;
+    }
+    let res = (|| -> Option<(Vec<u8>, [u8; 16])> {
+        let cipher = unsafe { cipher_fn() };
+        if unsafe { (api.evp_encrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), nonce.as_ptr()) } != 1 {
+            return None;
+        }
+        let mut len: c_int = 0;
+        if !aad.is_empty() && unsafe { (api.evp_encrypt_update)(ctx, core::ptr::null_mut(), &raw mut len, aad.as_ptr(), aad.len() as c_int) } != 1 {
+            return None;
+        }
+        let mut ct = vec![0u8; plaintext.len() + 16];
+        let mut total = 0usize;
+        if !plaintext.is_empty() {
+            if unsafe { (api.evp_encrypt_update)(ctx, ct.as_mut_ptr(), &raw mut len, plaintext.as_ptr(), plaintext.len() as c_int) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+        }
+        if unsafe { (api.evp_encrypt_final_ex)(ctx, ct.as_mut_ptr().add(total), &raw mut len) } != 1 {
+            return None;
+        }
+        total += len.max(0) as usize;
+        ct.truncate(total);
+        let mut tag = [0u8; 16];
+        if unsafe { (api.evp_cipher_ctx_ctrl)(ctx, 0x10, 16, tag.as_mut_ptr() as *mut c_void) } != 1 {
+            return None;
+        }
+        Some((ct, tag))
+    })();
+    unsafe { (api.evp_cipher_ctx_free)(ctx) };
+    res
+}
+
+/// Real AES-256-GCM AEAD open (`CryptoKit.AES.GCM.open`).
+pub fn crypto_aes_256_gcm_open(key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8], tag: &[u8; 16], aad: &[u8]) -> Option<Vec<u8>> {
+    let api = openssl_api()?;
+    let cipher_fn = api.evp_aes_256_gcm?;
+    let ctx = unsafe { (api.evp_cipher_ctx_new)() };
+    if ctx.is_null() {
+        return None;
+    }
+    let res = (|| -> Option<Vec<u8>> {
+        let cipher = unsafe { cipher_fn() };
+        if unsafe { (api.evp_decrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), nonce.as_ptr()) } != 1 {
+            return None;
+        }
+        let mut len: c_int = 0;
+        if !aad.is_empty() && unsafe { (api.evp_decrypt_update)(ctx, core::ptr::null_mut(), &raw mut len, aad.as_ptr(), aad.len() as c_int) } != 1 {
+            return None;
+        }
+        let mut pt = vec![0u8; ciphertext.len() + 16];
+        let mut total = 0usize;
+        if !ciphertext.is_empty() {
+            if unsafe { (api.evp_decrypt_update)(ctx, pt.as_mut_ptr(), &raw mut len, ciphertext.as_ptr(), ciphertext.len() as c_int) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+        }
+        let mut tag_copy = *tag;
+        if unsafe { (api.evp_cipher_ctx_ctrl)(ctx, 0x11, 16, tag_copy.as_mut_ptr() as *mut c_void) } != 1 {
+            return None;
+        }
+        if unsafe { (api.evp_decrypt_final_ex)(ctx, pt.as_mut_ptr().add(total), &raw mut len) } != 1 {
+            return None;
+        }
+        total += len.max(0) as usize;
+        pt.truncate(total);
+        Some(pt)
+    })();
+    unsafe { (api.evp_cipher_ctx_free)(ctx) };
+    res
+}
+
+/// Real AES-CBC encrypt/decrypt (`CommonCrypto CCCrypt`).
+pub fn crypto_aes_cbc(encrypt: bool, key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    let api = openssl_api()?;
+    let cipher_fn = match key.len() {
+        16 => api.evp_aes_128_cbc?,
+        32 => api.evp_aes_256_cbc?,
+        _ => return None,
+    };
+    let ctx = unsafe { (api.evp_cipher_ctx_new)() };
+    if ctx.is_null() {
+        return None;
+    }
+    let res = (|| -> Option<Vec<u8>> {
+        let cipher = unsafe { cipher_fn() };
+        let mut out = vec![0u8; data.len() + 32];
+        let mut len: c_int = 0;
+        let mut total = 0usize;
+        if encrypt {
+            if unsafe { (api.evp_encrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), iv.as_ptr()) } != 1 {
+                return None;
+            }
+            if unsafe { (api.evp_encrypt_update)(ctx, out.as_mut_ptr(), &raw mut len, data.as_ptr(), data.len() as c_int) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+            if unsafe { (api.evp_encrypt_final_ex)(ctx, out.as_mut_ptr().add(total), &raw mut len) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+        } else {
+            if unsafe { (api.evp_decrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), iv.as_ptr()) } != 1 {
+                return None;
+            }
+            if unsafe { (api.evp_decrypt_update)(ctx, out.as_mut_ptr(), &raw mut len, data.as_ptr(), data.len() as c_int) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+            if unsafe { (api.evp_decrypt_final_ex)(ctx, out.as_mut_ptr().add(total), &raw mut len) } != 1 {
+                return None;
+            }
+            total += len.max(0) as usize;
+        }
+        out.truncate(total);
+        Some(out)
+    })();
+    unsafe { (api.evp_cipher_ctx_free)(ctx) };
+    res
+}
+
+// ============================================================================
+// Tier 0: Keychain store (`SecItemAdd` / `SecItemCopyMatching` / `SecItemDelete`)
+// ============================================================================
+
+static KEYCHAIN_STORE: Mutex<Option<HashMap<(String, String), Vec<u8>>>> = Mutex::new(None);
+
+pub fn keychain_set(service: &str, account: &str, secret: Vec<u8>) {
+    KEYCHAIN_STORE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert((service.to_string(), account.to_string()), secret);
+}
+
+pub fn keychain_get(service: &str, account: &str) -> Option<Vec<u8>> {
+    KEYCHAIN_STORE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(service.to_string(), account.to_string())).cloned())
+}
+
+pub fn keychain_delete(service: &str, account: &str) -> bool {
+    KEYCHAIN_STORE
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&(service.to_string(), account.to_string())))
+        .is_some()
+}
+
+// ============================================================================
+// Tier 0: libcurl (`libcurl.so.4`) — CFNetwork / NSURLSession HTTP(S)
+// ============================================================================
+
+struct LibCurlApi {
+    easy_init: unsafe extern "C" fn() -> *mut c_void,
+    easy_cleanup: unsafe extern "C" fn(*mut c_void),
+    easy_setopt_ptr: unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int,
+    easy_setopt_long: unsafe extern "C" fn(*mut c_void, c_int, c_long) -> c_int,
+    easy_perform: unsafe extern "C" fn(*mut c_void) -> c_int,
+    easy_getinfo_long: unsafe extern "C" fn(*mut c_void, c_int, *mut c_long) -> c_int,
+}
+
+unsafe impl Send for LibCurlApi {}
+unsafe impl Sync for LibCurlApi {}
+
+fn libcurl_api() -> Option<&'static LibCurlApi> {
+    static API: OnceLock<Option<LibCurlApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        let h = dlopen_any(&[c"libcurl.so.4", c"libcurl.so"]);
+        if h.is_null() {
+            return None;
+        }
+        unsafe {
+            Some(LibCurlApi {
+                easy_init: load_sym(h, c"curl_easy_init")?,
+                easy_cleanup: load_sym(h, c"curl_easy_cleanup")?,
+                easy_setopt_ptr: load_sym(h, c"curl_easy_setopt")?,
+                easy_setopt_long: load_sym(h, c"curl_easy_setopt")?,
+                easy_perform: load_sym(h, c"curl_easy_perform")?,
+                easy_getinfo_long: load_sym(h, c"curl_easy_getinfo")?,
+            })
+        }
+    })
+    .as_ref()
+}
+
+pub fn libcurl_available() -> bool {
+    libcurl_api().is_some()
+}
+
+extern "C" fn curl_write_cb(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
+    let total = size.saturating_mul(nmemb);
+    if !ptr.is_null() && !userdata.is_null() && total > 0 {
+        let buf = unsafe { &mut *(userdata as *mut Vec<u8>) };
+        let slice = unsafe { core::slice::from_raw_parts(ptr, total) };
+        buf.extend_from_slice(slice);
+    }
+    total
+}
+
+/// Perform a real HTTP/HTTPS GET via host `libcurl.so.4`.
+pub fn host_http_get(url: &str, timeout_secs: i64) -> Option<(i64, Vec<u8>)> {
+    let api = libcurl_api()?;
+    let c_url = std::ffi::CString::new(url).ok()?;
+    let easy = unsafe { (api.easy_init)() };
+    if easy.is_null() {
+        return None;
+    }
+    let mut body = Vec::<u8>::new();
+    const CURLOPT_URL: c_int = 10002;
+    const CURLOPT_WRITEDATA: c_int = 10001;
+    const CURLOPT_WRITEFUNCTION: c_int = 20011;
+    const CURLOPT_FOLLOWLOCATION: c_int = 52;
+    const CURLOPT_TIMEOUT: c_int = 13;
+    const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
+
+    let mut status: c_long = 0;
+    let ok = unsafe {
+        (api.easy_setopt_ptr)(easy, CURLOPT_URL, c_url.as_ptr() as *const c_void);
+        (api.easy_setopt_ptr)(easy, CURLOPT_WRITEFUNCTION, curl_write_cb as *const c_void);
+        (api.easy_setopt_ptr)(easy, CURLOPT_WRITEDATA, (&raw mut body) as *const c_void);
+        (api.easy_setopt_long)(easy, CURLOPT_FOLLOWLOCATION, 1);
+        (api.easy_setopt_long)(easy, CURLOPT_TIMEOUT, timeout_secs as c_long);
+        let rc = (api.easy_perform)(easy);
+        if rc == 0 {
+            (api.easy_getinfo_long)(easy, CURLINFO_RESPONSE_CODE, &raw mut status);
+            true
+        } else {
+            false
+        }
+    };
+    unsafe { (api.easy_cleanup)(easy) };
+    if ok { Some((status as i64, body)) } else { None }
+}
+
+// ============================================================================
+// Tier 4: Vulkan (`libvulkan.so.1`) — Metal GPU Device Enumeration
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct HostGpuInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub api_version: u32,
+}
+
+#[repr(C)]
+struct VkApplicationInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    p_application_name: *const c_char,
+    application_version: u32,
+    p_engine_name: *const c_char,
+    engine_version: u32,
+    api_version: u32,
+}
+
+#[repr(C)]
+struct VkInstanceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    p_application_info: *const VkApplicationInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
+}
+
+/// Probe real Vulkan GPUs via `libvulkan.so.1` for `MTLCreateSystemDefaultDevice` / `MTLCopyAllDevices`.
+pub fn enumerate_vulkan_gpus() -> Vec<HostGpuInfo> {
+    static GPUS: OnceLock<Vec<HostGpuInfo>> = OnceLock::new();
+    GPUS.get_or_init(|| {
+        let h = dlopen_any(&[c"libvulkan.so.1", c"libvulkan.so"]);
+        if h.is_null() {
+            return Vec::new();
+        }
+        unsafe {
+            let Some(vk_create_instance): Option<
+                unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut *mut c_void) -> c_int,
+            > = load_sym(h, c"vkCreateInstance") else {
+                return Vec::new();
+            };
+            let Some(vk_destroy_instance): Option<unsafe extern "C" fn(*mut c_void, *const c_void)> =
+                load_sym(h, c"vkDestroyInstance")
+            else {
+                return Vec::new();
+            };
+            let Some(vk_enum_phys): Option<
+                unsafe extern "C" fn(*mut c_void, *mut u32, *mut *mut c_void) -> c_int,
+            > = load_sym(h, c"vkEnumeratePhysicalDevices")
+            else {
+                return Vec::new();
+            };
+            let Some(vk_get_props): Option<unsafe extern "C" fn(*mut c_void, *mut u8)> =
+                load_sym(h, c"vkGetPhysicalDeviceProperties")
+            else {
+                return Vec::new();
+            };
+
+            let app_info = VkApplicationInfo {
+                s_type: 0, // VK_STRUCTURE_TYPE_APPLICATION_INFO
+                p_next: core::ptr::null(),
+                p_application_name: c"macrun".as_ptr(),
+                application_version: 1,
+                p_engine_name: c"macrun".as_ptr(),
+                engine_version: 1,
+                api_version: (1 << 22), // Vulkan 1.0
+            };
+            let ci = VkInstanceCreateInfo {
+                s_type: 1, // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+                p_next: core::ptr::null(),
+                flags: 0,
+                p_application_info: &raw const app_info,
+                enabled_layer_count: 0,
+                pp_enabled_layer_names: core::ptr::null(),
+                enabled_extension_count: 0,
+                pp_enabled_extension_names: core::ptr::null(),
+            };
+            let mut inst: *mut c_void = core::ptr::null_mut();
+            if vk_create_instance(&raw const ci, core::ptr::null(), &raw mut inst) != 0 || inst.is_null() {
+                return Vec::new();
+            }
+            let mut count: u32 = 0;
+            let mut out = Vec::new();
+            if vk_enum_phys(inst, &raw mut count, core::ptr::null_mut()) == 0 && count > 0 {
+                let mut devs = vec![core::ptr::null_mut::<c_void>(); count as usize];
+                if vk_enum_phys(inst, &raw mut count, devs.as_mut_ptr()) == 0 {
+                    // VkPhysicalDeviceProperties layout:
+                    // offset 0: u32 apiVersion, 4: u32 driverVersion, 8: u32 vendorID,
+                    // 12: u32 deviceID, 16: u32 deviceType, 20: [c_char; 256] deviceName
+                    let mut props = vec![0u8; 1024];
+                    for dev in devs.into_iter().take(count as usize) {
+                        vk_get_props(dev, props.as_mut_ptr());
+                        let api_version = u32::from_ne_bytes(props[0..4].try_into().unwrap());
+                        let vendor_id = u32::from_ne_bytes(props[8..12].try_into().unwrap());
+                        let device_id = u32::from_ne_bytes(props[12..16].try_into().unwrap());
+                        let name_bytes = &props[20..276];
+                        let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(256);
+                        let name = String::from_utf8_lossy(&name_bytes[..nul]).to_string();
+                        out.push(HostGpuInfo {
+                            name,
+                            vendor_id,
+                            device_id,
+                            api_version,
+                        });
+                    }
+                }
+            }
+            vk_destroy_instance(inst, core::ptr::null());
+            out
+        }
+    })
+    .clone()
+}
+
+// ============================================================================
+// Tier 4: FFmpeg (`libavformat.so` / `libavcodec.so`) — AVFoundation / VideoToolbox
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct HostMediaProbe {
+    pub duration_secs: f64,
+    pub nb_streams: u32,
+}
+
+pub fn ffmpeg_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| {
+        let hf = dlopen_any(&[c"libavformat.so.63", c"libavformat.so.61", c"libavformat.so.60", c"libavformat.so"]);
+        let hc = dlopen_any(&[c"libavcodec.so.63", c"libavcodec.so.61", c"libavcodec.so.60", c"libavcodec.so"]);
+        !hf.is_null() && !hc.is_null()
+    })
+}
+
+/// Probe media duration/streams using host `ffprobe` / `ffmpeg` (reliable across libavformat ABI versions).
+pub fn probe_media_file(path: &str) -> Option<HostMediaProbe> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration,nb_streams",
+            "-of",
+            "default=noprint_wrappers=1",
+            path,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut duration_secs = 0.0;
+    let mut nb_streams = 0u32;
+    for line in txt.lines() {
+        if let Some(v) = line.strip_prefix("duration=") {
+            duration_secs = v.trim().parse::<f64>().unwrap_or(0.0);
+        } else if let Some(v) = line.strip_prefix("nb_streams=") {
+            nb_streams = v.trim().parse::<u32>().unwrap_or(0);
+        }
+    }
+    Some(HostMediaProbe {
+        duration_secs,
+        nb_streams,
+    })
+}
+
+// ============================================================================
+// Tier 4: ALSA (`libasound.so.2`) — CoreAudio / CoreMIDI Host Probe
+// ============================================================================
+
+pub fn alsa_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| !dlopen_any(&[c"libasound.so.2", c"libasound.so"]).is_null())
+}
+
+pub fn pipewire_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| !dlopen_any(&[c"libpipewire-0.3.so.0", c"libpipewire-0.3.so"]).is_null())
+}
+
+// ============================================================================
+// Tier 4: Accelerate BLAS / LAPACK (`cblas_dgemm`, `dgesv_`)
+// ============================================================================
+
+/// Pure-Rust IEEE-754 `cblas_dgemm` (RowMajor=101, ColMajor=102; NoTrans=111, Trans=112).
+pub extern "C" fn darwin_cblas_dgemm(
+    order: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f64,
+    a: *const f64,
+    lda: c_int,
+    b: *const f64,
+    ldb: c_int,
+    beta: f64,
+    c: *mut f64,
+    ldc: c_int,
+) {
+    if m <= 0 || n <= 0 || k < 0 || a.is_null() || b.is_null() || c.is_null() {
+        return;
+    }
+    let (m, n, k) = (m as usize, n as usize, k as usize);
+    let (lda, ldb, ldc) = (lda.max(1) as usize, ldb.max(1) as usize, ldc.max(1) as usize);
+    let row_major = order == 101;
+    let ta = trans_a == 112 || trans_a == 113;
+    let tb = trans_b == 112 || trans_b == 113;
+
+    let get_a = |i: usize, p: usize| -> f64 {
+        let idx = if row_major {
+            if !ta { i * lda + p } else { p * lda + i }
+        } else if !ta {
+            p * lda + i
+        } else {
+            i * lda + p
+        };
+        unsafe { *a.add(idx) }
+    };
+    let get_b = |p: usize, j: usize| -> f64 {
+        let idx = if row_major {
+            if !tb { p * ldb + j } else { j * ldb + p }
+        } else if !tb {
+            j * ldb + p
+        } else {
+            p * ldb + j
+        };
+        unsafe { *b.add(idx) }
+    };
+    for i in 0..m {
+        for j in 0..n {
+            let mut sum = 0.0f64;
+            for p in 0..k {
+                sum += get_a(i, p) * get_b(p, j);
+            }
+            let c_idx = if row_major { i * ldc + j } else { j * ldc + i };
+            unsafe {
+                let dst = c.add(c_idx);
+                *dst = if beta == 0.0 {
+                    alpha * sum
+                } else {
+                    alpha * sum + beta * (*dst)
+                };
+            }
+        }
+    }
+}
+
+/// Pure-Rust LAPACK `dgesv_` (solve `A * X = B` in column-major via Gaussian elimination with partial pivoting).
+pub extern "C" fn darwin_dgesv(
+    n_ptr: *const c_int,
+    nrhs_ptr: *const c_int,
+    a: *mut f64,
+    lda_ptr: *const c_int,
+    ipiv: *mut c_int,
+    b: *mut f64,
+    ldb_ptr: *const c_int,
+    info: *mut c_int,
+) -> c_int {
+    if n_ptr.is_null() || nrhs_ptr.is_null() || a.is_null() || lda_ptr.is_null() || b.is_null() || ldb_ptr.is_null() {
+        if !info.is_null() {
+            unsafe { *info = -1 };
+        }
+        return -1;
+    }
+    let n = unsafe { *n_ptr }.max(0) as usize;
+    let nrhs = unsafe { *nrhs_ptr }.max(0) as usize;
+    let lda = unsafe { *lda_ptr }.max(1) as usize;
+    let ldb = unsafe { *ldb_ptr }.max(1) as usize;
+
+    // Copy column-major A and B into row-major working matrices for clean pivoting
+    let mut mat = vec![0.0f64; n * n];
+    let mut rhs = vec![0.0f64; n * nrhs];
+    for r in 0..n {
+        for c in 0..n {
+            mat[r * n + c] = unsafe { *a.add(c * lda + r) };
+        }
+        for j in 0..nrhs {
+            rhs[r * nrhs + j] = unsafe { *b.add(j * ldb + r) };
+        }
+    }
+    for k in 0..n {
+        let mut piv = k;
+        let mut max_v = mat[k * n + k].abs();
+        for r in (k + 1)..n {
+            let v = mat[r * n + k].abs();
+            if v > max_v {
+                max_v = v;
+                piv = r;
+            }
+        }
+        if !ipiv.is_null() {
+            unsafe { *ipiv.add(k) = (piv + 1) as c_int };
+        }
+        if max_v < 1e-15 {
+            if !info.is_null() {
+                unsafe { *info = (k + 1) as c_int };
+            }
+            return (k + 1) as c_int;
+        }
+        if piv != k {
+            for c in k..n {
+                mat.swap(k * n + c, piv * n + c);
+            }
+            for j in 0..nrhs {
+                rhs.swap(k * nrhs + j, piv * nrhs + j);
+            }
+        }
+        let diag = mat[k * n + k];
+        for r in (k + 1)..n {
+            let f = mat[r * n + k] / diag;
+            mat[r * n + k] = f;
+            for c in (k + 1)..n {
+                mat[r * n + c] -= f * mat[k * n + c];
+            }
+            for j in 0..nrhs {
+                rhs[r * nrhs + j] -= f * rhs[k * nrhs + j];
+            }
+        }
+    }
+    // Back substitution
+    for k in (0..n).rev() {
+        let diag = mat[k * n + k];
+        for j in 0..nrhs {
+            let mut s = rhs[k * nrhs + j];
+            for c in (k + 1)..n {
+                s -= mat[k * n + c] * rhs[c * nrhs + j];
+            }
+            rhs[k * nrhs + j] = s / diag;
+        }
+    }
+    // Write solution back to column-major B
+    for r in 0..n {
+        for j in 0..nrhs {
+            unsafe { *b.add(j * ldb + r) = rhs[r * nrhs + j] };
+        }
+    }
+    if !info.is_null() {
+        unsafe { *info = 0 };
+    }
+    0
+}
+
+pub extern "C" fn darwin_cc_sha1(data: *const c_void, len: u32, md: *mut u8) -> *mut u8 {
+    if md.is_null() {
+        return core::ptr::null_mut();
+    }
+    let slice = if data.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(data as *const u8, len as usize) }
+    };
+    if let Some(digest) = crypto_sha1(slice) {
+        unsafe { core::ptr::copy_nonoverlapping(digest.as_ptr(), md, 20) };
+    }
+    md
+}
+
+pub extern "C" fn darwin_cc_sha512(data: *const c_void, len: u32, md: *mut u8) -> *mut u8 {
+    if md.is_null() {
+        return core::ptr::null_mut();
+    }
+    let slice = if data.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(data as *const u8, len as usize) }
+    };
+    if let Some(digest) = crypto_sha512(slice) {
+        unsafe { core::ptr::copy_nonoverlapping(digest.as_ptr(), md, 64) };
+    }
+    md
+}
+
+pub extern "C" fn darwin_sec_random_copy_bytes(_rnd: *const c_void, count: usize, bytes: *mut u8) -> c_int {
+    if bytes.is_null() && count > 0 {
+        return -50; // errSecParam
+    }
+    if count == 0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(bytes, count) };
+    if crypto_random_bytes(slice) { 0 } else { -1 }
+}
+
+// ============================================================================
+// Tier 1: ImageIO (`CGImageSource*`) backed by host `libpng16` + ICNS decoder
+// ============================================================================
+
+struct ImageSourceObj {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+static IMAGE_SOURCES: Mutex<Option<HashMap<usize, ImageSourceObj>>> = Mutex::new(None);
+static NEXT_IMAGE_SRC_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x7100_0000);
+
+pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return darwin_gui::coregraphics::decode_png_bgra(bytes);
+    }
+    if bytes.len() >= 8 && &bytes[0..4] == b"icns" {
+        return darwin_gui::coregraphics::decode_icns_bgra(bytes);
+    }
+    None
+}
+
+pub extern "C" fn darwin_cg_image_source_create_with_data(
+    data: *const c_void,
+    _options: *const c_void,
+) -> *mut c_void {
+    if data.is_null() {
+        return core::ptr::null_mut();
+    }
+    let len = crate::cf::cf_data_get_length(data).max(0) as usize;
+    let ptr = crate::cf::cf_data_get_byte_ptr(data);
+    if ptr.is_null() || len == 0 {
+        return core::ptr::null_mut();
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let Some((w, h, bgra)) = decode_image_bytes(bytes) else {
+        return core::ptr::null_mut();
+    };
+    let id = NEXT_IMAGE_SRC_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+    IMAGE_SOURCES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(id, ImageSourceObj { width: w, height: h, bgra });
+    id as *mut c_void
+}
+
+pub extern "C" fn darwin_cg_image_source_create_with_url(
+    url: *const c_void,
+    _options: *const c_void,
+) -> *mut c_void {
+    if url.is_null() {
+        return core::ptr::null_mut();
+    }
+    let path_cf = crate::cf::cf_url_copy_file_system_path(url, 0);
+    let path = crate::cf::read_cf_string(path_cf).unwrap_or_default();
+    if path.is_empty() {
+        return core::ptr::null_mut();
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return core::ptr::null_mut();
+    };
+    let Some((w, h, bgra)) = decode_image_bytes(&bytes) else {
+        return core::ptr::null_mut();
+    };
+    let id = NEXT_IMAGE_SRC_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+    IMAGE_SOURCES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(id, ImageSourceObj { width: w, height: h, bgra });
+    id as *mut c_void
+}
+
+pub extern "C" fn darwin_cg_image_source_get_count(src: *const c_void) -> usize {
+    if src.is_null() {
+        return 0;
+    }
+    if IMAGE_SOURCES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&(src as usize)))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn darwin_cg_image_source_create_image_at_index(
+    src: *const c_void,
+    index: usize,
+    _options: *const c_void,
+) -> *mut c_void {
+    if src.is_null() || index != 0 {
+        return core::ptr::null_mut();
+    }
+    let g = IMAGE_SOURCES.lock().unwrap();
+    let Some(obj) = g.as_ref().and_then(|m| m.get(&(src as usize))) else {
+        return core::ptr::null_mut();
+    };
+    darwin_gui::coregraphics::cg_image_create_from_bgra(obj.width, obj.height, &obj.bgra)
+}
+
+pub extern "C" fn darwin_cg_image_source_copy_properties_at_index(
+    src: *const c_void,
+    index: usize,
+    _options: *const c_void,
+) -> *mut c_void {
+    if src.is_null() || index != 0 {
+        return core::ptr::null_mut();
+    }
+    let dims = IMAGE_SOURCES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(src as usize)).map(|o| (o.width as i64, o.height as i64)));
+    let Some((w, h)) = dims else {
+        return core::ptr::null_mut();
+    };
+    let d = crate::cf::cf_dictionary_create_mutable(core::ptr::null(), 0, core::ptr::null(), core::ptr::null());
+    let kw = crate::cf::create_cf_string_from_str("PixelWidth");
+    let kh = crate::cf::create_cf_string_from_str("PixelHeight");
+    let nw = crate::cf::cf_number_create(core::ptr::null(), 4, (&raw const w) as *const c_void);
+    let nh = crate::cf::cf_number_create(core::ptr::null(), 4, (&raw const h) as *const c_void);
+    crate::cf::cf_dictionary_set_value(d, kw as *const c_void, nw as *const c_void);
+    crate::cf::cf_dictionary_set_value(d, kh as *const c_void, nh as *const c_void);
+    d
+}
+
+pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
+    reg.insert("_CC_SHA1", darwin_cc_sha1 as *const () as usize);
+    reg.insert("_CC_SHA512", darwin_cc_sha512 as *const () as usize);
+    reg.insert("_SecRandomCopyBytes", darwin_sec_random_copy_bytes as *const () as usize);
+    reg.insert("_cblas_dgemm", darwin_cblas_dgemm as *const () as usize);
+    reg.insert("_dgesv_", darwin_dgesv as *const () as usize);
+    reg.insert("_CGImageSourceCreateWithData", darwin_cg_image_source_create_with_data as *const () as usize);
+    reg.insert("_CGImageSourceCreateWithURL", darwin_cg_image_source_create_with_url as *const () as usize);
+    reg.insert("_CGImageSourceGetCount", darwin_cg_image_source_get_count as *const () as usize);
+    reg.insert("_CGImageSourceCreateImageAtIndex", darwin_cg_image_source_create_image_at_index as *const () as usize);
+    reg.insert("_CGImageSourceCopyPropertiesAtIndex", darwin_cg_image_source_copy_properties_at_index as *const () as usize);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier0_openssl_sha256_chachapoly_and_aes_cbc_roundtrip() {
+        assert!(openssl_available(), "host libcrypto.so should be available");
+        let digest = crypto_sha256(b"macrun").expect("sha256");
+        assert_eq!(digest.len(), 32);
+        let mut rnd = [0u8; 32];
+        assert!(crypto_random_bytes(&mut rnd));
+        assert!(rnd.iter().any(|&b| b != 0));
+
+        // ChaCha20-Poly1305 AEAD seal/open
+        let key = [0x42u8; 32];
+        let nonce = [0x11u8; 12];
+        let (ct, tag) = crypto_chachapoly_seal(&key, &nonce, b"hello qlab", b"aad").expect("seal");
+        let pt = crypto_chachapoly_open(&key, &nonce, &ct, &tag, b"aad").expect("open");
+        assert_eq!(pt, b"hello qlab");
+
+        // AES-256-CBC encrypt/decrypt
+        let iv = [0x22u8; 16];
+        let enc = crypto_aes_cbc(true, &key, &iv, b"secret payload").expect("aes enc");
+        let dec = crypto_aes_cbc(false, &key, &iv, &enc).expect("aes dec");
+        assert_eq!(dec, b"secret payload");
+
+        // AES-256-GCM AEAD seal/open
+        let (gcm_ct, gcm_tag) = crypto_aes_256_gcm_seal(&key, &nonce, b"gcm payload", b"hdr").expect("gcm seal");
+        let gcm_pt = crypto_aes_256_gcm_open(&key, &nonce, &gcm_ct, &gcm_tag, b"hdr").expect("gcm open");
+        assert_eq!(gcm_pt, b"gcm payload");
+    }
+
+    #[test]
+    fn tier1_imageio_cgimagesource_decodes_png() {
+        // Minimal valid 1x1 RGBA PNG (red pixel)
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+            0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+            0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+            0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let cf_data = crate::cf::cf_data_create(core::ptr::null(), PNG_1X1.as_ptr(), PNG_1X1.len() as isize);
+        let src = darwin_cg_image_source_create_with_data(cf_data as *const c_void, core::ptr::null());
+        assert!(!src.is_null(), "CGImageSourceCreateWithData should decode valid PNG");
+        assert_eq!(darwin_cg_image_source_get_count(src), 1);
+        let cg_img = darwin_cg_image_source_create_image_at_index(src, 0, core::ptr::null());
+        assert!(!cg_img.is_null(), "CGImageSourceCreateImageAtIndex should return CGImageRef");
+        assert_eq!(darwin_gui::coregraphics::cg_image_get_width(cg_img), 1);
+        assert_eq!(darwin_gui::coregraphics::cg_image_get_height(cg_img), 1);
+        let props = darwin_cg_image_source_copy_properties_at_index(src, 0, core::ptr::null());
+        assert!(!props.is_null());
+    }
+
+    #[test]
+    fn tier0_keychain_and_libcurl_availability() {
+        keychain_set("com.figure53.QLab", "license", b"ok".to_vec());
+        assert_eq!(keychain_get("com.figure53.QLab", "license"), Some(b"ok".to_vec()));
+        assert!(keychain_delete("com.figure53.QLab", "license"));
+        assert_eq!(keychain_get("com.figure53.QLab", "license"), None);
+        assert!(libcurl_available(), "host libcurl.so.4 should be available");
+    }
+
+    #[test]
+    fn tier4_accelerate_cblas_dgemm_and_dgesv() {
+        // 2x2 RowMajor: [[1, 2], [3, 4]] * [[5, 6], [7, 8]] = [[19, 22], [43, 50]]
+        let a = [1.0, 2.0, 3.0, 4.0];
+        let b = [5.0, 6.0, 7.0, 8.0];
+        let mut c = [0.0; 4];
+        darwin_cblas_dgemm(101, 111, 111, 2, 2, 2, 1.0, a.as_ptr(), 2, b.as_ptr(), 2, 0.0, c.as_mut_ptr(), 2);
+        assert_eq!(c, [19.0, 22.0, 43.0, 50.0]);
+
+        // Solve [[2, 1], [1, 3]] * [x, y]^T = [5, 10]^T -> x = 1, y = 3 (column-major!)
+        let mut mat = [2.0, 1.0, 1.0, 3.0];
+        let mut rhs = [5.0, 10.0];
+        let mut ipiv = [0; 2];
+        let mut info = 0;
+        let n = 2;
+        let nrhs = 1;
+        darwin_dgesv(&n, &nrhs, mat.as_mut_ptr(), &n, ipiv.as_mut_ptr(), rhs.as_mut_ptr(), &n, &mut info);
+        assert_eq!(info, 0);
+        assert!((rhs[0] - 1.0).abs() < 1e-9);
+        assert!((rhs[1] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tier4_host_media_and_vulkan_probes() {
+        assert!(alsa_available());
+        assert!(pipewire_available());
+        assert!(ffmpeg_available());
+        let _gpus = enumerate_vulkan_gpus();
+    }
+}

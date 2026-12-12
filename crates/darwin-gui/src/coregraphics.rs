@@ -2663,6 +2663,34 @@ fn load_libpng() -> Option<&'static LibPngFns> {
         .as_ref()
 }
 
+/// Create a `CGImageRef` directly from decoded BGRA8888 pixel bytes.
+pub fn cg_image_create_from_bgra(width: u32, height: u32, bgra: &[u8]) -> *mut c_void {
+    if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+        return core::ptr::null_mut();
+    }
+    let prov = cg_data_provider_create_with_data(
+        core::ptr::null_mut(),
+        bgra.as_ptr(),
+        bgra.len(),
+        core::ptr::null(),
+    );
+    let img = cg_image_create(
+        width as usize,
+        height as usize,
+        8,
+        32,
+        (width as usize) * 4,
+        core::ptr::null(),
+        0x2002, // kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst (BGRA)
+        prov,
+        core::ptr::null(),
+        true,
+        0,
+    );
+    cg_data_provider_release(prov);
+    img
+}
+
 /// Decode a PNG image from memory into `(width, height, bgra_pixels)` using host `libpng16`.
 pub fn decode_png_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
