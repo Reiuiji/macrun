@@ -7318,6 +7318,48 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
         return true;
     }
 
+    // 2.5. Check QLab TabBarView tab click -> -[TabBarView tabAtIndex:] + -[TabBarView qlabTabViewClicked:]
+    if let Some(tb) = controls
+        .iter()
+        .rev()
+        .find(|c| {
+            c.class_name.contains("TabBarView")
+                && c.w >= 80.0
+                && c.h >= 16.0
+                && x >= c.x
+                && x <= c.x + c.w
+                && cocoa_y >= c.y
+                && cocoa_y <= c.y + c.h
+        })
+        .cloned()
+    {
+        let tc_sel = sel_register_name(c"tabCount".as_ptr());
+        let tc_imp = resolve_macho_imp(tb.view as *mut c_void, tc_sel);
+        let tai_sel = sel_register_name(c"tabAtIndex:".as_ptr());
+        let tai_imp = resolve_macho_imp(tb.view as *mut c_void, tai_sel);
+        let clk_sel = sel_register_name(c"qlabTabViewClicked:".as_ptr());
+        let clk_imp = resolve_macho_imp(tb.view as *mut c_void, clk_sel);
+        if tc_imp != 0 && tai_imp != 0 && clk_imp != 0 {
+            let tc_fn: extern "C" fn(*mut c_void, *const c_char) -> usize =
+                unsafe { core::mem::transmute(tc_imp) };
+            let n = tc_fn(tb.view as *mut c_void, tc_sel);
+            if n > 0 && n <= 32 {
+                let tab_w = (tb.w / (n as f64)).max(1.0);
+                let tidx = (((x - tb.x) / tab_w).floor() as usize).min(n - 1);
+                let tai_fn: extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_void =
+                    unsafe { core::mem::transmute(tai_imp) };
+                let tab_obj = tai_fn(tb.view as *mut c_void, tai_sel, tidx);
+                if !tab_obj.is_null() {
+                    let clk_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                        unsafe { core::mem::transmute(clk_imp) };
+                    clk_fn(tb.view as *mut c_void, clk_sel, tab_obj);
+                    mark_window_dirty(nswin);
+                    return true;
+                }
+            }
+        }
+    }
+
     // 3. Check NSTableView / NSOutlineView row click -> select row + notify delegate
     let click_y = h - cocoa_y;
     let custom_sy = WORKSPACE_SPLIT_Y
