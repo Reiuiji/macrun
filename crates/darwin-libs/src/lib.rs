@@ -9,6 +9,8 @@ pub mod appkit_ext;
 pub mod audio;
 pub mod car;
 pub mod cf;
+pub mod cf_ext;
+pub mod cg_ext;
 pub mod dispatch;
 pub mod foundation_ext;
 pub mod framework_keys;
@@ -6142,6 +6144,8 @@ impl LibSystemResolver {
         net::register_symbols(&mut s);
         libcxx_sync::register_symbols(&mut s);
         darwin_gui::register_symbols(&mut s);
+        cf_ext::register_symbols(&mut s);
+        cg_ext::register_symbols(&mut s);
         darwin_gui::coregraphics::set_cf_bridge(darwin_gui::coregraphics::CfBridge {
             read_cf_string: cf::read_cf_string,
             create_cf_string: cf::create_cf_string_from_str,
