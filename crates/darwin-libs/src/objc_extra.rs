@@ -677,18 +677,23 @@ pub extern "C" fn objc_read_class_pair(cls: *mut c_void, _info: *const c_void) -
 }
 
 /// Look up an Objective-C protocol by name (`objc_getProtocol`).
-pub extern "C" fn objc_get_protocol(_name: *const c_char) -> *const c_void {
-    core::ptr::null()
+pub extern "C" fn objc_get_protocol(name: *const c_char) -> *const c_void {
+    crate::objc_runtime_ext::lookup_protocol(name)
 }
 
-/// Check protocol conformance (`class_conformsToProtocol` / `protocol_conformsToProtocol`).
-pub extern "C" fn objc_conforms_to_protocol(_a: *const c_void, _b: *const c_void) -> u8 {
-    0
+/// Check class protocol conformance (`class_conformsToProtocol`).
+pub extern "C" fn class_conforms_to_protocol(cls: *const c_void, proto: *const c_void) -> u8 {
+    crate::objc_runtime_ext::class_conforms_to_protocol(cls, proto)
+}
+
+/// Check protocol conformance (`protocol_conformsToProtocol`).
+pub extern "C" fn objc_conforms_to_protocol(p1: *const c_void, p2: *const c_void) -> u8 {
+    crate::objc_runtime_ext::protocol_conforms_to_protocol(p1, p2)
 }
 
 /// Return protocol name (`protocol_getName`).
-pub extern "C" fn protocol_get_name(_proto: *const c_void) -> *const c_char {
-    c"".as_ptr()
+pub extern "C" fn protocol_get_name(proto: *const c_void) -> *const c_char {
+    crate::objc_runtime_ext::get_protocol_name(proto)
 }
 
 /// Copy ivar list (`class_copyIvarList`).
@@ -1052,7 +1057,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_objc_moveWeak", objc_move_weak);
     reg!("_objc_readClassPair", objc_read_class_pair);
     reg!("_objc_getProtocol", objc_get_protocol);
-    reg!("_class_conformsToProtocol", objc_conforms_to_protocol);
+    reg!("_class_conformsToProtocol", class_conforms_to_protocol);
     reg!("_protocol_conformsToProtocol", objc_conforms_to_protocol);
     reg!("_protocol_getName", protocol_get_name);
     reg!("_class_copyIvarList", class_copy_ivar_list);

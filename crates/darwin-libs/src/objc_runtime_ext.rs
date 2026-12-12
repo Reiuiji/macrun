@@ -1445,6 +1445,7 @@ pub extern "C" fn darwin_nx_really_free(_info: *const c_void, data: *mut c_void)
 }
 
 pub extern "C" fn darwin_objc_copy_protocol_list(out_count: *mut c_uint) -> *mut *mut c_void {
+    ensure_standard_protocols_registered();
     let protos: Vec<usize> = PROTOCOL_STORAGE
         .lock()
         .unwrap()
@@ -1563,6 +1564,270 @@ pub extern "C" fn darwin_objc_debug_class_get_name_raw(_cls: *const c_void) -> *
     c"NSObject".as_ptr()
 }
 
+/// Standard Objective-C `@protocol` declarations harvested from Xcode 27.2 SDK headers.
+pub const XCODE27_STANDARD_PROTOCOLS: &[&str] = &[
+    "AAUSBAccessoryListener", "ABImageClient", "ABPersonPickerDelegate", "AEAssessmentSessionDelegate",
+    "AMWorkflowControllerDelegate", "AUCocoaUIBase", "AUCustomViewPersistentData", "AVAudioPlayerDelegate",
+    "AVB17221ACMPClient", "AVB17221AECPClient", "AVB17221EntityDiscoveryDelegate", "AVB17221EntityPublisher",
+    "AVBInterfaceDelegate", "AVCaptureControl", "AVCaptureVideoDataOutputSampleBufferDelegate", "AVCaptureViewDelegate",
+    "AVContentKeyRecipient", "AVContentKeySessionDelegate", "AVLegibleMediaOptionsMenuControllerDelegate", "AVMediaOptionsControllerDelegate",
+    "AVPictureInPictureControllerDelegate", "AVPictureInPictureSampleBufferPlaybackDelegate", "AVPlayerItemLegibleOutputPushDelegate", "AVPlayerItemMetadataOutputPushDelegate",
+    "AVPlayerItemOutputPullDelegate", "AVPlayerItemOutputPushDelegate", "AVPlayerItemRenderedLegibleOutputPushDelegate", "AVPlayerViewDelegate",
+    "AVPlayerViewPictureInPictureDelegate", "AVRoutePickerViewDelegate", "AVRoutingPlaybackParticipant", "AXBrailleMapRenderer",
+    "AXCustomContentProvider", "BADownloadManagerDelegate", "BAManagedAssetPackDownloadDelegate", "BAManagedDownloaderExtension",
+    "BEAccessibilityTextMarkerSupport", "BEDragInteractionDelegate", "BEExtensionProcess", "BEScrollViewDelegate",
+    "BETextInput", "BETextInputDelegate", "BETextInteractionDelegate", "CAAction",
+    "CALayerDelegate", "CAMediaTiming", "CAMetalDisplayLinkDelegate", "CAMetalDrawable",
+    "CBCentralManagerDelegate", "CHHapticDeviceCapability", "CHHapticParameterAttributes", "CIFilterConstructor",
+    "CIPlugInRegistration", "CLBodyIdentifiable", "CLLocationPushServiceExtension", "CLSContextProvider",
+    "CMBodyIdentifiable", "CMFallDetectionDelegate", "CMHeadphoneMotionManagerDelegate", "CMIOExtensionDeviceSource",
+    "CMIOExtensionProviderSource", "CMIOExtensionStreamSource", "CMWaterSubmersionManagerDelegate", "CNContactPickerDelegate",
+    "CNKeyDescriptor", "CTAdaptiveImageProviding", "CTQuickSwitchManagerDelegate", "CTSubscriberDelegate",
+    "CTTelephonyNetworkInfoDelegate", "CWEventDelegate", "CXCallDirectoryExtensionContextDelegate", "CXCallObserverDelegate",
+    "DRFileDataProduction", "DRTrackDataProduction", "EAAccessoryDelegate", "FIFinderSync",
+    "FSFileSystemBase", "FSManageableResourceMaintenanceOperations", "FSUnaryFileSystemOperations", "FSVolumeAccessCheckHandler",
+    "FSVolumeAccessCheckOperations", "FSVolumeCommonOperations", "FSVolumeDataCacheHandler", "FSVolumeHandler",
+    "FSVolumeItemDeactivation", "FSVolumeItemDeactivationHandler", "FSVolumeKernelOffloadedIOHandler", "FSVolumeKernelOffloadedIOOperations",
+    "FSVolumeOpenCloseHandler", "FSVolumeOpenCloseOperations", "FSVolumeOperations", "FSVolumePathConfOperations",
+    "FSVolumePreallocateHandler", "FSVolumePreallocateOperations", "FSVolumeReadWriteHandler", "FSVolumeReadWriteOperations",
+    "FSVolumeRenameHandler", "FSVolumeRenameOperations", "FSVolumeSeekRegionHandler", "FSVolumeXattrHandler",
+    "FSVolumeXattrOperations", "GCAxis2DInput", "GCAxisElement", "GCAxisInput",
+    "GCButtonElement", "GCButtonInput", "GCDevice", "GCDevicePhysicalInput",
+    "GCDevicePhysicalInputState", "GCDevicePhysicalInputStateDiff", "GCDirectionPadElement", "GCLinearInput",
+    "GCPhysicalInputElement", "GCPhysicalInputExtents", "GCPhysicalInputSource", "GCPressedStateInput",
+    "GCRelativeInput", "GCSwitchElement", "GCSwitchInput", "GCSwitchPositionInput",
+    "GCTouchedStateInput", "GKAchievementViewControllerDelegate", "GKChallengeEventHandlerDelegate", "GKChallengeListener",
+    "GKChallengesViewControllerDelegate", "GKFriendRequestComposeViewControllerDelegate", "GKGameActivityListener", "GKGameSessionEventListener",
+    "GKGameSessionSharingViewControllerDelegate", "GKLeaderboardViewControllerDelegate", "GKLocalPlayerListener", "GKSavedGameListener",
+    "GKSceneRootNodeType", "GKSessionDelegate", "GKStrategist", "GKTurnBasedEventHandlerDelegate",
+    "GKTurnBasedEventListener", "GKTurnBasedMatchmakerViewControllerDelegate", "GKViewController", "GKVoiceChatClient",
+    "GLKNamedEffect", "ICCameraDeviceDownloadDelegate", "ICDeviceBrowserDelegate", "ICScannerDeviceDelegate",
+    "IKCameraDeviceView", "IKCameraDeviceViewDelegate", "IKDeviceBrowserViewDelegate", "IKFilterCustomUIProvider",
+    "IKImageEditPanelDataSource", "IKScannerDeviceViewDelegate", "IKSlideshowDataSource", "ILMessageFilterCapabilitiesQueryHandling",
+    "ILMessageFilterQueryHandling", "IMKMouseHandling", "IMKServerInput", "IMKServerProxy",
+    "IMKStateSetting", "IMKTextInput", "IMKUnicodeTextInput", "IMVideoDataSource",
+    "INActivateCarSignalIntentHandling", "INAnswerCallIntentHandling", "INAppendToNoteIntentHandling", "INCancelRideIntentHandling",
+    "INCancelWorkoutIntentHandling", "INEditMessageIntentHandling", "INEndWorkoutIntentHandling", "INGetCarLockStatusIntentHandling",
+    "INGetRestaurantGuestIntentHandling", "INGetRideStatusIntentHandling", "INGetRideStatusIntentResponseObserver", "INGetVisualCodeIntentHandling",
+    "INHangUpCallIntentHandling", "INIntentHandlerProviding", "INListCarsIntentHandling", "INListRideOptionsIntentHandling",
+    "INPauseWorkoutIntentHandling", "INResumeWorkoutIntentHandling", "INSaveProfileInCarIntentHandling", "INSearchForAccountsIntentHandling",
+    "INSearchForBillsIntentHandling", "INSearchForMediaIntentHandling", "INSendRideFeedbackIntentHandling", "INSetCarLockStatusIntentHandling",
+    "INSetClimateSettingsInCarIntentHandling", "INSetMessageAttributeIntentHandling", "INShareFocusStatusIntentHandling", "INSpeakable",
+    "INStartAudioCallIntentHandling", "INStartCallIntentHandling", "INStartVideoCallIntentHandling", "INUIAddVoiceShortcutButtonDelegate",
+    "INUIAddVoiceShortcutViewControllerDelegate", "INUIEditVoiceShortcutViewControllerDelegate", "INUnsendMessagesIntentHandling", "IOBluetoothDeviceAsyncCallbacks",
+    "IOBluetoothDeviceInquiryDelegate", "IOBluetoothDevicePairDelegate", "IOBluetoothHandsFreeAudioGatewayDelegate", "IOBluetoothHandsFreeDelegate",
+    "IOBluetoothHandsFreeDeviceDelegate", "IOBluetoothL2CAPChannelDelegate", "IOBluetoothRFCOMMChannelDelegate", "ISyncConflictPropertyType",
+    "ISyncFiltering", "ISyncSessionDriverDataSource", "JRSMenuDelegate", "JRSRemoteLayer",
+    "LAEnvironmentObserver", "MCAdvertiserAssistantDelegate", "MCBrowserViewControllerDelegate", "MCNearbyServiceAdvertiserDelegate",
+    "MCNearbyServiceBrowserDelegate", "MDLAssetResolver", "MDLComponent", "MDLJointAnimation",
+    "MDLNamed", "MDLObjectContainerComponent", "MEComposeSessionHandler", "MEContentBlocker",
+    "MEExtension", "MEFormatReader", "MEFormatReaderExtension", "MEMessageActionHandler",
+    "MEMessageDecoder", "MEMessageEncoder", "MEMessageSecurityHandler", "MERAWProcessor",
+    "MERAWProcessorExtension", "MESampleCursor", "METrackReader", "MEVideoDecoder",
+    "MEVideoDecoderExtension", "MKAnnotation", "MKGeoJSONObject", "MKLocalSearchCompleterDelegate",
+    "MKLookAroundViewControllerDelegate", "MKMapItemDetailViewControllerDelegate", "MKOverlay", "MLBatchProvider",
+    "MLComputeDeviceProtocol", "MLCustomLayer", "MLCustomModel", "MLFeatureProvider",
+    "MLWritable", "MPMediaPickerControllerDelegate", "MPMediaPlayback", "MPNowPlayingSessionDelegate",
+    "MPPlayableContentDataSource", "MPPlayableContentDelegate", "MPSCNNConvolutionDataSource", "MPSCNNGroupNormalizationDataSource",
+    "MPSDeviceProvider", "MPSHeapProvider", "MTKViewDelegate", "MTL4Archive",
+    "MTL4ArgumentTable", "MTL4BinaryFunction", "MTL4CommandAllocator", "MTL4CommandBuffer",
+    "MTL4CommandQueue", "MTL4CommitFeedback", "MTL4Compiler", "MTL4CompilerTask",
+    "MTL4CounterHeap", "MTL4FXFrameInterpolator", "MTL4FXSpatialScaler", "MTL4FXTemporalDenoisedScaler",
+    "MTL4FXTemporalScaler", "MTL4MachineLearningCommandEncoder", "MTL4MachineLearningPipelineState", "MTL4PipelineDataSetSerializer",
+    "MTLAccelerationStructure", "MTLAllocation", "MTLArgumentEncoder", "MTLBinaryArchive",
+    "MTLBinding", "MTLBlitCommandEncoder", "MTLBuffer", "MTLBufferBinding",
+    "MTLCaptureScope", "MTLCommandBuffer", "MTLCommandQueue", "MTLComputeCommandEncoder",
+    "MTLComputePipelineState", "MTLDepthStencilState", "MTLDevice", "MTLDrawable",
+    "MTLDynamicLibrary", "MTLEvent", "MTLFXFrameInterpolatableScaler", "MTLFXFrameInterpolator",
+    "MTLFXFrameInterpolatorBase", "MTLFXTemporalDenoisedScaler", "MTLFXTemporalScaler", "MTLFXTemporalScalerBase",
+    "MTLFence", "MTLFunction", "MTLFunctionHandle", "MTLFunctionLog",
+    "MTLFunctionLogDebugLocation", "MTLHeap", "MTLIOCommandQueue", "MTLIOFileHandle",
+    "MTLIndirectCommandBuffer", "MTLIndirectComputeCommandEncoder", "MTLIndirectRenderCommandEncoder", "MTLIntersectionFunctionTable",
+    "MTLLibrary", "MTLLogContainer", "MTLLogState", "MTLObjectPayloadBinding",
+    "MTLParallelRenderCommandEncoder", "MTLRasterizationRateMap", "MTLRenderCommandEncoder", "MTLRenderPipelineState",
+    "MTLResidencySet", "MTLResource", "MTLResourceStateCommandEncoder", "MTLResourceViewPool",
+    "MTLSamplerState", "MTLSharedEvent", "MTLTensorBinding", "MTLTexture",
+    "MTLTextureBinding", "MTLTextureViewPool", "MTLThreadgroupBinding", "MTLVisibleFunctionTable",
+    "MTRCommissionableBrowserDelegate", "MTRKeypair", "MTRPersistentStorageDelegate", "MTRStorage",
+    "MTRXPCClientProtocol", "MTRXPCClientProtocol_MTRDevice", "MTRXPCClientProtocol_MTRDeviceController", "MXMetricManagerSubscriber",
+    "NCWidgetListViewDelegate", "NCWidgetProviding", "NCWidgetSearchViewDelegate", "NEAppPushDelegate",
+    "NIBodyIdentifiable", "NIDeviceCapability", "NSAccessibility", "NSAccessibilityButton",
+    "NSAccessibilityCheckBox", "NSAccessibilityContainsTransientUI", "NSAccessibilityCustomRotorItemLoadDelegate", "NSAccessibilityCustomRotorItemSearchDelegate",
+    "NSAccessibilityElement", "NSAccessibilityGroup", "NSAccessibilityImage", "NSAccessibilityLayoutArea",
+    "NSAccessibilityLayoutItem", "NSAccessibilityList", "NSAccessibilityNavigableStaticText", "NSAccessibilityOutline",
+    "NSAccessibilityProgressIndicator", "NSAccessibilityRadioButton", "NSAccessibilityRow", "NSAccessibilitySlider",
+    "NSAccessibilityStaticText", "NSAccessibilityStepper", "NSAccessibilitySwitch", "NSAccessibilityTable",
+    "NSAlertDelegate", "NSAlignmentFeedbackToken", "NSAnimatablePropertyContainer", "NSAnimationDelegate",
+    "NSAppearanceCustomization", "NSApplicationDelegate", "NSBrowserDelegate", "NSCandidateListTouchBarItemDelegate",
+    "NSChangeSpelling", "NSCloudSharingServiceDelegate", "NSCloudSharingValidation", "NSCoding",
+    "NSCollectionLayoutContainer", "NSCollectionLayoutEnvironment", "NSCollectionLayoutVisibleItem", "NSCollectionViewDataSource",
+    "NSCollectionViewDelegate", "NSCollectionViewDelegateFlowLayout", "NSCollectionViewElement", "NSCollectionViewPrefetching",
+    "NSCollectionViewSectionHeaderView", "NSColorChanging", "NSColorPickingCustom", "NSColorPickingDefault",
+    "NSComboBoxCellDataSource", "NSComboBoxDataSource", "NSComboBoxDelegate", "NSConnectionDelegate",
+    "NSControlTextEditingDelegate", "NSCopying", "NSDatePickerCellDelegate", "NSDiscardableContent",
+    "NSDockTilePlugIn", "NSDraggingDestination", "NSDraggingInfo", "NSDraggingSource",
+    "NSDrawerDelegate", "NSEditor", "NSEditorRegistration", "NSExtensionRequestHandling",
+    "NSFastEnumeration", "NSFileManagerDelegate", "NSFilePresenter", "NSFilePromiseProviderDelegate",
+    "NSFileProviderItemDecorating", "NSFileProviderServiceSource", "NSFontChanging", "NSGestureRecognizerDelegate",
+    "NSGlyphStorage", "NSHapticFeedbackPerformer", "NSIgnoreMisspelledWords", "NSImageDelegate",
+    "NSInputServerMouseTracker", "NSInputServiceProvider", "NSKeyedArchiverDelegate", "NSKeyedUnarchiverDelegate",
+    "NSLayoutManagerDelegate", "NSLocking", "NSMachPortDelegate", "NSMatrixDelegate",
+    "NSMenuDelegate", "NSMenuItem", "NSMenuItemValidation", "NSMutableCopying",
+    "NSNetServiceBrowserDelegate", "NSNetServiceDelegate", "NSObject", "NSOpenSavePanelDelegate",
+    "NSOutlineViewDataSource", "NSOutlineViewDelegate", "NSPageControllerDelegate", "NSPasteboardItemDataProvider",
+    "NSPasteboardReading", "NSPasteboardTypeOwner", "NSPasteboardWriting", "NSPathCellDelegate",
+    "NSPathControlDelegate", "NSPersistentStoreCoordinatorSyncing", "NSPopoverDelegate", "NSPortDelegate",
+    "NSPredicateValidating", "NSPreviewRepresentableActivityItem", "NSPrintPanelAccessorizing", "NSProgressReporting",
+    "NSRuleEditorDelegate", "NSScrubberDataSource", "NSScrubberDelegate", "NSScrubberFlowLayoutDelegate",
+    "NSSearchFieldDelegate", "NSSecureCoding", "NSSeguePerforming", "NSServicesMenuRequestor",
+    "NSSharingServiceDelegate", "NSSharingServicePickerDelegate", "NSSharingServicePickerToolbarItemDelegate", "NSSharingServicePickerTouchBarItemDelegate",
+    "NSSoundDelegate", "NSSpeechRecognizerDelegate", "NSSpeechSynthesizerDelegate", "NSSpellServerDelegate",
+    "NSSplitViewDelegate", "NSSpringLoadingDestination", "NSStackViewDelegate", "NSStandardKeyBindingResponding",
+    "NSStatusItemExpandedInterfaceDelegate", "NSStreamDelegate", "NSTabViewDelegate", "NSTableViewDataSource",
+    "NSTableViewDelegate", "NSTextAttachmentCell", "NSTextAttachmentContainer", "NSTextAttachmentLayout",
+    "NSTextCheckingClient", "NSTextContent", "NSTextContentManagerDelegate", "NSTextContentStorageDelegate",
+    "NSTextDelegate", "NSTextElementProvider", "NSTextFieldDelegate", "NSTextFinderBarContainer",
+    "NSTextFinderClient", "NSTextInput", "NSTextInputClient", "NSTextInputTraits",
+    "NSTextLayoutManagerDelegate", "NSTextLayoutOrientationProvider", "NSTextLocation", "NSTextSelectionDataSource",
+    "NSTextSelectionManagerDelegate", "NSTextStorageDelegate", "NSTextStorageObserving", "NSTextViewDelegate",
+    "NSTextViewportLayoutControllerDelegate", "NSTextViewportRenderingSurface", "NSTextViewportRenderingSurfaceKey", "NSTokenFieldCellDelegate",
+    "NSTokenFieldDelegate", "NSToolbarDelegate", "NSToolbarItemValidation", "NSTouchBarDelegate",
+    "NSTouchBarProvider", "NSURLDownloadDelegate", "NSURLHandleClient", "NSURLSessionDataDelegate",
+    "NSURLSessionDelegate", "NSURLSessionTaskDelegate", "NSUserActivityRestoring", "NSUserInterfaceCompression",
+    "NSUserInterfaceItemIdentification", "NSUserInterfaceItemSearching", "NSUserInterfaceValidations", "NSUserNotificationCenterDelegate",
+    "NSValidatedToolbarItem", "NSValidatedUserInterfaceItem", "NSViewContentSelectionInfo", "NSViewControllerPresentationAnimator",
+    "NSViewLayerContentScaleDelegate", "NSViewToolTipOwner", "NSWindowDelegate", "NSWindowRestoration",
+    "NSWritingToolsCoordinatorDelegate", "NSXMLParserDelegate", "NSXPCListenerDelegate", "ODQueryDelegate",
+    "OSLogEntryFromProcess", "OSLogEntryWithPayload", "OSSystemExtensionRequestDelegate", "OSSystemExtensionsWorkspaceObserver",
+    "OS_OBJECT_CLASS", "PDEPanel", "PDEPlugIn", "PDEPlugInCallbackProtocol",
+    "PDFPageOverlayViewProvider", "PGDevice", "PGDisplay", "PHContentEditingController",
+    "PHProjectExtensionController", "PHProjectTypeDescriptionDataSource", "PHProjectTypeDescriptionInvalidator", "PHSharedAlbumCustomizationViewControllerDelegate",
+    "PHSharedAlbumPostingViewControllerDelegate", "PKAddPassesViewControllerDelegate", "PKAddPaymentPassViewControllerDelegate", "PKAddSecureElementPassViewControllerDelegate",
+    "PKIdentityDocumentDescriptor", "PKIssuerProvisioningExtensionAuthorizationProviding", "PKPayLaterViewDelegate", "PKPaymentAuthorizationControllerDelegate",
+    "PKPaymentAuthorizationViewControllerDelegate", "PKPaymentInformationRequestHandling", "PKPushRegistryDelegate", "PKShareSecureElementPassViewControllerDelegate",
+    "PKVehicleConnectionDelegate", "QCCompositionRenderer", "QCPlugInContext", "QCPlugInInputImageSource",
+    "QCPlugInOutputImageProvider", "QLPreviewItem", "QLPreviewPanelDataSource", "QLPreviewPanelDelegate",
+    "RPPreviewViewControllerDelegate", "SACrashDetectionDelegate", "SAEmergencyResponseDelegate", "SBApplicationDelegate",
+    "SCClipBufferingOutputDelegate", "SCNBoundingVolume", "SCNBufferStream", "SCNCameraControlConfiguration",
+    "SCNNodeRendererDelegate", "SCNProgramDelegate", "SCNSceneExportDelegate", "SCNSceneRenderer",
+    "SCNSceneRendererDelegate", "SCNShadable", "SCRecordingEditorDelegate", "SCStreamDelegate",
+    "SCStreamOutput", "SKDownloaderExtension", "SKOverlayDelegate", "SKProductsRequestDelegate",
+    "SKRequestDelegate", "SKStoreProductViewControllerDelegate", "SNRequest", "SNResult",
+    "SNResultsObserving", "SWCollaborationActionHandler", "SWCollaborationViewDelegate", "SWHighlightEvent",
+    "UNUserNotificationCenterDelegate", "VNFaceObservationAccepting", "VNRequestProgressProviding", "VNRequestRevisionProviding",
+    "VTFrameProcessorConfiguration", "VTFrameProcessorParameters", "VZCustomVirtioDeviceConfigurationDelegate", "VZCustomVirtioDeviceDelegate",
+    "VZGraphicsDisplayObserver", "VZNetworkBlockDeviceStorageDeviceAttachmentDelegate", "VZUSBControllerDelegate", "VZUSBDevice",
+    "VZUSBDeviceConfiguration", "VZVirtioConsoleDeviceDelegate", "VZVirtioSocketListenerDelegate", "VZVirtualMachineDelegate",
+    "WKNavigationDelegate", "WKScriptMessageHandler", "WKUIDelegate",
+];
+
+static STANDARD_PROTOCOLS_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub fn ensure_standard_protocols_registered() {
+    STANDARD_PROTOCOLS_INIT.get_or_init(|| {
+        let mut storage = PROTOCOL_STORAGE.lock().unwrap();
+        let smap = storage.get_or_insert_with(HashMap::new);
+        let mut by_name = PROTOCOL_BY_NAME.lock().unwrap();
+        let nmap = by_name.get_or_insert_with(HashMap::new);
+        for &pname in XCODE27_STANDARD_PROTOCOLS {
+            if nmap.contains_key(pname) {
+                continue;
+            }
+            let proto_ptr = Box::into_raw(Box::new(0u64)) as usize;
+            let cname = CString::new(pname).unwrap_or_else(|_| CString::new("").unwrap());
+            smap.insert(
+                proto_ptr,
+                RuntimeProtocol {
+                    name: cname,
+                    methods: Vec::new(),
+                    properties: Vec::new(),
+                    inherited: Vec::new(),
+                },
+            );
+            nmap.insert(pname.to_string(), proto_ptr);
+        }
+    });
+}
+
+pub fn lookup_protocol(name: *const c_char) -> *const c_void {
+    if name.is_null() {
+        return core::ptr::null();
+    }
+    ensure_standard_protocols_registered();
+    let pname = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    PROTOCOL_BY_NAME
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(pname.as_ref()).copied())
+        .map(|p| p as *const c_void)
+        .unwrap_or(core::ptr::null())
+}
+
+pub fn get_protocol_name(proto: *const c_void) -> *const c_char {
+    if proto.is_null() {
+        return c"".as_ptr();
+    }
+    ensure_standard_protocols_registered();
+    PROTOCOL_STORAGE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(proto as usize)).map(|p| p.name.as_ptr()))
+        .unwrap_or(c"".as_ptr())
+}
+
+pub fn protocol_conforms_to_protocol(p1: *const c_void, p2: *const c_void) -> u8 {
+    if p1.is_null() || p2.is_null() {
+        return 0;
+    }
+    if darwin_protocol_is_equal(p1, p2) {
+        return 1;
+    }
+    let g = PROTOCOL_STORAGE.lock().unwrap();
+    let Some(map) = g.as_ref() else { return 0 };
+    let mut stack = vec![p1 as usize];
+    let mut visited = std::collections::HashSet::new();
+    let target = p2 as usize;
+    let target_name = map.get(&target).map(|p| p.name.as_bytes());
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) { continue; }
+        if cur == target { return 1; }
+        if let Some(rp) = map.get(&cur) {
+            if target_name.is_some_and(|tn| rp.name.as_bytes() == tn) {
+                return 1;
+            }
+            for &inh in &rp.inherited {
+                stack.push(inh);
+            }
+        }
+    }
+    0
+}
+
+pub fn class_conforms_to_protocol(cls: *const c_void, proto: *const c_void) -> u8 {
+    if cls.is_null() || proto.is_null() {
+        return 0;
+    }
+    ensure_standard_protocols_registered();
+    let nsobj_proto = lookup_protocol(c"NSObject".as_ptr());
+    if !nsobj_proto.is_null() && darwin_protocol_is_equal(proto, nsobj_proto) {
+        return 1;
+    }
+    let adopted: Vec<usize> = CLASS_PROTOCOLS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(cls as usize)).cloned())
+        .unwrap_or_default();
+    for p in adopted {
+        if protocol_conforms_to_protocol(p as *const c_void, proto) != 0 {
+            return 1;
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,5 +1885,46 @@ mod tests {
         darwin_nx_map_remove(tbl, 0x1111 as *const c_void);
         assert_eq!(darwin_nx_count_table(tbl), 0);
         darwin_nx_free_table(tbl);
+    }
+
+    #[test]
+    fn xcode27_standard_objc_protocols_lookup_and_conformance() {
+        ensure_standard_protocols_registered();
+        assert!(XCODE27_STANDARD_PROTOCOLS.len() >= 600);
+        for name in [
+            c"NSObject",
+            c"NSCopying",
+            c"NSCoding",
+            c"NSSecureCoding",
+            c"NSOutlineViewDataSource",
+            c"NSOutlineViewDelegate",
+            c"NSApplicationDelegate",
+            c"NSWindowDelegate",
+            c"CALayerDelegate",
+            c"MTLDevice",
+            c"WKNavigationDelegate",
+        ] {
+            let p = lookup_protocol(name.as_ptr());
+            assert!(!p.is_null(), "protocol {:?} should resolve", name);
+            assert_eq!(unsafe { CStr::from_ptr(get_protocol_name(p)) }, name);
+        }
+        let dummy_cls = 0x7600_0020usize as *mut c_void;
+        let p_nsobj = lookup_protocol(c"NSObject".as_ptr());
+        let p_copy = lookup_protocol(c"NSCopying".as_ptr());
+        assert_eq!(class_conforms_to_protocol(dummy_cls, p_nsobj), 1);
+        assert_eq!(class_conforms_to_protocol(dummy_cls, p_copy), 0);
+        assert!(darwin_class_add_protocol(dummy_cls, p_copy as *mut c_void));
+        assert_eq!(class_conforms_to_protocol(dummy_cls, p_copy), 1);
+
+        let mut total: c_uint = 0;
+        let list = darwin_objc_copy_protocol_list(&mut total);
+        assert!(!list.is_null());
+        assert!(total as usize >= 600);
+        unsafe {
+            unsafe extern "C" {
+                fn free(ptr: *mut c_void);
+            }
+            free(list as *mut c_void);
+        }
     }
 }

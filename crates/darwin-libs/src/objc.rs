@@ -3953,6 +3953,12 @@ struct OutlineRowDisplay {
     duration: String,
     post_wait: String,
     is_group: bool,
+    q_type: String,
+    notes: String,
+    continue_mode: usize,
+    armed: bool,
+    flagged: bool,
+    auto_load: bool,
 }
 static OUTLINE_ROW_ITEMS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 static OUTLINE_ROW_DISPLAY: Mutex<Option<HashMap<usize, Vec<OutlineRowDisplay>>>> = Mutex::new(None);
@@ -4071,6 +4077,7 @@ enum InspectorField {
 }
 
 /// Active Cue Inspector field being edited: `(nswin, live_tv, cue_ptr, field, buffer)`.
+static INSPECTOR_ACTIVE_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static INSPECTOR_ACTIVE_FIELD: Mutex<Option<(usize, usize, usize, InspectorField, String)>> =
     Mutex::new(None);
 
@@ -4163,6 +4170,7 @@ fn draw_qlab_cue_inspector(
     if irw < 260 || irh < 90 {
         return;
     }
+    let active_tab = INSPECTOR_ACTIVE_TAB.load(Ordering::Relaxed).min(3);
     // Tab bar (Basics | Triggers | Mode | Timeline) with centered labels
     let tab_h = 26;
     fill_rect_bgra(pixels, w, h, irx, iry, irw, tab_h, [0x26, 0x24, 0x24, 0xFF]);
@@ -4171,11 +4179,11 @@ fn draw_qlab_cue_inspector(
     let mut tx = irx + 6;
     for (idx, tab) in tabs.iter().enumerate() {
         let tw = 66;
-        if idx == 0 {
+        if idx == active_tab {
             fill_rect_bgra(pixels, w, h, tx, iry + 2, tw, tab_h - 2, [0x36, 0x33, 0x33, 0xFF]);
             stroke_rect_bgra(pixels, w, h, tx, iry + 2, tw, tab_h - 1, [0x4E, 0x4A, 0x4A, 0xFF]);
         }
-        let tcol = if idx == 0 { [0xF2, 0xF2, 0xF5, 0xFF] } else { [0xA4, 0xA0, 0xA0, 0xFF] };
+        let tcol = if idx == active_tab { [0xF2, 0xF2, 0xF5, 0xFF] } else { [0xA4, 0xA0, 0xA0, 0xFF] };
         let lw = darwin_gui::coretext::measure_text_px(12.0, tab);
         darwin_gui::coretext::draw_text_bgra(pixels, w, h, tx + (tw - lw) / 2, iry + 17, 12.0, tcol, tab);
         tx += tw + 4;
@@ -4193,15 +4201,74 @@ fn draw_qlab_cue_inspector(
     let focus_bdr = [0xFF, 0x84, 0x0A, 0xFF]; // macOS #0A84FF in BGRA
     let box_h = 22;
 
-    // Left column: right-aligned labels + 22px vertically centered input boxes
+    if active_tab == 1 {
+        // Triggers tab
+        let items = [
+            ("Hotkey Trigger:", "None"),
+            ("MIDI Trigger:", "Disabled"),
+            ("Wall Clock Trigger:", "Disabled"),
+            ("Second Trigger:", "Does nothing"),
+        ];
+        for (i, (k, v)) in items.iter().enumerate() {
+            let fy = body_y + (i as i32) * 28;
+            if fy + 22 > iry + irh - 4 { break; }
+            let lw = darwin_gui::coretext::measure_text_px(11.5, k);
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, (irx + 150 - lw).max(irx + 8), fy + 15, 11.5, lbl_col, k);
+            fill_rect_bgra(pixels, w, h, irx + 158, fy, 180, box_h, box_fill);
+            stroke_rect_bgra(pixels, w, h, irx + 158, fy, 180, box_h, box_bdr);
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 166, fy + 15, 11.5, val_col, v);
+        }
+        return;
+    } else if active_tab == 2 {
+        // Mode tab
+        let qt = if cue.q_type.is_empty() { "Cue" } else { cue.q_type.as_str() };
+        let hdr = format!("{qt} Mode — Cue {}", cue.number);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 16, body_y + 15, 12.5, val_col, &hdr);
+        let opts = if cue.is_group {
+            ["List (playlist)", "Timeline — Start all children simultaneously", "Start first child and enter into group", "Start random child"]
+        } else {
+            ["Standard playback", "Loop infinitely", "Fade and stop others", "Hold at end"]
+        };
+        for (i, opt) in opts.iter().enumerate() {
+            let fy = body_y + 28 + (i as i32) * 24;
+            if fy + 18 > iry + irh - 4 { break; }
+            fill_rect_bgra(pixels, w, h, irx + 18, fy + 3, 12, 12, if i == 0 { [0xFF, 0x84, 0x0A, 0xFF] } else { box_fill });
+            stroke_rect_bgra(pixels, w, h, irx + 18, fy + 3, 12, 12, box_bdr);
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 38, fy + 14, 11.5, val_col, opt);
+        }
+        return;
+    } else if active_tab == 3 {
+        // Timeline tab
+        let hdr = format!("Timeline — Cue {} ({})", cue.number, if cue.name.is_empty() { "Untitled" } else { cue.name.as_str() });
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 16, body_y + 15, 12.0, val_col, &hdr);
+        let bar_y = body_y + 30;
+        let bar_w = (irw - 32).max(120);
+        fill_rect_bgra(pixels, w, h, irx + 16, bar_y, bar_w, 34, box_fill);
+        stroke_rect_bgra(pixels, w, h, irx + 16, bar_y, bar_w, 34, box_bdr);
+        let seg_w = (bar_w / 3).max(40);
+        fill_rect_bgra(pixels, w, h, irx + 18, bar_y + 4, seg_w - 4, 26, [0x60, 0x42, 0x26, 0xFF]);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 24, bar_y + 21, 11.0, val_col, &format!("Pre {}", cue.pre_wait));
+        fill_rect_bgra(pixels, w, h, irx + 18 + seg_w, bar_y + 4, seg_w - 4, 26, [0x38, 0x7A, 0x38, 0xFF]);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 24 + seg_w, bar_y + 21, 11.0, val_col, &format!("Action {}", cue.duration));
+        fill_rect_bgra(pixels, w, h, irx + 18 + seg_w * 2, bar_y + 4, (bar_w - seg_w * 2 - 4).max(30), 26, [0x70, 0x36, 0x6A, 0xFF]);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 24 + seg_w * 2, bar_y + 21, 11.0, val_col, &format!("Post {}", cue.post_wait));
+        return;
+    }
+
+    // Tab 0: Basics
     let bx = irx + 78;
-    let bw = 112;
+    let bw = 120;
+    let continue_lbl = match cue.continue_mode {
+        1 => "Auto-continue  v",
+        2 => "Auto-follow    v",
+        _ => "Do not continue v",
+    };
     let left_fields: [(&str, Option<InspectorField>, &str); 5] = [
         ("Number:", Some(InspectorField::Number), cue.number.as_str()),
         ("Duration:", Some(InspectorField::Duration), cue.duration.as_str()),
         ("Pre-Wait:", Some(InspectorField::PreWait), cue.pre_wait.as_str()),
         ("Post-Wait:", Some(InspectorField::PostWait), cue.post_wait.as_str()),
-        ("Continue:", None, "Do not continue"),
+        ("Continue:", None, continue_lbl),
     ];
     for (i, (label, fld, val)) in left_fields.iter().enumerate() {
         let fy = body_y + (i as i32) * 26;
@@ -4216,7 +4283,8 @@ fn draw_qlab_cue_inspector(
         };
         let lw = darwin_gui::coretext::measure_text_px(11.5, label);
         darwin_gui::coretext::draw_text_bgra(pixels, w, h, (bx - 8 - lw).max(irx + 4), fy + 15, 11.5, lbl_col, label);
-        fill_rect_bgra(pixels, w, h, bx, fy, bw, box_h, box_fill);
+        let bg = if fld.is_none() { [0x34, 0x31, 0x31, 0xFF] } else { box_fill };
+        fill_rect_bgra(pixels, w, h, bx, fy, bw, box_h, bg);
         stroke_rect_bgra(pixels, w, h, bx, fy, bw, box_h, if is_foc { focus_bdr } else { box_bdr });
         darwin_gui::coretext::draw_text_bgra(pixels, w, h, bx + 8, fy + 15, 11.5, val_col, disp);
         if is_foc {
@@ -4226,9 +4294,9 @@ fn draw_qlab_cue_inspector(
         }
     }
 
-    // Middle column: Name, Target, Notes (right-aligned labels to box_x - 8)
-    let mx = irx + 208;
-    let mw = (irw - 390).max(160);
+    // Middle column: Name, Target, Notes
+    let mx = irx + 216;
+    let mw = (irw - 398).max(160);
     let mbox_x = mx + 46;
     let mbox_w = mw - 46;
     if mx + mw < irx + irw - 40 {
@@ -4267,9 +4335,15 @@ fn draw_qlab_cue_inspector(
             darwin_gui::coretext::draw_text_bgra(pixels, w, h, (mbox_x - 8 - nolw).max(mx), ny + 15, 11.5, lbl_col, "Notes:");
             fill_rect_bgra(pixels, w, h, mbox_x, ny, mbox_w, nh, box_fill);
             stroke_rect_bgra(pixels, w, h, mbox_x, ny, mbox_w, nh, if notes_foc { focus_bdr } else { box_bdr });
-            if notes_foc {
-                let nb = active_edit.as_ref().map(|(_, _, _, _, b)| b.as_str()).unwrap_or("");
+            let nb = if notes_foc {
+                active_edit.as_ref().map(|(_, _, _, _, b)| b.as_str()).unwrap_or("")
+            } else {
+                cue.notes.as_str()
+            };
+            if !nb.is_empty() {
                 darwin_gui::coretext::draw_text_bgra(pixels, w, h, mbox_x + 8, ny + 16, 11.5, val_col, nb);
+            }
+            if notes_foc {
                 let tw = darwin_gui::coretext::measure_text_px(11.5, nb);
                 let cx = (mbox_x + 8 + tw).min(mbox_x + mbox_w - 4);
                 fill_rect_bgra(pixels, w, h, cx, ny + 4, 1, 14, [0xF4, 0xF4, 0xF8, 0xFF]);
@@ -4277,14 +4351,14 @@ fn draw_qlab_cue_inspector(
         }
     }
 
-    // Right column: right-aligned labels + checkboxes
+    // Right column: right-aligned labels + live checkboxes
     let cbx = irx + irw - 28;
     if cbx - 120 >= mx + mw + 8 {
         let checks = [
             ("Color:", false),
-            ("Flagged:", false),
-            ("Auto-load:", false),
-            ("Armed:", true),
+            ("Flagged:", cue.flagged),
+            ("Auto-load:", cue.auto_load),
+            ("Armed:", cue.armed),
             ("Skip if disarmed:", false),
         ];
         for (i, (label, checked)) in checks.iter().enumerate() {
@@ -4294,7 +4368,7 @@ fn draw_qlab_cue_inspector(
             }
             let lw = darwin_gui::coretext::measure_text_px(11.5, label);
             darwin_gui::coretext::draw_text_bgra(pixels, w, h, cbx - 8 - lw, cy + 13, 11.5, lbl_col, label);
-            fill_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, if *checked { [0xE0, 0x7A, 0x20, 0xFF] } else { box_fill });
+            fill_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, if *checked { [0xFF, 0x84, 0x0A, 0xFF] } else { box_fill });
             stroke_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, box_bdr);
         }
     }
@@ -4325,6 +4399,11 @@ fn reload_outline_view_rows(tv: usize) -> bool {
                 let pre_w = read_guest_f64_prop(item, c"preWait");
                 let dur = read_guest_f64_prop(item, c"duration");
                 let post_w = read_guest_f64_prop(item, c"postWait");
+                let qnotes = read_guest_string_prop(item, c"notes");
+                let cmode = (msg_send0(item as *mut c_void, c"continueMode") as usize).min(2);
+                let armed = (msg_send0(item as *mut c_void, c"armed") as usize & 0xff) != 0;
+                let flagged = (msg_send0(item as *mut c_void, c"flagged") as usize & 0xff) != 0;
+                let auto_load = (msg_send0(item as *mut c_void, c"autoLoad") as usize & 0xff) != 0;
                 rows.push(OutlineRowDisplay {
                     number: if qnum.is_empty() { format!("{}", i + 1) } else { qnum },
                     name: qname,
@@ -4333,6 +4412,12 @@ fn reload_outline_view_rows(tv: usize) -> bool {
                     duration: format_cue_time(dur),
                     post_wait: format_cue_time(post_w),
                     is_group: qtype.eq_ignore_ascii_case("Group"),
+                    q_type: qtype,
+                    notes: qnotes,
+                    continue_mode: cmode,
+                    armed,
+                    flagged,
+                    auto_load,
                 });
             }
             let count = items.len();
@@ -4424,6 +4509,12 @@ fn reload_outline_view_rows(tv: usize) -> bool {
                 duration: format_cue_time(dur),
                 post_wait: format_cue_time(post_w),
                 is_group: qtype.eq_ignore_ascii_case("Group"),
+                q_type: qtype,
+                notes: String::new(),
+                continue_mode: 0,
+                armed: true,
+                flagged: false,
+                auto_load: false,
             });
         }
     }
@@ -7064,6 +7155,7 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
                     .insert(target_tv, row as isize);
+                *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
                 let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
                 INDEX_SETS
                     .lock()
@@ -8194,8 +8286,85 @@ pub fn pump_x11_events() -> usize {
                         let body_y = iry + 26 + 10;
                         let irw = frame.size.width as i32;
                         let irh = ((frame.size.height as i32) - 34 - iry).max(48);
-                        let mx = 208;
-                        let mw = (irw - 390).max(160);
+                        let mx = 216;
+                        let mw = (irw - 398).max(160);
+                        // 1) Inspector tab clicks (Basics | Triggers | Mode | Timeline)
+                        if y >= iry && y <= iry + 26 {
+                            let mut tx = 6;
+                            for tidx in 0..4usize {
+                                if x >= tx && x <= tx + 66 {
+                                    INSPECTOR_ACTIVE_TAB.store(tidx, Ordering::Relaxed);
+                                    *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
+                                    mark_window_dirty(nswin);
+                                    break;
+                                }
+                                tx += 70;
+                            }
+                            continue;
+                        }
+                        let active_tab = INSPECTOR_ACTIVE_TAB.load(Ordering::Relaxed).min(3);
+                        let sr_tmp = TABLE_SELECTED_ROW
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|sm| sm.get(&live_tv).copied())
+                            .filter(|&r| r >= 0 && (r as usize) < rows.len())
+                            .unwrap_or((rows.len() - 1) as isize) as usize;
+                        let cue_ptr_tmp = active_selected_cue_ptr(live_tv);
+                        if active_tab == 0 && cue_ptr_tmp != 0 && is_valid_ptr(cue_ptr_tmp) {
+                            // 2) Continue popup selector click -> cycles Do not continue -> Auto-continue -> Auto-follow
+                            if y >= body_y + 104 && y <= body_y + 128 && x >= 78 && x <= 198 {
+                                let next_mode = (rows.get(sr_tmp).map(|c| c.continue_mode).unwrap_or(0) + 1) % 3;
+                                let sel = sel_register_name(c"setContinueMode:".as_ptr());
+                                let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                if imp != 0 {
+                                    let f: extern "C" fn(*mut c_void, *const c_char, usize) =
+                                        unsafe { core::mem::transmute(imp) };
+                                    f(cue_ptr_tmp as *mut c_void, sel, next_mode);
+                                }
+                                let _ = reload_outline_view_rows(live_tv);
+                                mark_window_dirty(nswin);
+                                continue;
+                            }
+                            // 3) Checkboxes (Flagged, Auto-load, Armed)
+                            let cbx = irw - 28;
+                            if x >= cbx - 6 && x <= cbx + 18 {
+                                let mut handled_cb = false;
+                                if y >= body_y + 24 && y <= body_y + 44 {
+                                    let nv = !rows.get(sr_tmp).map(|c| c.flagged).unwrap_or(false);
+                                    let sel = sel_register_name(c"setFlagged:".as_ptr());
+                                    let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                    if imp != 0 {
+                                        let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
+                                        f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
+                                    }
+                                    handled_cb = true;
+                                } else if y >= body_y + 48 && y <= body_y + 68 {
+                                    let nv = !rows.get(sr_tmp).map(|c| c.auto_load).unwrap_or(false);
+                                    let sel = sel_register_name(c"setAutoLoad:".as_ptr());
+                                    let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                    if imp != 0 {
+                                        let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
+                                        f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
+                                    }
+                                    handled_cb = true;
+                                } else if y >= body_y + 72 && y <= body_y + 92 {
+                                    let nv = !rows.get(sr_tmp).map(|c| c.armed).unwrap_or(true);
+                                    let sel = sel_register_name(c"setArmed:".as_ptr());
+                                    let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                    if imp != 0 {
+                                        let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
+                                        f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
+                                    }
+                                    handled_cb = true;
+                                }
+                                if handled_cb {
+                                    let _ = reload_outline_view_rows(live_tv);
+                                    mark_window_dirty(nswin);
+                                    continue;
+                                }
+                            }
+                        }
                         let sr = TABLE_SELECTED_ROW
                             .lock()
                             .unwrap()
@@ -8205,17 +8374,19 @@ pub fn pump_x11_events() -> usize {
                             .unwrap_or((rows.len() - 1) as isize) as usize;
                         let cue = rows.get(sr);
                         let cue_ptr = active_selected_cue_ptr(live_tv);
-                        let hit_field: Option<(InspectorField, String)> = if y >= body_y && y <= body_y + 22 && x >= mx + 46 && x <= mx + mw {
+                        let hit_field: Option<(InspectorField, String)> = if active_tab != 0 {
+                            None
+                        } else if y >= body_y && y <= body_y + 22 && x >= mx + 46 && x <= mx + mw {
                             let cur = cue.map(|c| c.name.as_str()).unwrap_or("");
                             let init = if cur.starts_with("(Untitled") { String::new() } else { cur.to_string() };
                             Some((InspectorField::Name, init))
-                        } else if y >= body_y && y <= body_y + 22 && x >= 78 && x <= 190 {
+                        } else if y >= body_y && y <= body_y + 22 && x >= 78 && x <= 198 {
                             Some((InspectorField::Number, cue.map(|c| c.number.clone()).unwrap_or_default()))
-                        } else if y >= body_y + 26 && y <= body_y + 48 && x >= 78 && x <= 190 {
+                        } else if y >= body_y + 26 && y <= body_y + 48 && x >= 78 && x <= 198 {
                             Some((InspectorField::Duration, cue.map(|c| c.duration.clone()).unwrap_or_default()))
-                        } else if y >= body_y + 52 && y <= body_y + 74 && x >= 78 && x <= 190 {
+                        } else if y >= body_y + 52 && y <= body_y + 74 && x >= 78 && x <= 198 {
                             Some((InspectorField::PreWait, cue.map(|c| c.pre_wait.clone()).unwrap_or_default()))
-                        } else if y >= body_y + 78 && y <= body_y + 100 && x >= 78 && x <= 190 {
+                        } else if y >= body_y + 78 && y <= body_y + 100 && x >= 78 && x <= 198 {
                             Some((InspectorField::PostWait, cue.map(|c| c.post_wait.clone()).unwrap_or_default()))
                         } else if y >= body_y + 52 && y <= (iry + irh - 8) && x >= mx + 46 && x <= mx + mw {
                             let cur_notes = read_guest_string_prop(cue_ptr, c"notes");
@@ -8254,6 +8425,7 @@ pub fn pump_x11_events() -> usize {
                                     .unwrap()
                                     .get_or_insert_with(HashMap::new)
                                     .insert(live_tv, row as isize);
+                                *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
                             }
                             target = Some(live_tv);
                         }
