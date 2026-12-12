@@ -4002,22 +4002,50 @@ fn read_guest_f64_prop(obj: usize, sel_cstr: &CStr) -> f64 {
 }
 
 
-/// Helper to fetch the currently selected cue row (if any) from `OUTLINE_ROW_DISPLAY`.
-fn active_selected_outline_row() -> Option<OutlineRowDisplay> {
+fn is_cue_list_outline_view(tv: usize) -> bool {
+    if tv == 0 || !is_valid_ptr(tv) {
+        return false;
+    }
+    if let Some(meta) = NIB_VIEW_META.lock().unwrap().as_ref().and_then(|m| m.get(&tv).cloned()) {
+        if meta.class_name == "CueListOutlineView" {
+            return true;
+        }
+        if meta.class_name.contains("Toolbox") {
+            return false;
+        }
+    }
+    let cls = unsafe { *(tv as *const *const ObjcClass) } as usize;
+    macho_class_name(cls).is_some_and(|name| name == "CueListOutlineView")
+}
+
+fn active_cue_list_outline() -> Option<(usize, Vec<OutlineRowDisplay>)> {
     OUTLINE_ROW_DISPLAY.lock().unwrap().as_ref().and_then(|m| {
-        m.iter().find_map(|(&tv, rows)| {
-            if rows.is_empty() {
-                return None;
-            }
-            let sr = TABLE_SELECTED_ROW
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|sm| sm.get(&tv).copied())
-                .unwrap_or((rows.len() - 1) as isize);
-            rows.get(sr.max(0) as usize).or_else(|| rows.last()).cloned()
-        })
+        m.iter()
+            .filter(|(tv, rows)| !rows.is_empty() && is_cue_list_outline_view(**tv))
+            .max_by_key(|(_, rows)| rows.len())
+            .map(|(&tv, rows)| (tv, rows.clone()))
     })
+}
+
+fn any_cue_list_outline_tv() -> Option<(usize, usize)> {
+    OUTLINE_ROW_DISPLAY.lock().unwrap().as_ref().and_then(|m| {
+        m.iter()
+            .filter(|(tv, _)| is_cue_list_outline_view(**tv))
+            .max_by_key(|(_, rows)| rows.len())
+            .map(|(&tv, rows)| (tv, rows.len()))
+    })
+}
+
+/// Helper to fetch the currently selected cue row (if any) from the active `CueListOutlineView`.
+fn active_selected_outline_row() -> Option<OutlineRowDisplay> {
+    let (tv, rows) = active_cue_list_outline()?;
+    let sr = TABLE_SELECTED_ROW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|sm| sm.get(&tv).copied())
+        .unwrap_or((rows.len() - 1) as isize);
+    rows.get(sr.max(0) as usize).or_else(|| rows.last()).cloned()
 }
 
 /// Render QLab's Basics Cue Inspector panel inside `InspectorContainerView` when a cue is selected.
@@ -6083,29 +6111,14 @@ fn render_dirty_nib_windows() {
                             fill_rect_bgra(&mut pixels, w, h, sx, 8, sw, 24, [0x38, 0x35, 0x35, 0xFF]);
                             stroke_rect_bgra(&mut pixels, w, h, sx, 8, sw, 24, [0x4C, 0x48, 0x48, 0xFF]);
                             let standby_display = if c.title.contains("no cue on standby") {
-                                OUTLINE_ROW_DISPLAY
-                                    .lock()
-                                    .unwrap()
-                                    .as_ref()
-                                    .and_then(|m| {
-                                        m.iter().find_map(|(&tv, rows)| {
-                                            if rows.is_empty() {
-                                                return None;
-                                            }
-                                            let sr = TABLE_SELECTED_ROW
-                                                .lock()
-                                                .unwrap()
-                                                .as_ref()
-                                                .and_then(|sm| sm.get(&tv).copied())
-                                                .unwrap_or((rows.len() - 1) as isize);
-                                            let r = rows.get(sr.max(0) as usize).or_else(|| rows.last())?;
-                                            let nm = if r.name.is_empty() {
-                                                if r.is_group { "(Untitled Group Cue)" } else { "(Untitled Cue)" }
-                                            } else {
-                                                r.name.as_str()
-                                            };
-                                            Some(format!("{} • {}", r.number, nm))
-                                        })
+                                active_selected_outline_row()
+                                    .map(|r| {
+                                        let nm = if r.name.is_empty() {
+                                            if r.is_group { "(Untitled Group Cue)" } else { "(Untitled Cue)" }
+                                        } else {
+                                            r.name.as_str()
+                                        };
+                                        format!("{} • {}", r.number, nm)
                                     })
                                     .unwrap_or_else(|| c.title.clone())
                             } else {
@@ -6473,16 +6486,7 @@ fn render_dirty_nib_windows() {
         }
 
         if has_cue_list {
-            let live_outline: Option<(usize, Vec<OutlineRowDisplay>)> = OUTLINE_ROW_DISPLAY
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|m| {
-                    m.iter()
-                        .filter(|(_, rows)| !rows.is_empty())
-                        .max_by_key(|(_, rows)| rows.len())
-                        .map(|(&tv, rows)| (tv, rows.clone()))
-                });
+            let live_outline = active_cue_list_outline();
             if let Some((live_tv, rows)) = live_outline {
                 let split_y = WORKSPACE_SPLIT_Y
                     .lock()
@@ -6824,19 +6828,9 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                 .and_then(|m| m.get(&target_tv).copied())
                 .unwrap_or(0);
             if tbl.class_name == "CueListOutlineView" && row_count == 0 {
-                if let Some((live_tv, live_len)) = OUTLINE_ROW_DISPLAY
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|m| {
-                        m.iter()
-                            .filter(|(_, rows)| !rows.is_empty())
-                            .max_by_key(|(_, rows)| rows.len())
-                            .map(|(&tv, rows)| (tv, rows.len()))
-                    })
-                {
+                if let Some((live_tv, live_rows)) = active_cue_list_outline() {
                     target_tv = live_tv;
-                    row_count = live_len;
+                    row_count = live_rows.len();
                 }
             }
             if row_count == 0 {
@@ -7970,16 +7964,7 @@ pub fn pump_x11_events() -> usize {
                         .and_then(|m| m.get(&nswin).copied())
                         .unwrap_or_else(|| ((frame.size.height as i32) * 45 / 100).clamp(180, (frame.size.height as i32 - 120).max(200)));
                     if y >= 132 && y <= split_y {
-                        if let Some((live_tv, live_len)) = OUTLINE_ROW_DISPLAY
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|m| {
-                                m.iter()
-                                    .max_by_key(|(_, rows)| rows.len())
-                                    .map(|(&tv, rows)| (tv, rows.len()))
-                            })
-                        {
+                        if let Some((live_tv, live_len)) = any_cue_list_outline_tv() {
                             let row = ((y - 132) / 24).max(0) as usize;
                             if row < live_len {
                                 TABLE_CLICKED_ROW
@@ -8105,7 +8090,7 @@ pub fn pump_x11_events() -> usize {
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .map(|m| m.keys().copied().collect())
+                        .map(|m| m.keys().copied().filter(|&tv| is_cue_list_outline_view(tv)).collect())
                         .unwrap_or_default();
                     for tv in tvs {
                         let _ = reload_outline_view_rows(tv);
