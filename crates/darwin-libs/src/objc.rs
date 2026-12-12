@@ -5269,7 +5269,7 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
         let ax = ox + rect.origin.x * sx;
         let ay = if is_table_doc && raw_h >= parent_h - 1.0 {
             oy
-        } else if depth > 0 && !parent_flipped && parent_h > 40.0 && raw_h * local_sy > parent_h * 1.05 {
+        } else if depth == 1 && !parent_flipped && parent_h > 40.0 && raw_h * local_sy > parent_h * 1.05 {
             oy + parent_h - raw_h * local_sy
         } else if parent_flipped {
             oy + parent_h - (rect.origin.y * sy + raw_h * local_sy)
@@ -6043,6 +6043,28 @@ fn render_dirty_nib_windows() {
                         for &dx in &[56i32, 128, 482, 548, 646, 744, 846] {
                             fill_rect_bgra(&mut pixels, w, h, dx, pry + 3, 1, prh - 6, [0x4E, 0x4A, 0x4A, 0xFF]);
                         }
+                        let hdr_cols: [(i32, &str); 6] = [
+                            (64, "Number"),
+                            (138, "Name"),
+                            (490, "Target"),
+                            (556, "Pre-Wait >"),
+                            (654, "Duration >"),
+                            (752, "Post-Wait >"),
+                        ];
+                        for (hx, htxt) in hdr_cols {
+                            if hx + 30 < w as i32 {
+                                darwin_gui::coretext::draw_text_bgra(
+                                    &mut pixels,
+                                    w,
+                                    h,
+                                    hx,
+                                    pry + 16,
+                                    11.5,
+                                    [0xCC, 0xC8, 0xC8, 0xFF],
+                                    htxt,
+                                );
+                            }
+                        }
                         fill_rect_bgra(&mut pixels, w, h, (w as i32) / 2 - 6, pry - 5, 12, 3, [0xCC, 0xC8, 0xC8, 0xFF]);
                     }
                     if has_cue_list && c.class_name == "InspectorContainerView" && rw >= 200 {
@@ -6310,6 +6332,17 @@ fn render_dirty_nib_windows() {
                     }
                 }
                 crate::nib::NibViewKind::TextField | crate::nib::NibViewKind::TextView => {
+                    if has_cue_list
+                        && !c.bordered
+                        && ry >= 65
+                        && ry <= 136
+                        && matches!(
+                            c.title.trim(),
+                            "Number" | "Name" | "Target" | "Pre-Wait" | "Duration" | "Post-Wait"
+                        )
+                    {
+                        continue;
+                    }
                     let is_list_cell = c.class_name.contains("ListTextField") || c.class_name.contains("CueRow");
                     let is_focused = WINDOW_FIRST_RESPONDER
                         .lock()
