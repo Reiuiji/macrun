@@ -4163,20 +4163,21 @@ fn draw_qlab_cue_inspector(
     if irw < 260 || irh < 90 {
         return;
     }
-    // Tab bar (Basics | Triggers | Mode | Timeline)
+    // Tab bar (Basics | Triggers | Mode | Timeline) with centered labels
     let tab_h = 26;
     fill_rect_bgra(pixels, w, h, irx, iry, irw, tab_h, [0x26, 0x24, 0x24, 0xFF]);
     fill_rect_bgra(pixels, w, h, irx, iry + tab_h, irw, 1, [0x44, 0x40, 0x40, 0xFF]);
     let tabs = ["Basics", "Triggers", "Mode", "Timeline"];
     let mut tx = irx + 6;
     for (idx, tab) in tabs.iter().enumerate() {
-        let tw = 64;
+        let tw = 66;
         if idx == 0 {
             fill_rect_bgra(pixels, w, h, tx, iry + 2, tw, tab_h - 2, [0x36, 0x33, 0x33, 0xFF]);
             stroke_rect_bgra(pixels, w, h, tx, iry + 2, tw, tab_h - 1, [0x4E, 0x4A, 0x4A, 0xFF]);
         }
         let tcol = if idx == 0 { [0xF2, 0xF2, 0xF5, 0xFF] } else { [0xA4, 0xA0, 0xA0, 0xFF] };
-        darwin_gui::coretext::draw_text_bgra(pixels, w, h, tx + 10, iry + 18, 12.0, tcol, tab);
+        let lw = darwin_gui::coretext::measure_text_px(12.0, tab);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, tx + (tw - lw) / 2, iry + 17, 12.0, tcol, tab);
         tx += tw + 4;
     }
 
@@ -4188,11 +4189,13 @@ fn draw_qlab_cue_inspector(
     let val_col = [0xEC, 0xEC, 0xF0, 0xFF];
     let box_fill = [0x1D, 0x1B, 0x1B, 0xFF];
     let box_bdr = [0x4C, 0x48, 0x48, 0xFF];
-
     let active_edit = INSPECTOR_ACTIVE_FIELD.lock().unwrap().clone();
     let focus_bdr = [0xFF, 0x84, 0x0A, 0xFF]; // macOS #0A84FF in BGRA
+    let box_h = 22;
 
-    // Left column: Number, Duration, Pre-Wait, Post-Wait, Continue
+    // Left column: right-aligned labels + 22px vertically centered input boxes
+    let bx = irx + 78;
+    let bw = 112;
     let left_fields: [(&str, Option<InspectorField>, &str); 5] = [
         ("Number:", Some(InspectorField::Number), cue.number.as_str()),
         ("Duration:", Some(InspectorField::Duration), cue.duration.as_str()),
@@ -4202,7 +4205,7 @@ fn draw_qlab_cue_inspector(
     ];
     for (i, (label, fld, val)) in left_fields.iter().enumerate() {
         let fy = body_y + (i as i32) * 26;
-        if fy + 20 > iry + irh - 4 {
+        if fy + box_h > iry + irh - 4 {
             break;
         }
         let is_foc = fld.is_some() && active_edit.as_ref().is_some_and(|(_, _, _, f, _)| Some(*f) == *fld);
@@ -4211,26 +4214,29 @@ fn draw_qlab_cue_inspector(
         } else {
             *val
         };
-        darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 12, fy + 14, 11.5, lbl_col, label);
-        let bx = irx + 78;
-        let bw = 112;
-        fill_rect_bgra(pixels, w, h, bx, fy, bw, 20, box_fill);
-        stroke_rect_bgra(pixels, w, h, bx, fy, bw, 20, if is_foc { focus_bdr } else { box_bdr });
-        darwin_gui::coretext::draw_text_bgra(pixels, w, h, bx + 8, fy + 14, 11.5, val_col, disp);
+        let lw = darwin_gui::coretext::measure_text_px(11.5, label);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, (bx - 8 - lw).max(irx + 4), fy + 15, 11.5, lbl_col, label);
+        fill_rect_bgra(pixels, w, h, bx, fy, bw, box_h, box_fill);
+        stroke_rect_bgra(pixels, w, h, bx, fy, bw, box_h, if is_foc { focus_bdr } else { box_bdr });
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, bx + 8, fy + 15, 11.5, val_col, disp);
         if is_foc {
-            let cx = (bx + 8 + (disp.len() as i32) * 7).min(bx + bw - 4);
-            fill_rect_bgra(pixels, w, h, cx, fy + 3, 1, 14, [0xF4, 0xF4, 0xF8, 0xFF]);
+            let tw = darwin_gui::coretext::measure_text_px(11.5, disp);
+            let cx = (bx + 8 + tw).min(bx + bw - 4);
+            fill_rect_bgra(pixels, w, h, cx, fy + 4, 1, box_h - 8, [0xF4, 0xF4, 0xF8, 0xFF]);
         }
     }
 
-    // Middle column: Name, Target, Notes
+    // Middle column: Name, Target, Notes (right-aligned labels to box_x - 8)
     let mx = irx + 208;
     let mw = (irw - 390).max(160);
+    let mbox_x = mx + 46;
+    let mbox_w = mw - 46;
     if mx + mw < irx + irw - 40 {
         let name_foc = active_edit.as_ref().is_some_and(|(_, _, _, f, _)| *f == InspectorField::Name);
-        darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, body_y + 14, 11.5, lbl_col, "Name:");
-        fill_rect_bgra(pixels, w, h, mx + 46, body_y, mw - 46, 20, box_fill);
-        stroke_rect_bgra(pixels, w, h, mx + 46, body_y, mw - 46, 20, if name_foc { focus_bdr } else { box_bdr });
+        let nlw = darwin_gui::coretext::measure_text_px(11.5, "Name:");
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, (mbox_x - 8 - nlw).max(mx), body_y + 15, 11.5, lbl_col, "Name:");
+        fill_rect_bgra(pixels, w, h, mbox_x, body_y, mbox_w, box_h, box_fill);
+        stroke_rect_bgra(pixels, w, h, mbox_x, body_y, mbox_w, box_h, if name_foc { focus_bdr } else { box_bdr });
         let nm = if name_foc {
             active_edit.as_ref().map(|(_, _, _, _, b)| b.as_str()).unwrap_or("")
         } else if cue.name.is_empty() {
@@ -4238,38 +4244,42 @@ fn draw_qlab_cue_inspector(
         } else {
             cue.name.as_str()
         };
-        darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx + 52, body_y + 14, 11.5, val_col, nm);
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, mbox_x + 8, body_y + 15, 11.5, val_col, nm);
         if name_foc {
-            let cx = (mx + 52 + (nm.len() as i32) * 7).min(mx + mw - 4);
-            fill_rect_bgra(pixels, w, h, cx, body_y + 3, 1, 14, [0xF4, 0xF4, 0xF8, 0xFF]);
+            let tw = darwin_gui::coretext::measure_text_px(11.5, nm);
+            let cx = (mbox_x + 8 + tw).min(mbox_x + mbox_w - 4);
+            fill_rect_bgra(pixels, w, h, cx, body_y + 4, 1, box_h - 8, [0xF4, 0xF4, 0xF8, 0xFF]);
         }
 
         let ty = body_y + 26;
         if ty + 18 < iry + irh - 4 {
-            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, ty + 14, 11.5, lbl_col, "Target:");
+            let tlw = darwin_gui::coretext::measure_text_px(11.5, "Target:");
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, (mbox_x - 8 - tlw).max(mx), ty + 15, 11.5, lbl_col, "Target:");
             let tgt = if cue.target.is_empty() { "(not applicable)" } else { cue.target.as_str() };
-            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx + 46, ty + 14, 11.5, lbl_col, tgt);
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mbox_x + 2, ty + 15, 11.5, lbl_col, tgt);
         }
 
         let ny = body_y + 52;
         let nh = (iry + irh - ny - 10).min(78);
         if nh >= 22 {
             let notes_foc = active_edit.as_ref().is_some_and(|(_, _, _, f, _)| *f == InspectorField::Notes);
-            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, ny + 14, 11.5, lbl_col, "Notes:");
-            fill_rect_bgra(pixels, w, h, mx + 46, ny, mw - 46, nh, box_fill);
-            stroke_rect_bgra(pixels, w, h, mx + 46, ny, mw - 46, nh, if notes_foc { focus_bdr } else { box_bdr });
+            let nolw = darwin_gui::coretext::measure_text_px(11.5, "Notes:");
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, (mbox_x - 8 - nolw).max(mx), ny + 15, 11.5, lbl_col, "Notes:");
+            fill_rect_bgra(pixels, w, h, mbox_x, ny, mbox_w, nh, box_fill);
+            stroke_rect_bgra(pixels, w, h, mbox_x, ny, mbox_w, nh, if notes_foc { focus_bdr } else { box_bdr });
             if notes_foc {
                 let nb = active_edit.as_ref().map(|(_, _, _, _, b)| b.as_str()).unwrap_or("");
-                darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx + 52, ny + 15, 11.5, val_col, nb);
-                let cx = (mx + 52 + (nb.len() as i32) * 7).min(mx + mw - 4);
+                darwin_gui::coretext::draw_text_bgra(pixels, w, h, mbox_x + 8, ny + 16, 11.5, val_col, nb);
+                let tw = darwin_gui::coretext::measure_text_px(11.5, nb);
+                let cx = (mbox_x + 8 + tw).min(mbox_x + mbox_w - 4);
                 fill_rect_bgra(pixels, w, h, cx, ny + 4, 1, 14, [0xF4, 0xF4, 0xF8, 0xFF]);
             }
         }
     }
 
-    // Right column: Color, Flagged, Auto-load, Armed, Skip if disarmed
-    let rx_col = (irx + irw - 156).max(mx + mw + 14);
-    if rx_col + 120 <= irx + irw {
+    // Right column: right-aligned labels + checkboxes
+    let cbx = irx + irw - 28;
+    if cbx - 120 >= mx + mw + 8 {
         let checks = [
             ("Color:", false),
             ("Flagged:", false),
@@ -4282,8 +4292,8 @@ fn draw_qlab_cue_inspector(
             if cy + 16 > iry + irh - 4 {
                 break;
             }
-            darwin_gui::coretext::draw_text_bgra(pixels, w, h, rx_col, cy + 13, 11.5, lbl_col, label);
-            let cbx = irx + irw - 28;
+            let lw = darwin_gui::coretext::measure_text_px(11.5, label);
+            darwin_gui::coretext::draw_text_bgra(pixels, w, h, cbx - 8 - lw, cy + 13, 11.5, lbl_col, label);
             fill_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, if *checked { [0xE0, 0x7A, 0x20, 0xFF] } else { box_fill });
             stroke_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, box_bdr);
         }
