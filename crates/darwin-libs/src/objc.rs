@@ -6894,6 +6894,9 @@ fn render_dirty_nib_windows() {
             (w * 4) as u32,
             pixels.as_mut_ptr(),
         );
+        if menubar::has_menubar(wid) {
+            menubar::draw_menubar_for_window(wid, w as u32);
+        }
     }
 }
 
@@ -8137,6 +8140,9 @@ fn sync_primary_menubar_on_show(nswin: usize) {
     }
     menubar::mark_window_has_menubar(wid);
     darwin_gui::x11_backend::set_window_top_inset(wid, menubar::MENU_BAR_HEIGHT);
+    if let Some((w, _)) = darwin_gui::x11_backend::window_content_size(wid) {
+        menubar::draw_menubar_for_window(wid, w);
+    }
 }
 
 fn sync_primary_menubar_on_hide(nswin: usize) {
@@ -12753,6 +12759,7 @@ pub extern "C" fn objc_msg_send_builtin(
             if let Some(wid) = wid {
                 menubar::unmark_window_menubar(wid);
                 darwin_gui::x11_backend::destroy_window(wid);
+                attach_menubar_to_eligible_windows();
             }
             core::ptr::null_mut()
         }
