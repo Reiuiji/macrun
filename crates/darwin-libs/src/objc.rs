@@ -5794,6 +5794,50 @@ fn render_dirty_nib_windows() {
                 && c.y <= 385.0
                 && c.h <= 32.0
         });
+        // Detect a top TabBarView in secondary/Settings windows (e.g. General | File Management | Display,
+        // Keyboard | Workspace MIDI | OSC) so overlapping sub-panes shift cleanly below the tab bar.
+        let settings_tab_bar: Option<(i32, i32, i32, i32)> = if !has_cue_list {
+            controls.iter().find_map(|c| {
+                if c.class_name.contains("TabBarView") && c.w >= 200.0 && c.h >= 18.0 && c.h <= 44.0 {
+                    let tx = c.x.round() as i32;
+                    let ty = (h as f64 - (c.y + c.h)).round() as i32;
+                    let tw = c.w.round() as i32;
+                    let th = c.h.round() as i32;
+                    if ty >= 0 && ty <= 60 {
+                        Some((tx, ty, tw, th))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let settings_pane_shift_y: i32 = if let Some((tbx, tby, _tbw, tbh)) = settings_tab_bar {
+            let tb_bot = tby + tbh;
+            let mut min_overlap_ry: Option<i32> = None;
+            for c in &controls {
+                if c.class_name.contains("TabBarView") || c.kind == crate::nib::NibViewKind::Panel {
+                    continue;
+                }
+                let cx = c.x.round() as i32;
+                let cy = (h as f64 - (c.y + c.h)).round() as i32;
+                let ch = c.h.round() as i32;
+                // Skip the tab labels themselves (they share tby..tb_bot with height == tbh)
+                let is_tab_lbl = cy >= tby - 2 && cy <= tby + 2 && (ch - tbh).abs() <= 2;
+                if cx >= tbx && !is_tab_lbl && cy < tb_bot && cy + ch < (h as i32) - 48 {
+                    min_overlap_ry = Some(min_overlap_ry.map_or(cy, |m| m.min(cy)));
+                }
+            }
+            match min_overlap_ry {
+                Some(my) if my < tb_bot => (tb_bot + 10 - my).clamp(0, 80),
+                _ => 0,
+            }
+        } else {
+            0
+        };
         if std::env::var_os("MACRUN_DUMP_CONTROLS").is_some() {
             eprintln!("[macrun-ctrls] win={:#x} {}x{} count={} shift_x={:.1}", nswin, w, h, controls.len(), cue_list_shift_x);
             for c in &controls {
@@ -5875,7 +5919,20 @@ fn render_dirty_nib_windows() {
                 && (c.class_name == "CueListOutlineView"
                     || c.class_name == "CueListHeaderView"
                     || (c.class_name == "QLabScrollView" && c.x > 100.0 && c.y >= 380.0 && c.y < 540.0));
-            let in_cuelist_band = cue_list_shift_x > 1.0
+            let pre_ry = (h as f64 - (c.y + c.h)).round() as i32;
+            if has_cue_list
+                && pre_ry >= 60
+                && pre_ry <= 136
+                && matches!(
+                    c.title.trim(),
+                    "Number" | "Name" | "Target" | "Pre-Wait" | "Duration" | "Post-Wait"
+                )
+            {
+                continue;
+            }
+            let is_cuebar_top = has_cue_list && pre_ry <= 104 && c.kind == crate::nib::NibViewKind::Button;
+            let in_cuelist_band = !is_cuebar_top
+                && cue_list_shift_x > 1.0
                 && cue_list_bounds.is_some_and(|(min_y, max_y)| {
                     c.y + c.h >= min_y - 4.0 && c.y <= max_y + 4.0 && c.x >= cue_list_shift_x - 8.0
                 });
@@ -5887,9 +5944,27 @@ fn render_dirty_nib_windows() {
                 (c.x, c.w)
             };
             let rx = eff_x.round() as i32;
-            let ry = (h as f64 - (c.y + c.h)).round() as i32;
+            let raw_ry = (h as f64 - (c.y + c.h)).round() as i32;
             let rw = (eff_w.round() as i32).max(1);
             let rh = (c.h.round() as i32).max(1);
+            let is_settings_tab_label = settings_tab_bar.is_some_and(|(tbx, tby, _tbw, tbh)| {
+                rx >= tbx - 2 && raw_ry >= tby - 2 && raw_ry <= tby + 2 && (rh - tbh).abs() <= 2 && !c.class_name.contains("TabBarView")
+            });
+            let is_shiftable_panel = c.kind == crate::nib::NibViewKind::Panel
+                && !c.class_name.contains("TabBarView")
+                && !c.class_name.contains("SettingsListView")
+                && !c.class_name.contains("SettingsPaneContainer")
+                && ((rw <= 320 && rh <= 44) || c.class_name.contains("TableView") || c.class_name.contains("OutlineView"));
+            let ry = if settings_pane_shift_y > 0
+                && !is_settings_tab_label
+                && !c.class_name.contains("TabBarView")
+                && (c.kind != crate::nib::NibViewKind::Panel || is_shiftable_panel)
+                && settings_tab_bar.is_some_and(|(tbx, _tby, _tbw, _tbh)| rx >= tbx && raw_ry < (h as i32) - 48)
+            {
+                raw_ry + settings_pane_shift_y
+            } else {
+                raw_ry
+            };
             let mut run_custom_draw = |pixels: &mut [u8], view: usize, x: f64, y: f64, cw: f64, ch: f64| -> bool {
                 let _ = pixels;
                 if cg_ctx.is_null() || view == 0 {
@@ -6100,7 +6175,7 @@ fn render_dirty_nib_windows() {
                         || c.class_name.contains("OutlineView")
                         || !c.columns.is_empty();
                     if is_table && rw >= 120 && rh >= 40 {
-                        let hdr_h = if !c.columns.is_empty() { 22 } else { 0 };
+                        let hdr_h = if c.columns.iter().any(|(t, _)| !t.is_empty()) { 22 } else { 0 };
                         if hdr_h > 0 {
                             fill_rect_bgra(&mut pixels, w, h, rx + 1, ry + 1, rw - 2, hdr_h, [0x34, 0x30, 0x30, 0xFF]);
                             let total_cw: f64 = c.columns.iter().map(|(_, cw)| (*cw).max(12.0)).sum::<f64>().max(1.0);
@@ -6365,6 +6440,19 @@ fn render_dirty_nib_windows() {
                     {
                         continue;
                     }
+                    let tf_status_override: Option<String> = if has_cue_list
+                        && ry >= (h as i32) - 40
+                        && c.title.contains("cues in 1 list")
+                    {
+                        OUTLINE_ROW_DISPLAY
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.values().map(|v| v.len()).max())
+                            .map(|n| format!("{} {} in 1 list", n, if n == 1 { "cue" } else { "cues" }))
+                    } else {
+                        None
+                    };
                     let is_list_cell = c.class_name.contains("ListTextField") || c.class_name.contains("CueRow");
                     let is_focused = WINDOW_FIRST_RESPONDER
                         .lock()
@@ -6396,7 +6484,9 @@ fn render_dirty_nib_windows() {
                     } else {
                         None
                     };
-                    let (txt, col) = if !c.title.is_empty() {
+                    let (txt, col) = if let Some(ref s) = tf_status_override {
+                        (s.as_str(), [0xDC, 0xDC, 0xE0, 0xFF])
+                    } else if !c.title.is_empty() {
                         (c.title.as_str(), [0xDC, 0xDC, 0xE0, 0xFF])
                     } else if let Some(ref ph) = placeholder {
                         (ph.as_str(), [0x9E, 0x9A, 0x9E, 0xFF])
@@ -6443,6 +6533,36 @@ fn render_dirty_nib_windows() {
                 }
                 crate::nib::NibViewKind::Label => {
                     if !c.title.is_empty() {
+                        let live_status_override: Option<String> = if has_cue_list
+                            && ry >= (h as i32) - 40
+                            && c.title.contains("cues in 1 list")
+                        {
+                            OUTLINE_ROW_DISPLAY
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|m| m.values().map(|v| v.len()).max())
+                                .map(|n| format!("{} {} in 1 list", n, if n == 1 { "cue" } else { "cues" }))
+                        } else {
+                            None
+                        };
+                        let label_text: &str = live_status_override.as_deref().unwrap_or(c.title.as_str());
+                        if is_settings_tab_label {
+                            let tw = darwin_gui::coretext::measure_text_px(12.5, label_text);
+                            let tx = rx + ((rw - tw) / 2).max(8);
+                            let ty = ry + (rh + 10) / 2;
+                            darwin_gui::coretext::draw_text_bgra(
+                                &mut pixels,
+                                w,
+                                h,
+                                tx,
+                                ty,
+                                12.5,
+                                [0xEC, 0xEC, 0xF0, 0xFF],
+                                label_text,
+                            );
+                            continue;
+                        }
                         if has_cue_list && c.title == "No Cue Selected" {
                             if active_selected_outline_row().is_some() {
                                 // Cue Inspector is rendered by InspectorContainerView
@@ -6461,7 +6581,7 @@ fn render_dirty_nib_windows() {
                                     iry + irh / 2 + 6,
                                     18.0,
                                     [0x9A, 0x96, 0x96, 0xFF],
-                                    &c.title,
+                                    label_text,
                                 );
                             }
                         } else if has_cue_list
@@ -6661,7 +6781,7 @@ fn render_dirty_nib_windows() {
                     let is_cue_toolbar_btn = has_cue_list && !is_go && ry >= 56 && ry <= 98;
                     let btn_h = if is_go {
                         58
-                    } else if is_cue_toolbar_btn {
+                    } else if is_cue_toolbar_btn || (c.bordered && rh >= 28 && rh <= 34) {
                         24
                     } else if rh > 22 {
                         (rh - 4).max(18)
@@ -6672,6 +6792,8 @@ fn render_dirty_nib_windows() {
                         8
                     } else if is_cue_toolbar_btn {
                         74
+                    } else if c.bordered && rh >= 28 && rh <= 34 {
+                        ry + (rh - 24) / 2
                     } else if rh > 22 {
                         ry + 2
                     } else {
@@ -7225,7 +7347,7 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
         })
         .cloned()
     {
-        let hdr_h = if !tbl.columns.is_empty() { 22.0 } else { 0.0 };
+        let hdr_h = if tbl.columns.iter().any(|(t, _)| !t.is_empty()) { 22.0 } else { 0.0 };
         let offset_from_top = if tbl.class_name == "CueListOutlineView" {
             click_y - (132.0 + hdr_h)
         } else {
