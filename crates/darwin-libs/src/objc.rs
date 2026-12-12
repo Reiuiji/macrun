@@ -4007,15 +4007,34 @@ fn is_cue_list_outline_view(tv: usize) -> bool {
         return false;
     }
     if let Some(meta) = NIB_VIEW_META.lock().unwrap().as_ref().and_then(|m| m.get(&tv).cloned()) {
-        if meta.class_name == "CueListOutlineView" {
+        if meta.class_name.contains("Toolbox") || meta.class_name.contains("Settings") {
+            return false;
+        }
+        if meta.class_name.contains("CueList") || meta.class_name == "NSOutlineView" {
             return true;
         }
-        if meta.class_name.contains("Toolbox") {
-            return false;
+    }
+    let ds = TABLE_DATASOURCES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&tv).copied())
+        .unwrap_or(0);
+    if ds != 0 && is_valid_ptr(ds) {
+        let dcls = unsafe { *(ds as *const *const ObjcClass) } as usize;
+        if let Some(dname) = macho_class_name(dcls) {
+            if dname.contains("Toolbox") || dname.contains("Settings") || dname.contains("Launcher") {
+                return false;
+            }
         }
     }
     let cls = unsafe { *(tv as *const *const ObjcClass) } as usize;
-    macho_class_name(cls).is_some_and(|name| name == "CueListOutlineView")
+    if let Some(name) = macho_class_name(cls) {
+        if name.contains("Toolbox") || name.contains("Settings") {
+            return false;
+        }
+    }
+    true
 }
 
 fn active_cue_list_outline() -> Option<(usize, Vec<OutlineRowDisplay>)> {
@@ -4183,7 +4202,9 @@ fn reload_outline_view_rows(tv: usize) -> bool {
         unsafe { core::mem::transmute(num_imp) };
     let count = nf(ds as *mut c_void, num_sel, tv as *mut c_void, core::ptr::null_mut()).clamp(0, 256) as usize;
     if std::env::var_os("MACRUN_TRACE_OUTLINE").is_some() {
-        eprintln!("[macrun-outline] reload tv=0x{tv:x} ds=0x{ds:x} count={count}");
+        let tcls = macho_class_name(unsafe { *(tv as *const *const ObjcClass) } as usize).unwrap_or("?");
+        let dcls = macho_class_name(unsafe { *(ds as *const *const ObjcClass) } as usize).unwrap_or("?");
+        eprintln!("[macrun-outline] reload tv=0x{tv:x}({tcls}) ds=0x{ds:x}({dcls}) count={count}");
     }
     let child_sel = sel_register_name(c"outlineView:child:ofItem:".as_ptr());
     let child_imp = resolve_macho_imp(ds as *mut c_void, child_sel);
