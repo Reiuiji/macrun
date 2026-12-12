@@ -20,6 +20,7 @@ pub mod host_bridges;
 pub mod kqueue;
 pub mod launchd;
 pub mod libcxx_sync;
+pub mod libsystem_ext;
 pub mod mach;
 pub mod mdns;
 pub mod media;
@@ -6150,6 +6151,7 @@ impl LibSystemResolver {
         cg_ext::register_symbols(&mut s);
         frameworks_tier1_ext::register_symbols(&mut s);
         frameworks_tier2_ext::register_symbols(&mut s);
+        libsystem_ext::register_symbols(&mut s);
         darwin_gui::coregraphics::set_cf_bridge(darwin_gui::coregraphics::CfBridge {
             read_cf_string: cf::read_cf_string,
             create_cf_string: cf::create_cf_string_from_str,
