@@ -5,10 +5,12 @@
 //! bind directly to host libc/libm symbols, while functions with Darwin-specific flags,
 //! structs, errno values, or semantics route through thin ABI translation thunks here.
 
+pub mod appkit_ext;
 pub mod audio;
 pub mod car;
 pub mod cf;
 pub mod dispatch;
+pub mod foundation_ext;
 pub mod framework_keys;
 pub mod host_bridges;
 pub mod kqueue;
@@ -6127,6 +6129,8 @@ impl LibSystemResolver {
         objc_runtime_ext::register_symbols(&mut s);
         cf::register_symbols(&mut s);
         framework_keys::register_symbols(&mut s);
+        foundation_ext::register_symbols(&mut s);
+        appkit_ext::register_symbols(&mut s);
         launchd::register_symbols(&mut s);
         vdsp::register_symbols(&mut s);
         media::register_symbols(&mut s);
