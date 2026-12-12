@@ -6678,25 +6678,40 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
     }
 
     // 3. Check NSTableView / NSOutlineView row click -> select row + notify delegate
+    let click_y = h - cocoa_y;
+    let custom_sy = WORKSPACE_SPLIT_Y
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&nswin).copied());
     if let Some(tbl) = controls
         .iter()
         .rev()
         .find(|c| {
-            c.kind == crate::nib::NibViewKind::Panel
+            let is_tbl = c.kind == crate::nib::NibViewKind::Panel
                 && (c.class_name.contains("TableView")
                     || c.class_name.contains("OutlineView")
                     || !c.columns.is_empty())
-                && c.class_name != "CueListHeaderView"
-                && x >= c.x
-                && x <= c.x + c.w
-                && cocoa_y >= c.y
-                && cocoa_y <= c.y + c.h
+                && c.class_name != "CueListHeaderView";
+            if !is_tbl {
+                return false;
+            }
+            if c.class_name == "CueListOutlineView" {
+                let top = 132.0;
+                let bot = custom_sy.map(|sy| sy as f64).unwrap_or_else(|| (h - c.y).max(top + 60.0));
+                x >= 0.0 && x <= w && click_y >= top && click_y <= bot
+            } else {
+                x >= c.x && x <= c.x + c.w && cocoa_y >= c.y && cocoa_y <= c.y + c.h
+            }
         })
         .cloned()
     {
         let hdr_h = if !tbl.columns.is_empty() { 22.0 } else { 0.0 };
-        let top_y = tbl.y + tbl.h - hdr_h;
-        let offset_from_top = top_y - cocoa_y;
+        let offset_from_top = if tbl.class_name == "CueListOutlineView" {
+            click_y - (132.0 + hdr_h)
+        } else {
+            (tbl.y + tbl.h - hdr_h) - cocoa_y
+        };
         if offset_from_top >= 0.0 {
             let row = (offset_from_top / 24.0).floor() as usize;
             let mut row_count = TABLE_ROW_COUNT

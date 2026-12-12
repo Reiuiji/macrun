@@ -273,6 +273,22 @@ impl AppState {
         self.session_logs.clear();
     }
 
+    pub fn default_log_filename(&self) -> String {
+        let ts = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("macrun_log_{ts}.txt")
+    }
+
+    pub fn save_console_log_to_path(&mut self, path: PathBuf) {
+        let content = self.console_lines.join("\n") + "\n";
+        match std::fs::write(&path, content) {
+            Ok(()) => self.set_banner(false, format!("Saved console log to {}", path.display())),
+            Err(e) => self.set_banner(true, format!("Failed to save console log: {e}")),
+        }
+    }
+
     fn alloc_session_id(&mut self) -> u64 {
         let id = self.next_session_id;
         self.next_session_id = self.next_session_id.saturating_add(1);
