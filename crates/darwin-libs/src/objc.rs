@@ -3944,6 +3944,129 @@ static TABLE_SELECTED_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(Non
 static TABLE_CLICKED_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 static WORKSPACE_SPLIT_Y: Mutex<Option<HashMap<usize, i32>>> = Mutex::new(None);
 static ACTIVE_SPLIT_DRAG: Mutex<Option<usize>> = Mutex::new(None);
+#[derive(Clone, Default)]
+struct OutlineRowDisplay {
+    number: String,
+    name: String,
+    target: String,
+    pre_wait: String,
+    duration: String,
+    post_wait: String,
+    is_group: bool,
+}
+static OUTLINE_ROW_ITEMS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
+static OUTLINE_ROW_DISPLAY: Mutex<Option<HashMap<usize, Vec<OutlineRowDisplay>>>> = Mutex::new(None);
+
+thread_local! {
+    static SELECT_ROW_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn format_cue_time(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "00:00.00".to_string();
+    }
+    let mins = (secs / 60.0).floor() as u64;
+    let rem = secs - (mins as f64) * 60.0;
+    format!("{:02}:{:05.2}", mins, rem)
+}
+
+fn read_guest_string_prop(obj: usize, sel_cstr: &CStr) -> String {
+    if obj == 0 || !is_valid_ptr(obj) {
+        return String::new();
+    }
+    let sel = sel_register_name(sel_cstr.as_ptr());
+    let imp = resolve_macho_imp(obj as *mut c_void, sel);
+    if imp == 0 {
+        return String::new();
+    }
+    let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void = unsafe { core::mem::transmute(imp) };
+    let ret = f(obj as *mut c_void, sel);
+    if ret.is_null() {
+        return String::new();
+    }
+    cf::read_cf_string(ret as *const c_void).unwrap_or_default()
+}
+
+fn read_guest_f64_prop(obj: usize, sel_cstr: &CStr) -> f64 {
+    if obj == 0 || !is_valid_ptr(obj) {
+        return 0.0;
+    }
+    let sel = sel_register_name(sel_cstr.as_ptr());
+    let imp = resolve_macho_imp(obj as *mut c_void, sel);
+    if imp == 0 {
+        return 0.0;
+    }
+    let f: extern "C" fn(*mut c_void, *const c_char) -> f64 = unsafe { core::mem::transmute(imp) };
+    f(obj as *mut c_void, sel)
+}
+
+/// Populate `OUTLINE_ROW_ITEMS` and `OUTLINE_ROW_DISPLAY` from an `NSOutlineView`'s real dataSource.
+fn reload_outline_view_rows(tv: usize) -> bool {
+    let ds = TABLE_DATASOURCES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&tv).copied())
+        .or_else(|| WINDOW_DELEGATES.lock().unwrap().as_ref().and_then(|m| m.get(&tv).copied()))
+        .unwrap_or(0);
+    if ds == 0 {
+        return false;
+    }
+    let num_sel = sel_register_name(c"outlineView:numberOfChildrenOfItem:".as_ptr());
+    let num_imp = resolve_macho_imp(ds as *mut c_void, num_sel);
+    if num_imp == 0 {
+        return false;
+    }
+    let nf: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> isize =
+        unsafe { core::mem::transmute(num_imp) };
+    let count = nf(ds as *mut c_void, num_sel, tv as *mut c_void, core::ptr::null_mut()).clamp(0, 256) as usize;
+    let child_sel = sel_register_name(c"outlineView:child:ofItem:".as_ptr());
+    let child_imp = resolve_macho_imp(ds as *mut c_void, child_sel);
+    let mut items = Vec::with_capacity(count);
+    let mut rows = Vec::with_capacity(count);
+    if child_imp != 0 {
+        let cf_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, isize, *mut c_void) -> *mut c_void =
+            unsafe { core::mem::transmute(child_imp) };
+        for i in 0..count {
+            let item = cf_fn(ds as *mut c_void, child_sel, tv as *mut c_void, i as isize, core::ptr::null_mut()) as usize;
+            items.push(item);
+            let qnum = read_guest_string_prop(item, c"qNumber");
+            let qname = {
+                let n = read_guest_string_prop(item, c"qName");
+                if !n.is_empty() { n } else { read_guest_string_prop(item, c"listName") }
+            };
+            let qtype = read_guest_string_prop(item, c"qType");
+            let pre_w = read_guest_f64_prop(item, c"preWait");
+            let dur = read_guest_f64_prop(item, c"duration");
+            let post_w = read_guest_f64_prop(item, c"postWait");
+            rows.push(OutlineRowDisplay {
+                number: if qnum.is_empty() { format!("{}", i + 1) } else { qnum },
+                name: qname,
+                target: String::new(),
+                pre_wait: format_cue_time(pre_w),
+                duration: format_cue_time(dur),
+                post_wait: format_cue_time(post_w),
+                is_group: qtype.eq_ignore_ascii_case("Group"),
+            });
+        }
+    }
+    TABLE_ROW_COUNT
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(tv, count);
+    OUTLINE_ROW_ITEMS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(tv, items);
+    OUTLINE_ROW_DISPLAY
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(tv, rows);
+    true
+}
 
 /// Draw crisp vector icons for QLab's 25 cue toolbar buttons (matching macOS QLab 5.6.5).
 fn draw_cue_toolbar_icon(
@@ -5501,32 +5624,68 @@ fn render_dirty_nib_windows() {
                                 }
                             }
                         }
+                        let outline_rows = if c.class_name == "CueListOutlineView" {
+                            let _ = reload_outline_view_rows(c.view);
+                            OUTLINE_ROW_DISPLAY
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|m| m.get(&c.view).cloned())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         let row_h = 24;
-                        let mut row_y = ry + hdr_h + 1;
+                        let mut row_y = pry + hdr_h + 1;
                         let mut row_idx = 0usize;
-                        while row_y + 4 < ry + rh - 1 {
-                            let rh_clip = (ry + rh - 1 - row_y).min(row_h);
+                        while row_y + 4 < pry + prh - 1 {
+                            let rh_clip = (pry + prh - 1 - row_y).min(row_h);
                             let sel_row = TABLE_SELECTED_ROW
                                 .lock()
                                 .unwrap()
                                 .as_ref()
                                 .and_then(|m| m.get(&c.view).copied())
                                 .unwrap_or(-1);
-                            let rcol = if sel_row >= 0 && row_idx == sel_row as usize {
-                                [0x86, 0x4A, 0x26, 0xFF] // macOS dark-mode blue selection #264A86 (BGRA)
+                            let is_sel = sel_row >= 0 && row_idx == sel_row as usize;
+                            let rcol = if is_sel {
+                                if c.class_name == "CueListOutlineView" {
+                                    [0x86, 0x2E, 0x82, 0xFF] // QLab purple cue selection #822E86 (BGRA)
+                                } else {
+                                    [0x86, 0x4A, 0x26, 0xFF] // macOS blue selection #264A86 (BGRA)
+                                }
                             } else if row_idx % 2 == 0 {
                                 [0x26, 0x24, 0x24, 0xFF]
                             } else {
                                 [0x2E, 0x2B, 0x2B, 0xFF]
                             };
-                            fill_rect_bgra(&mut pixels, w, h, rx + 1, row_y, rw - 2, rh_clip, rcol);
-                            if let Some(rtxt) = row_texts.get(row_idx) {
+                            fill_rect_bgra(&mut pixels, w, h, prx + 1, row_y, prw - 2, rh_clip, rcol);
+                            if let Some(orow) = outline_rows.get(row_idx) {
+                                if rh_clip >= 16 {
+                                    let tcol = if is_sel { [0xFF, 0xFF, 0xFF, 0xFF] } else { [0xDC, 0xDC, 0xE0, 0xFF] };
+                                    let dim_col = if is_sel { [0xF0, 0xE8, 0xF0, 0xFF] } else { [0x88, 0x84, 0x84, 0xFF] };
+                                    // Group cue icon + green name frame (matching macOS QLab)
+                                    if orow.is_group {
+                                        draw_cue_toolbar_icon(&mut pixels, w, h, 36, row_y + 12, tcol, "Group");
+                                        stroke_rect_bgra(&mut pixels, w, h, 130, row_y + 2, 348, rh_clip - 4, [0x38, 0xA8, 0x38, 0xFF]);
+                                    }
+                                    darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 86, row_y + 17, 12.5, tcol, &orow.number);
+                                    if !orow.name.is_empty() {
+                                        darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 140, row_y + 17, 12.5, tcol, &orow.name);
+                                    }
+                                    if !orow.target.is_empty() {
+                                        darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 490, row_y + 17, 12.0, dim_col, &orow.target);
+                                    }
+                                    darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 558, row_y + 17, 12.0, dim_col, &orow.pre_wait);
+                                    darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 656, row_y + 17, 12.0, tcol, &orow.duration);
+                                    darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 754, row_y + 17, 12.0, dim_col, &orow.post_wait);
+                                }
+                            } else if let Some(rtxt) = row_texts.get(row_idx) {
                                 if !rtxt.is_empty() && rh_clip >= 16 {
                                     darwin_gui::coretext::draw_text_bgra(
                                         &mut pixels,
                                         w,
                                         h,
-                                        rx + 12,
+                                        prx + 12,
                                         row_y + 17,
                                         12.5,
                                         [0xEC, 0xEC, 0xF0, 0xFF],
@@ -5636,7 +5795,8 @@ fn render_dirty_nib_windows() {
                         .as_ref()
                         .and_then(|m| m.get(&nswin).copied())
                         == Some(c.view);
-                    if !is_list_cell {
+                    let in_cuelist_rows = has_cue_list && ry >= 130 && ry <= 280 && rw < 120 && rh <= 28;
+                    if !is_list_cell && !in_cuelist_rows {
                         let (tf_x, tf_y, tf_w, tf_h) = if has_cue_list && ry >= 26 && ry <= 52 && rx >= 120 && rw >= 200 {
                             (148, 38, ((w as i32) - 160).max(200), 28)
                         } else {
@@ -5666,7 +5826,13 @@ fn render_dirty_nib_windows() {
                     } else {
                         ("", [0xDC, 0xDC, 0xE0, 0xFF])
                     };
-                    if !txt.is_empty() {
+                    let has_outline_display = has_cue_list
+                        && OUTLINE_ROW_DISPLAY
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|m| m.values().any(|v| !v.is_empty()));
+                    if !txt.is_empty() && !(has_outline_display && is_list_cell) {
                         let tx = if has_cue_list && is_list_cell {
                             if rx >= 520 { 754 }
                             else if rx >= 430 { 656 }
@@ -5913,6 +6079,9 @@ fn render_dirty_nib_windows() {
                     } else {
                         ry
                     };
+                    if has_cue_list && !is_go && ry >= 130 && ry <= 280 && c.title.is_empty() && rw <= 40 && rh <= 28 {
+                        continue;
+                    }
                     if is_go {
                         // Single clean rounded lavender-grey GO button aligned flush with standby + notes boxes
                         let gx = 12;
@@ -5921,6 +6090,16 @@ fn render_dirty_nib_windows() {
                         fill_rect_bgra(&mut pixels, w, h, gx + 2, btn_y, gw - 4, btn_h, fill);
                         fill_rect_bgra(&mut pixels, w, h, gx, btn_y + 2, gw, btn_h - 4, fill);
                         fill_rect_bgra(&mut pixels, w, h, gx + 1, btn_y + 1, gw - 2, btn_h - 2, fill);
+                        let has_cues = OUTLINE_ROW_DISPLAY
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|m| m.values().any(|v| !v.is_empty()));
+                        if has_cues {
+                            // macOS QLab green ready border on GO button (#38C838 in BGRA)
+                            stroke_rect_bgra(&mut pixels, w, h, gx, btn_y, gw, btn_h, [0x38, 0xC8, 0x38, 0xFF]);
+                            stroke_rect_bgra(&mut pixels, w, h, gx + 1, btn_y + 1, gw - 2, btn_h - 2, [0x38, 0xC8, 0x38, 0xFF]);
+                        }
                     } else if c.bordered {
                         let fill = if is_primary {
                             [0xFF, 0x84, 0x0A, 0xFF] // macOS default Return button #0A84FF in BGRA
@@ -6222,11 +6401,18 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
         .iter()
         .rev()
         .find(|c| {
+            let cy_top = h - (c.y + c.h);
+            let is_cue_bar = cy_top >= 56.0 && cy_top <= 98.0 && !c.class_name.contains("GoButton");
+            let (hit_y_lo, hit_y_hi) = if is_cue_bar {
+                (h - 98.0, h - 74.0)
+            } else {
+                (c.y, c.y + c.h)
+            };
             c.kind == crate::nib::NibViewKind::Button
                 && x >= c.x
                 && x <= c.x + c.w
-                && cocoa_y >= c.y
-                && cocoa_y <= c.y + c.h
+                && cocoa_y >= hit_y_lo
+                && cocoa_y <= hit_y_hi
         })
         .cloned()
     {
@@ -6302,7 +6488,7 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                 && (c.class_name.contains("TableView")
                     || c.class_name.contains("OutlineView")
                     || !c.columns.is_empty())
-                && !c.class_name.contains("CueList")
+                && c.class_name != "CueListHeaderView"
                 && x >= c.x
                 && x <= c.x + c.w
                 && cocoa_y >= c.y
@@ -7508,14 +7694,6 @@ pub fn pump_x11_events() -> usize {
                     let cls = unsafe { *(down_view as *const *const MachOObjcClass) };
                     lookup_imp_from_class(cls, sel_str(sel_register_name(sel.as_ptr()))) != 0
                 }) == Some(true);
-                if guest_up {
-                    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
-                        eprintln!("[macrun-gui] mouseUp -> guest view 0x{down_view:x}");
-                    }
-                    dispatch_view_event(down_view, sel, ev_ptr);
-                    mark_window_dirty(nswin);
-                    continue;
-                }
                 if button == 1 {
                     let mut drag = ACTIVE_SPLIT_DRAG.lock().unwrap();
                     if *drag == Some(nswin) {
@@ -7524,6 +7702,14 @@ pub fn pump_x11_events() -> usize {
                     }
                 }
                 if button == 1 && hit_test_and_dispatch_nib_click(nswin, x as f64, cocoa_y) {
+                    continue;
+                }
+                if guest_up {
+                    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+                        eprintln!("[macrun-gui] mouseUp -> guest view 0x{down_view:x}");
+                    }
+                    dispatch_view_event(down_view, sel, ev_ptr);
+                    mark_window_dirty(nswin);
                     continue;
                 }
                 if let Some(view) = view_for_window(nswin) {
@@ -11865,6 +12051,66 @@ pub extern "C" fn objc_msg_send_builtin(
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(self_obj as usize, iset as usize);
+            let depth = SELECT_ROW_DEPTH.with(|d| d.get());
+            if depth < 3 {
+                SELECT_ROW_DEPTH.with(|d| d.set(depth + 1));
+                let is_outline = OUTLINE_ROW_ITEMS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(&(self_obj as usize)))
+                    || NIB_VIEW_META
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&(self_obj as usize)))
+                        .is_some_and(|md| md.class_name.contains("OutlineView"));
+                notify_table_selection_changed(self_obj as usize, is_outline);
+                if let Some(win) = VIEW_TO_WINDOW
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).copied())
+                {
+                    mark_window_dirty(win);
+                }
+                SELECT_ROW_DEPTH.with(|d| d.set(depth));
+            }
+            core::ptr::null_mut()
+        }
+        "itemAtRow:" => {
+            let row = a1 as usize;
+            OUTLINE_ROW_ITEMS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|v| v.get(row).copied())
+                .unwrap_or(0) as *mut c_void
+        }
+        "rowForItem:" => {
+            let item = a1 as usize;
+            let idx = OUTLINE_ROW_ITEMS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|v| v.iter().position(|&p| p == item))
+                .map(|i| i as isize)
+                .unwrap_or(-1);
+            idx as *mut c_void
+        }
+        "reloadItem:" | "reloadItem:reloadChildren:" | "insertItemsAtIndexes:inParent:withAnimation:" | "removeItemsAtIndexes:inParent:withAnimation:" | "moveItemAtIndex:inParent:toIndex:inParent:" => {
+            let tv = self_obj as usize;
+            reload_outline_view_rows(tv);
+            if let Some(win) = VIEW_TO_WINDOW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&tv).copied())
+            {
+                mark_window_dirty(win);
+            }
             core::ptr::null_mut()
         }
         "font" => (&raw const OBJC_CLASS_NSFONT) as *mut c_void,
@@ -11920,6 +12166,7 @@ pub extern "C" fn objc_msg_send_builtin(
         }
         "reloadData" => {
             let tv = self_obj as usize;
+            let _ = reload_outline_view_rows(tv);
             let ds = TABLE_DATASOURCES
                 .lock()
                 .unwrap()
