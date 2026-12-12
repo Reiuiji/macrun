@@ -365,7 +365,28 @@ macro_rules! for_each_extra_class {
             (OBJC_CLASS_MTKTEXTURELOADER, OBJC_META_MTKTEXTURELOADER, "MTKTextureLoader", c"MTKTextureLoader", "_OBJC_CLASS_$_MTKTextureLoader"),
             (OBJC_CLASS_OSLOGENTRYLOG, OBJC_META_OSLOGENTRYLOG, "OSLogEntryLog", c"OSLogEntryLog", "_OBJC_CLASS_$_OSLogEntryLog"),
             (OBJC_CLASS_OSLOGSTORE, OBJC_META_OSLOGSTORE, "OSLogStore", c"OSLogStore", "_OBJC_CLASS_$_OSLogStore"),
-            (OBJC_CLASS_AUGENERICVIEW, OBJC_META_AUGENERICVIEW, "AUGenericView", c"AUGenericView", "_OBJC_CLASS_$_AUGenericView")
+            (OBJC_CLASS_AUGENERICVIEW, OBJC_META_AUGENERICVIEW, "AUGenericView", c"AUGenericView", "_OBJC_CLASS_$_AUGenericView"),
+            // Golden Gate & Modern macOS Framework classes (UserNotifications, CoreWLAN, PDFKit, StoreKit, AuthenticationServices, ScreenCaptureKit, CoreML, CoreLocation)
+            (OBJC_CLASS_UNUSERNOTIFICATIONCENTER, OBJC_META_UNUSERNOTIFICATIONCENTER, "UNUserNotificationCenter", c"UNUserNotificationCenter", "_OBJC_CLASS_$_UNUserNotificationCenter"),
+            (OBJC_CLASS_UNMUTABLENOTIFICATIONCONTENT, OBJC_META_UNMUTABLENOTIFICATIONCONTENT, "UNMutableNotificationContent", c"UNMutableNotificationContent", "_OBJC_CLASS_$_UNMutableNotificationContent"),
+            (OBJC_CLASS_UNNOTIFICATIONREQUEST, OBJC_META_UNNOTIFICATIONREQUEST, "UNNotificationRequest", c"UNNotificationRequest", "_OBJC_CLASS_$_UNNotificationRequest"),
+            (OBJC_CLASS_UNTIMEINTERVALNOTIFICATIONTRIGGER, OBJC_META_UNTIMEINTERVALNOTIFICATIONTRIGGER, "UNTimeIntervalNotificationTrigger", c"UNTimeIntervalNotificationTrigger", "_OBJC_CLASS_$_UNTimeIntervalNotificationTrigger"),
+            (OBJC_CLASS_CWINTERFACE, OBJC_META_CWINTERFACE, "CWInterface", c"CWInterface", "_OBJC_CLASS_$_CWInterface"),
+            (OBJC_CLASS_PDFDOCUMENT, OBJC_META_PDFDOCUMENT, "PDFDocument", c"PDFDocument", "_OBJC_CLASS_$_PDFDocument"),
+            (OBJC_CLASS_PDFPAGE, OBJC_META_PDFPAGE, "PDFPage", c"PDFPage", "_OBJC_CLASS_$_PDFPage"),
+            (OBJC_CLASS_PDFVIEW, OBJC_META_PDFVIEW, "PDFView", c"PDFView", "_OBJC_CLASS_$_PDFView"),
+            (OBJC_CLASS_SKPAYMENTQUEUE, OBJC_META_SKPAYMENTQUEUE, "SKPaymentQueue", c"SKPaymentQueue", "_OBJC_CLASS_$_SKPaymentQueue"),
+            (OBJC_CLASS_SKPRODUCTSREQUEST, OBJC_META_SKPRODUCTSREQUEST, "SKProductsRequest", c"SKProductsRequest", "_OBJC_CLASS_$_SKProductsRequest"),
+            (OBJC_CLASS_SKPRODUCT, OBJC_META_SKPRODUCT, "SKProduct", c"SKProduct", "_OBJC_CLASS_$_SKProduct"),
+            (OBJC_CLASS_SKRECEIPTREFRESHREQUEST, OBJC_META_SKRECEIPTREFRESHREQUEST, "SKReceiptRefreshRequest", c"SKReceiptRefreshRequest", "_OBJC_CLASS_$_SKReceiptRefreshRequest"),
+            (OBJC_CLASS_ASWEBAUTHENTICATIONSESSION, OBJC_META_ASWEBAUTHENTICATIONSESSION, "ASWebAuthenticationSession", c"ASWebAuthenticationSession", "_OBJC_CLASS_$_ASWebAuthenticationSession"),
+            (OBJC_CLASS_ASAUTHORIZATIONCONTROLLER, OBJC_META_ASAUTHORIZATIONCONTROLLER, "ASAuthorizationController", c"ASAuthorizationController", "_OBJC_CLASS_$_ASAuthorizationController"),
+            (OBJC_CLASS_SCSHAREABLECONTENT, OBJC_META_SCSHAREABLECONTENT, "SCShareableContent", c"SCShareableContent", "_OBJC_CLASS_$_SCShareableContent"),
+            (OBJC_CLASS_SCSTREAM, OBJC_META_SCSTREAM, "SCStream", c"SCStream", "_OBJC_CLASS_$_SCStream"),
+            (OBJC_CLASS_SCSTREAMCONFIGURATION, OBJC_META_SCSTREAMCONFIGURATION, "SCStreamConfiguration", c"SCStreamConfiguration", "_OBJC_CLASS_$_SCStreamConfiguration"),
+            (OBJC_CLASS_SCCONTENTFILTER, OBJC_META_SCCONTENTFILTER, "SCContentFilter", c"SCContentFilter", "_OBJC_CLASS_$_SCContentFilter"),
+            (OBJC_CLASS_MLMODEL, OBJC_META_MLMODEL, "MLModel", c"MLModel", "_OBJC_CLASS_$_MLModel"),
+            (OBJC_CLASS_CLLOCATION, OBJC_META_CLLOCATION, "CLLocation", c"CLLocation", "_OBJC_CLASS_$_CLLocation")
         }
     };
 }

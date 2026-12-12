@@ -148,6 +148,8 @@ pub fn audit_tiers(prefix: Option<&PrefixLayout>) -> Vec<TierItemStatus> {
     let openssl = pkg_config_version("openssl");
     let curl = pkg_config_version("libcurl");
     let sqlite = pkg_config_version("sqlite3");
+    let zlib = pkg_config_version("zlib");
+    let libxml2 = pkg_config_version("libxml-2.0");
     let libpng = pkg_config_version("libpng16").or_else(|| pkg_config_version("libpng"));
     let webkit = pkg_config_version("webkit2gtk-4.1");
     let has_dialog = which_tool("zenity")
@@ -261,12 +263,29 @@ pub fn audit_tiers(prefix: Option<&PrefixLayout>) -> Vec<TierItemStatus> {
     });
     items.push(TierItemStatus {
         tier: Tier::Tier0Abi,
-        darwin_lib: "Security.framework / CFNetwork.framework",
-        provider: "darwin-libs/host_bridges (OpenSSL + libcurl)",
+        darwin_lib: "libsqlite3 / libz / libxml2 / libbz2 / libiconv / libbsm",
+        provider: "darwin-libs/host_bridges (direct Linux C-ABI forward)",
+        open_source_ref: "SQLite / zlib / libxml2 / bzip2 / glibc iconv",
+        state: if sqlite.is_some() && zlib.is_some() && libxml2.is_some() {
+            SupportState::Ready
+        } else {
+            SupportState::Partial
+        },
+        detail: format!(
+            "sqlite3={}, zlib={}, libxml2={}, libbz2+iconv+audit_token_to_pid",
+            sqlite.as_deref().unwrap_or("none"),
+            zlib.as_deref().unwrap_or("none"),
+            libxml2.as_deref().unwrap_or("none")
+        ),
+    });
+    items.push(TierItemStatus {
+        tier: Tier::Tier0Abi,
+        darwin_lib: "Security.framework / CFNetwork / Network.framework",
+        provider: "darwin-libs/host_bridges (OpenSSL + libcurl + nw_*)",
         open_source_ref: "OpenSSL / cURL",
         state: if openssl.is_some() && curl.is_some() { SupportState::Ready } else { SupportState::Partial },
         detail: format!(
-            "OpenSSL={} (SHA/AES-CBC/GCM/ChaCha20-Poly1305/SecRandom), libcurl={} (NSURLSession), Keychain",
+            "OpenSSL={} (SHA/AES-CBC/GCM/ChaCha20-Poly1305/SecRandom), libcurl={} (NSURLSession), Keychain, nw_path_monitor/nw_connection",
             openssl.as_deref().unwrap_or("none"),
             curl.as_deref().unwrap_or("none")
         ),
@@ -403,11 +422,14 @@ pub fn audit_tiers(prefix: Option<&PrefixLayout>) -> Vec<TierItemStatus> {
     });
     items.push(TierItemStatus {
         tier: Tier::Tier4MediaGpuWeb,
-        darwin_lib: "WebKit.framework",
-        provider: "darwin-libs/objc (WKWebView) + host WebKitGTK",
-        open_source_ref: "WebKitGTK 4.1",
+        darwin_lib: "WebKit / OpenGL / Carbon / Modern macOS Frameworks",
+        provider: "darwin-libs/objc_extra + darwin-gui/opengl + host WebKitGTK",
+        open_source_ref: "WebKitGTK 4.1 / Mesa OpenGL",
         state: if webkit.is_some() { SupportState::Ready } else { SupportState::Partial },
-        detail: format!("WKWebView hooks + host webkit2gtk-4.1={}", webkit.as_deref().unwrap_or("none")),
+        detail: format!(
+            "WKWebView (webkit2gtk-4.1={}), CGL/OpenGL, Carbon/TIS, LocalAuthentication, UserNotifications, CoreWLAN, PDFKit, StoreKit, ScreenCaptureKit, Vision/CoreML",
+            webkit.as_deref().unwrap_or("none")
+        ),
     });
 
     items

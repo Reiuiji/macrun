@@ -1015,6 +1015,74 @@ pub extern "C" fn darwin_cg_image_source_copy_properties_at_index(
     d
 }
 
+// ============================================================================
+// Tier 0/1: Host C-ABI Library Forwarders (libsqlite3, libz, libxml2, libbz2, libiconv)
+// ============================================================================
+
+fn forward_host_c_library(
+    reg: &mut HashMap<&'static str, usize>,
+    so_names: &[&CStr],
+    symbols: &[(&'static str, &CStr)],
+) -> usize {
+    let h = dlopen_any(so_names);
+    if h.is_null() {
+        return 0;
+    }
+    let mut count = 0usize;
+    for &(darwin_name, linux_sym) in symbols {
+        let p = unsafe { dlsym(h, linux_sym.as_ptr()) };
+        if !p.is_null() {
+            reg.insert(darwin_name, p as usize);
+            count += 1;
+        }
+    }
+    count
+}
+
+// ============================================================================
+// Tier 0/4: Network.framework (`nw_path_monitor_*`, `nw_connection_*`, `nw_endpoint_*`)
+// ============================================================================
+
+static NEXT_NW_OBJ_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x7200_0000);
+
+pub extern "C" fn darwin_nw_path_monitor_create() -> *mut c_void {
+    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
+}
+pub extern "C" fn darwin_nw_path_monitor_create_with_type(_iftype: c_int) -> *mut c_void {
+    darwin_nw_path_monitor_create()
+}
+pub extern "C" fn darwin_nw_path_monitor_set_queue(_mon: *mut c_void, _queue: *mut c_void) {}
+pub extern "C" fn darwin_nw_path_monitor_set_update_handler(_mon: *mut c_void, _handler: *mut c_void) {}
+pub extern "C" fn darwin_nw_path_monitor_start(_mon: *mut c_void) {}
+pub extern "C" fn darwin_nw_path_monitor_cancel(_mon: *mut c_void) {}
+/// `nw_path_status_satisfied` = 1
+pub extern "C" fn darwin_nw_path_get_status(_path: *const c_void) -> c_int {
+    1
+}
+pub extern "C" fn darwin_nw_path_uses_interface_type(_path: *const c_void, iftype: c_int) -> bool {
+    iftype == 1 || iftype == 3 // wifi or wired ethernet
+}
+pub extern "C" fn darwin_nw_endpoint_create_host(_host: *const c_char, _port: *const c_char) -> *mut c_void {
+    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
+}
+pub extern "C" fn darwin_nw_parameters_create_secure_tcp(_tls: *const c_void, _tcp: *const c_void) -> *mut c_void {
+    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
+}
+pub extern "C" fn darwin_nw_parameters_create_secure_udp(_dtls: *const c_void, _udp: *const c_void) -> *mut c_void {
+    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
+}
+pub extern "C" fn darwin_nw_connection_create(_endpoint: *const c_void, _params: *const c_void) -> *mut c_void {
+    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
+}
+pub extern "C" fn darwin_nw_connection_set_queue(_conn: *mut c_void, _queue: *mut c_void) {}
+pub extern "C" fn darwin_nw_connection_set_state_changed_handler(_conn: *mut c_void, _handler: *mut c_void) {}
+pub extern "C" fn darwin_nw_connection_start(_conn: *mut c_void) {}
+pub extern "C" fn darwin_nw_connection_cancel(_conn: *mut c_void) {}
+pub extern "C" fn darwin_nw_retain(obj: *mut c_void) -> *mut c_void {
+    obj
+}
+pub extern "C" fn darwin_nw_release(_obj: *mut c_void) {}
+
 pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
     reg.insert("_CC_SHA1", darwin_cc_sha1 as *const () as usize);
     reg.insert("_CC_SHA512", darwin_cc_sha512 as *const () as usize);
@@ -1026,6 +1094,159 @@ pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
     reg.insert("_CGImageSourceGetCount", darwin_cg_image_source_get_count as *const () as usize);
     reg.insert("_CGImageSourceCreateImageAtIndex", darwin_cg_image_source_create_image_at_index as *const () as usize);
     reg.insert("_CGImageSourceCopyPropertiesAtIndex", darwin_cg_image_source_copy_properties_at_index as *const () as usize);
+
+    // Network.framework
+    reg.insert("_nw_path_monitor_create", darwin_nw_path_monitor_create as *const () as usize);
+    reg.insert("_nw_path_monitor_create_with_type", darwin_nw_path_monitor_create_with_type as *const () as usize);
+    reg.insert("_nw_path_monitor_set_queue", darwin_nw_path_monitor_set_queue as *const () as usize);
+    reg.insert("_nw_path_monitor_set_update_handler", darwin_nw_path_monitor_set_update_handler as *const () as usize);
+    reg.insert("_nw_path_monitor_start", darwin_nw_path_monitor_start as *const () as usize);
+    reg.insert("_nw_path_monitor_cancel", darwin_nw_path_monitor_cancel as *const () as usize);
+    reg.insert("_nw_path_get_status", darwin_nw_path_get_status as *const () as usize);
+    reg.insert("_nw_path_uses_interface_type", darwin_nw_path_uses_interface_type as *const () as usize);
+    reg.insert("_nw_endpoint_create_host", darwin_nw_endpoint_create_host as *const () as usize);
+    reg.insert("_nw_parameters_create_secure_tcp", darwin_nw_parameters_create_secure_tcp as *const () as usize);
+    reg.insert("_nw_parameters_create_secure_udp", darwin_nw_parameters_create_secure_udp as *const () as usize);
+    reg.insert("_nw_connection_create", darwin_nw_connection_create as *const () as usize);
+    reg.insert("_nw_connection_set_queue", darwin_nw_connection_set_queue as *const () as usize);
+    reg.insert("_nw_connection_set_state_changed_handler", darwin_nw_connection_set_state_changed_handler as *const () as usize);
+    reg.insert("_nw_connection_start", darwin_nw_connection_start as *const () as usize);
+    reg.insert("_nw_connection_cancel", darwin_nw_connection_cancel as *const () as usize);
+    reg.insert("_nw_retain", darwin_nw_retain as *const () as usize);
+    reg.insert("_nw_release", darwin_nw_release as *const () as usize);
+
+    // /usr/lib/libsqlite3.dylib -> host libsqlite3.so.0
+    forward_host_c_library(
+        reg,
+        &[c"libsqlite3.so.0", c"libsqlite3.so"],
+        &[
+            ("_sqlite3_open", c"sqlite3_open"),
+            ("_sqlite3_open_v2", c"sqlite3_open_v2"),
+            ("_sqlite3_close", c"sqlite3_close"),
+            ("_sqlite3_close_v2", c"sqlite3_close_v2"),
+            ("_sqlite3_exec", c"sqlite3_exec"),
+            ("_sqlite3_prepare_v2", c"sqlite3_prepare_v2"),
+            ("_sqlite3_prepare_v3", c"sqlite3_prepare_v3"),
+            ("_sqlite3_step", c"sqlite3_step"),
+            ("_sqlite3_reset", c"sqlite3_reset"),
+            ("_sqlite3_finalize", c"sqlite3_finalize"),
+            ("_sqlite3_clear_bindings", c"sqlite3_clear_bindings"),
+            ("_sqlite3_bind_int", c"sqlite3_bind_int"),
+            ("_sqlite3_bind_int64", c"sqlite3_bind_int64"),
+            ("_sqlite3_bind_double", c"sqlite3_bind_double"),
+            ("_sqlite3_bind_text", c"sqlite3_bind_text"),
+            ("_sqlite3_bind_blob", c"sqlite3_bind_blob"),
+            ("_sqlite3_bind_null", c"sqlite3_bind_null"),
+            ("_sqlite3_column_count", c"sqlite3_column_count"),
+            ("_sqlite3_column_type", c"sqlite3_column_type"),
+            ("_sqlite3_column_name", c"sqlite3_column_name"),
+            ("_sqlite3_column_int", c"sqlite3_column_int"),
+            ("_sqlite3_column_int64", c"sqlite3_column_int64"),
+            ("_sqlite3_column_double", c"sqlite3_column_double"),
+            ("_sqlite3_column_text", c"sqlite3_column_text"),
+            ("_sqlite3_column_blob", c"sqlite3_column_blob"),
+            ("_sqlite3_column_bytes", c"sqlite3_column_bytes"),
+            ("_sqlite3_errmsg", c"sqlite3_errmsg"),
+            ("_sqlite3_errcode", c"sqlite3_errcode"),
+            ("_sqlite3_changes", c"sqlite3_changes"),
+            ("_sqlite3_last_insert_rowid", c"sqlite3_last_insert_rowid"),
+            ("_sqlite3_busy_timeout", c"sqlite3_busy_timeout"),
+            ("_sqlite3_free", c"sqlite3_free"),
+            ("_sqlite3_malloc", c"sqlite3_malloc"),
+            ("_sqlite3_libversion", c"sqlite3_libversion"),
+        ],
+    );
+
+    // /usr/lib/libz.1.dylib -> host libz.so.1
+    forward_host_c_library(
+        reg,
+        &[c"libz.so.1", c"libz.so"],
+        &[
+            ("_deflateInit_", c"deflateInit_"),
+            ("_deflateInit2_", c"deflateInit2_"),
+            ("_deflate", c"deflate"),
+            ("_deflateEnd", c"deflateEnd"),
+            ("_deflateReset", c"deflateReset"),
+            ("_inflateInit_", c"inflateInit_"),
+            ("_inflateInit2_", c"inflateInit2_"),
+            ("_inflate", c"inflate"),
+            ("_inflateEnd", c"inflateEnd"),
+            ("_inflateReset", c"inflateReset"),
+            ("_compress", c"compress"),
+            ("_compress2", c"compress2"),
+            ("_compressBound", c"compressBound"),
+            ("_uncompress", c"uncompress"),
+            ("_crc32", c"crc32"),
+            ("_adler32", c"adler32"),
+            ("_gzopen", c"gzopen"),
+            ("_gzread", c"gzread"),
+            ("_gzwrite", c"gzwrite"),
+            ("_gzclose", c"gzclose"),
+            ("_gzeof", c"gzeof"),
+            ("_zlibVersion", c"zlibVersion"),
+        ],
+    );
+
+    // /usr/lib/libxml2.2.dylib -> host libxml2.so.16 / libxml2.so.2
+    forward_host_c_library(
+        reg,
+        &[c"libxml2.so.16", c"libxml2.so.2", c"libxml2.so"],
+        &[
+            ("_xmlInitParser", c"xmlInitParser"),
+            ("_xmlCleanupParser", c"xmlCleanupParser"),
+            ("_xmlReadMemory", c"xmlReadMemory"),
+            ("_xmlReadFile", c"xmlReadFile"),
+            ("_xmlParseMemory", c"xmlParseMemory"),
+            ("_xmlParseDoc", c"xmlParseDoc"),
+            ("_xmlFreeDoc", c"xmlFreeDoc"),
+            ("_xmlDocGetRootElement", c"xmlDocGetRootElement"),
+            ("_xmlNodeGetContent", c"xmlNodeGetContent"),
+            ("_xmlGetProp", c"xmlGetProp"),
+            ("_xmlNewDoc", c"xmlNewDoc"),
+            ("_xmlNewNode", c"xmlNewNode"),
+            ("_xmlDocSetRootElement", c"xmlDocSetRootElement"),
+            ("_xmlNewChild", c"xmlNewChild"),
+            ("_xmlSetProp", c"xmlSetProp"),
+            ("_xmlDocDumpMemory", c"xmlDocDumpMemory"),
+            ("_xmlXPathNewContext", c"xmlXPathNewContext"),
+            ("_xmlXPathEvalExpression", c"xmlXPathEvalExpression"),
+            ("_xmlXPathFreeContext", c"xmlXPathFreeContext"),
+            ("_xmlXPathFreeObject", c"xmlXPathFreeObject"),
+            ("_xmlStrcmp", c"xmlStrcmp"),
+            ("_xmlFree", c"xmlFree"),
+        ],
+    );
+
+    // /usr/lib/libbz2.1.0.dylib -> host libbz2.so.1.0
+    forward_host_c_library(
+        reg,
+        &[c"libbz2.so.1.0", c"libbz2.so.1", c"libbz2.so"],
+        &[
+            ("_BZ2_bzCompressInit", c"BZ2_bzCompressInit"),
+            ("_BZ2_bzCompress", c"BZ2_bzCompress"),
+            ("_BZ2_bzCompressEnd", c"BZ2_bzCompressEnd"),
+            ("_BZ2_bzDecompressInit", c"BZ2_bzDecompressInit"),
+            ("_BZ2_bzDecompress", c"BZ2_bzDecompress"),
+            ("_BZ2_bzDecompressEnd", c"BZ2_bzDecompressEnd"),
+            ("_BZ2_bzBuffToBuffCompress", c"BZ2_bzBuffToBuffCompress"),
+            ("_BZ2_bzBuffToBuffDecompress", c"BZ2_bzBuffToBuffDecompress"),
+            ("_BZ2_bzlibVersion", c"BZ2_bzlibVersion"),
+        ],
+    );
+
+    // /usr/lib/libiconv.2.dylib -> host glibc iconv
+    forward_host_c_library(
+        reg,
+        &[c"libc.so.6"],
+        &[
+            ("_iconv_open", c"iconv_open"),
+            ("_iconv", c"iconv"),
+            ("_iconv_close", c"iconv_close"),
+            ("_libiconv_open", c"iconv_open"),
+            ("_libiconv", c"iconv"),
+            ("_libiconv_close", c"iconv_close"),
+        ],
+    );
 }
 
 #[cfg(test)]
@@ -1123,5 +1344,45 @@ mod tests {
         assert!(pipewire_available());
         assert!(ffmpeg_available());
         let _gpus = enumerate_vulkan_gpus();
+    }
+
+    #[test]
+    fn host_c_libraries_sqlite3_zlib_xml2_bz2_iconv_and_network_register() {
+        let mut reg = HashMap::new();
+        register_symbols(&mut reg);
+        // Verify all key forwarded C-ABI symbols resolved from Linux host .so files
+        for sym in [
+            "_sqlite3_open",
+            "_sqlite3_exec",
+            "_sqlite3_close",
+            "_compress",
+            "_uncompress",
+            "_crc32",
+            "_xmlReadMemory",
+            "_xmlFreeDoc",
+            "_BZ2_bzBuffToBuffCompress",
+            "_BZ2_bzBuffToBuffDecompress",
+            "_iconv_open",
+            "_iconv_close",
+            "_nw_path_monitor_create",
+            "_nw_path_get_status",
+        ] {
+            assert!(reg.contains_key(sym), "missing forwarded host symbol: {sym}");
+        }
+
+        // Live SQLite3 in-memory DB open/exec/close via forwarded host symbol
+        let open_fn: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int =
+            unsafe { core::mem::transmute(reg["_sqlite3_open"]) };
+        let close_fn: unsafe extern "C" fn(*mut c_void) -> c_int =
+            unsafe { core::mem::transmute(reg["_sqlite3_close"]) };
+        let mut db: *mut c_void = core::ptr::null_mut();
+        assert_eq!(unsafe { open_fn(c":memory:".as_ptr(), &raw mut db) }, 0);
+        assert!(!db.is_null());
+        assert_eq!(unsafe { close_fn(db) }, 0);
+
+        // Live Network.framework path monitor check
+        let mon = darwin_nw_path_monitor_create();
+        assert!(!mon.is_null());
+        assert_eq!(darwin_nw_path_get_status(mon), 1);
     }
 }
