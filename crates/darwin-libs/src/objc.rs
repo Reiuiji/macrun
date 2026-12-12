@@ -4060,6 +4060,95 @@ fn active_selected_outline_row() -> Option<OutlineRowDisplay> {
     rows.get(sr.max(0) as usize).or_else(|| rows.last()).cloned()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectorField {
+    Number,
+    Duration,
+    PreWait,
+    PostWait,
+    Name,
+    Notes,
+}
+
+/// Active Cue Inspector field being edited: `(nswin, live_tv, cue_ptr, field, buffer)`.
+static INSPECTOR_ACTIVE_FIELD: Mutex<Option<(usize, usize, usize, InspectorField, String)>> =
+    Mutex::new(None);
+
+fn parse_cue_time_secs(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Some(0.0);
+    }
+    if let Some((m, rest)) = t.split_once(':') {
+        let mins: f64 = m.trim().parse().ok()?;
+        let secs: f64 = rest.trim().parse().ok()?;
+        Some(mins * 60.0 + secs)
+    } else {
+        t.parse::<f64>().ok()
+    }
+}
+
+fn commit_inspector_field_to_cue(live_tv: usize, cue_ptr: usize, field: InspectorField, val: &str) {
+    if cue_ptr == 0 || !is_valid_ptr(cue_ptr) {
+        return;
+    }
+    match field {
+        InspectorField::Name | InspectorField::Number | InspectorField::Notes => {
+            let sel_cstr = match field {
+                InspectorField::Name => c"setName:",
+                InspectorField::Number => c"setNumber:",
+                _ => c"setNotes:",
+            };
+            let sel = sel_register_name(sel_cstr.as_ptr());
+            let imp = resolve_macho_imp(cue_ptr as *mut c_void, sel);
+            if imp != 0 {
+                let ns = cf::create_cf_string_from_str(val);
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                    unsafe { core::mem::transmute(imp) };
+                f(cue_ptr as *mut c_void, sel, ns);
+            }
+        }
+        InspectorField::Duration | InspectorField::PreWait | InspectorField::PostWait => {
+            if let Some(secs) = parse_cue_time_secs(val) {
+                let sel_cstr = match field {
+                    InspectorField::Duration => c"setDuration:",
+                    InspectorField::PreWait => c"setPreWait:",
+                    _ => c"setPostWait:",
+                };
+                let sel = sel_register_name(sel_cstr.as_ptr());
+                let imp = resolve_macho_imp(cue_ptr as *mut c_void, sel);
+                if imp != 0 {
+                    let f: extern "C" fn(*mut c_void, *const c_char, f64) =
+                        unsafe { core::mem::transmute(imp) };
+                    f(cue_ptr as *mut c_void, sel, secs.max(0.0));
+                }
+            }
+        }
+    }
+    if live_tv != 0 {
+        let _ = reload_outline_view_rows(live_tv);
+    }
+}
+
+fn active_selected_cue_ptr(live_tv: usize) -> usize {
+    let rows = OUTLINE_ROW_ITEMS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&live_tv).cloned())
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return 0;
+    }
+    let sr = TABLE_SELECTED_ROW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|sm| sm.get(&live_tv).copied())
+        .unwrap_or((rows.len() - 1) as isize);
+    rows.get(sr.max(0) as usize).or_else(|| rows.last()).copied().unwrap_or(0)
+}
+
 /// Render QLab's Basics Cue Inspector panel inside `InspectorContainerView` when a cue is selected.
 fn draw_qlab_cue_inspector(
     pixels: &mut [u8],
@@ -4100,40 +4189,60 @@ fn draw_qlab_cue_inspector(
     let box_fill = [0x1D, 0x1B, 0x1B, 0xFF];
     let box_bdr = [0x4C, 0x48, 0x48, 0xFF];
 
+    let active_edit = INSPECTOR_ACTIVE_FIELD.lock().unwrap().clone();
+    let focus_bdr = [0xFF, 0x84, 0x0A, 0xFF]; // macOS #0A84FF in BGRA
+
     // Left column: Number, Duration, Pre-Wait, Post-Wait, Continue
-    let left_fields = [
-        ("Number:", cue.number.as_str()),
-        ("Duration:", cue.duration.as_str()),
-        ("Pre-Wait:", cue.pre_wait.as_str()),
-        ("Post-Wait:", cue.post_wait.as_str()),
-        ("Continue:", "Do not continue"),
+    let left_fields: [(&str, Option<InspectorField>, &str); 5] = [
+        ("Number:", Some(InspectorField::Number), cue.number.as_str()),
+        ("Duration:", Some(InspectorField::Duration), cue.duration.as_str()),
+        ("Pre-Wait:", Some(InspectorField::PreWait), cue.pre_wait.as_str()),
+        ("Post-Wait:", Some(InspectorField::PostWait), cue.post_wait.as_str()),
+        ("Continue:", None, "Do not continue"),
     ];
-    for (i, (label, val)) in left_fields.iter().enumerate() {
+    for (i, (label, fld, val)) in left_fields.iter().enumerate() {
         let fy = body_y + (i as i32) * 26;
         if fy + 20 > iry + irh - 4 {
             break;
         }
+        let is_foc = fld.is_some() && active_edit.as_ref().is_some_and(|(_, _, _, f, _)| Some(*f) == *fld);
+        let disp = if is_foc {
+            active_edit.as_ref().map(|(_, _, _, _, b)| b.as_str()).unwrap_or(*val)
+        } else {
+            *val
+        };
         darwin_gui::coretext::draw_text_bgra(pixels, w, h, irx + 12, fy + 14, 11.5, lbl_col, label);
         let bx = irx + 78;
         let bw = 112;
         fill_rect_bgra(pixels, w, h, bx, fy, bw, 20, box_fill);
-        stroke_rect_bgra(pixels, w, h, bx, fy, bw, 20, box_bdr);
-        darwin_gui::coretext::draw_text_bgra(pixels, w, h, bx + 8, fy + 14, 11.5, val_col, val);
+        stroke_rect_bgra(pixels, w, h, bx, fy, bw, 20, if is_foc { focus_bdr } else { box_bdr });
+        darwin_gui::coretext::draw_text_bgra(pixels, w, h, bx + 8, fy + 14, 11.5, val_col, disp);
+        if is_foc {
+            let cx = (bx + 8 + (disp.len() as i32) * 7).min(bx + bw - 4);
+            fill_rect_bgra(pixels, w, h, cx, fy + 3, 1, 14, [0xF4, 0xF4, 0xF8, 0xFF]);
+        }
     }
 
     // Middle column: Name, Target, Notes
     let mx = irx + 208;
     let mw = (irw - 390).max(160);
     if mx + mw < irx + irw - 40 {
+        let name_foc = active_edit.as_ref().is_some_and(|(_, _, _, f, _)| *f == InspectorField::Name);
         darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, body_y + 14, 11.5, lbl_col, "Name:");
         fill_rect_bgra(pixels, w, h, mx + 46, body_y, mw - 46, 20, box_fill);
-        stroke_rect_bgra(pixels, w, h, mx + 46, body_y, mw - 46, 20, box_bdr);
-        let nm = if cue.name.is_empty() {
+        stroke_rect_bgra(pixels, w, h, mx + 46, body_y, mw - 46, 20, if name_foc { focus_bdr } else { box_bdr });
+        let nm = if name_foc {
+            active_edit.as_ref().map(|(_, _, _, _, b)| b.as_str()).unwrap_or("")
+        } else if cue.name.is_empty() {
             if cue.is_group { "(Untitled Group Cue)" } else { "(Untitled Cue)" }
         } else {
             cue.name.as_str()
         };
         darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx + 52, body_y + 14, 11.5, val_col, nm);
+        if name_foc {
+            let cx = (mx + 52 + (nm.len() as i32) * 7).min(mx + mw - 4);
+            fill_rect_bgra(pixels, w, h, cx, body_y + 3, 1, 14, [0xF4, 0xF4, 0xF8, 0xFF]);
+        }
 
         let ty = body_y + 26;
         if ty + 18 < iry + irh - 4 {
@@ -4145,9 +4254,16 @@ fn draw_qlab_cue_inspector(
         let ny = body_y + 52;
         let nh = (iry + irh - ny - 10).min(78);
         if nh >= 22 {
+            let notes_foc = active_edit.as_ref().is_some_and(|(_, _, _, f, _)| *f == InspectorField::Notes);
             darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx, ny + 14, 11.5, lbl_col, "Notes:");
             fill_rect_bgra(pixels, w, h, mx + 46, ny, mw - 46, nh, box_fill);
-            stroke_rect_bgra(pixels, w, h, mx + 46, ny, mw - 46, nh, box_bdr);
+            stroke_rect_bgra(pixels, w, h, mx + 46, ny, mw - 46, nh, if notes_foc { focus_bdr } else { box_bdr });
+            if notes_foc {
+                let nb = active_edit.as_ref().map(|(_, _, _, _, b)| b.as_str()).unwrap_or("");
+                darwin_gui::coretext::draw_text_bgra(pixels, w, h, mx + 52, ny + 15, 11.5, val_col, nb);
+                let cx = (mx + 52 + (nb.len() as i32) * 7).min(mx + mw - 4);
+                fill_rect_bgra(pixels, w, h, cx, ny + 4, 1, 14, [0xF4, 0xF4, 0xF8, 0xFF]);
+            }
         }
     }
 
@@ -8056,6 +8172,55 @@ pub fn pump_x11_events() -> usize {
                         mark_window_dirty(nswin);
                         continue;
                     }
+                    // Check click on QLab Cue Inspector editable boxes (Name, Number, Duration, Pre-Wait, Post-Wait, Notes)
+                    if let Some((live_tv, rows)) = active_cue_list_outline() {
+                        let split_y = WORKSPACE_SPLIT_Y
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&nswin).copied())
+                            .unwrap_or_else(|| ((frame.size.height as i32) * 45 / 100).clamp(180, (frame.size.height as i32 - 120).max(200)));
+                        let iry = split_y + 5;
+                        let body_y = iry + 26 + 10;
+                        let irw = frame.size.width as i32;
+                        let irh = ((frame.size.height as i32) - 34 - iry).max(48);
+                        let mx = 208;
+                        let mw = (irw - 390).max(160);
+                        let sr = TABLE_SELECTED_ROW
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|sm| sm.get(&live_tv).copied())
+                            .filter(|&r| r >= 0 && (r as usize) < rows.len())
+                            .unwrap_or((rows.len() - 1) as isize) as usize;
+                        let cue = rows.get(sr);
+                        let cue_ptr = active_selected_cue_ptr(live_tv);
+                        let hit_field: Option<(InspectorField, String)> = if y >= body_y && y <= body_y + 22 && x >= mx + 46 && x <= mx + mw {
+                            let cur = cue.map(|c| c.name.as_str()).unwrap_or("");
+                            let init = if cur.starts_with("(Untitled") { String::new() } else { cur.to_string() };
+                            Some((InspectorField::Name, init))
+                        } else if y >= body_y && y <= body_y + 22 && x >= 78 && x <= 190 {
+                            Some((InspectorField::Number, cue.map(|c| c.number.clone()).unwrap_or_default()))
+                        } else if y >= body_y + 26 && y <= body_y + 48 && x >= 78 && x <= 190 {
+                            Some((InspectorField::Duration, cue.map(|c| c.duration.clone()).unwrap_or_default()))
+                        } else if y >= body_y + 52 && y <= body_y + 74 && x >= 78 && x <= 190 {
+                            Some((InspectorField::PreWait, cue.map(|c| c.pre_wait.clone()).unwrap_or_default()))
+                        } else if y >= body_y + 78 && y <= body_y + 100 && x >= 78 && x <= 190 {
+                            Some((InspectorField::PostWait, cue.map(|c| c.post_wait.clone()).unwrap_or_default()))
+                        } else if y >= body_y + 52 && y <= (iry + irh - 8) && x >= mx + 46 && x <= mx + mw {
+                            let cur_notes = read_guest_string_prop(cue_ptr, c"notes");
+                            Some((InspectorField::Notes, cur_notes))
+                        } else {
+                            None
+                        };
+                        if let Some((fld, init_val)) = hit_field {
+                            *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = Some((nswin, live_tv, cue_ptr, fld, init_val));
+                            mark_window_dirty(nswin);
+                            continue;
+                        } else if INSPECTOR_ACTIVE_FIELD.lock().unwrap().take().is_some() {
+                            mark_window_dirty(nswin);
+                        }
+                    }
                 }
                 let mut target = hit_test_guest_view(nswin, x as f64, cocoa_y, sel).or_else(|| view_for_window(nswin));
                 if button == 3 {
@@ -8395,6 +8560,43 @@ pub fn pump_x11_events() -> usize {
                     timestamp: event_timestamp_secs(),
                 });
                 CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
+                let active_insp = INSPECTOR_ACTIVE_FIELD
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(w_id, _, _, _, _)| *w_id == nswin)
+                    .cloned();
+                if let Some((_, live_tv, cue_ptr, fld, mut buf)) = active_insp {
+                    match keysym {
+                        0xff1b => {
+                            *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
+                            mark_window_dirty(nswin);
+                            continue;
+                        }
+                        0xff0d | 0xff8d => {
+                            commit_inspector_field_to_cue(live_tv, cue_ptr, fld, &buf);
+                            *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
+                            mark_window_dirty(nswin);
+                            continue;
+                        }
+                        0xff08 => {
+                            buf.pop();
+                            commit_inspector_field_to_cue(live_tv, cue_ptr, fld, &buf);
+                            *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = Some((nswin, live_tv, cue_ptr, fld, buf));
+                            mark_window_dirty(nswin);
+                            continue;
+                        }
+                        _ => {
+                            if !text.is_empty() && text.chars().all(|c| !c.is_control()) {
+                                buf.push_str(&text);
+                                commit_inspector_field_to_cue(live_tv, cue_ptr, fld, &buf);
+                                *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = Some((nswin, live_tv, cue_ptr, fld, buf));
+                                mark_window_dirty(nswin);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let focused_tf = WINDOW_FIRST_RESPONDER
                     .lock()
                     .unwrap()
