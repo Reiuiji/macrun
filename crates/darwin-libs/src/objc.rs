@@ -7920,6 +7920,15 @@ pub fn pump_x11_events() -> usize {
                         .map(|m| m.values().sum())
                         .unwrap_or(0);
                     dispatch_view_event(down_view, sel, ev_ptr);
+                    let tvs: Vec<usize> = TABLE_DATASOURCES
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|m| m.keys().copied().collect())
+                        .unwrap_or_default();
+                    for tv in tvs {
+                        let _ = reload_outline_view_rows(tv);
+                    }
                     let after_rows: usize = TABLE_ROW_COUNT
                         .lock()
                         .unwrap()
