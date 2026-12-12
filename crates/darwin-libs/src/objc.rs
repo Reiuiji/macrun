@@ -6126,10 +6126,36 @@ fn render_dirty_nib_windows() {
                         } else {
                             Vec::new()
                         };
-                        let row_h = 24;
+                        let tbl_del_h = WINDOW_DELEGATES
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&c.view).copied())
+                            .or_else(|| {
+                                TABLE_DATASOURCES
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .and_then(|m| m.get(&c.view).copied())
+                            })
+                            .unwrap_or(0);
+                        let h_sel = sel_register_name(c"tableView:heightOfRow:".as_ptr());
+                        let h_imp = if c.class_name != "CueListOutlineView" && tbl_del_h != 0 && is_valid_ptr(tbl_del_h) {
+                            resolve_macho_imp(tbl_del_h as *mut c_void, h_sel)
+                        } else {
+                            0
+                        };
                         let mut row_y = pry + hdr_h + 1;
                         let mut row_idx = 0usize;
                         while row_y + 4 < pry + prh - 1 {
+                            let row_h: i32 = if h_imp != 0 && row_idx < row_texts.len().max(24) {
+                                let hf: extern "C" fn(*mut c_void, *const c_char, *mut c_void, isize) -> f64 =
+                                    unsafe { core::mem::transmute(h_imp) };
+                                let rh = hf(tbl_del_h as *mut c_void, h_sel, c.view as *mut c_void, row_idx as isize);
+                                if rh.is_finite() && rh >= 12.0 && rh <= 200.0 { rh.round() as i32 } else { 24 }
+                            } else {
+                                24
+                            };
                             let rh_clip = (pry + prh - 1 - row_y).min(row_h);
                             let sel_row = TABLE_SELECTED_ROW
                                 .lock()
@@ -6171,13 +6197,13 @@ fn render_dirty_nib_windows() {
                                     darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 754, row_y + 17, 12.0, dim_col, &orow.post_wait);
                                 }
                             } else if let Some(rtxt) = row_texts.get(row_idx) {
-                                if !rtxt.is_empty() && rh_clip >= 16 {
+                                if !rtxt.is_empty() && rh_clip >= 14 {
                                     darwin_gui::coretext::draw_text_bgra(
                                         &mut pixels,
                                         w,
                                         h,
                                         prx + 12,
-                                        row_y + 17,
+                                        row_y + (row_h + 10) / 2,
                                         12.5,
                                         [0xEC, 0xEC, 0xF0, 0xFF],
                                         rtxt,
@@ -7218,7 +7244,7 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                     row = row_count;
                     for r in 0..row_count {
                         let rh = hf(tbl_del as *mut c_void, h_sel, target_tv as *mut c_void, r as isize);
-                        let step = if rh.is_finite() && rh >= 8.0 && rh <= 200.0 { rh } else { 24.0 };
+                        let step = if rh.is_finite() && rh >= 12.0 && rh <= 200.0 { rh.round() } else { 24.0 };
                         if offset_from_top < acc + step {
                             row = r;
                             break;
