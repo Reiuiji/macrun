@@ -22,6 +22,7 @@ pub mod net;
 pub mod nib;
 pub mod objc;
 pub mod objc_extra;
+pub mod objc_runtime_ext;
 pub mod swift;
 pub mod vdsp;
 
@@ -6123,6 +6124,7 @@ impl LibSystemResolver {
         kqueue::register_symbols(&mut s);
         objc::register_symbols(&mut s);
         objc_extra::register_symbols(&mut s);
+        objc_runtime_ext::register_symbols(&mut s);
         cf::register_symbols(&mut s);
         framework_keys::register_symbols(&mut s);
         launchd::register_symbols(&mut s);
