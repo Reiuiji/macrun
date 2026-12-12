@@ -4044,22 +4044,42 @@ fn is_cue_list_outline_view(tv: usize) -> bool {
     true
 }
 
+fn looks_like_qlab_toolbox_rows(rows: &[OutlineRowDisplay]) -> bool {
+    rows.len() == 25
+        && rows.first().is_some_and(|r| r.name.contains("Group Cue"))
+        && rows.get(1).is_some_and(|r| r.name.contains("Audio Cue"))
+        && rows.get(2).is_some_and(|r| r.name.contains("Mic Cue"))
+}
+
 fn active_cue_list_outline() -> Option<(usize, Vec<OutlineRowDisplay>)> {
-    OUTLINE_ROW_DISPLAY.lock().unwrap().as_ref().and_then(|m| {
-        m.iter()
-            .filter(|(tv, rows)| !rows.is_empty() && is_cue_list_outline_view(**tv))
-            .max_by_key(|(_, rows)| rows.len())
-            .map(|(&tv, rows)| (tv, rows.clone()))
-    })
+    let entries: Vec<(usize, Vec<OutlineRowDisplay>)> = OUTLINE_ROW_DISPLAY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|m| m.iter().map(|(&tv, rows)| (tv, rows.clone())).collect())
+        .unwrap_or_default();
+    entries
+        .into_iter()
+        .filter(|(tv, rows)| {
+            !rows.is_empty()
+                && !looks_like_qlab_toolbox_rows(rows)
+                && is_cue_list_outline_view(*tv)
+        })
+        .max_by_key(|(_, rows)| rows.len())
 }
 
 fn any_cue_list_outline_tv() -> Option<(usize, usize)> {
-    OUTLINE_ROW_DISPLAY.lock().unwrap().as_ref().and_then(|m| {
-        m.iter()
-            .filter(|(tv, _)| is_cue_list_outline_view(**tv))
-            .max_by_key(|(_, rows)| rows.len())
-            .map(|(&tv, rows)| (tv, rows.len()))
-    })
+    let entries: Vec<(usize, Vec<OutlineRowDisplay>)> = OUTLINE_ROW_DISPLAY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|m| m.iter().map(|(&tv, rows)| (tv, rows.clone())).collect())
+        .unwrap_or_default();
+    entries
+        .into_iter()
+        .filter(|(tv, rows)| !looks_like_qlab_toolbox_rows(rows) && is_cue_list_outline_view(*tv))
+        .max_by_key(|(_, rows)| rows.len())
+        .map(|(tv, rows)| (tv, rows.len()))
 }
 
 /// Helper to fetch the currently selected cue row (if any) from the active `CueListOutlineView`.
