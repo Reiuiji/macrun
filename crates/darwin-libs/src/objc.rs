@@ -7961,7 +7961,42 @@ pub fn pump_x11_events() -> usize {
                         continue;
                     }
                 }
-                let target = hit_test_guest_view(nswin, x as f64, cocoa_y, sel).or_else(|| view_for_window(nswin));
+                let mut target = hit_test_guest_view(nswin, x as f64, cocoa_y, sel).or_else(|| view_for_window(nswin));
+                if button == 3 {
+                    let split_y = WORKSPACE_SPLIT_Y
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&nswin).copied())
+                        .unwrap_or_else(|| ((frame.size.height as i32) * 45 / 100).clamp(180, (frame.size.height as i32 - 120).max(200)));
+                    if y >= 132 && y <= split_y {
+                        if let Some((live_tv, live_len)) = OUTLINE_ROW_DISPLAY
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| {
+                                m.iter()
+                                    .max_by_key(|(_, rows)| rows.len())
+                                    .map(|(&tv, rows)| (tv, rows.len()))
+                            })
+                        {
+                            let row = ((y - 132) / 24).max(0) as usize;
+                            if row < live_len {
+                                TABLE_CLICKED_ROW
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert_with(HashMap::new)
+                                    .insert(live_tv, row as isize);
+                                TABLE_SELECTED_ROW
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert_with(HashMap::new)
+                                    .insert(live_tv, row as isize);
+                            }
+                            target = Some(live_tv);
+                        }
+                    }
+                }
                 MOUSE_DOWN_VIEW.store(target.unwrap_or(0), Ordering::Release);
                 if let Some(view) = target {
                     if std::env::var("MACRUN_TRACE_GUI").is_ok() {
@@ -7970,6 +8005,28 @@ pub fn pump_x11_events() -> usize {
                         );
                     }
                     dispatch_view_event(view, sel, ev_ptr);
+                    if button == 3 && !menubar::has_active_dropdown() {
+                        let mfe_sel = sel_register_name(c"menuForEvent:".as_ptr());
+                        let mfe_imp = resolve_macho_imp(view as *mut c_void, mfe_sel);
+                        let menu_ptr = if mfe_imp != 0 {
+                            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                                unsafe { core::mem::transmute(mfe_imp) };
+                            f(view as *mut c_void, mfe_sel, ev_ptr) as usize
+                        } else {
+                            msg_send0(view as *mut c_void, c"menu") as usize
+                        };
+                        if menu_ptr != 0 {
+                            menubar::open_context_menu(
+                                nswin,
+                                win_id,
+                                menu_ptr,
+                                x,
+                                y,
+                                notify_menu_will_open,
+                                notify_menu_did_close,
+                            );
+                        }
+                    }
                     mark_window_dirty(nswin);
                 }
             }
@@ -11169,6 +11226,75 @@ pub extern "C" fn objc_msg_send_builtin(
                 menubar::register_menu_item(item as usize, true);
             }
             item
+        }
+        "popUpContextMenu:withEvent:forView:" | "popUpContextMenu:withEvent:forView:withFont:" => {
+            let menu_ptr = a1 as usize;
+            let ev_ptr = a2 as *const NsEventObj;
+            let view_ptr = a3 as usize;
+            let nswin = if !ev_ptr.is_null() {
+                unsafe { (*ev_ptr).window as usize }
+            } else {
+                0
+            };
+            let nswin = if nswin != 0 {
+                nswin
+            } else {
+                VIEW_TO_WINDOW
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&view_ptr).copied())
+                    .unwrap_or_else(|| KEY_WINDOW.load(Ordering::Acquire))
+            };
+            if menu_ptr != 0 && nswin != 0 {
+                if let Some(wid) = win_id_for_window(nswin) {
+                    let frame = window_frame_or_default(nswin);
+                    let (wx, wy) = if !ev_ptr.is_null() {
+                        let loc = unsafe { (*ev_ptr).location_in_window };
+                        (loc.x.round() as i32, (frame.size.height - loc.y).round() as i32)
+                    } else {
+                        (120, 180)
+                    };
+                    menubar::open_context_menu(
+                        nswin,
+                        wid,
+                        menu_ptr,
+                        wx,
+                        wy,
+                        notify_menu_will_open,
+                        notify_menu_did_close,
+                    );
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "popUpMenuPositioningItem:atLocation:inView:" => {
+            let menu_ptr = self_obj as usize;
+            let view_ptr = a2 as usize;
+            let nswin = VIEW_TO_WINDOW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&view_ptr).copied())
+                .unwrap_or_else(|| KEY_WINDOW.load(Ordering::Acquire));
+            if menu_ptr != 0 && nswin != 0 {
+                if let Some(wid) = win_id_for_window(nswin) {
+                    let frame = window_frame_or_default(nswin);
+                    let screen_pt = *LAST_SCREEN_MOUSE.lock().unwrap();
+                    let wx = (screen_pt.x - frame.origin.x).round() as i32;
+                    let wy = (frame.size.height - (screen_pt.y - frame.origin.y)).round() as i32;
+                    menubar::open_context_menu(
+                        nswin,
+                        wid,
+                        menu_ptr,
+                        wx.max(0),
+                        wy.max(0),
+                        notify_menu_will_open,
+                        notify_menu_did_close,
+                    );
+                }
+            }
+            1usize as *mut c_void
         }
         "isSeparatorItem" => (if menubar::item_is_separator(self_obj as usize) {
             1usize

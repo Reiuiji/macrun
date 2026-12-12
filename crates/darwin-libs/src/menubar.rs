@@ -1316,6 +1316,65 @@ pub fn open_dropdown(
     }
 }
 
+pub fn has_active_dropdown() -> bool {
+    !ACTIVE_DROPDOWNS.lock().unwrap().is_empty()
+}
+
+pub fn open_context_menu(
+    owner_nswin: usize,
+    owner_win_id: u64,
+    menu_ptr: usize,
+    win_x: i32,
+    win_y: i32,
+    notify_will_open: fn(usize),
+    notify_did_close: fn(usize),
+) {
+    close_dropdown(notify_did_close);
+    if menu_ptr == 0 {
+        return;
+    }
+    notify_will_open(menu_ptr);
+    let (rows, popup_w, popup_h) = build_dropdown_rows(menu_ptr);
+    if rows.is_empty() {
+        notify_did_close(menu_ptr);
+        return;
+    }
+    let (sw, sh) = x11_backend::screen_dimensions();
+    let (rx, ry) = x11_backend::get_window_root_pos(owner_win_id).unwrap_or((100, 100));
+    let top_inset = x11_backend::window_top_inset(owner_win_id) as i32;
+    let px = (rx + win_x).clamp(0, (sw as i32 - popup_w as i32).max(0));
+    let py = (ry + top_inset + win_y).clamp(0, (sh as i32 - popup_h as i32).max(0));
+    let popup_win_id = x11_backend::create_window_ex(
+        px,
+        py,
+        popup_w,
+        popup_h,
+        "macrun-menu",
+        true,
+        0,
+    );
+    if popup_win_id == 0 {
+        notify_did_close(menu_ptr);
+        return;
+    }
+    let dd = OpenMenuDropdown {
+        owner_nswin,
+        owner_win_id,
+        top_index: usize::MAX,
+        menu_ptr,
+        popup_win_id,
+        popup_x: px,
+        popup_y: py,
+        popup_w,
+        popup_h,
+        hovered_row: None,
+        rows,
+    };
+    *ACTIVE_DROPDOWNS.lock().unwrap() = vec![dd.clone()];
+    x11_backend::show_window(popup_win_id);
+    draw_dropdown(&dd);
+}
+
 fn open_submenu_for_level(
     parent_level: usize,
     parent: &OpenMenuDropdown,
