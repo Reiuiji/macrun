@@ -6472,6 +6472,108 @@ fn render_dirty_nib_windows() {
             }
         }
 
+        if has_cue_list {
+            let live_outline: Option<(usize, Vec<OutlineRowDisplay>)> = OUTLINE_ROW_DISPLAY
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| {
+                    m.iter()
+                        .filter(|(_, rows)| !rows.is_empty())
+                        .max_by_key(|(_, rows)| rows.len())
+                        .map(|(&tv, rows)| (tv, rows.clone()))
+                });
+            if let Some((live_tv, rows)) = live_outline {
+                let split_y = WORKSPACE_SPLIT_Y
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&nswin).copied())
+                    .unwrap_or_else(|| ((h as i32) * 45 / 100).clamp(180, (h as i32 - 120).max(200)));
+                let list_top = 132;
+                let list_h = (split_y - list_top).max(48);
+                fill_rect_bgra(&mut pixels, w, h, 0, list_top, w as i32, list_h, [0x24, 0x22, 0x22, 0xFF]);
+
+                let sel_row = TABLE_SELECTED_ROW
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&live_tv).copied())
+                    .filter(|&r| r >= 0 && (r as usize) < rows.len())
+                    .unwrap_or((rows.len() - 1) as isize) as usize;
+
+                let row_h = 24;
+                let mut row_y = list_top;
+                let mut row_idx = 0usize;
+                while row_y + 4 < list_top + list_h {
+                    let rh_clip = (list_top + list_h - row_y).min(row_h);
+                    let is_sel = row_idx < rows.len() && row_idx == sel_row;
+                    let rcol = if is_sel {
+                        [0x86, 0x2E, 0x82, 0xFF] // QLab purple selection #822E86 (BGRA)
+                    } else if row_idx % 2 == 0 {
+                        [0x26, 0x24, 0x24, 0xFF]
+                    } else {
+                        [0x2E, 0x2B, 0x2B, 0xFF]
+                    };
+                    fill_rect_bgra(&mut pixels, w, h, 0, row_y, w as i32, rh_clip, rcol);
+                    if let Some(orow) = rows.get(row_idx) {
+                        if rh_clip >= 16 {
+                            let tcol = if is_sel { [0xFF, 0xFF, 0xFF, 0xFF] } else { [0xDC, 0xDC, 0xE0, 0xFF] };
+                            let dim_col = if is_sel { [0xF0, 0xE8, 0xF0, 0xFF] } else { [0x88, 0x84, 0x84, 0xFF] };
+                            if is_sel {
+                                // White playhead triangle at far left of selected row
+                                fill_rect_bgra(&mut pixels, w, h, 2, row_y + 6, 4, 12, [0xFF, 0xFF, 0xFF, 0xFF]);
+                            }
+                            if orow.is_group {
+                                draw_cue_toolbar_icon(&mut pixels, w, h, 36, row_y + 12, tcol, "Group");
+                                stroke_rect_bgra(&mut pixels, w, h, 130, row_y + 2, 348, rh_clip - 4, [0x38, 0xA8, 0x38, 0xFF]);
+                            }
+                            darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 68, row_y + 17, 12.5, tcol, &orow.number);
+                            let nm = if orow.name.is_empty() {
+                                if orow.is_group { "(Untitled Group Cue)" } else { "(Untitled Cue)" }
+                            } else {
+                                orow.name.as_str()
+                            };
+                            darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 140, row_y + 17, 12.5, tcol, nm);
+                            if !orow.target.is_empty() {
+                                darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 490, row_y + 17, 12.0, dim_col, &orow.target);
+                            }
+                            darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 558, row_y + 17, 12.0, dim_col, &orow.pre_wait);
+                            darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 656, row_y + 17, 12.0, tcol, &orow.duration);
+                            darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 754, row_y + 17, 12.0, dim_col, &orow.post_wait);
+                        }
+                    }
+                    row_y += row_h;
+                    row_idx += 1;
+                }
+
+                // Redraw split-view divider handle on top
+                let dragging = *ACTIVE_SPLIT_DRAG.lock().unwrap() == Some(nswin);
+                fill_rect_bgra(&mut pixels, w, h, 0, split_y, w as i32, 5, [0x22, 0x20, 0x20, 0xFF]);
+                if dragging {
+                    fill_rect_bgra(&mut pixels, w, h, 0, split_y + 1, w as i32, 2, [0xFF, 0x84, 0x0A, 0xFF]);
+                }
+                fill_rect_bgra(
+                    &mut pixels,
+                    w,
+                    h,
+                    (w as i32) / 2 - 8,
+                    split_y + 1,
+                    16,
+                    3,
+                    if dragging { [0xFF, 0xFF, 0xFF, 0xFF] } else { [0xCC, 0xC8, 0xC8, 0xFF] },
+                );
+
+                // Redraw Cue Inspector cleanly on top of InspectorContainerView
+                let iry = split_y + 5;
+                let irh = ((h as i32) - 34 - iry).max(48);
+                fill_rect_bgra(&mut pixels, w, h, 0, iry, w as i32, irh, [0x2A, 0x27, 0x27, 0xFF]);
+                if let Some(sel_cue) = rows.get(sel_row) {
+                    draw_qlab_cue_inspector(&mut pixels, w, h, 0, iry, w as i32, irh, sel_cue);
+                }
+            }
+        }
+
         if !cg_ctx.is_null() {
             CURRENT_NS_GRAPHICS_CTX.with(|c| c.set(prev_gctx));
             darwin_gui::coregraphics::cg_context_release(cg_ctx);
@@ -6714,12 +6816,29 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
         };
         if offset_from_top >= 0.0 {
             let row = (offset_from_top / 24.0).floor() as usize;
+            let mut target_tv = tbl.view;
             let mut row_count = TABLE_ROW_COUNT
                 .lock()
                 .unwrap()
                 .as_ref()
-                .and_then(|m| m.get(&tbl.view).copied())
+                .and_then(|m| m.get(&target_tv).copied())
                 .unwrap_or(0);
+            if tbl.class_name == "CueListOutlineView" && row_count == 0 {
+                if let Some((live_tv, live_len)) = OUTLINE_ROW_DISPLAY
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| {
+                        m.iter()
+                            .filter(|(_, rows)| !rows.is_empty())
+                            .max_by_key(|(_, rows)| rows.len())
+                            .map(|(&tv, rows)| (tv, rows.len()))
+                    })
+                {
+                    target_tv = live_tv;
+                    row_count = live_len;
+                }
+            }
             if row_count == 0 {
                 row_count = TABLE_ROW_TEXTS
                     .lock()
@@ -6733,7 +6852,12 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                     .lock()
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
-                    .insert(tbl.view, row as isize);
+                    .insert(target_tv, row as isize);
+                TABLE_SELECTED_ROW
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(target_tv, row as isize);
                 let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
                 INDEX_SETS
                     .lock()
@@ -6743,10 +6867,10 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                 let sel_rows = sel_register_name(c"selectRowIndexes:byExtendingSelection:".as_ptr());
                 let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, u8) =
                     unsafe { core::mem::transmute(objc_msg_send as *const ()) };
-                f(tbl.view as *mut c_void, sel_rows, iset, 0);
+                f(target_tv as *mut c_void, sel_rows, iset, 0);
                 let is_outline = tbl.class_name.contains("OutlineView");
-                notify_table_selection_changed(tbl.view, is_outline);
-                dispatch_control_action(tbl.action, tbl.target, tbl.view);
+                notify_table_selection_changed(target_tv, is_outline);
+                dispatch_control_action(tbl.action, tbl.target, target_tv);
                 mark_window_dirty(nswin);
                 return true;
             }
