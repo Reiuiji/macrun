@@ -15,6 +15,7 @@ pub mod dispatch;
 pub mod foundation_ext;
 pub mod framework_keys;
 pub mod frameworks_tier1_ext;
+pub mod frameworks_tier2_ext;
 pub mod host_bridges;
 pub mod kqueue;
 pub mod launchd;
@@ -6148,6 +6149,7 @@ impl LibSystemResolver {
         cf_ext::register_symbols(&mut s);
         cg_ext::register_symbols(&mut s);
         frameworks_tier1_ext::register_symbols(&mut s);
+        frameworks_tier2_ext::register_symbols(&mut s);
         darwin_gui::coregraphics::set_cf_bridge(darwin_gui::coregraphics::CfBridge {
             read_cf_string: cf::read_cf_string,
             create_cf_string: cf::create_cf_string_from_str,
