@@ -7913,7 +7913,40 @@ pub fn pump_x11_events() -> usize {
                     if std::env::var("MACRUN_TRACE_GUI").is_ok() {
                         eprintln!("[macrun-gui] mouseUp -> guest view 0x{down_view:x}");
                     }
+                    let before_rows: usize = TABLE_ROW_COUNT
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|m| m.values().sum())
+                        .unwrap_or(0);
                     dispatch_view_event(down_view, sel, ev_ptr);
+                    let after_rows: usize = TABLE_ROW_COUNT
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|m| m.values().sum())
+                        .unwrap_or(0);
+                    if button == 1 && after_rows == before_rows {
+                        let is_cue_bar_icon = NIB_VIEW_META
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&down_view))
+                            .is_some_and(|md| md.class_name == "CueBarIcon");
+                        if is_cue_bar_icon {
+                            let ctrl = msg_send0(down_view as *mut c_void, c"cueBarController");
+                            let ccls = msg_send0(down_view as *mut c_void, c"cueClass");
+                            if !ctrl.is_null() && !ccls.is_null() {
+                                let bsel = sel_register_name(c"buildCueOfType:".as_ptr());
+                                let bimp = resolve_macho_imp(ctrl, bsel);
+                                if bimp != 0 {
+                                    let bf: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                                        unsafe { core::mem::transmute(bimp) };
+                                    let _ = bf(ctrl, bsel, ccls);
+                                }
+                            }
+                        }
+                    }
                     mark_window_dirty(nswin);
                     continue;
                 }

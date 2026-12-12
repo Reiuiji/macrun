@@ -1812,26 +1812,11 @@ fn console_tab(s: &AppState, kit: &Kit, pal: Palette) -> El {
                 .gap(space::S2)
                 .center_y()
                 .child(
-                    Button::new("Save Log...")
+                    Button::new("Save Log")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            if s.console_lines.is_empty() {
-                                s.set_banner(true, "Console log is empty.");
-                                return;
-                            }
-                            let options = FileDialogOptions {
-                                title: "Save Console Log".into(),
-                                directory: s.current_root(),
-                                file_name: Some(s.default_log_filename()),
-                                filters: vec![("Text / Log".into(), vec!["txt".into(), "log".into()])],
-                                ..Default::default()
-                            };
-                            tx.save_file(options, |s: &mut AppState, result, _| match result {
-                                Ok(Some(path)) => s.save_console_log_to_path(path),
-                                Ok(None) => {}
-                                Err(e) => s.set_banner(true, format!("Save dialog error: {e}")),
-                            });
+                            s.save_console_log_auto(tx);
                         })
                         .build(kit)
                         .key("save-console-log-btn"),

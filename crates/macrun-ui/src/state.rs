@@ -281,10 +281,28 @@ impl AppState {
         format!("macrun_log_{ts}.txt")
     }
 
-    pub fn save_console_log_to_path(&mut self, path: PathBuf) {
+    pub fn save_console_log_auto(&mut self, tx: &mut rune::Tx) {
+        if self.console_lines.is_empty() {
+            self.set_banner(true, "Console log is empty.");
+            return;
+        }
+        let dir = self
+            .current_root()
+            .map(|r| r.join("logs"))
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+            });
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(self.default_log_filename());
         let content = self.console_lines.join("\n") + "\n";
         match std::fs::write(&path, content) {
-            Ok(()) => self.set_banner(false, format!("Saved console log to {}", path.display())),
+            Ok(()) => {
+                let pstr = path.display().to_string();
+                tx.copy(pstr.clone());
+                self.set_banner(false, format!("Saved log to {pstr} (path copied)"));
+            }
             Err(e) => self.set_banner(true, format!("Failed to save console log: {e}")),
         }
     }
