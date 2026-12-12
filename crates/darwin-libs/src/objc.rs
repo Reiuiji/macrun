@@ -5093,7 +5093,23 @@ fn render_dirty_nib_windows() {
             };
             match c.kind {
                 crate::nib::NibViewKind::Container => {
-                    run_custom_draw(&mut pixels, c.view, eff_x, c.y, eff_w, c.h);
+                    // In QLab Workspace, skip guest Container drawRect: that overlaps the Cue Toolbar / Header band (y=60..122)
+                    // because pre-layout guest dividers draw 2px #666666 lines across the toolbar buttons and column headers.
+                    let skip_stray_line = has_cue_list
+                        && (c.class_name.contains("SplitView")
+                            || c.class_name.contains("Line")
+                            || c.class_name.contains("Box")
+                            || (rw >= 200 && ry <= 122 && ry + rh >= 60));
+                    if !skip_stray_line {
+                        let skip_panel_draw = has_cue_list
+                        && (c.class_name == "CueListHeaderView"
+                            || c.class_name.contains("SplitView")
+                            || c.class_name.contains("Line")
+                            || (rw >= 200 && ry <= 122 && ry + rh >= 60));
+                    if !skip_panel_draw {
+                        run_custom_draw(&mut pixels, c.view, eff_x, c.y, eff_w, c.h);
+                    }
+                    }
                     if has_cue_list
                         && !inspector_has_tabs
                         && c.class_name == "InspectorContainerView"
@@ -5116,6 +5132,12 @@ fn render_dirty_nib_windows() {
                     }
                 }
                 crate::nib::NibViewKind::Panel => {
+                    if has_cue_list
+                        && (c.class_name.contains("LineView") || rh <= 4)
+                        && ((ry >= 60 && ry <= 94) || (ry >= 97 && ry <= 121))
+                    {
+                        continue;
+                    }
                     let (fill, border, hint) = if c.class_name.contains("LineView") {
                         ([0x46, 0x42, 0x42, 0xFF], [0x46, 0x42, 0x42, 0xFF], "")
                     } else if c.class_name.contains("HeaderView") || c.class_name.contains("TabBarView") {
@@ -5148,7 +5170,13 @@ fn render_dirty_nib_windows() {
                         (pry >= cb_top - 2 && pry <= cb_bot + 2)
                             || (pry + prh >= cb_top - 2 && pry + prh <= cb_bot + 2)
                     });
-                    if !overlaps_cuebar_border {
+                    let slices_header_or_bar = has_cue_list
+                        && c.class_name != "CueListHeaderView"
+                        && ((pry >= 62 && pry <= 92)
+                            || (pry + prh >= 62 && pry + prh <= 92)
+                            || (pry >= 100 && pry <= 118)
+                            || (pry + prh >= 100 && pry + prh <= 118));
+                    if !overlaps_cuebar_border && !slices_header_or_bar {
                         stroke_rect_bgra(&mut pixels, w, h, prx, pry, prw, prh, border);
                     }
                     if has_cue_list && c.class_name == "CueListHeaderView" {
@@ -5273,7 +5301,14 @@ fn render_dirty_nib_windows() {
                             hint,
                         );
                     }
-                    run_custom_draw(&mut pixels, c.view, eff_x, c.y, eff_w, c.h);
+                    let skip_panel_custom = has_cue_list
+                        && (c.class_name == "CueListHeaderView"
+                            || c.class_name.contains("SplitView")
+                            || c.class_name.contains("Line")
+                            || (rw >= 200 && ry <= 122 && ry + rh >= 60));
+                    if !skip_panel_custom {
+                        run_custom_draw(&mut pixels, c.view, eff_x, c.y, eff_w, c.h);
+                    }
                     if has_cue_list
                         && !inspector_has_tabs
                         && c.class_name == "InspectorContainerView"
@@ -5484,10 +5519,15 @@ fn render_dirty_nib_windows() {
                                 &c.title,
                             );
                         } else {
-                            let is_heading = c.h >= 34.0 && c.title.len() <= 20 && !c.title.contains('\n');
-                            let is_multiline = !is_heading && (c.h >= 26.0 || (c.title.len() as i32) * 7 > rw.max(40));
+                            let is_launcher_tab = matches!(c.title.as_str(), "Recent Workspaces" | "Templates");
+                            let is_qlab_title = c.title.starts_with("QLab ") && c.title.len() <= 16;
+                            let is_heading = is_qlab_title
+                                || (!is_launcher_tab && c.h >= 34.0 && c.title.len() <= 20 && !c.title.contains('\n'));
+                            let is_multiline = !is_heading && !is_launcher_tab && (c.h >= 26.0 || (c.title.len() as i32) * 7 > rw.max(40));
                             let font_sz: f64 = if is_heading {
                                 24.0
+                            } else if is_launcher_tab {
+                                13.5
                             } else if is_multiline {
                                 11.5
                             } else {
@@ -5540,11 +5580,17 @@ fn render_dirty_nib_windows() {
                                 }
                             } else {
                                 let baseline = ry + ((rh as f64 + font_sz * 0.72) * 0.5) as i32;
+                                let lx = if is_launcher_tab {
+                                    let approx_w = (c.title.len() as i32) * 7;
+                                    rx + ((rw - approx_w) / 2).max(6)
+                                } else {
+                                    rx + 2
+                                };
                                 darwin_gui::coretext::draw_text_bgra(
                                     &mut pixels,
                                     w,
                                     h,
-                                    rx + 2,
+                                    lx,
                                     baseline,
                                     font_sz,
                                     text_col,
@@ -5559,8 +5605,8 @@ fn render_dirty_nib_windows() {
                     if !c.segments.is_empty() {
                         let nseg = c.segments.len() as i32;
                         let seg_w = (rw / nseg.max(1)).max(24);
-                        fill_rect_bgra(&mut pixels, w, h, rx, ry + 2, rw, (rh - 4).max(16), [0x3E, 0x3A, 0x3A, 0xFF]);
-                        stroke_rect_bgra(&mut pixels, w, h, rx, ry + 2, rw, (rh - 4).max(16), [0x60, 0x5A, 0x5A, 0xFF]);
+                        fill_rect_bgra(&mut pixels, w, h, rx, ry + 2, rw, (rh - 4).max(18), [0x38, 0x35, 0x35, 0xFF]);
+                        stroke_rect_bgra(&mut pixels, w, h, rx, ry + 2, rw, (rh - 4).max(18), [0x50, 0x4C, 0x4C, 0xFF]);
                         for (si, seg) in c.segments.iter().enumerate() {
                             let sx = rx + (si as i32) * seg_w;
                             let active_seg = SEGMENTED_SELECTED
@@ -5570,7 +5616,7 @@ fn render_dirty_nib_windows() {
                                 .and_then(|m| m.get(&c.view).copied())
                                 .unwrap_or(0) as usize;
                             if si == active_seg {
-                                fill_rect_bgra(&mut pixels, w, h, sx + 1, ry + 3, seg_w - 2, (rh - 6).max(14), [0x58, 0x52, 0x52, 0xFF]);
+                                fill_rect_bgra(&mut pixels, w, h, sx + 1, ry + 3, seg_w - 2, (rh - 6).max(16), [0x66, 0x62, 0x62, 0xFF]);
                             }
                             if !seg.is_empty() {
                                 let approx_w = (seg.len() as i32) * 7;
@@ -5591,20 +5637,45 @@ fn render_dirty_nib_windows() {
                         continue;
                     }
                     let is_primary = !is_go && c.bordered && c.is_default;
-                    let btn_h = if rh > 20 { (rh - 6).max(16) } else { rh.max(12) };
-                    let btn_y = if rh > 20 { ry + 3 } else { ry };
-                    if is_go || c.bordered {
-                        let fill = if is_go {
-                            [0x86, 0x7A, 0x7E, 0xFF] // QLab standby GO button (muted lavender-gray)
-                        } else if is_primary {
+                    let is_cue_toolbar_btn = has_cue_list && !is_go && ry >= 56 && ry <= 94;
+                    let btn_h = if is_go {
+                        (rh - 8).max(32)
+                    } else if is_cue_toolbar_btn {
+                        (rh - 2).max(20)
+                    } else if rh > 22 {
+                        (rh - 4).max(18)
+                    } else {
+                        rh.max(14)
+                    };
+                    let btn_y = if is_go {
+                        ry + 4
+                    } else if is_cue_toolbar_btn {
+                        ry + 1
+                    } else if rh > 22 {
+                        ry + 2
+                    } else {
+                        ry
+                    };
+                    if is_go {
+                        // Single clean rounded lavender-grey GO button matching macOS QLab (#86828E)
+                        let gx = rx + 4;
+                        let gw = (rw - 8).max(40);
+                        let fill = [0x8E, 0x82, 0x86, 0xFF];
+                        fill_rect_bgra(&mut pixels, w, h, gx + 2, btn_y, gw - 4, btn_h, fill);
+                        fill_rect_bgra(&mut pixels, w, h, gx, btn_y + 2, gw, btn_h - 4, fill);
+                        fill_rect_bgra(&mut pixels, w, h, gx + 1, btn_y + 1, gw - 2, btn_h - 2, fill);
+                    } else if c.bordered {
+                        let fill = if is_primary {
                             [0xFF, 0x84, 0x0A, 0xFF] // macOS default Return button #0A84FF in BGRA
+                        } else if is_cue_toolbar_btn {
+                            [0x42, 0x3F, 0x3F, 0xFF]
                         } else {
                             [0x4A, 0x44, 0x44, 0xFF]
                         };
-                        let border = if is_go {
-                            [0x9C, 0x90, 0x94, 0xFF]
-                        } else if is_primary {
+                        let border = if is_primary {
                             [0xFF, 0x9F, 0x38, 0xFF]
+                        } else if is_cue_toolbar_btn {
+                            [0x54, 0x50, 0x50, 0xFF]
                         } else {
                             [0x6A, 0x64, 0x64, 0xFF]
                         };
@@ -5631,6 +5702,15 @@ fn render_dirty_nib_windows() {
                         } else if lower.contains("list") || lower.contains("right") || lower.contains("sidebar") {
                             stroke_rect_bgra(&mut pixels, w, h, ix, iy, 14, 14, col);
                             fill_rect_bgra(&mut pixels, w, h, ix + 8, iy + 2, 4, 10, col);
+                            true
+                        } else if lower.contains("gear") || lower.contains("setting") {
+                            // Crisp 12x12 gear icon
+                            let gx = rx + (rw - 12) / 2;
+                            let gy = ry + (rh - 12) / 2;
+                            fill_rect_bgra(&mut pixels, w, h, gx + 5, gy, 2, 12, col);
+                            fill_rect_bgra(&mut pixels, w, h, gx, gy + 5, 12, 2, col);
+                            fill_rect_bgra(&mut pixels, w, h, gx + 2, gy + 2, 8, 8, col);
+                            fill_rect_bgra(&mut pixels, w, h, gx + 4, gy + 4, 4, 4, [0x26, 0x23, 0x23, 0xFF]);
                             true
                         } else {
                             false
@@ -5696,10 +5776,11 @@ fn render_dirty_nib_windows() {
                             && !has_cue_list
                             && rw >= 100
                             && rh <= 28
-                            && !matches!(
-                                draw_lbl,
-                                "Check for Updates" | "Documentation" | "Tutorials" | "Support"
-                            );
+                            && !draw_lbl.contains("Check for Updates")
+                            && !draw_lbl.contains("Documentation")
+                            && !draw_lbl.contains("Tutorials")
+                            && !draw_lbl.contains("Support")
+                            && !draw_lbl.contains("->");
                         if is_checkbox {
                             let cbx = rx + 2;
                             let cby = ry + (rh - 13) / 2;
