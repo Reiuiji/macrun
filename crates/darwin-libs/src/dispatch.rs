@@ -201,6 +201,169 @@ pub extern "C" fn block_release(block: *mut c_void) {
     }
 }
 
+const BLOCK_FIELD_IS_OBJECT: i32 = 3;
+const BLOCK_FIELD_IS_BLOCK: i32 = 7;
+const BLOCK_FIELD_IS_BYREF: i32 = 8;
+const BLOCK_FIELD_IS_WEAK: i32 = 16;
+const BLOCK_BYREF_CALLER: i32 = 128;
+
+#[repr(C)]
+struct BlockByref {
+    isa: *const c_void,
+    forwarding: *mut BlockByref,
+    flags: AtomicI32,
+    size: u32,
+    // If BLOCK_HAS_COPY_DISPOSE (1 << 25):
+    // +24: byref_keep: extern "C" fn(*mut c_void, *const c_void)
+    // +32: byref_dispose: extern "C" fn(*mut c_void)
+}
+
+pub extern "C" fn block_object_assign(
+    dst_addr: *mut *mut c_void,
+    object: *mut c_void,
+    flags: c_int,
+) {
+    if dst_addr.is_null() {
+        return;
+    }
+    let kind = flags & !(BLOCK_BYREF_CALLER | BLOCK_FIELD_IS_WEAK);
+    if (flags & BLOCK_BYREF_CALLER) != 0 {
+        return;
+    }
+    if object.is_null() {
+        unsafe { *dst_addr = core::ptr::null_mut() };
+        return;
+    }
+    if (flags & BLOCK_FIELD_IS_WEAK) != 0 {
+        unsafe { *dst_addr = object };
+        return;
+    }
+    match kind {
+        BLOCK_FIELD_IS_OBJECT => {
+            let retained = crate::objc::objc_retain(object);
+            unsafe { *dst_addr = retained };
+        }
+        BLOCK_FIELD_IS_BLOCK => {
+            let copied = block_copy(object);
+            unsafe { *dst_addr = copied };
+        }
+        BLOCK_FIELD_IS_BYREF => unsafe {
+            let byref = object as *mut BlockByref;
+            let src = (*byref).forwarding;
+            let src_ref = if src.is_null() { byref } else { src };
+            let bflags = (*src_ref).flags.load(Ordering::Acquire);
+            if (bflags & BLOCK_NEEDS_FREE) != 0 {
+                loop {
+                    let cur = (*src_ref).flags.load(Ordering::Acquire);
+                    if (cur & BLOCK_DEALLOCATING) != 0 {
+                        break;
+                    }
+                    let rc = cur & BLOCK_REFCOUNT_MASK;
+                    let new_rc = rc.saturating_add(2).min(BLOCK_REFCOUNT_MASK - 1);
+                    let next = (cur & !BLOCK_REFCOUNT_MASK) | new_rc;
+                    if (*src_ref)
+                        .flags
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                *dst_addr = src_ref as *mut c_void;
+                return;
+            }
+            let size = (*src_ref).size as usize;
+            if !(24..=65536).contains(&size) {
+                *dst_addr = src_ref as *mut c_void;
+                return;
+            }
+            let heap = calloc(1, size) as *mut BlockByref;
+            if heap.is_null() {
+                *dst_addr = core::ptr::null_mut();
+                return;
+            }
+            core::ptr::copy_nonoverlapping(src_ref as *const u8, heap as *mut u8, size);
+            (*heap).forwarding = heap;
+            (*src_ref).forwarding = heap;
+            // Start with refcount = 2 (encoded as 4): one ref for the original stack scope's
+            // compiler-emitted `_Block_object_dispose` and one ref for this copied block.
+            let new_flags = (bflags & !BLOCK_REFCOUNT_MASK) | BLOCK_NEEDS_FREE | 4;
+            (*heap).flags.store(new_flags, Ordering::Release);
+            if (bflags & BLOCK_HAS_COPY_DISPOSE) != 0 && size >= 40 {
+                let keep = *((src_ref as *const usize).add(3));
+                if keep != 0 {
+                    let f: extern "C" fn(*mut c_void, *const c_void) = core::mem::transmute(keep);
+                    f(heap as *mut c_void, src_ref as *const c_void);
+                }
+            }
+            *dst_addr = heap as *mut c_void;
+        },
+        _ => unsafe {
+            *dst_addr = object;
+        },
+    }
+}
+
+pub extern "C" fn block_object_dispose(object: *mut c_void, flags: c_int) {
+    if object.is_null() || (flags & BLOCK_BYREF_CALLER) != 0 || (flags & BLOCK_FIELD_IS_WEAK) != 0 {
+        return;
+    }
+    let kind = flags & !(BLOCK_BYREF_CALLER | BLOCK_FIELD_IS_WEAK);
+    match kind {
+        BLOCK_FIELD_IS_OBJECT => {
+            crate::objc::objc_release(object);
+        }
+        BLOCK_FIELD_IS_BLOCK => {
+            block_release(object);
+        }
+        BLOCK_FIELD_IS_BYREF => unsafe {
+            let byref = object as *mut BlockByref;
+            let src = (*byref).forwarding;
+            let src_ref = if src.is_null() { byref } else { src };
+            let mut cur = (*src_ref).flags.load(Ordering::Acquire);
+            if (cur & BLOCK_NEEDS_FREE) == 0 {
+                return;
+            }
+            loop {
+                if (cur & BLOCK_DEALLOCATING) != 0 {
+                    return;
+                }
+                let rc = cur & BLOCK_REFCOUNT_MASK;
+                if rc <= 2 {
+                    let next = (cur & !BLOCK_REFCOUNT_MASK) | BLOCK_DEALLOCATING;
+                    if (*src_ref)
+                        .flags
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let size = (*src_ref).size as usize;
+                        if (cur & BLOCK_HAS_COPY_DISPOSE) != 0 && size >= 40 {
+                            let disp = *((src_ref as *const usize).add(4));
+                            if disp != 0 {
+                                let f: extern "C" fn(*mut c_void) = core::mem::transmute(disp);
+                                f(src_ref as *mut c_void);
+                            }
+                        }
+                        free(src_ref as *mut c_void);
+                        return;
+                    }
+                } else {
+                    let next = (cur & !BLOCK_REFCOUNT_MASK) | (rc - 2);
+                    if (*src_ref)
+                        .flags
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                cur = (*src_ref).flags.load(Ordering::Acquire);
+            }
+        },
+        _ => {}
+    }
+}
+
 // ============================================================================
 // libdispatch (Grand Central Dispatch) Object Model & Singletons
 // ============================================================================
@@ -2822,4 +2985,50 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("___cxa_guard_abort", cxa_guard_abort);
     reg!("___cxa_pure_virtual", cxa_pure_virtual);
     reg!("___cxa_deleted_virtual", cxa_pure_virtual);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_object_assign_promotes_byref_with_refcount_two_and_nested_blocks() {
+        #[repr(C)]
+        struct StackByref {
+            isa: *const c_void,
+            forwarding: *mut StackByref,
+            flags: AtomicI32,
+            size: u32,
+            val: i64,
+        }
+        let mut byref = StackByref {
+            isa: core::ptr::null(),
+            forwarding: core::ptr::null_mut(),
+            flags: AtomicI32::new(0x3000_0000),
+            size: core::mem::size_of::<StackByref>() as u32,
+            val: 42,
+        };
+        byref.forwarding = &raw mut byref;
+
+        let mut dst_byref: *mut c_void = core::ptr::null_mut();
+        block_object_assign(
+            &raw mut dst_byref,
+            (&raw mut byref) as *mut c_void,
+            BLOCK_FIELD_IS_BYREF,
+        );
+        assert!(!dst_byref.is_null());
+        assert_ne!(dst_byref, (&raw mut byref) as *mut c_void);
+        assert_eq!(byref.forwarding as *mut c_void, dst_byref);
+        unsafe {
+            assert_eq!((*(dst_byref as *const StackByref)).val, 42);
+            // Initial refcount must be 2 (encoded as 4) so both stack scope and heap block dispose safely.
+            assert_eq!(
+                (*(dst_byref as *const StackByref)).flags.load(Ordering::Acquire) & BLOCK_REFCOUNT_MASK,
+                4
+            );
+        }
+        // Stack scope exit dispose + heap block dispose
+        block_object_dispose((&raw mut byref) as *mut c_void, BLOCK_FIELD_IS_BYREF);
+        block_object_dispose(dst_byref, BLOCK_FIELD_IS_BYREF);
+    }
 }

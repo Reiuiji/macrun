@@ -20180,8 +20180,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_NSApp", &raw mut DARWIN_NSAPP);
     reg!("__NSConcreteGlobalBlock", &raw const NS_CONCRETE_GLOBAL_BLOCK);
     reg!("__NSConcreteStackBlock", &raw const NS_CONCRETE_STACK_BLOCK);
-    reg!("__Block_object_assign", block_noop);
-    reg!("__Block_object_dispose", block_noop);
+    reg!("__Block_object_assign", crate::dispatch::block_object_assign);
+    reg!("__Block_object_dispose", crate::dispatch::block_object_dispose);
     reg!("_class_addMethod", objc_class_add_method);
     reg!("_class_getInstanceMethod", objc_class_get_instance_method);
     reg!("_class_getClassMethod", objc_class_get_instance_method);
