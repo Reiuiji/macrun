@@ -103,6 +103,13 @@ mod tests {
             b"\xcf\xfa\xed\xfe\x07\x00\x00\x01",
         )
         .unwrap();
+        for i in 0..15 {
+            std::fs::write(
+                tmp.join(format!("usr/lib/swift/libswiftExtra{i}.dylib")),
+                b"\xcf\xfa\xed\xfe\x07\x00\x00\x01",
+            )
+            .unwrap();
+        }
 
         let mut st = AppState::demo_state();
         st.prefixes[0].root = tmp.clone();
@@ -111,6 +118,11 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("library-variant-swap-card").is_some());
+        assert!(rt.find("override-row-15").is_some(), "full list >12 rows must render");
+        let (sx, sy) = find_by_label(&rt, "Enable All Swift");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
         let (rx, ry) = find_by_label(&rt, "Use macrun Rust");
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
