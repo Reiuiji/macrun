@@ -2993,6 +2993,305 @@ fn convert_rect_impl(
     }
 }
 
+thread_local! {
+    static RESIZE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn view_is_flipped_effective(view: usize) -> bool {
+    if view == 0 || !is_valid_ptr(view) {
+        return false;
+    }
+    let sel = sel_register_name(c"isFlipped".as_ptr());
+    let imp = resolve_macho_imp(view as *mut c_void, sel);
+    if imp != 0 {
+        let f: extern "C" fn(*mut c_void, *const c_char) -> u8 =
+            unsafe { core::mem::transmute(imp) };
+        return f(view as *mut c_void, sel) != 0;
+    }
+    NIB_VIEW_META
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&view))
+        .is_some_and(|m| {
+            m.class_name.contains("SplitView")
+                || m.class_name.contains("ClipView")
+                || m.class_name.contains("TableView")
+                || m.class_name.contains("OutlineView")
+        })
+}
+
+fn solve_container_layout(container: usize) {
+    if container == 0 {
+        return;
+    }
+    let children: Vec<usize> = VIEW_SUBVIEWS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&container).cloned())
+        .unwrap_or_default();
+    let cons = crate::layout::active_constraints_for_container(container, &children);
+    if cons.is_empty() {
+        return;
+    }
+    let container_size = WINDOW_FRAMES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&container).copied())
+        .map(|r| r.size)
+        .unwrap_or(darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 });
+    if container_size.width <= 0.0 || container_size.height <= 0.0 {
+        return;
+    }
+    let flipped = view_is_flipped_effective(container);
+    let mut changed: Vec<(usize, darwin_gui::coregraphics::CGSize, darwin_gui::coregraphics::CGSize)> = Vec::new();
+    {
+        let mut guard = WINDOW_FRAMES.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let old_child_sizes: Vec<(usize, darwin_gui::coregraphics::CGSize)> = children
+            .iter()
+            .filter_map(|&ch| map.get(&ch).map(|r| (ch, r.size)))
+            .collect();
+        crate::layout::solve_constraints_auto_layout(container, container_size, flipped, &cons, map);
+        for (ch, old_sz) in old_child_sizes {
+            if let Some(nr) = map.get(&ch) {
+                if (nr.size.width - old_sz.width).abs() > 0.25
+                    || (nr.size.height - old_sz.height).abs() > 0.25
+                {
+                    changed.push((ch, old_sz, nr.size));
+                }
+            }
+        }
+    }
+    for (ch, old_sz, new_sz) in changed {
+        propagate_view_resize(ch, old_sz, new_sz);
+    }
+}
+
+fn default_resize_subviews(
+    view: usize,
+    old_size: darwin_gui::coregraphics::CGSize,
+    new_size: darwin_gui::coregraphics::CGSize,
+) {
+    let props = crate::layout::get_view_layout_props(view);
+    let children: Vec<usize> = VIEW_SUBVIEWS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&view).cloned())
+        .unwrap_or_default();
+    if children.is_empty() {
+        return;
+    }
+    let mut resized_children: Vec<(usize, darwin_gui::coregraphics::CGSize, darwin_gui::coregraphics::CGSize)> =
+        Vec::new();
+    let is_scroll = NIB_VIEW_META
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&view))
+        .is_some_and(|m| m.class_name.contains("ScrollView"));
+    if props.autoresizes_subviews && old_size.width > 0.5 && old_size.height > 0.5 {
+        let mut guard = WINDOW_FRAMES.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        for &ch in &children {
+            if is_scroll {
+                let is_clip = NIB_VIEW_META
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&ch))
+                    .is_some_and(|m| m.class_name.contains("ClipView"));
+                if is_clip {
+                    if let Some(old_rect) = map.get(&ch).copied() {
+                        let new_rect = darwin_gui::coregraphics::CGRect {
+                            origin: old_rect.origin,
+                            size: darwin_gui::coregraphics::CGSize {
+                                width: (new_size.width - old_rect.origin.x * 2.0).max(0.0),
+                                height: (new_size.height - old_rect.origin.y * 2.0).max(0.0),
+                            },
+                        };
+                        map.insert(ch, new_rect);
+                        if (new_rect.size.width - old_rect.size.width).abs() > 0.25
+                            || (new_rect.size.height - old_rect.size.height).abs() > 0.25
+                        {
+                            resized_children.push((ch, old_rect.size, new_rect.size));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let cprops = crate::layout::get_view_layout_props(ch);
+            if !cprops.translates_autoresizing_mask {
+                continue;
+            }
+            if cprops.autoresizing_mask == 0 {
+                continue;
+            }
+            if let Some(old_rect) = map.get(&ch).copied() {
+                let new_rect = crate::layout::autoresizing_resize_rect(
+                    old_rect,
+                    old_size,
+                    new_size,
+                    cprops.autoresizing_mask,
+                );
+                map.insert(ch, new_rect);
+                if (new_rect.size.width - old_rect.size.width).abs() > 0.25
+                    || (new_rect.size.height - old_rect.size.height).abs() > 0.25
+                {
+                    resized_children.push((ch, old_rect.size, new_rect.size));
+                }
+            }
+        }
+    }
+    for (ch, old_ch, new_ch) in resized_children {
+        propagate_view_resize(ch, old_ch, new_ch);
+    }
+    solve_container_layout(view);
+}
+
+fn propagate_view_resize(
+    view: usize,
+    old_size: darwin_gui::coregraphics::CGSize,
+    new_size: darwin_gui::coregraphics::CGSize,
+) {
+    if view == 0 || !is_valid_ptr(view) {
+        return;
+    }
+    if (old_size.width - new_size.width).abs() < 0.25
+        && (old_size.height - new_size.height).abs() < 0.25
+    {
+        return;
+    }
+    let depth = RESIZE_DEPTH.with(|d| d.get());
+    if depth >= 12 {
+        return;
+    }
+    RESIZE_DEPTH.with(|d| d.set(depth + 1));
+
+    let is_split = NIB_VIEW_META
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&view))
+        .is_some_and(|m| m.class_name.contains("SplitView"));
+
+    let mut handled_by_guest = false;
+    if is_split {
+        let del = WINDOW_DELEGATES
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&view).copied())
+            .unwrap_or(0);
+        if del != 0 && is_valid_ptr(del) {
+            let sel = sel_register_name(c"splitView:resizeSubviewsWithOldSize:".as_ptr());
+            let imp = resolve_macho_imp(del as *mut c_void, sel);
+            if imp != 0 {
+                let f: extern "C" fn(
+                    *mut c_void,
+                    *const c_char,
+                    *mut c_void,
+                    darwin_gui::coregraphics::CGSize,
+                ) = unsafe { core::mem::transmute(imp) };
+                f(del as *mut c_void, sel, view as *mut c_void, old_size);
+                handled_by_guest = true;
+            }
+        }
+    }
+    if !handled_by_guest {
+        let sel = sel_register_name(c"resizeSubviewsWithOldSize:".as_ptr());
+        let imp = resolve_macho_imp(view as *mut c_void, sel);
+        if imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, darwin_gui::coregraphics::CGSize) =
+                unsafe { core::mem::transmute(imp) };
+            f(view as *mut c_void, sel, old_size);
+            handled_by_guest = true;
+        }
+    }
+    if !handled_by_guest {
+        default_resize_subviews(view, old_size, new_size);
+    }
+
+    RESIZE_DEPTH.with(|d| d.set(depth));
+}
+
+extern "C" fn objc_resize_subviews_with_old_size(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    old_size: darwin_gui::coregraphics::CGSize,
+) {
+    if self_obj.is_null() || is_objc_class(self_obj) {
+        return;
+    }
+    let new_size = WINDOW_FRAMES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(self_obj as usize)).copied())
+        .map(|r| r.size)
+        .unwrap_or(old_size);
+    default_resize_subviews(self_obj as usize, old_size, new_size);
+}
+
+extern "C" fn objc_resize_with_old_superview_size(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    old_super: darwin_gui::coregraphics::CGSize,
+) {
+    if self_obj.is_null() || is_objc_class(self_obj) {
+        return;
+    }
+    let v = self_obj as usize;
+    let sup = VIEW_TO_SUPER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&v).copied())
+        .unwrap_or(0);
+    if sup == 0 {
+        return;
+    }
+    let props = crate::layout::get_view_layout_props(v);
+    if !props.translates_autoresizing_mask || props.autoresizing_mask == 0 {
+        return;
+    }
+    let (new_super, old_rect) = {
+        let g = WINDOW_FRAMES.lock().unwrap();
+        let Some(map) = g.as_ref() else { return };
+        let Some(sr) = map.get(&sup).copied() else { return };
+        let Some(cr) = map.get(&v).copied() else { return };
+        (sr.size, cr)
+    };
+    let new_rect = crate::layout::autoresizing_resize_rect(
+        old_rect,
+        old_super,
+        new_super,
+        props.autoresizing_mask,
+    );
+    WINDOW_FRAMES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(v, new_rect);
+    if (new_rect.size.width - old_rect.size.width).abs() > 0.25
+        || (new_rect.size.height - old_rect.size.height).abs() > 0.25
+    {
+        propagate_view_resize(v, old_rect.size, new_rect.size);
+    }
+}
+
+extern "C" fn objc_constraint_constant(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    if self_obj.is_null() || is_objc_class(self_obj) {
+        return 0.0;
+    }
+    crate::layout::get_constraint(self_obj as usize)
+        .map(|c| c.constant)
+        .unwrap_or(0.0)
+}
+
 extern "C" fn objc_set_frame_size(
     self_obj: *mut c_void,
     _sel: *const c_char,
@@ -3011,9 +3310,10 @@ extern "C" fn objc_set_frame_size(
     } else {
         0.0
     };
-    {
+    let old_size = {
         let mut guard = WINDOW_FRAMES.lock().unwrap();
         let map = guard.get_or_insert_with(HashMap::new);
+        let prev = map.get(&(self_obj as usize)).map(|r| r.size);
         let entry = map
             .entry(self_obj as usize)
             .or_insert(darwin_gui::coregraphics::CGRect {
@@ -3025,6 +3325,14 @@ extern "C" fn objc_set_frame_size(
             });
         entry.size.width = w;
         entry.size.height = h;
+        prev
+    };
+    if let Some(prev) = old_size {
+        propagate_view_resize(
+            self_obj as usize,
+            prev,
+            darwin_gui::coregraphics::CGSize { width: w, height: h },
+        );
     }
     sync_view_subtree_gl_rects(self_obj as usize);
 }
@@ -3453,12 +3761,34 @@ extern "C" fn objc_scroller_width(
     if control_size == 1 { 11.0 } else { 15.0 }
 }
 
+extern "C" fn objc_view_content_size(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> darwin_gui::coregraphics::CGSize {
+    WINDOW_FRAMES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(self_obj as usize)).copied())
+        .map(|r| r.size)
+        .unwrap_or(darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 })
+}
+
+extern "C" fn objc_intrinsic_content_size(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> darwin_gui::coregraphics::CGSize {
+    // NSViewNoIntrinsicMetric = -1.0
+    darwin_gui::coregraphics::CGSize { width: -1.0, height: -1.0 }
+}
+
 #[inline]
 fn builtin_float_imp(sname: &str) -> usize {
     match sname {
-        "backingScaleFactor" | "contentsScale" | "userSpaceScaleFactor" | "alphaValue" => {
+        "backingScaleFactor" | "contentsScale" | "userSpaceScaleFactor" | "alphaValue" | "dividerThickness" => {
             objc_return_one_f64 as *const () as usize
         }
+        "constant" => objc_constraint_constant as *const () as usize,
         "doubleValue" => objc_number_double_value as *const () as usize,
         "floatValue" => objc_number_float_value as *const () as usize,
         "systemFontSizeForControlSize:" => {
@@ -3467,6 +3797,8 @@ fn builtin_float_imp(sname: &str) -> usize {
         "scrollerWidthForControlSize:scrollerStyle:" => {
             objc_scroller_width as *const () as usize
         }
+        "contentSize" | "fittingSize" => objc_view_content_size as *const () as usize,
+        "intrinsicContentSize" => objc_intrinsic_content_size as *const () as usize,
         "decodeDoubleForKey:" => objc_decode_double_for_key as *const () as usize,
         "decodeFloatForKey:" => objc_decode_float_for_key as *const () as usize,
         "systemUptime" => objc_system_uptime as *const () as usize,
@@ -3485,6 +3817,8 @@ fn builtin_float_imp(sname: &str) -> usize {
         "convertPoint:fromView:" => objc_convert_point_from_view as *const () as usize,
         "setFrameSize:" => objc_set_frame_size as *const () as usize,
         "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
+        "resizeSubviewsWithOldSize:" => objc_resize_subviews_with_old_size as *const () as usize,
+        "resizeWithOldSuperviewSize:" => objc_resize_with_old_superview_size as *const () as usize,
         "dateWithTimeIntervalSinceNow:" => {
             objc_date_with_time_interval_since_now as *const () as usize
         }
@@ -3868,6 +4202,8 @@ struct NibControlEntry {
     y: f64,
     w: f64,
     h: f64,
+    font_size: f64,
+    alignment: u8,
     action: usize,
     target: usize,
 }
@@ -3883,6 +4219,8 @@ struct NibViewMeta {
     is_vertical: bool,
     segments: Vec<String>,
     columns: Vec<(String, f64)>,
+    font_size: f64,
+    alignment: u8,
     action: usize,
     target: usize,
 }
@@ -4769,9 +5107,94 @@ static VIEW_IDENTIFIERS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None
 static VIEW_TOOLTIPS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
 static NSIMAGE_NAMES: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
 static SPLIT_DIVIDER_POS: Mutex<Option<HashMap<(usize, isize), f64>>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct BezierPathInfo {
+    rect: darwin_gui::coregraphics::CGRect,
+    rx: f64,
+    ry: f64,
+    line_width: f64,
+}
+
 static NSCOLOR_RGBA: Mutex<Option<HashMap<usize, [f64; 4]>>> = Mutex::new(None);
-static BEZIER_PATH_RECTS: Mutex<Option<HashMap<usize, darwin_gui::coregraphics::CGRect>>> =
-    Mutex::new(None);
+static BEZIER_PATH_RECTS: Mutex<Option<HashMap<usize, BezierPathInfo>>> = Mutex::new(None);
+static NS_GRADIENTS: Mutex<Option<HashMap<usize, Vec<(f64, [f64; 4])>>>> = Mutex::new(None);
+static SCROLL_VIEW_FLAGS: Mutex<Option<HashMap<usize, (bool, bool)>>> = Mutex::new(None);
+static SCROLL_VIEW_SCROLLERS: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+
+thread_local! {
+    static IN_SPLIT_DELEGATE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[allow(dead_code)]
+fn notify_split_view_did_resize(sv: *mut c_void) {
+    if IN_SPLIT_DELEGATE.with(|c| c.get()) {
+        return;
+    }
+    let del = WINDOW_DELEGATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(sv as usize)).copied())
+        .unwrap_or(0);
+    if !is_valid_ptr(del) {
+        return;
+    }
+    let sel = sel_register_name(c"splitViewDidResizeSubviews:".as_ptr());
+    let imp = resolve_macho_imp(del as *mut c_void, sel);
+    if imp != 0 {
+        IN_SPLIT_DELEGATE.with(|c| c.set(true));
+        let notif = NsNotificationObj {
+            isa: &raw const OBJC_CLASS_NSNOTIFICATION,
+            name: cf::create_cf_string_from_str("NSSplitViewDidResizeSubviewsNotification"),
+            object: sv,
+            user_info: core::ptr::null_mut(),
+        };
+        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+            unsafe { core::mem::transmute(imp) };
+        f(del as *mut c_void, sel, (&raw const notif) as *mut c_void);
+        IN_SPLIT_DELEGATE.with(|c| c.set(false));
+    }
+}
+
+#[allow(dead_code)]
+fn constrain_split_divider_pos(sv: *mut c_void, pos: f64, idx: isize, max_dim: f64) -> f64 {
+    let mut lo = 0.0f64;
+    let mut hi = max_dim.max(0.0);
+    if IN_SPLIT_DELEGATE.with(|c| c.get()) {
+        return pos.clamp(lo, hi);
+    }
+    let del = WINDOW_DELEGATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(sv as usize)).copied())
+        .unwrap_or(0);
+    if is_valid_ptr(del) {
+        IN_SPLIT_DELEGATE.with(|c| c.set(true));
+        let min_sel = sel_register_name(c"splitView:constrainMinCoordinate:ofSubviewAt:".as_ptr());
+        let min_imp = resolve_macho_imp(del as *mut c_void, min_sel);
+        if min_imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, f64, isize) -> f64 =
+                unsafe { core::mem::transmute(min_imp) };
+            let v = f(del as *mut c_void, min_sel, sv, lo, idx);
+            if v.is_finite() && v >= 0.0 && v <= hi {
+                lo = v;
+            }
+        }
+        let max_sel = sel_register_name(c"splitView:constrainMaxCoordinate:ofSubviewAt:".as_ptr());
+        let max_imp = resolve_macho_imp(del as *mut c_void, max_sel);
+        if max_imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, f64, isize) -> f64 =
+                unsafe { core::mem::transmute(max_imp) };
+            let v = f(del as *mut c_void, max_sel, sv, hi, idx);
+            if v.is_finite() && v >= lo && v <= max_dim {
+                hi = v;
+            }
+        }
+        IN_SPLIT_DELEGATE.with(|c| c.set(false));
+    }
+    pos.clamp(lo, hi.max(lo))
+}
 
 #[repr(C)]
 struct NsGraphicsContextObj {
@@ -4807,6 +5230,33 @@ fn alloc_ns_color(rgba: [f64; 4]) -> *mut c_void {
 fn cached_car_colors() -> &'static HashMap<String, [f64; 4]> {
     static CAR_COLORS: std::sync::OnceLock<HashMap<String, [f64; 4]>> = std::sync::OnceLock::new();
     CAR_COLORS.get_or_init(|| crate::car::load_bundle_car_colors(&main_bundle_root()))
+}
+
+fn cached_car_images() -> &'static HashMap<String, crate::car::CarImage> {
+    static CAR_IMAGES: std::sync::OnceLock<HashMap<String, crate::car::CarImage>> =
+        std::sync::OnceLock::new();
+    CAR_IMAGES.get_or_init(|| crate::car::load_bundle_car_images(&main_bundle_root()))
+}
+
+fn lookup_car_image(name: &str) -> Option<&'static crate::car::CarImage> {
+    if name.is_empty() {
+        return None;
+    }
+    let map = cached_car_images();
+    if let Some(img) = map.get(name) {
+        return Some(img);
+    }
+    let stem = name
+        .strip_suffix(".png")
+        .unwrap_or(name)
+        .strip_suffix("@2x")
+        .or_else(|| name.strip_suffix(".png").unwrap_or(name).strip_suffix("@1x"))
+        .unwrap_or_else(|| name.strip_suffix(".png").unwrap_or(name));
+    if let Some(img) = map.get(stem) {
+        return Some(img);
+    }
+    let lower = stem.to_ascii_lowercase();
+    map.get(&lower)
 }
 
 fn read_ns_color_rgba(obj: *const c_void) -> Option<[f64; 4]> {
@@ -5279,12 +5729,22 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
         let aw = raw_w * local_sx;
         let ah = raw_h * local_sy;
 
-        let is_flipped = meta_map.get(&view).is_some_and(|m| {
-            m.class_name.contains("SplitView")
-                || m.class_name.contains("ClipView")
-                || m.class_name.contains("TableView")
-                || m.class_name.contains("OutlineView")
-        });
+        let is_flipped = {
+            let sel = sel_register_name(c"isFlipped".as_ptr());
+            let imp = resolve_macho_imp(view as *mut c_void, sel);
+            if imp != 0 {
+                let f: extern "C" fn(*mut c_void, *const c_char) -> u8 =
+                    unsafe { core::mem::transmute(imp) };
+                f(view as *mut c_void, sel) != 0
+            } else {
+                meta_map.get(&view).is_some_and(|m| {
+                    m.class_name.contains("SplitView")
+                        || m.class_name.contains("ClipView")
+                        || m.class_name.contains("TableView")
+                        || m.class_name.contains("OutlineView")
+                })
+            }
+        };
 
         if let Some(meta) = meta_map.get(&view) {
             let has_custom_draw =
@@ -5305,6 +5765,8 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                     y: ay,
                     w: aw,
                     h: ah,
+                    font_size: meta.font_size,
+                    alignment: meta.alignment,
                     action: meta.action,
                     target: meta.target,
                 });
@@ -5499,7 +5961,7 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                     if pw > 8.0 {
                         let ch = visible_children[pi];
                         let ch_raw_w = frames_map.get(&ch).map(|r| r.size.width).unwrap_or(pw).max(1.0);
-                        let ch_sx = if ch_raw_w > 1.0 { pw / ch_raw_w } else { local_sx };
+                        let ch_sx = if ch_raw_w > pw * 1.05 { pw / ch_raw_w } else { local_sx };
                         walk(
                             ch, ax + px, ay, ch_sx, local_sy, pw, ah, false,
                             subviews_map, frames_map, hidden_map, meta_map, divider_map,
@@ -5514,7 +5976,7 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                 if left_w > 8.0 {
                     let ch = visible_children[0];
                     let ch_raw_w = frames_map.get(&ch).map(|r| r.size.width).unwrap_or(left_w).max(1.0);
-                    let ch_sx = if ch_raw_w > 1.0 { left_w / ch_raw_w } else { local_sx };
+                    let ch_sx = if ch_raw_w > left_w * 1.05 { left_w / ch_raw_w } else { local_sx };
                     walk(
                         ch, ax, ay, ch_sx, local_sy, left_w, ah, false,
                         subviews_map, frames_map, hidden_map, meta_map, divider_map,
@@ -5524,7 +5986,7 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                 if right_w > 8.0 {
                     let ch = visible_children[1];
                     let ch_raw_w = frames_map.get(&ch).map(|r| r.size.width).unwrap_or(right_w).max(1.0);
-                    let ch_sx = if ch_raw_w > 1.0 { right_w / ch_raw_w } else { local_sx };
+                    let ch_sx = if ch_raw_w > right_w * 1.05 { right_w / ch_raw_w } else { local_sx };
                     walk(
                         ch, ax + left_w, ay, ch_sx, local_sy, right_w, ah, false,
                         subviews_map, frames_map, hidden_map, meta_map, divider_map,
@@ -5921,8 +6383,9 @@ fn render_dirty_nib_windows() {
                     || (c.class_name == "QLabScrollView" && c.x > 100.0 && c.y >= 380.0 && c.y < 540.0));
             let pre_ry = (h as f64 - (c.y + c.h)).round() as i32;
             if has_cue_list
+                && c.kind == crate::nib::NibViewKind::Label
                 && pre_ry >= 60
-                && pre_ry <= 136
+                && pre_ry <= 220
                 && matches!(
                     c.title.trim(),
                     "Number" | "Name" | "Target" | "Pre-Wait" | "Duration" | "Post-Wait"
@@ -5930,7 +6393,7 @@ fn render_dirty_nib_windows() {
             {
                 continue;
             }
-            let is_cuebar_top = has_cue_list && pre_ry <= 104 && c.kind == crate::nib::NibViewKind::Button;
+            let is_cuebar_top = has_cue_list && pre_ry <= 155 && c.kind == crate::nib::NibViewKind::Button;
             let in_cuelist_band = !is_cuebar_top
                 && cue_list_shift_x > 1.0
                 && cue_list_bounds.is_some_and(|(min_y, max_y)| {
@@ -6101,9 +6564,9 @@ fn render_dirty_nib_windows() {
                         None
                     };
                     let (prx, pry, prw, prh) = if has_cue_list && c.class_name == "CueListHeaderView" {
-                        (0, 108, w as i32, 24)
+                        (0, ry.max(108), w as i32, rh.max(24))
                     } else if has_cue_list && c.class_name == "CueListOutlineView" {
-                        let top = 132;
+                        let top = ry.max(132);
                         let bot = custom_split_y.unwrap_or_else(|| (ry + rh).max(top + 60));
                         (rx, top, rw, (bot - top).max(36))
                     } else if has_cue_list && c.class_name == "InspectorContainerView" && rw >= 200 {
@@ -6379,7 +6842,20 @@ fn render_dirty_nib_windows() {
                     }
                 }
                 crate::nib::NibViewKind::ImageView => {
-                    if rw >= 100 && rh >= 100 {
+                    if let Some(car_img) = lookup_car_image(&c.image_name) {
+                        darwin_gui::coregraphics::blit_bgra_scaled_alpha(
+                            &mut pixels,
+                            w,
+                            h,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            &car_img.bgra,
+                            car_img.width,
+                            car_img.height,
+                        );
+                    } else if rw >= 100 && rh >= 100 {
                         if let Some((iw, ih, ibgra)) = cached_app_icon_bgra() {
                             darwin_gui::coregraphics::blit_bgra_scaled_alpha(
                                 &mut pixels,
@@ -6585,33 +7061,16 @@ fn render_dirty_nib_windows() {
                                 );
                             }
                         } else if has_cue_list
-                            && ry >= 90
-                            && ry <= 126
                             && matches!(
                                 c.title.as_str(),
                                 "Number" | "Name" | "Target" | "Pre-Wait" | "Duration" | "Post-Wait"
                             )
+                            && controls.iter().any(|hc| {
+                                hc.class_name == "CueListHeaderView"
+                                    && ((h as f64 - (hc.y + hc.h)).round() as i32 - ry).abs() <= 28
+                            })
                         {
-                            let (hx, suffix) = match c.title.as_str() {
-                                "Number" => (64, ""),
-                                "Name" => (136, ""),
-                                "Target" => (490, ""),
-                                "Pre-Wait" => (556, " >"),
-                                "Duration" => (654, " >"),
-                                "Post-Wait" => (752, " >"),
-                                _ => (rx + 2, ""),
-                            };
-                            let full_hdr = format!("{}{}", c.title, suffix);
-                            darwin_gui::coretext::draw_text_bgra(
-                                &mut pixels,
-                                w,
-                                h,
-                                hx,
-                                124,
-                                12.0,
-                                [0xCC, 0xC8, 0xC8, 0xFF],
-                                &full_hdr,
-                            );
+                            // Already drawn cleanly by CueListHeaderView
                         } else if has_cue_list && ry <= 28 && c.title.contains("standby") {
                             let sx = 148;
                             let sw = ((w as i32) - sx - 12).max(200);
@@ -6665,12 +7124,14 @@ fn render_dirty_nib_windows() {
                             let is_heading = is_qlab_title
                                 || (!is_launcher_tab && c.h >= 34.0 && c.title.len() <= 20 && !c.title.contains('\n'));
                             let is_multiline = !is_heading && !is_launcher_tab && (c.h >= 26.0 || (c.title.len() as i32) * 7 > rw.max(40));
-                            let font_sz: f64 = if is_heading {
+                            let font_sz: f64 = if c.font_size > 4.0 {
+                                c.font_size
+                            } else if is_heading {
                                 24.0
                             } else if is_launcher_tab {
                                 13.5
                             } else if is_multiline {
-                                11.5
+                                11.0
                             } else {
                                 12.5
                             };
@@ -6681,7 +7142,7 @@ fn render_dirty_nib_windows() {
                             };
                             if is_multiline {
                                 let avail_w = (rw.min((w as i32) - rx - 8)).max(60);
-                                let max_chars = ((avail_w as f64) / (font_sz * 0.56)).floor().max(10.0) as usize;
+                                let max_chars = ((avail_w as f64) / (font_sz * 0.54)).floor().max(10.0) as usize;
                                 let mut lines_out: Vec<String> = Vec::new();
                                 for para in c.title.split('\n') {
                                     let mut cur = String::new();
@@ -6700,18 +7161,24 @@ fn render_dirty_nib_windows() {
                                         lines_out.push(cur);
                                     }
                                 }
-                                let line_h = (font_sz * 1.35).round() as i32;
-                                let mut ly = ry + (font_sz as i32) + 2;
+                                let line_h = (font_sz * 1.24).round().max(12.0) as i32;
+                                let mut ly = ry + (font_sz as i32) + 1;
                                 let max_y = (ry + rh + 6).min((h as i32) - 4);
                                 for ln in lines_out {
                                     if ly > max_y {
                                         break;
                                     }
+                                    let ln_w = darwin_gui::coretext::measure_text_px(font_sz, &ln);
+                                    let lx = match c.alignment {
+                                        1 => rx + (rw - ln_w - 2).max(0),
+                                        2 => rx + ((rw - ln_w) / 2).max(2),
+                                        _ => rx + 2,
+                                    };
                                     darwin_gui::coretext::draw_text_bgra(
                                         &mut pixels,
                                         w,
                                         h,
-                                        rx + 2,
+                                        lx,
                                         ly,
                                         font_sz,
                                         text_col,
@@ -6721,9 +7188,11 @@ fn render_dirty_nib_windows() {
                                 }
                             } else {
                                 let baseline = ry + ((rh as f64 + font_sz * 0.72) * 0.5) as i32;
-                                let lx = if is_launcher_tab {
-                                    let approx_w = (c.title.len() as i32) * 7;
-                                    rx + ((rw - approx_w) / 2).max(6)
+                                let tw = darwin_gui::coretext::measure_text_px(font_sz, &c.title);
+                                let lx = if is_launcher_tab || c.alignment == 2 {
+                                    rx + ((rw - tw) / 2).max(2)
+                                } else if c.alignment == 1 {
+                                    rx + (rw - tw - 2).max(0)
                                 } else {
                                     rx + 2
                                 };
@@ -6778,7 +7247,7 @@ fn render_dirty_nib_windows() {
                         continue;
                     }
                     let is_primary = !is_go && c.bordered && c.is_default;
-                    let is_cue_toolbar_btn = has_cue_list && !is_go && ry >= 56 && ry <= 98;
+                    let is_cue_toolbar_btn = has_cue_list && !is_go && ry >= 56 && ry <= 155 && rw <= 44;
                     let btn_h = if is_go {
                         58
                     } else if is_cue_toolbar_btn || (c.bordered && rh >= 28 && rh <= 34) {
@@ -6790,8 +7259,10 @@ fn render_dirty_nib_windows() {
                     };
                     let btn_y = if is_go {
                         8
-                    } else if is_cue_toolbar_btn {
+                    } else if is_cue_toolbar_btn && ry <= 98 {
                         74
+                    } else if is_cue_toolbar_btn {
+                        ry + ((rh - 24) / 2).max(0)
                     } else if c.bordered && rh >= 28 && rh <= 34 {
                         ry + (rh - 24) / 2
                     } else if rh > 22 {
@@ -6892,17 +7363,55 @@ fn render_dirty_nib_windows() {
                     } else {
                         ""
                     };
-                    let drew_cue_icon = is_cue_toolbar_btn
-                        && !icon_label.is_empty()
-                        && draw_cue_toolbar_icon(
+                    let car_btn_img = if !is_go && !drew_panel_icon {
+                        lookup_car_image(&c.image_name).or_else(|| {
+                            if is_cue_toolbar_btn && !icon_label.is_empty() {
+                                let mapped = match icon_label {
+                                    "MIDI File" => "midi-file",
+                                    "GoTo" => "goto",
+                                    other => other,
+                                };
+                                lookup_car_image(mapped)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let drew_car_btn_icon = if let Some(img) = car_btn_img {
+                        let iw = (img.width as i32 / if img.scale >= 200 { 2 } else { 1 }).clamp(12, (rw - 4).max(12));
+                        let ih = (img.height as i32 / if img.scale >= 200 { 2 } else { 1 }).clamp(12, (btn_h - 4).max(12));
+                        let ix = rx + (rw - iw) / 2;
+                        let iy = btn_y + (btn_h - ih) / 2;
+                        darwin_gui::coregraphics::blit_bgra_scaled_alpha(
                             &mut pixels,
                             w,
                             h,
-                            rx + rw / 2,
-                            btn_y + btn_h / 2,
-                            [0xDC, 0xD8, 0xD8, 0xFF],
-                            icon_label,
+                            ix,
+                            iy,
+                            iw,
+                            ih,
+                            &img.bgra,
+                            img.width,
+                            img.height,
                         );
+                        true
+                    } else {
+                        false
+                    };
+                    let drew_cue_icon = drew_car_btn_icon
+                        || (is_cue_toolbar_btn
+                            && !icon_label.is_empty()
+                            && draw_cue_toolbar_icon(
+                                &mut pixels,
+                                w,
+                                h,
+                                rx + rw / 2,
+                                btn_y + btn_h / 2,
+                                [0xDC, 0xD8, 0xD8, 0xFF],
+                                icon_label,
+                            ));
                     if !icon_label.is_empty() && !drew_cue_icon {
                         let short_owned: String;
                         let draw_lbl = if !is_go && rw <= 44 && icon_label.len() > 3 {
@@ -6969,14 +7478,31 @@ fn render_dirty_nib_windows() {
                                 stroke_rect_bgra(&mut pixels, w, h, cbx, cby, 13, 13, [0x76, 0x72, 0x72, 0xFF]);
                             }
                         }
-                        let font_sz = if is_go { 28.0 } else if rw <= 36 { 10.5 } else { 12.0 };
-                        let approx_w = (draw_lbl.len() as i32) * (if is_go { 17 } else if rw <= 36 { 6 } else { 7 });
+                        let font_sz = if is_go {
+                            28.0
+                        } else if c.font_size > 4.0 && rw > 36 {
+                            c.font_size.clamp(10.0, 16.0)
+                        } else if rw <= 36 {
+                            10.5
+                        } else {
+                            12.0
+                        };
+                        let draw_lbl = if !c.bordered && c.alignment == 1 {
+                            draw_lbl.trim_end()
+                        } else {
+                            draw_lbl
+                        };
+                        let measured_w = darwin_gui::coretext::measure_text_px(font_sz, draw_lbl);
                         let tx = if is_go {
-                            12 + (124 - approx_w) / 2
+                            12 + (124 - measured_w) / 2
                         } else if is_checkbox {
                             rx + 22
+                        } else if !c.bordered && c.alignment == 1 {
+                            rx + (rw - measured_w - 2).max(2)
+                        } else if !c.bordered && c.alignment == 0 {
+                            rx + 2
                         } else {
-                            rx + ((rw - approx_w) / 2).max(2)
+                            rx + ((rw - measured_w) / 2).max(2)
                         };
                         let ty = btn_y + btn_h / 2 + (if is_go { 10 } else { 4 });
                         darwin_gui::coretext::draw_text_bgra(
@@ -6997,13 +7523,24 @@ fn render_dirty_nib_windows() {
         if has_cue_list {
             let live_outline = active_cue_list_outline();
             if let Some((live_tv, rows)) = live_outline {
+                let list_top = controls
+                    .iter()
+                    .find(|c| c.class_name == "CueListOutlineView")
+                    .map(|c| (h as f64 - (c.y + c.h)).round() as i32)
+                    .or_else(|| {
+                        controls
+                            .iter()
+                            .find(|c| c.class_name == "CueListHeaderView")
+                            .map(|c| (h as f64 - c.y).round() as i32)
+                    })
+                    .unwrap_or(185)
+                    .max(132);
                 let split_y = WORKSPACE_SPLIT_Y
                     .lock()
                     .unwrap()
                     .as_ref()
                     .and_then(|m| m.get(&nswin).copied())
-                    .unwrap_or_else(|| ((h as i32) * 45 / 100).clamp(180, (h as i32 - 120).max(200)));
-                let list_top = 132;
+                    .unwrap_or_else(|| ((h as i32) * 55 / 100).clamp(list_top + 60, (h as i32 - 120).max(list_top + 60)));
                 let list_h = (split_y - list_top).max(48);
                 fill_rect_bgra(&mut pixels, w, h, 0, list_top, w as i32, list_h, [0x24, 0x22, 0x22, 0xFF]);
 
@@ -8651,9 +9188,10 @@ pub fn pump_x11_events() -> usize {
                         .unwrap()
                         .as_ref()
                         .and_then(|m| m.get(&nswin).copied());
-                    {
+                    let old_cv_size = {
                         let mut guard = WINDOW_FRAMES.lock().unwrap();
                         let map = guard.get_or_insert_with(HashMap::new);
+                        let prev_cv = view.and_then(|v| map.get(&v).map(|r| r.size));
                         let entry = map.entry(nswin).or_insert(darwin_gui::coregraphics::CGRect {
                             origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
                             size: darwin_gui::coregraphics::CGSize {
@@ -8675,8 +9213,19 @@ pub fn pump_x11_events() -> usize {
                                 },
                             );
                         }
-                    }
+                        prev_cv
+                    };
                     if let Some(v) = view {
+                        if let Some(old_sz) = old_cv_size {
+                            propagate_view_resize(
+                                v,
+                                old_sz,
+                                darwin_gui::coregraphics::CGSize {
+                                    width: width as f64,
+                                    height: height as f64,
+                                },
+                            );
+                        }
                         sync_view_subtree_gl_rects(v);
                         invoke_window_delegate_sel(nswin, c"windowDidResize:");
                     }
@@ -9702,6 +10251,7 @@ pub extern "C" fn objc_msg_send_builtin(
                     let ctx = current_cg_context();
                     if !ctx.is_null() {
                         darwin_gui::coregraphics::cg_context_set_rgb_fill_color(ctx, r, g, b, a);
+                        darwin_gui::coregraphics::cg_context_set_rgb_stroke_color(ctx, r, g, b, a);
                     }
                     return core::ptr::null_mut();
                 }
@@ -10528,6 +11078,23 @@ pub extern "C" fn objc_msg_send_builtin(
         "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:" => {
             let sw: [usize; 4] = unsafe { core::mem::transmute(stack_rect) };
             let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            let mult = if xmm0.is_finite() && xmm0 != 0.0 { xmm0 } else { 1.0 };
+            let constant = if xmm1.is_finite() { xmm1 } else { 0.0 };
+            crate::layout::insert_constraint(
+                obj as usize,
+                crate::layout::ConstraintSpec {
+                    holder: 0,
+                    first_item: a1 as usize,
+                    first_attr: a2 as isize,
+                    relation: a3 as isize,
+                    second_item: a4,
+                    second_attr: sw[0] as isize,
+                    multiplier: mult,
+                    constant,
+                    priority: 1000.0,
+                    active: false,
+                },
+            );
             LAYOUT_CONSTRAINTS
                 .lock()
                 .unwrap()
@@ -10540,8 +11107,8 @@ pub extern "C" fn objc_msg_send_builtin(
                         relation: a3 as isize,
                         second_item: a4,
                         second_attr: sw[0] as isize,
-                        multiplier: if xmm0.is_finite() && xmm0 != 0.0 { xmm0 } else { 1.0 },
-                        constant: if xmm1.is_finite() { xmm1 } else { 0.0 },
+                        multiplier: mult,
+                        constant,
                         active: false,
                     },
                 );
@@ -10557,6 +11124,7 @@ pub extern "C" fn objc_msg_send_builtin(
                     let map = g.get_or_insert_with(HashMap::new);
                     for i in 0..n {
                         let p = cf::cf_array_get_value_at_index(a1, i) as usize;
+                        let _ = crate::layout::set_constraint_active(p, activate);
                         if let Some(c) = map.get_mut(&p) {
                             c.active = activate;
                             ptrs.push(p);
@@ -10564,7 +11132,28 @@ pub extern "C" fn objc_msg_send_builtin(
                     }
                 }
                 if activate && !ptrs.is_empty() {
-                    apply_active_layout_constraints(&ptrs);
+                    let mut containers = HashSet::new();
+                    for &p in &ptrs {
+                        if let Some(cs) = crate::layout::get_constraint(p) {
+                            if cs.holder != 0 {
+                                containers.insert(cs.holder);
+                            } else if let Some(sup) = VIEW_TO_SUPER
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|m| m.get(&cs.first_item).copied())
+                            {
+                                containers.insert(sup);
+                            }
+                        }
+                    }
+                    if containers.is_empty() {
+                        apply_active_layout_constraints(&ptrs);
+                    } else {
+                        for c in containers {
+                            solve_container_layout(c);
+                        }
+                    }
                 }
             }
             core::ptr::null_mut()
@@ -10572,12 +11161,28 @@ pub extern "C" fn objc_msg_send_builtin(
         "setActive:" => {
             let act = (a1 as usize & 0xff) != 0;
             let mut ran = false;
+            let cspec = crate::layout::set_constraint_active(self_obj as usize, act);
             if let Some(c) = LAYOUT_CONSTRAINTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(self_obj as usize))) {
                 c.active = act;
                 ran = act;
             }
-            if ran {
-                apply_active_layout_constraints(&[self_obj as usize]);
+            if ran || (act && cspec.is_some()) {
+                let container = cspec.and_then(|cs| {
+                    if cs.holder != 0 {
+                        Some(cs.holder)
+                    } else {
+                        VIEW_TO_SUPER
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&cs.first_item).copied())
+                    }
+                });
+                if let Some(c) = container {
+                    solve_container_layout(c);
+                } else {
+                    apply_active_layout_constraints(&[self_obj as usize]);
+                }
             }
             core::ptr::null_mut()
         }
@@ -10620,7 +11225,278 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             core::ptr::null_mut()
         }
-        "begin" | "commit" | "setNeedsLayout" | "setNeedsLayout:" | "setNeedsUpdateConstraints:" | "setTranslatesAutoresizingMaskIntoConstraints:" => {
+        "begin" | "commit" | "setNeedsLayout" | "setNeedsLayout:" | "setNeedsUpdateConstraints:" => {
+            core::ptr::null_mut()
+        }
+        "translatesAutoresizingMaskIntoConstraints" => {
+            let v = crate::layout::get_view_layout_props(self_obj as usize).translates_autoresizing_mask;
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setTranslatesAutoresizingMaskIntoConstraints:" => {
+            crate::layout::set_translates_autoresizing_mask(self_obj as usize, (a1 as usize & 0xff) != 0);
+            core::ptr::null_mut()
+        }
+        "autoresizingMask" => {
+            (crate::layout::get_view_layout_props(self_obj as usize).autoresizing_mask as usize) as *mut c_void
+        }
+        "setAutoresizingMask:" => {
+            crate::layout::set_autoresizing_mask(self_obj as usize, a1 as u32);
+            core::ptr::null_mut()
+        }
+        "autoresizesSubviews" => {
+            let v = crate::layout::get_view_layout_props(self_obj as usize).autoresizes_subviews;
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setAutoresizesSubviews:" => {
+            crate::layout::set_autoresizes_subviews(self_obj as usize, (a1 as usize & 0xff) != 0);
+            core::ptr::null_mut()
+        }
+        "setConstant:" => {
+            if let Some(c) = crate::layout::set_constraint_constant(self_obj as usize, xmm0) {
+                if c.holder != 0 {
+                    solve_container_layout(c.holder);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "addConstraint:" => {
+            if !a1.is_null() {
+                crate::layout::attach_constraint_to_view(self_obj as usize, a1 as usize);
+                solve_container_layout(self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "addConstraints:" => {
+            if !a1.is_null() && cf::cf_get_type_id(a1) == cf::cf_array_get_type_id() {
+                let n = cf::cf_array_get_count(a1).max(0);
+                for i in 0..n {
+                    let p = cf::cf_array_get_value_at_index(a1, i) as usize;
+                    if p != 0 {
+                        crate::layout::attach_constraint_to_view(self_obj as usize, p);
+                    }
+                }
+                solve_container_layout(self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "removeConstraint:" => {
+            if !a1.is_null() {
+                crate::layout::detach_constraint_from_view(self_obj as usize, a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "removeConstraints:" => {
+            if !a1.is_null() && cf::cf_get_type_id(a1) == cf::cf_array_get_type_id() {
+                let n = cf::cf_array_get_count(a1).max(0);
+                for i in 0..n {
+                    let p = cf::cf_array_get_value_at_index(a1, i) as usize;
+                    if p != 0 {
+                        crate::layout::detach_constraint_from_view(self_obj as usize, p);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "constraints" => {
+            let list = crate::layout::constraints_for_view(self_obj as usize);
+            let ptrs: Vec<*const c_void> = list.into_iter().map(|p| p as *const c_void).collect();
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "leadingAnchor" | "trailingAnchor" | "leftAnchor" | "rightAnchor"
+        | "topAnchor" | "bottomAnchor" | "widthAnchor" | "heightAnchor"
+        | "centerXAnchor" | "centerYAnchor" => {
+            let attr = match sname {
+                "leftAnchor" => crate::layout::ATTR_LEFT,
+                "rightAnchor" => crate::layout::ATTR_RIGHT,
+                "topAnchor" => crate::layout::ATTR_TOP,
+                "bottomAnchor" => crate::layout::ATTR_BOTTOM,
+                "leadingAnchor" => crate::layout::ATTR_LEADING,
+                "trailingAnchor" => crate::layout::ATTR_TRAILING,
+                "widthAnchor" => crate::layout::ATTR_WIDTH,
+                "heightAnchor" => crate::layout::ATTR_HEIGHT,
+                "centerXAnchor" => crate::layout::ATTR_CENTER_X,
+                "centerYAnchor" => crate::layout::ATTR_CENTER_Y,
+                _ => crate::layout::ATTR_NOT_AN_ATTRIBUTE,
+            };
+            let anchor = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            crate::layout::register_anchor(anchor as usize, self_obj as usize, attr);
+            anchor
+        }
+        "constraintEqualToAnchor:"
+        | "constraintEqualToAnchor:constant:"
+        | "constraintEqualToAnchor:multiplier:"
+        | "constraintEqualToAnchor:multiplier:constant:"
+        | "constraintGreaterThanOrEqualToAnchor:"
+        | "constraintGreaterThanOrEqualToAnchor:constant:"
+        | "constraintLessThanOrEqualToAnchor:"
+        | "constraintLessThanOrEqualToAnchor:constant:"
+        | "constraintEqualToConstant:"
+        | "constraintGreaterThanOrEqualToConstant:"
+        | "constraintLessThanOrEqualToConstant:" => {
+            let rel = if sname.contains("GreaterThanOrEqual") {
+                crate::layout::REL_GREATER_THAN_OR_EQUAL
+            } else if sname.contains("LessThanOrEqual") {
+                crate::layout::REL_LESS_THAN_OR_EQUAL
+            } else {
+                crate::layout::REL_EQUAL
+            };
+            let a_self = crate::layout::get_anchor(self_obj as usize);
+            let is_const_only = sname.ends_with("ToConstant:");
+            let a_other = if is_const_only { None } else { crate::layout::get_anchor(a1 as usize) };
+            let (mult, constant) = if is_const_only {
+                (1.0, if xmm0.is_finite() { xmm0 } else { 0.0 })
+            } else if sname.contains("multiplier:constant:") {
+                (
+                    if xmm0.is_finite() && xmm0 != 0.0 { xmm0 } else { 1.0 },
+                    if xmm1.is_finite() { xmm1 } else { 0.0 },
+                )
+            } else if sname.contains("multiplier:") {
+                (if xmm0.is_finite() && xmm0 != 0.0 { xmm0 } else { 1.0 }, 0.0)
+            } else if sname.contains("constant:") {
+                (1.0, if xmm0.is_finite() { xmm0 } else { 0.0 })
+            } else {
+                (1.0, 0.0)
+            };
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if let Some(first) = a_self {
+                let second_item = a_other.map(|o| o.view).unwrap_or(0);
+                let second_attr = a_other.map(|o| o.attr).unwrap_or(crate::layout::ATTR_NOT_AN_ATTRIBUTE);
+                crate::layout::insert_constraint(
+                    obj as usize,
+                    crate::layout::ConstraintSpec {
+                        holder: 0,
+                        first_item: first.view,
+                        first_attr: first.attr,
+                        relation: rel,
+                        second_item,
+                        second_attr,
+                        multiplier: mult,
+                        constant,
+                        priority: 1000.0,
+                        active: false,
+                    },
+                );
+                LAYOUT_CONSTRAINTS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(
+                        obj as usize,
+                        LayoutConstraintSpec {
+                            first_item: first.view,
+                            first_attr: first.attr,
+                            relation: rel,
+                            second_item,
+                            second_attr,
+                            multiplier: mult,
+                            constant,
+                            active: false,
+                        },
+                    );
+            }
+            obj
+        }
+        "isVertical" => {
+            let v = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .is_some_and(|m| m.is_vertical);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "adjustSubviews" => {
+            let sz = WINDOW_FRAMES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .map(|r| r.size);
+            if let Some(sz) = sz {
+                let is_vert = NIB_VIEW_META
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)))
+                    .is_some_and(|m| m.is_vertical);
+                let children: Vec<usize> = VIEW_SUBVIEWS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).cloned())
+                    .unwrap_or_default();
+                let visible: Vec<usize> = {
+                    let h = VIEW_HIDDEN.lock().unwrap();
+                    children
+                        .into_iter()
+                        .filter(|c| !h.as_ref().and_then(|mp| mp.get(c).copied()).unwrap_or(false))
+                        .collect()
+                };
+                if !visible.is_empty() && sz.width > 1.0 && sz.height > 1.0 {
+                    let mut updates = Vec::new();
+                    {
+                        let mut g = WINDOW_FRAMES.lock().unwrap();
+                        let map = g.get_or_insert_with(HashMap::new);
+                        let n = visible.len();
+                        let div = 1.0_f64;
+                        if is_vert {
+                            let avail = (sz.width - div * ((n.saturating_sub(1)) as f64)).max(1.0);
+                            let total_cur: f64 = visible
+                                .iter()
+                                .map(|c| map.get(c).map(|r| r.size.width.max(1.0)).unwrap_or(avail / n as f64))
+                                .sum();
+                            let scale = if total_cur > 1.0 { avail / total_cur } else { 1.0 };
+                            let mut cx = 0.0;
+                            for (i, &ch) in visible.iter().enumerate() {
+                                let old = map.get(&ch).copied().unwrap_or_default();
+                                let cw = if i + 1 == n {
+                                    (sz.width - cx).max(1.0)
+                                } else {
+                                    (old.size.width.max(1.0) * scale).max(1.0)
+                                };
+                                let nr = darwin_gui::coregraphics::CGRect {
+                                    origin: darwin_gui::coregraphics::CGPoint { x: cx, y: 0.0 },
+                                    size: darwin_gui::coregraphics::CGSize { width: cw, height: sz.height },
+                                };
+                                map.insert(ch, nr);
+                                updates.push((ch, old.size, nr.size));
+                                cx += cw + div;
+                            }
+                        } else {
+                            let avail = (sz.height - div * ((n.saturating_sub(1)) as f64)).max(1.0);
+                            let total_cur: f64 = visible
+                                .iter()
+                                .map(|c| map.get(c).map(|r| r.size.height.max(1.0)).unwrap_or(avail / n as f64))
+                                .sum();
+                            let scale = if total_cur > 1.0 { avail / total_cur } else { 1.0 };
+                            let mut cy = 0.0;
+                            for (i, &ch) in visible.iter().enumerate() {
+                                let old = map.get(&ch).copied().unwrap_or_default();
+                                let ch_h = if i + 1 == n {
+                                    (sz.height - cy).max(1.0)
+                                } else {
+                                    (old.size.height.max(1.0) * scale).max(1.0)
+                                };
+                                let nr = darwin_gui::coregraphics::CGRect {
+                                    origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: cy },
+                                    size: darwin_gui::coregraphics::CGSize { width: sz.width, height: ch_h },
+                                };
+                                map.insert(ch, nr);
+                                updates.push((ch, old.size, nr.size));
+                                cy += ch_h + div;
+                            }
+                        }
+                    }
+                    for (ch, osz, nsz) in updates {
+                        propagate_view_resize(ch, osz, nsz);
+                    }
+                }
+            }
             core::ptr::null_mut()
         }
         // --- Tier 0: NSURLSession (backed by host libcurl.so.4) ---
@@ -12679,11 +13555,18 @@ pub extern "C" fn objc_msg_send_builtin(
                 }
             } else {
                 let r = sanitize_view_rect(stack_rect);
-                WINDOW_FRAMES
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(HashMap::new)
-                    .insert(self_obj as usize, r);
+                let old_sz = {
+                    let mut guard = WINDOW_FRAMES.lock().unwrap();
+                    let map = guard.get_or_insert_with(HashMap::new);
+                    let prev = map.get(&(self_obj as usize)).map(|pr| pr.size);
+                    map.insert(self_obj as usize, r);
+                    prev
+                };
+                if let Some(osz) = old_sz {
+                    if (osz.width - r.size.width).abs() > 0.25 || (osz.height - r.size.height).abs() > 0.25 {
+                        propagate_view_resize(self_obj as usize, osz, r.size);
+                    }
+                }
                 sync_view_subtree_gl_rects(self_obj as usize);
             }
             core::ptr::null_mut()
@@ -13102,6 +13985,8 @@ pub extern "C" fn objc_msg_send_builtin(
                         is_vertical: false,
                         segments: Vec::new(),
                         columns: Vec::new(),
+                        font_size: 0.0,
+                        alignment: 4,
                         action: 0,
                         target: 0,
                     });
@@ -13138,6 +14023,8 @@ pub extern "C" fn objc_msg_send_builtin(
                     is_vertical: false,
                     segments: Vec::new(),
                     columns: Vec::new(),
+                    font_size: 0.0,
+                    alignment: 4,
                     action: 0,
                     target: 0,
                 });
@@ -13173,6 +14060,8 @@ pub extern "C" fn objc_msg_send_builtin(
                         is_vertical: false,
                         segments: Vec::new(),
                         columns: Vec::new(),
+                        font_size: 0.0,
+                        alignment: 4,
                         action: 0,
                         target: 0,
                     });
@@ -13240,6 +14129,8 @@ pub extern "C" fn objc_msg_send_builtin(
                     is_vertical: false,
                     segments: Vec::new(),
                     columns: Vec::new(),
+                    font_size: 0.0,
+                    alignment: 4,
                     action: 0,
                     target: 0,
                 });
@@ -13824,6 +14715,8 @@ pub extern "C" fn objc_msg_send_builtin(
                                 is_vertical: false,
                                 segments: Vec::new(),
                                 columns: Vec::new(),
+                                font_size: 0.0,
+                                alignment: 4,
                                 action: 0,
                                 target: 0,
                             },
@@ -13965,16 +14858,101 @@ pub extern "C" fn objc_msg_send_builtin(
         "setPosition:ofDividerAtIndex:" => {
             let pos = if xmm0.is_finite() { xmm0 } else { 0.0 };
             let idx = a1 as isize;
+            let sv = self_obj as usize;
             SPLIT_DIVIDER_POS
                 .lock()
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
-                .insert((self_obj as usize, idx), pos);
+                .insert((sv, idx), pos);
+            let is_vert = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&sv))
+                .is_some_and(|m| m.is_vertical);
+            let sv_size = WINDOW_FRAMES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&sv).copied())
+                .map(|r| r.size);
+            let visible: Vec<usize> = {
+                let kids = VIEW_SUBVIEWS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&sv).cloned())
+                    .unwrap_or_default();
+                let hid = VIEW_HIDDEN.lock().unwrap();
+                kids.into_iter()
+                    .filter(|k| !hid.as_ref().and_then(|m| m.get(k).copied()).unwrap_or(false))
+                    .collect()
+            };
+            if let Some(sz) = sv_size {
+                if idx >= 0 && (idx as usize) + 1 < visible.len() && sz.width > 1.0 && sz.height > 1.0 {
+                    let i = idx as usize;
+                    let c0 = visible[i];
+                    let c1 = visible[i + 1];
+                    let p = pos.clamp(0.0, if is_vert { sz.width } else { sz.height });
+                    let mut resized = Vec::new();
+                    {
+                        let mut g = WINDOW_FRAMES.lock().unwrap();
+                        let map = g.get_or_insert_with(HashMap::new);
+                        let r0 = map.get(&c0).copied().unwrap_or_default();
+                        let r1 = map.get(&c1).copied().unwrap_or_default();
+                        if is_vert {
+                            let nr0 = darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: r0.origin.x, y: 0.0 },
+                                size: darwin_gui::coregraphics::CGSize {
+                                    width: (p - r0.origin.x).max(0.0),
+                                    height: sz.height,
+                                },
+                            };
+                            let end1 = (r1.origin.x + r1.size.width).max(sz.width);
+                            let x1 = (p + 1.0).min(sz.width);
+                            let nr1 = darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: x1, y: 0.0 },
+                                size: darwin_gui::coregraphics::CGSize {
+                                    width: (end1 - x1).max(0.0),
+                                    height: sz.height,
+                                },
+                            };
+                            map.insert(c0, nr0);
+                            map.insert(c1, nr1);
+                            resized.push((c0, r0.size, nr0.size));
+                            resized.push((c1, r1.size, nr1.size));
+                        } else {
+                            let nr0 = darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: r0.origin.y },
+                                size: darwin_gui::coregraphics::CGSize {
+                                    width: sz.width,
+                                    height: (p - r0.origin.y).max(0.0),
+                                },
+                            };
+                            let y1 = (p + 1.0).min(sz.height);
+                            let nr1 = darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: y1 },
+                                size: darwin_gui::coregraphics::CGSize {
+                                    width: sz.width,
+                                    height: (sz.height - y1).max(0.0),
+                                },
+                            };
+                            map.insert(c0, nr0);
+                            map.insert(c1, nr1);
+                            resized.push((c0, r0.size, nr0.size));
+                            resized.push((c1, r1.size, nr1.size));
+                        }
+                    }
+                    for (ch, osz, nsz) in resized {
+                        propagate_view_resize(ch, osz, nsz);
+                    }
+                }
+            }
             if let Some(win) = VIEW_TO_WINDOW
                 .lock()
                 .unwrap()
                 .as_ref()
-                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .and_then(|m| m.get(&sv).copied())
             {
                 mark_window_dirty(win);
             }
@@ -16126,11 +17104,120 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             alloc_ns_color(rgba)
         }
-        "setFill" | "setStroke" => {
+        "colorWithPatternImage:" => {
+            alloc_ns_color([0.16, 0.16, 0.18, 1.0])
+        }
+        "setFill" => {
             let ctx = current_cg_context();
             if !ctx.is_null() {
                 if let Some([r, g, b, a]) = read_ns_color_rgba(self_obj) {
                     darwin_gui::coregraphics::cg_context_set_rgb_fill_color(ctx, r, g, b, a);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setStroke" => {
+            let ctx = current_cg_context();
+            if !ctx.is_null() {
+                if let Some([r, g, b, a]) = read_ns_color_rgba(self_obj) {
+                    darwin_gui::coregraphics::cg_context_set_rgb_stroke_color(ctx, r, g, b, a);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "drawSwatchInRect:" => {
+            let ctx = current_cg_context();
+            if !ctx.is_null() {
+                if let Some([r, g, b, a]) = read_ns_color_rgba(self_obj) {
+                    darwin_gui::coregraphics::cg_context_save_gstate(ctx);
+                    darwin_gui::coregraphics::cg_context_set_rgb_fill_color(ctx, r, g, b, a);
+                    darwin_gui::coregraphics::cg_context_fill_rect(ctx, stack_rect);
+                    darwin_gui::coregraphics::cg_context_restore_gstate(ctx);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "initWithStartingColor:endingColor:" => {
+            if !self_obj.is_null() {
+                let c0 = read_ns_color_rgba(a1).unwrap_or([0.22, 0.22, 0.25, 1.0]);
+                let c1 = read_ns_color_rgba(a2 as *const c_void).unwrap_or([0.15, 0.15, 0.18, 1.0]);
+                NS_GRADIENTS
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(self_obj as usize, vec![(0.0, c0), (1.0, c1)]);
+            }
+            self_obj
+        }
+        "initWithColors:" | "initWithColors:atLocations:colorSpace:" => {
+            if !self_obj.is_null() && !a1.is_null() {
+                let count = cf::cf_array_get_count(a1).max(0) as usize;
+                let mut stops = Vec::with_capacity(count);
+                let has_locs = sname == "initWithColors:atLocations:colorSpace:" && a2 != 0;
+                for i in 0..count.min(64) {
+                    let col = cf::cf_array_get_value_at_index(a1, i as isize);
+                    let rgba = read_ns_color_rgba(col).unwrap_or([0.2, 0.2, 0.22, 1.0]);
+                    let loc = if has_locs {
+                        unsafe { *(a2 as *const f64).add(i) }
+                    } else if count <= 1 {
+                        0.0
+                    } else {
+                        i as f64 / (count - 1) as f64
+                    };
+                    stops.push((loc.clamp(0.0, 1.0), rgba));
+                }
+                if !stops.is_empty() {
+                    NS_GRADIENTS
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(self_obj as usize, stops);
+                }
+            }
+            self_obj
+        }
+        "drawInRect:angle:" => {
+            let ctx = current_cg_context();
+            if !ctx.is_null() {
+                let stops = NS_GRADIENTS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).cloned())
+                    .unwrap_or_else(|| vec![(0.0, [0.22, 0.22, 0.25, 1.0]), (1.0, [0.15, 0.15, 0.18, 1.0])]);
+                let mut comps = Vec::with_capacity(stops.len() * 4);
+                let mut locs = Vec::with_capacity(stops.len());
+                for (loc, rgba) in &stops {
+                    locs.push(*loc);
+                    comps.extend_from_slice(rgba);
+                }
+                let grad = darwin_gui::coregraphics::cg_gradient_create_with_color_components(
+                    core::ptr::null(),
+                    comps.as_ptr(),
+                    locs.as_ptr(),
+                    stops.len(),
+                );
+                if !grad.is_null() {
+                    let angle_rad = if xmm0.is_finite() { xmm0.to_radians() } else { 0.0 };
+                    let cx = stack_rect.origin.x + stack_rect.size.width * 0.5;
+                    let cy = stack_rect.origin.y + stack_rect.size.height * 0.5;
+                    let (sa, ca) = angle_rad.sin_cos();
+                    let half_span = (stack_rect.size.width * 0.5 * ca.abs()
+                        + stack_rect.size.height * 0.5 * sa.abs())
+                        .max(0.5);
+                    let start = darwin_gui::coregraphics::CGPoint {
+                        x: cx - ca * half_span,
+                        y: cy - sa * half_span,
+                    };
+                    let end = darwin_gui::coregraphics::CGPoint {
+                        x: cx + ca * half_span,
+                        y: cy + sa * half_span,
+                    };
+                    darwin_gui::coregraphics::cg_context_save_gstate(ctx);
+                    darwin_gui::coregraphics::cg_context_clip_to_rect(ctx, stack_rect);
+                    darwin_gui::coregraphics::cg_context_draw_linear_gradient(ctx, grad, start, end, 3);
+                    darwin_gui::coregraphics::cg_context_restore_gstate(ctx);
+                    darwin_gui::coregraphics::cg_gradient_release(grad);
                 }
             }
             core::ptr::null_mut()
@@ -16156,24 +17243,68 @@ pub extern "C" fn objc_msg_send_builtin(
         "bezierPathWithRect:" | "bezierPathWithRoundedRect:xRadius:yRadius:" => {
             let obj = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSBEZIERPATH) as *mut c_void);
             if !obj.is_null() {
+                let (rx, ry) = if sname == "bezierPathWithRoundedRect:xRadius:yRadius:" {
+                    (
+                        if xmm0.is_finite() { xmm0.max(0.0) } else { 0.0 },
+                        if xmm1.is_finite() { xmm1.max(0.0) } else { 0.0 },
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
                 BEZIER_PATH_RECTS
                     .lock()
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
-                    .insert(obj as usize, stack_rect);
+                    .insert(
+                        obj as usize,
+                        BezierPathInfo {
+                            rect: stack_rect,
+                            rx,
+                            ry,
+                            line_width: 1.0,
+                        },
+                    );
             }
             obj
+        }
+        "setLineWidth:" => {
+            if let Some(info) = BEZIER_PATH_RECTS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                if xmm0.is_finite() && xmm0 >= 0.0 {
+                    info.line_width = xmm0;
+                }
+            }
+            core::ptr::null_mut()
         }
         "fill" => {
             let ctx = current_cg_context();
             if !ctx.is_null() {
-                if let Some(r) = BEZIER_PATH_RECTS
+                if let Some(info) = BEZIER_PATH_RECTS
                     .lock()
                     .unwrap()
                     .as_ref()
                     .and_then(|m| m.get(&(self_obj as usize)).copied())
                 {
-                    darwin_gui::coregraphics::cg_context_fill_rect(ctx, r);
+                    if info.rx > 0.0 || info.ry > 0.0 {
+                        let p = darwin_gui::coregraphics::cg_path_create_with_rounded_rect(
+                            info.rect,
+                            info.rx,
+                            info.ry,
+                            core::ptr::null(),
+                        );
+                        if !p.is_null() {
+                            darwin_gui::coregraphics::cg_context_begin_path(ctx);
+                            darwin_gui::coregraphics::cg_context_add_path(ctx, p);
+                            darwin_gui::coregraphics::cg_context_fill_path(ctx);
+                            darwin_gui::coregraphics::cg_path_release(p);
+                        }
+                    } else {
+                        darwin_gui::coregraphics::cg_context_fill_rect(ctx, info.rect);
+                    }
                 }
             }
             core::ptr::null_mut()
@@ -16181,13 +17312,31 @@ pub extern "C" fn objc_msg_send_builtin(
         "stroke" => {
             let ctx = current_cg_context();
             if !ctx.is_null() {
-                if let Some(r) = BEZIER_PATH_RECTS
+                if let Some(info) = BEZIER_PATH_RECTS
                     .lock()
                     .unwrap()
                     .as_ref()
                     .and_then(|m| m.get(&(self_obj as usize)).copied())
                 {
-                    darwin_gui::coregraphics::cg_context_stroke_rect(ctx, r);
+                    darwin_gui::coregraphics::cg_context_save_gstate(ctx);
+                    darwin_gui::coregraphics::cg_context_set_line_width(ctx, info.line_width);
+                    if info.rx > 0.0 || info.ry > 0.0 {
+                        let p = darwin_gui::coregraphics::cg_path_create_with_rounded_rect(
+                            info.rect,
+                            info.rx,
+                            info.ry,
+                            core::ptr::null(),
+                        );
+                        if !p.is_null() {
+                            darwin_gui::coregraphics::cg_context_begin_path(ctx);
+                            darwin_gui::coregraphics::cg_context_add_path(ctx, p);
+                            darwin_gui::coregraphics::cg_context_stroke_path(ctx);
+                            darwin_gui::coregraphics::cg_path_release(p);
+                        }
+                    } else {
+                        darwin_gui::coregraphics::cg_context_stroke_rect(ctx, info.rect);
+                    }
+                    darwin_gui::coregraphics::cg_context_restore_gstate(ctx);
                 }
             }
             core::ptr::null_mut()
@@ -16395,6 +17544,153 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             core::ptr::null_mut()
         }
+        "tile" => {
+            let sv = self_obj as usize;
+            let sv_sz = WINDOW_FRAMES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&sv).copied())
+                .map(|r| r.size);
+            if let Some(sz) = sv_sz {
+                if sz.width > 0.0 && sz.height > 0.0 {
+                    let children: Vec<usize> = VIEW_SUBVIEWS
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&sv).cloned())
+                        .unwrap_or_default();
+                    for ch in children {
+                        let cls = obj_class_label(ch as *mut c_void);
+                        if cls.contains("ClipView") {
+                            let old_sz = WINDOW_FRAMES
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|m| m.get(&ch).copied())
+                                .map(|r| r.size)
+                                .unwrap_or_default();
+                            WINDOW_FRAMES
+                                .lock()
+                                .unwrap()
+                                .get_or_insert_with(HashMap::new)
+                                .insert(
+                                    ch,
+                                    darwin_gui::coregraphics::CGRect {
+                                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                                        size: sz,
+                                    },
+                                );
+                            propagate_view_resize(ch, old_sz, sz);
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "hasVerticalScroller" => {
+            let v = SCROLL_VIEW_FLAGS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|f| f.0))
+                .unwrap_or(true);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "hasHorizontalScroller" => {
+            let v = SCROLL_VIEW_FLAGS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).map(|f| f.1))
+                .unwrap_or(false);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setHasVerticalScroller:" => {
+            let b = (a1 as usize & 0xff) != 0;
+            let mut g = SCROLL_VIEW_FLAGS.lock().unwrap();
+            let e = g.get_or_insert_with(HashMap::new).entry(self_obj as usize).or_insert((true, false));
+            e.0 = b;
+            core::ptr::null_mut()
+        }
+        "setHasHorizontalScroller:" => {
+            let b = (a1 as usize & 0xff) != 0;
+            let mut g = SCROLL_VIEW_FLAGS.lock().unwrap();
+            let e = g.get_or_insert_with(HashMap::new).entry(self_obj as usize).or_insert((true, false));
+            e.1 = b;
+            core::ptr::null_mut()
+        }
+        "verticalScroller" | "horizontalScroller" => {
+            let is_vert = sname == "verticalScroller";
+            let mut g = SCROLL_VIEW_SCROLLERS.lock().unwrap();
+            let e = g.get_or_insert_with(HashMap::new).entry(self_obj as usize).or_insert((0, 0));
+            let slot = if is_vert { &mut e.0 } else { &mut e.1 };
+            if *slot == 0 {
+                let sc = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSSCROLLER) as *mut c_void);
+                *slot = sc as usize;
+            }
+            *slot as *mut c_void
+        }
+        "layout" | "layoutSubtreeIfNeeded" => {
+            let v = self_obj as usize;
+            if is_valid_ptr(v) {
+                let sz = WINDOW_FRAMES
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&v).copied())
+                    .map(|r| r.size);
+                if let Some(sz) = sz {
+                    if sz.width > 0.0 && sz.height > 0.0 {
+                        propagate_view_resize(v, sz, sz);
+                    }
+                }
+                if sname == "layoutSubtreeIfNeeded" {
+                    let kids: Vec<usize> = VIEW_SUBVIEWS
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&v).cloned())
+                        .unwrap_or_default();
+                    let lay_sel = sel_register_name(c"layout".as_ptr());
+                    for k in kids {
+                        if is_valid_ptr(k) {
+                            let imp = resolve_macho_imp(k as *mut c_void, lay_sel);
+                            if imp != 0 {
+                                let f: extern "C" fn(*mut c_void, *const c_char) =
+                                    unsafe { core::mem::transmute(imp) };
+                                f(k as *mut c_void, lay_sel);
+                            }
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "updateConstraints" | "updateConstraintsForSubtreeIfNeeded" => {
+            if sname == "updateConstraintsForSubtreeIfNeeded" && is_valid_ptr(self_obj as usize) {
+                let kids: Vec<usize> = VIEW_SUBVIEWS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(self_obj as usize)).cloned())
+                    .unwrap_or_default();
+                let uc_sel = sel_register_name(c"updateConstraints".as_ptr());
+                for k in kids {
+                    if is_valid_ptr(k) {
+                        let imp = resolve_macho_imp(k as *mut c_void, uc_sel);
+                        if imp != 0 {
+                            let f: extern "C" fn(*mut c_void, *const c_char) =
+                                unsafe { core::mem::transmute(imp) };
+                            f(k as *mut c_void, uc_sel);
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "wantsUpdateLayer" => core::ptr::null_mut(),
+        "updateLayer" => core::ptr::null_mut(),
         "subviews" | "arrangedSubviews" => {
             let subs: Vec<*const c_void> = VIEW_SUBVIEWS
                 .lock()
@@ -16627,7 +17923,7 @@ pub extern "C" fn objc_msg_send_stret(
                         };
                 }
             }
-            "frame" | "visibleFrame" | "bounds" => {
+            "frame" | "visibleFrame" | "bounds" | "documentVisibleRect" => {
                 if sname == "frame" {
                     sync_window_origin_from_x11(self_obj as usize);
                 }
@@ -16636,7 +17932,7 @@ pub extern "C" fn objc_msg_send_stret(
                     let map = guard.as_ref();
                     let self_frame = map.and_then(|m| m.get(&(self_obj as usize)).copied());
                     self_frame.or_else(|| {
-                        if sname == "bounds" {
+                        if sname == "bounds" || sname == "documentVisibleRect" {
                             VIEW_TO_WINDOW
                                 .lock()
                                 .unwrap()
@@ -16649,7 +17945,7 @@ pub extern "C" fn objc_msg_send_stret(
                     })
                 };
                 let rect_val = if let Some(r) = stored {
-                    if sname == "bounds" {
+                    if sname == "bounds" || sname == "documentVisibleRect" {
                         darwin_gui::coregraphics::CGRect {
                             origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
                             size: r.size,
@@ -17559,6 +18855,8 @@ fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: *mut c_void
                 y: ay,
                 w: spec.width,
                 h: spec.height,
+                font_size: spec.font_size,
+                alignment: spec.alignment,
                 action,
                 target,
             });
@@ -17591,10 +18889,19 @@ fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: *mut c_void
                             is_vertical: spec.is_vertical,
                             segments: spec.segments.clone(),
                             columns: spec.columns.clone(),
+                            font_size: spec.font_size,
+                            alignment: spec.alignment,
                             action,
                             target,
                         },
                     );
+                if !spec.placeholder.is_empty() {
+                    TEXT_PLACEHOLDERS
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(v, spec.placeholder.clone());
+                }
                 if spec.hidden {
                     VIEW_HIDDEN
                         .lock()
@@ -17602,6 +18909,14 @@ fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: *mut c_void
                         .get_or_insert_with(HashMap::new)
                         .insert(v, true);
                 }
+                crate::layout::set_view_layout_props(
+                    v,
+                    crate::layout::ViewLayoutProps {
+                        autoresizing_mask: spec.autoresizing_mask,
+                        autoresizes_subviews: spec.autoresizes_subviews,
+                        translates_autoresizing_mask: spec.translates_autoresizing_mask,
+                    },
+                );
                 WINDOW_FRAMES
                     .lock()
                     .unwrap()
@@ -17631,6 +18946,47 @@ fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: *mut c_void
                     }
                 }
             }
+        }
+    }
+    if !plan.constraints.is_empty() {
+        let mut holders = Vec::new();
+        for cspec in &plan.constraints {
+            let Some(&first_ptr) = live.get(&cspec.first_item) else {
+                continue;
+            };
+            let holder_ptr = live.get(&cspec.holder).copied().map(|p| p as usize).unwrap_or(0);
+            let second_ptr = cspec
+                .second_item
+                .and_then(|si| live.get(&si).copied())
+                .map(|p| p as usize)
+                .unwrap_or(0);
+            let c_obj = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSLAYOUTCONSTRAINT) as *mut c_void);
+            if !c_obj.is_null() {
+                crate::layout::insert_constraint(
+                    c_obj as usize,
+                    crate::layout::ConstraintSpec {
+                        holder: holder_ptr,
+                        first_item: first_ptr as usize,
+                        first_attr: cspec.first_attr,
+                        relation: cspec.relation,
+                        second_item: second_ptr,
+                        second_attr: cspec.second_attr,
+                        multiplier: cspec.multiplier,
+                        constant: cspec.constant,
+                        priority: cspec.priority,
+                        active: true,
+                    },
+                );
+                if holder_ptr != 0 {
+                    crate::layout::attach_constraint_to_view(holder_ptr, c_obj as usize);
+                    if !holders.contains(&holder_ptr) {
+                        holders.push(holder_ptr);
+                    }
+                }
+            }
+        }
+        for holder in holders {
+            solve_container_layout(holder);
         }
     }
 

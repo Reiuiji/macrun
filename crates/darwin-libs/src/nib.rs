@@ -300,11 +300,34 @@ pub struct NibViewSpec {
     pub segments: Vec<String>,
     pub columns: Vec<(String, f64)>,
     pub hidden: bool,
+    pub autoresizing_mask: u32,
+    pub autoresizes_subviews: bool,
+    pub translates_autoresizing_mask: bool,
+    pub font_size: f64,
+    pub font_name: String,
+    /// `NSTextAlignment`: 0=Left, 1=Right, 2=Center, 3=Justified, 4=Natural
+    pub alignment: u8,
+    pub text_color: Option<[f64; 4]>,
+    pub bg_color: Option<[f64; 4]>,
+    pub placeholder: String,
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
     pub children: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NibConstraintSpec {
+    pub holder: usize,
+    pub first_item: usize,
+    pub first_attr: isize,
+    pub relation: isize,
+    pub second_item: Option<usize>,
+    pub second_attr: isize,
+    pub multiplier: f64,
+    pub constant: f64,
+    pub priority: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -381,10 +404,52 @@ pub struct NibMainPlan {
     pub outlets: Vec<NibOutlet>,
     /// `NSNibControlConnector`s (menu item / control actions), in archive order.
     pub actions: Vec<NibAction>,
+    /// Decoded `NSLayoutConstraint` entries attached to views in the nib.
+    pub constraints: Vec<NibConstraintSpec>,
     /// Index of the `_NSMainMenu` `NSMenu`, if present.
     pub main_menu: Option<usize>,
     /// Number of connections that were skipped (bindings, etc.).
     pub skipped_connections: usize,
+}
+
+fn parse_ns_color_bytes(raw: &[u8], is_white: bool) -> Option<[f64; 4]> {
+    let s = core::str::from_utf8(raw).ok()?.trim_end_matches('\0').trim();
+    let nums: Vec<f64> = s
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+    if is_white {
+        match nums.as_slice() {
+            [w] => Some([*w, *w, *w, 1.0]),
+            [w, a, ..] => Some([*w, *w, *w, *a]),
+            _ => None,
+        }
+    } else {
+        match nums.as_slice() {
+            [r, g, b] => Some([*r, *g, *b, 1.0]),
+            [r, g, b, a, ..] => Some([*r, *g, *b, *a]),
+            _ => None,
+        }
+    }
+}
+
+fn decode_nib_color(nib: &NibArchive, obj_idx: usize) -> Option<[f64; 4]> {
+    if let Some(NibValue::Data(d)) = nib.field(obj_idx, "NSRGB") {
+        if let Some(c) = parse_ns_color_bytes(d, false) {
+            return Some(c);
+        }
+    }
+    if let Some(NibValue::Data(d)) = nib.field(obj_idx, "NSWhite") {
+        if let Some(c) = parse_ns_color_bytes(d, true) {
+            return Some(c);
+        }
+    }
+    if let Some(NibValue::Data(d)) = nib.field(obj_idx, "NSComponents") {
+        if let Some(c) = parse_ns_color_bytes(d, false) {
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn parse_ns_rect(s: &str) -> (f64, f64, f64, f64) {
@@ -530,6 +595,12 @@ impl NibArchive {
                     let mut editable = false;
                     let mut bordered = true;
                     let mut is_default = false;
+                    let mut font_size = 0.0f64;
+                    let mut font_name = String::new();
+                    let mut alignment = 4u8; // NSTextAlignmentNatural
+                    let mut text_color: Option<[f64; 4]> = None;
+                    let mut bg_color: Option<[f64; 4]> = None;
+                    let mut placeholder = String::new();
                     let is_vertical = nib.bool_field(idx, "NSIsVertical").unwrap_or(false);
                     let mut segments: Vec<String> = Vec::new();
                     let mut columns: Vec<(String, f64)> = Vec::new();
@@ -550,8 +621,63 @@ impl NibArchive {
                             columns.push((col_title, col_w));
                         }
                     }
-                    let vflags = nib.int_field(idx, "NSvFlags").unwrap_or(0) as u64;
+                    let vflags_opt = nib.int_field(idx, "NSvFlags").map(|v| v as u64);
+                    let vflags = vflags_opt.unwrap_or(0x100);
                     let hidden = (vflags & 0x8000_0000) != 0;
+                    let autoresizing_mask = (vflags & 0x3f) as u32;
+                    let autoresizes_subviews = (vflags & 0x100) != 0;
+                    let translates_autoresizing_mask =
+                        !nib.bool_field(idx, "NSDoNotTranslateAutoresizingMask").unwrap_or(false);
+                    if let Some(cons_arr) = nib.obj_field(idx, "NSViewConstraints") {
+                        for c_idx in nib.array_elements(cons_arr) {
+                            if nib.class_of(c_idx) != "NSLayoutConstraint" {
+                                continue;
+                            }
+                            let Some(first_item) = nib.obj_field(c_idx, "NSFirstItem") else {
+                                continue;
+                            };
+                            let first_attr = nib
+                                .int_field(c_idx, "NSFirstAttributeV2")
+                                .or_else(|| nib.int_field(c_idx, "NSFirstAttribute"))
+                                .unwrap_or(0) as isize;
+                            let relation = nib.int_field(c_idx, "NSRelation").unwrap_or(0) as isize;
+                            let second_item = nib.obj_field(c_idx, "NSSecondItem");
+                            let second_attr = nib
+                                .int_field(c_idx, "NSSecondAttributeV2")
+                                .or_else(|| nib.int_field(c_idx, "NSSecondAttribute"))
+                                .unwrap_or(0) as isize;
+                            let multiplier = nib
+                                .float_field(c_idx, "NSMultiplier")
+                                .filter(|v| v.is_finite() && *v != 0.0)
+                                .unwrap_or(1.0);
+                            let sym_const = nib.string_field(c_idx, "NSSymbolicConstant");
+                            let constant = nib
+                                .float_field(c_idx, "NSConstantV2")
+                                .or_else(|| nib.float_field(c_idx, "NSConstant"))
+                                .unwrap_or_else(|| {
+                                    if sym_const.as_deref() == Some("NSSpace") {
+                                        8.0
+                                    } else {
+                                        0.0
+                                    }
+                                });
+                            let priority = nib
+                                .float_field(c_idx, "NSPriority")
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(1000.0);
+                            plan.constraints.push(NibConstraintSpec {
+                                holder: idx,
+                                first_item,
+                                first_attr,
+                                relation,
+                                second_item,
+                                second_attr,
+                                multiplier,
+                                constant,
+                                priority,
+                            });
+                        }
+                    }
                     if let Some(cell_idx) = nib.obj_field(idx, "NSCell") {
                         title = nib
                             .string_field(cell_idx, "NSContents")
@@ -569,6 +695,37 @@ impl NibArchive {
                         // NSCellFlags bit 0x20000000 = editable, bit 0x40000000 = bordered
                         let flags = nib.int_field(cell_idx, "NSCellFlags").unwrap_or(0) as u64;
                         editable = (flags & 0x2000_0000) != 0;
+                        if let Some(a) = nib.int_field(cell_idx, "NSAlignment") {
+                            alignment = (a & 0x7) as u8;
+                        } else if let Some(flags2) = nib.int_field(cell_idx, "NSCellFlags2") {
+                            // AppKit NSCellFlags2 bits 26..=28 hold NSTextAlignment
+                            alignment = (((flags2 as u64) >> 26) & 0x7) as u8;
+                        }
+                        if let Some(font_idx) = nib
+                            .obj_field(cell_idx, "NSSupport")
+                            .or_else(|| nib.obj_field(cell_idx, "NSFont"))
+                        {
+                            if let Some(sz) = nib
+                                .float_field(font_idx, "NSSize")
+                                .or_else(|| nib.int_field(font_idx, "NSSize").map(|v| v as f64))
+                            {
+                                if sz.is_finite() && sz > 4.0 && sz < 200.0 {
+                                    font_size = sz;
+                                }
+                            }
+                            if let Some(name) = nib.string_field(font_idx, "NSName") {
+                                font_name = name;
+                            }
+                        }
+                        if let Some(tc_idx) = nib.obj_field(cell_idx, "NSTextColor") {
+                            text_color = decode_nib_color(nib, tc_idx);
+                        }
+                        if let Some(bc_idx) = nib.obj_field(cell_idx, "NSBackgroundColor") {
+                            bg_color = decode_nib_color(nib, bc_idx);
+                        }
+                        if let Some(ph) = nib.string_field(cell_idx, "NSPlaceholderString") {
+                            placeholder = ph;
+                        }
                         if raw_cls == "NSButton" || class_name.contains("Button") {
                             if let Some(bflags) = nib.int_field(cell_idx, "NSButtonFlags") {
                                 // NSButtonCell: bit 0x00800000 = bordered, bit 0x00000008 = transparent
@@ -683,6 +840,15 @@ impl NibArchive {
                             segments,
                             columns,
                             hidden,
+                            autoresizing_mask,
+                            autoresizes_subviews,
+                            translates_autoresizing_mask,
+                            font_size,
+                            font_name,
+                            alignment,
+                            text_color,
+                            bg_color,
+                            placeholder,
                             x,
                             y,
                             width,
@@ -1039,5 +1205,71 @@ pub(crate) mod tests {
         );
         assert_eq!(locate_nib(&res, "Missing", ""), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decodes_vflags_autoresizing_and_nib_layout_constraints() {
+        use NibValue::Object as O;
+        let data = build_archive(&[
+            /* 0 */ ("NSIBObjectData", vec![("NSRoot", O(1)), ("NSObjectsKeys", O(2))]),
+            /* 1 */ ("NSCustomObject", vec![("NSClassName", O(3))]),
+            /* 2 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(4))]),
+            /* 3 */ ("NSString", vec![("NS.bytes", s("Owner"))]),
+            /* 4 */ ("NSCustomView", vec![
+                ("NSClassName", O(5)),
+                ("NSFrameSize", O(6)),
+                ("NSvFlags", NibValue::Int(0x112)), // W|H + autoSub
+                ("NSSubviews", O(7)),
+                ("NSViewConstraints", O(8)),
+            ]),
+            /* 5 */ ("NSString", vec![("NS.bytes", s("QLabBackgroundView"))]),
+            /* 6 */ ("NSString", vec![("NS.bytes", s("{880, 590}"))]),
+            /* 7 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(9))]),
+            /* 8 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(10))]),
+            /* 9 */ ("NSCustomView", vec![
+                ("NSClassName", O(11)),
+                ("NSFrame", O(12)),
+                ("NSvFlags", NibValue::Int(0x8000_010a_u32 as i64)), // hidden + W|MinY + autoSub
+                ("NSDoNotTranslateAutoresizingMask", NibValue::Bool(true)),
+            ]),
+            /* 10 */ ("NSLayoutConstraint", vec![
+                ("NSFirstItem", O(9)),
+                ("NSFirstAttributeV2", NibValue::Int(3)), // Top
+                ("NSSecondItem", O(4)),
+                ("NSSecondAttributeV2", NibValue::Int(3)), // Top
+                ("NSConstantV2", NibValue::Float(8.0)),
+                ("NSPriority", NibValue::Float(1000.0)),
+            ]),
+            /* 11 */ ("NSString", vec![("NS.bytes", s("TabBarView"))]),
+            /* 12 */ ("NSString", vec![("NS.bytes", s("{{0, 560}, {880, 30}}"))]),
+        ]);
+        let nib = NibArchive::parse(&data).unwrap();
+        let plan = nib.main_plan();
+        match plan.role_of(4) {
+            Some(NibRole::View(v)) => {
+                assert_eq!(v.autoresizing_mask, 0x12);
+                assert!(v.autoresizes_subviews);
+                assert!(v.translates_autoresizing_mask);
+                assert!(!v.hidden);
+            }
+            other => panic!("unexpected role 4: {other:?}"),
+        }
+        match plan.role_of(9) {
+            Some(NibRole::View(v)) => {
+                assert_eq!(v.autoresizing_mask, 0x0a);
+                assert!(v.autoresizes_subviews);
+                assert!(!v.translates_autoresizing_mask);
+                assert!(v.hidden);
+            }
+            other => panic!("unexpected role 9: {other:?}"),
+        }
+        assert_eq!(plan.constraints.len(), 1);
+        let c = &plan.constraints[0];
+        assert_eq!(c.holder, 4);
+        assert_eq!(c.first_item, 9);
+        assert_eq!(c.first_attr, 3);
+        assert_eq!(c.second_item, Some(4));
+        assert_eq!(c.second_attr, 3);
+        assert!((c.constant - 8.0).abs() < 1e-6);
     }
 }

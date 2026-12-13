@@ -179,6 +179,7 @@ static FONT_REGISTRY: Mutex<FontRegistry> = Mutex::new(FontRegistry {
 
 // Static crisp OSS fonts first (avoid uninstantiated variable fonts like AdwaitaSans whose default master is Thin!)
 const HOST_FALLBACK_FONTS: &[&str] = &[
+    // Arch Linux
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/noto/NotoSans-Bold.ttf",
     "/usr/share/fonts/noto/NotoSans-Italic.ttf",
@@ -192,6 +193,40 @@ const HOST_FALLBACK_FONTS: &[&str] = &[
     "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
     "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+    // Fedora / RHEL / openSUSE
+    "/usr/share/fonts/open-sans/OpenSans-Regular.ttf",
+    "/usr/share/fonts/open-sans/OpenSans-Bold.ttf",
+    "/usr/share/fonts/open-sans/OpenSans-Italic.ttf",
+    "/usr/share/fonts/open-sans/OpenSans-BoldItalic.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Italic.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-BoldItalic.ttf",
+    "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf",
+    "/usr/share/fonts/gdouros-symbola/Symbola.ttf",
+    "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+    "/usr/share/fonts/TTF/Symbola.ttf",
+    // Debian / Ubuntu
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
 ];
 
 /// Read the active font mode (`"apple"` or `"oss"`, default `"oss"`) from
@@ -331,6 +366,39 @@ fn ensure_registry_init(reg: &mut FontRegistry) {
     for path in HOST_FALLBACK_FONTS {
         if let Ok(bytes) = std::fs::read(path) {
             let _ = add_font_bytes_locked(reg, bytes);
+        }
+    }
+    // Last-resort shallow scan under /usr/share/fonts if none of the known distro paths existed.
+    if reg.faces.is_empty() {
+        if let Ok(rd) = std::fs::read_dir("/usr/share/fonts") {
+            for ent in rd.flatten().take(64) {
+                let p = ent.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let dname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if dname.contains("emoji") || dname.contains("cjk") || dname.contains("-vf") {
+                    continue;
+                }
+                if let Ok(sub) = std::fs::read_dir(&p) {
+                    for f in sub.flatten().take(32) {
+                        let fp = f.path();
+                        let fname = f.file_name().to_string_lossy().to_ascii_lowercase();
+                        if fname.ends_with(".ttf")
+                            && !fname.contains("vf")
+                            && !fname.contains('[')
+                            && (fname.contains("regular") || fname.contains("bold") || fname.contains("sans"))
+                        {
+                            if let Ok(bytes) = std::fs::read(&fp) {
+                                let _ = add_font_bytes_locked(reg, bytes);
+                            }
+                            if reg.faces.len() >= 8 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1478,12 +1546,27 @@ pub fn draw_text_bgra(
     unsafe {
         let _ = (ft.set_pixel_sizes)(face, 0, px);
         for ch in text.chars() {
-            let gid = (ft.get_char_index)(face, ch as usize);
-            if gid == 0 || (ft.load_glyph)(face, gid, FT_LOAD_RENDER) != 0 {
+            let mut active_face = face;
+            let mut gid = (ft.get_char_index)(face, ch as usize);
+            if gid == 0 {
+                for entry in &reg.faces {
+                    if entry.face == face {
+                        continue;
+                    }
+                    let alt_gid = (ft.get_char_index)(entry.face, ch as usize);
+                    if alt_gid != 0 {
+                        let _ = (ft.set_pixel_sizes)(entry.face, 0, px);
+                        active_face = entry.face;
+                        gid = alt_gid;
+                        break;
+                    }
+                }
+            }
+            if gid == 0 || (ft.load_glyph)(active_face, gid, FT_LOAD_RENDER) != 0 {
                 pen_x_64 += ((size_px * 0.56) * 64.0) as i64;
                 continue;
             }
-            let slot = *((face as *const u8).add(FT_FACE_OFF_GLYPH) as *const *const u8);
+            let slot = *((active_face as *const u8).add(FT_FACE_OFF_GLYPH) as *const *const u8);
             if slot.is_null() {
                 continue;
             }

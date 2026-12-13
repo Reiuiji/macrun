@@ -19,6 +19,8 @@ pub mod frameworks_tier2_ext;
 pub mod host_bridges;
 pub mod kqueue;
 pub mod launchd;
+pub mod layout;
+pub mod lzfse;
 pub mod libcxx_sync;
 pub mod libsystem_ext;
 pub mod mach;

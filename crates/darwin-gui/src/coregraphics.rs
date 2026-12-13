@@ -467,7 +467,7 @@ pub extern "C" fn cg_color_get_constant_color(name: *const c_void) -> *mut c_voi
 }
 
 // ============================================================================
-// CGPath (immutable element list, produced by CTFontCreatePathForGlyph)
+// CGPath (mutable & immutable element list)
 // ============================================================================
 
 const CG_PATH_MAGIC: u64 = 0x4347_5041_5448_315f;
@@ -504,6 +504,466 @@ unsafe fn as_cg_path<'a>(p: *const c_void) -> Option<&'a CGPathObj> {
     } else {
         None
     }
+}
+
+unsafe fn as_cg_path_mut<'a>(p: *mut c_void) -> Option<&'a mut CGPathObj> {
+    if !is_valid_ptr_addr(p) {
+        return None;
+    }
+    let obj = unsafe { &mut *(p as *mut CGPathObj) };
+    if obj.magic == CG_PATH_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn apply_opt_transform(m: *const CGAffineTransform, x: f64, y: f64) -> CGPoint {
+    if is_valid_ptr_addr(m as *const c_void) {
+        let t = unsafe { *m };
+        CGPoint {
+            x: x * t.a + y * t.c + t.tx,
+            y: x * t.b + y * t.d + t.ty,
+        }
+    } else {
+        CGPoint { x, y }
+    }
+}
+
+fn push_rect_elems(elems: &mut Vec<(i32, [CGPoint; 3])>, m: *const CGAffineTransform, rect: CGRect) {
+    let x0 = rect.origin.x;
+    let y0 = rect.origin.y;
+    let x1 = x0 + rect.size.width;
+    let y1 = y0 + rect.size.height;
+    let p0 = apply_opt_transform(m, x0, y0);
+    let p1 = apply_opt_transform(m, x1, y0);
+    let p2 = apply_opt_transform(m, x1, y1);
+    let p3 = apply_opt_transform(m, x0, y1);
+    elems.push((0, [p0, CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((1, [p1, CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((1, [p2, CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((1, [p3, CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((4, [CG_POINT_ZERO; 3]));
+}
+
+fn push_rounded_rect_elems(
+    elems: &mut Vec<(i32, [CGPoint; 3])>,
+    m: *const CGAffineTransform,
+    rect: CGRect,
+    corner_w: f64,
+    corner_h: f64,
+) {
+    let w = rect.size.width;
+    let h = rect.size.height;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let rx = corner_w.clamp(0.0, w * 0.5);
+    let ry = corner_h.clamp(0.0, h * 0.5);
+    if rx < 1e-6 || ry < 1e-6 {
+        push_rect_elems(elems, m, rect);
+        return;
+    }
+    const K: f64 = 0.552_284_749_830_793_6;
+    let x0 = rect.origin.x;
+    let y0 = rect.origin.y;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    let kx = rx * K;
+    let ky = ry * K;
+    let pt = |x: f64, y: f64| apply_opt_transform(m, x, y);
+
+    elems.push((0, [pt(x0 + rx, y0), CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((1, [pt(x1 - rx, y0), CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((3, [pt(x1 - rx + kx, y0), pt(x1, y0 + ry - ky), pt(x1, y0 + ry)]));
+    elems.push((1, [pt(x1, y1 - ry), CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((3, [pt(x1, y1 - ry + ky), pt(x1 - rx + kx, y1), pt(x1 - rx, y1)]));
+    elems.push((1, [pt(x0 + rx, y1), CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((3, [pt(x0 + rx - kx, y1), pt(x0, y1 - ry + ky), pt(x0, y1 - ry)]));
+    elems.push((1, [pt(x0, y0 + ry), CG_POINT_ZERO, CG_POINT_ZERO]));
+    elems.push((3, [pt(x0, y0 + ry - ky), pt(x0 + rx - kx, y0), pt(x0 + rx, y0)]));
+    elems.push((4, [CG_POINT_ZERO; 3]));
+}
+
+fn push_ellipse_elems(elems: &mut Vec<(i32, [CGPoint; 3])>, m: *const CGAffineTransform, rect: CGRect) {
+    let rx = rect.size.width * 0.5;
+    let ry = rect.size.height * 0.5;
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    push_rounded_rect_elems(elems, m, rect, rx, ry);
+}
+
+fn flatten_path_elems(
+    elems: &[(i32, [CGPoint; 3])],
+    ctm: Option<CGAffineTransform>,
+    ctx_h: Option<f64>,
+) -> Vec<(Vec<(f64, f64)>, bool)> {
+    let xform = |p: CGPoint| -> (f64, f64) {
+        let (gx, gy) = if let Some(t) = ctm {
+            (p.x * t.a + p.y * t.c + t.tx, p.x * t.b + p.y * t.d + t.ty)
+        } else {
+            (p.x, p.y)
+        };
+        if let Some(h) = ctx_h {
+            (gx, h - gy)
+        } else {
+            (gx, gy)
+        }
+    };
+    let mut subpaths: Vec<(Vec<(f64, f64)>, bool)> = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+    let mut cur_pt = (0.0f64, 0.0f64);
+    for &(ty, pts) in elems {
+        match ty {
+            0 => {
+                if !cur.is_empty() {
+                    subpaths.push((core::mem::take(&mut cur), false));
+                }
+                cur_pt = xform(pts[0]);
+                cur.push(cur_pt);
+            }
+            1 => {
+                let p = xform(pts[0]);
+                if cur.is_empty() {
+                    cur.push(cur_pt);
+                }
+                cur.push(p);
+                cur_pt = p;
+            }
+            2 => {
+                let p0 = cur_pt;
+                let p1 = xform(pts[0]);
+                let p2 = xform(pts[1]);
+                if cur.is_empty() {
+                    cur.push(p0);
+                }
+                let steps = 12usize;
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * p0.0 + 2.0 * mt * t * p1.0 + t * t * p2.0;
+                    let y = mt * mt * p0.1 + 2.0 * mt * t * p1.1 + t * t * p2.1;
+                    cur.push((x, y));
+                }
+                cur_pt = p2;
+            }
+            3 => {
+                let p0 = cur_pt;
+                let p1 = xform(pts[0]);
+                let p2 = xform(pts[1]);
+                let p3 = xform(pts[2]);
+                if cur.is_empty() {
+                    cur.push(p0);
+                }
+                let steps = 16usize;
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    let mt = 1.0 - t;
+                    let mt2 = mt * mt;
+                    let t2 = t * t;
+                    let x = mt2 * mt * p0.0
+                        + 3.0 * mt2 * t * p1.0
+                        + 3.0 * mt * t2 * p2.0
+                        + t2 * t * p3.0;
+                    let y = mt2 * mt * p0.1
+                        + 3.0 * mt2 * t * p1.1
+                        + 3.0 * mt * t2 * p2.1
+                        + t2 * t * p3.1;
+                    cur.push((x, y));
+                }
+                cur_pt = p3;
+            }
+            4 => {
+                if !cur.is_empty() {
+                    let first = cur[0];
+                    if (cur_pt.0 - first.0).abs() > 1e-6 || (cur_pt.1 - first.1).abs() > 1e-6 {
+                        cur.push(first);
+                    }
+                    cur_pt = first;
+                    subpaths.push((core::mem::take(&mut cur), true));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !cur.is_empty() {
+        subpaths.push((cur, false));
+    }
+    subpaths
+}
+
+fn point_in_subpaths(subpaths: &[(Vec<(f64, f64)>, bool)], px: f64, py: f64, eo_fill: bool) -> bool {
+    let mut winding = 0i32;
+    let mut crossings = 0i32;
+    for (pts, _) in subpaths {
+        if pts.len() < 2 {
+            continue;
+        }
+        let n = pts.len();
+        for i in 0..n {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % n];
+            if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
+                let t = (py - y0) / (y1 - y0);
+                let ix = x0 + t * (x1 - x0);
+                if px < ix {
+                    crossings += 1;
+                    if y1 > y0 {
+                        winding += 1;
+                    } else {
+                        winding -= 1;
+                    }
+                }
+            }
+        }
+    }
+    if eo_fill {
+        (crossings & 1) != 0
+    } else {
+        winding != 0
+    }
+}
+
+pub extern "C" fn cg_path_create_mutable() -> *mut c_void {
+    cg_path_from_elements(Vec::new())
+}
+
+pub extern "C" fn cg_path_create_copy(path: *const c_void) -> *mut c_void {
+    match unsafe { as_cg_path(path) } {
+        Some(p) => cg_path_from_elements(p.elems.clone()),
+        None => core::ptr::null_mut(),
+    }
+}
+
+pub extern "C" fn cg_path_create_with_rect(rect: CGRect, transform: *const CGAffineTransform) -> *mut c_void {
+    let mut elems = Vec::with_capacity(5);
+    push_rect_elems(&mut elems, transform, rect);
+    cg_path_from_elements(elems)
+}
+
+pub extern "C" fn cg_path_create_with_rounded_rect(
+    rect: CGRect,
+    corner_width: f64,
+    corner_height: f64,
+    transform: *const CGAffineTransform,
+) -> *mut c_void {
+    let mut elems = Vec::with_capacity(10);
+    push_rounded_rect_elems(&mut elems, transform, rect, corner_width, corner_height);
+    cg_path_from_elements(elems)
+}
+
+pub extern "C" fn cg_path_create_with_ellipse_in_rect(
+    rect: CGRect,
+    transform: *const CGAffineTransform,
+) -> *mut c_void {
+    let mut elems = Vec::with_capacity(10);
+    push_ellipse_elems(&mut elems, transform, rect);
+    cg_path_from_elements(elems)
+}
+
+pub extern "C" fn cg_path_move_to_point(
+    path: *mut c_void,
+    m: *const CGAffineTransform,
+    x: f64,
+    y: f64,
+) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        let pt = apply_opt_transform(m, x, y);
+        p.elems.push((0, [pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+    }
+}
+
+pub extern "C" fn cg_path_add_line_to_point(
+    path: *mut c_void,
+    m: *const CGAffineTransform,
+    x: f64,
+    y: f64,
+) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        let pt = apply_opt_transform(m, x, y);
+        p.elems.push((1, [pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+    }
+}
+
+pub extern "C" fn cg_path_add_curve_to_point(
+    path: *mut c_void,
+    m: *const CGAffineTransform,
+    cp1x: f64,
+    cp1y: f64,
+    cp2x: f64,
+    cp2y: f64,
+    x: f64,
+    y: f64,
+) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        let c1 = apply_opt_transform(m, cp1x, cp1y);
+        let c2 = apply_opt_transform(m, cp2x, cp2y);
+        let end = apply_opt_transform(m, x, y);
+        p.elems.push((3, [c1, c2, end]));
+    }
+}
+
+pub extern "C" fn cg_path_add_rect(path: *mut c_void, m: *const CGAffineTransform, rect: CGRect) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        push_rect_elems(&mut p.elems, m, rect);
+    }
+}
+
+pub extern "C" fn cg_path_add_rounded_rect(
+    path: *mut c_void,
+    m: *const CGAffineTransform,
+    rect: CGRect,
+    corner_width: f64,
+    corner_height: f64,
+) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        push_rounded_rect_elems(&mut p.elems, m, rect, corner_width, corner_height);
+    }
+}
+
+pub extern "C" fn cg_path_add_ellipse_in_rect(
+    path: *mut c_void,
+    m: *const CGAffineTransform,
+    rect: CGRect,
+) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        push_ellipse_elems(&mut p.elems, m, rect);
+    }
+}
+
+pub extern "C" fn cg_path_close_subpath(path: *mut c_void) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        p.elems.push((4, [CG_POINT_ZERO; 3]));
+    }
+}
+
+pub extern "C" fn cg_path_contains_point(
+    path: *const c_void,
+    m: *const CGAffineTransform,
+    point: CGPoint,
+    eo_fill: u8,
+) -> u8 {
+    let Some(p) = (unsafe { as_cg_path(path) }) else {
+        return 0;
+    };
+    let ctm = if is_valid_ptr_addr(m as *const c_void) {
+        Some(unsafe { *m })
+    } else {
+        None
+    };
+    let subpaths = flatten_path_elems(&p.elems, ctm, None);
+    u8::from(point_in_subpaths(&subpaths, point.x, point.y, eo_fill != 0))
+}
+
+// ============================================================================
+// CGGradient
+// ============================================================================
+
+const CG_GRADIENT_MAGIC: u64 = 0x4347_4752_4144_315f;
+
+#[repr(C)]
+struct CGGradientObj {
+    magic: u64,
+    refcount: AtomicUsize,
+    stops: Vec<(f64, [f64; 4])>,
+}
+
+unsafe fn as_cg_gradient<'a>(g: *const c_void) -> Option<&'a CGGradientObj> {
+    if !is_valid_ptr_addr(g) {
+        return None;
+    }
+    let obj = unsafe { &*(g as *const CGGradientObj) };
+    if obj.magic == CG_GRADIENT_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+pub extern "C" fn cg_gradient_create_with_color_components(
+    space: *const c_void,
+    components: *const f64,
+    locations: *const f64,
+    count: usize,
+) -> *mut c_void {
+    if components.is_null() || count == 0 || count > 1024 {
+        return core::ptr::null_mut();
+    }
+    let is_gray = space as usize == (&raw const GRAY_COLORSPACE_TAG) as usize;
+    let stride = if is_gray { 2 } else { 4 };
+    let mut stops = Vec::with_capacity(count);
+    for i in 0..count {
+        let loc = if !locations.is_null() {
+            unsafe { *locations.add(i) }
+        } else if count == 1 {
+            0.0
+        } else {
+            i as f64 / (count - 1) as f64
+        };
+        let rgba = unsafe {
+            if is_gray {
+                let g = *components.add(i * stride);
+                let a = *components.add(i * stride + 1);
+                [g, g, g, a]
+            } else {
+                [
+                    *components.add(i * stride),
+                    *components.add(i * stride + 1),
+                    *components.add(i * stride + 2),
+                    *components.add(i * stride + 3),
+                ]
+            }
+        };
+        stops.push((loc.clamp(0.0, 1.0), rgba));
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Box::into_raw(Box::new(CGGradientObj {
+        magic: CG_GRADIENT_MAGIC,
+        refcount: AtomicUsize::new(1),
+        stops,
+    })) as *mut c_void
+}
+
+pub extern "C" fn cg_gradient_release(gradient: *mut c_void) {
+    if let Some(obj) = unsafe { as_cg_gradient(gradient) } {
+        if obj.refcount.fetch_sub(1, Ordering::Release) == 1 {
+            core::sync::atomic::fence(Ordering::Acquire);
+            unsafe { drop(Box::from_raw(gradient as *mut CGGradientObj)) };
+        }
+    }
+}
+
+fn sample_gradient(stops: &[(f64, [f64; 4])], t: f64) -> [f64; 4] {
+    if stops.is_empty() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    if t <= stops[0].0 || stops.len() == 1 {
+        return stops[0].1;
+    }
+    let last = stops[stops.len() - 1];
+    if t >= last.0 {
+        return last.1;
+    }
+    for w in stops.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t >= t0 && t <= t1 {
+            let f = if (t1 - t0).abs() < 1e-9 {
+                0.0
+            } else {
+                (t - t0) / (t1 - t0)
+            };
+            return [
+                c0[0] + (c1[0] - c0[0]) * f,
+                c0[1] + (c1[1] - c0[1]) * f,
+                c0[2] + (c1[2] - c0[2]) * f,
+                c0[3] + (c1[3] - c0[3]) * f,
+            ];
+        }
+    }
+    last.1
 }
 
 pub type CGPathApplierFunction = extern "C" fn(*mut c_void, *const CGPathElement);
@@ -635,6 +1095,23 @@ pub extern "C" fn cg_data_provider_release(provider: *mut c_void) {
 
 const CG_CTX_MAGIC: u64 = 0x4347_4354_5831_5f5f;
 
+#[derive(Clone)]
+struct CGGState {
+    ctm: CGAffineTransform,
+    fill_rgba: [f64; 4],
+    stroke_rgba: [f64; 4],
+    line_width: f64,
+    line_cap: i32,
+    line_join: i32,
+    dash_phase: f64,
+    dash_lengths: Vec<f64>,
+    blend_mode: i32,
+    shadow_offset: CGSize,
+    shadow_blur: f64,
+    shadow_rgba: Option<[f64; 4]>,
+    clip_mem_rect: Option<[usize; 4]>, // [x0, y0, x1, y1] in memory pixel space
+}
+
 #[repr(C)]
 struct CGBitmapCtx {
     magic: u64,
@@ -648,9 +1125,21 @@ struct CGBitmapCtx {
     data_ptr: *mut u8,
     ctm: CGAffineTransform,
     fill_rgba: [f64; 4],
+    stroke_rgba: [f64; 4],
+    line_width: f64,
+    line_cap: i32,
+    line_join: i32,
+    dash_phase: f64,
+    dash_lengths: Vec<f64>,
+    shadow_offset: CGSize,
+    shadow_blur: f64,
+    shadow_rgba: Option<[f64; 4]>,
+    clip_mem_rect: Option<[usize; 4]>,
+    path_elems: Vec<(i32, [CGPoint; 3])>,
+    path_cur_pt: Option<CGPoint>,
     text_matrix: CGAffineTransform,
     text_pos: CGPoint,
-    gstate_stack: Vec<(CGAffineTransform, [f64; 4], i32)>,
+    gstate_stack: Vec<CGGState>,
 }
 
 #[inline]
@@ -715,6 +1204,18 @@ pub extern "C" fn cg_bitmap_context_create(
         data_ptr,
         ctm: CG_AFFINE_TRANSFORM_IDENTITY,
         fill_rgba: [0.0, 0.0, 0.0, 1.0],
+        stroke_rgba: [0.0, 0.0, 0.0, 1.0],
+        line_width: 1.0,
+        line_cap: 0,
+        line_join: 0,
+        dash_phase: 0.0,
+        dash_lengths: Vec::new(),
+        shadow_offset: CG_SIZE_ZERO,
+        shadow_blur: 0.0,
+        shadow_rgba: None,
+        clip_mem_rect: None,
+        path_elems: Vec::new(),
+        path_cur_pt: None,
         text_matrix: CG_AFFINE_TRANSFORM_IDENTITY,
         text_pos: CGPoint { x: 0.0, y: 0.0 },
         gstate_stack: Vec::new(),
@@ -783,13 +1284,75 @@ pub extern "C" fn cg_context_rotate_ctm(ctx: *mut c_void, angle: f64) {
 
 pub extern "C" fn cg_context_set_alpha(ctx: *mut c_void, alpha: f64) {
     if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
-        c.fill_rgba[3] = alpha.clamp(0.0, 1.0);
+        let a = alpha.clamp(0.0, 1.0);
+        c.fill_rgba[3] = a;
+        c.stroke_rgba[3] = a;
     }
 }
 
-pub extern "C" fn cg_context_clip_to_rects(_ctx: *mut c_void, _rects: *const CGRect, _count: usize) {}
+fn intersect_clip_mem(c: &mut CGBitmapCtx, rect: CGRect) {
+    let tr = cg_rect_apply_affine_transform(rect, c.ctm);
+    let nx0 = (tr.origin.x.floor() as isize).clamp(0, c.width as isize) as usize;
+    let nx1 = ((tr.origin.x + tr.size.width).ceil() as isize).clamp(0, c.width as isize) as usize;
+    let ny0 = ((c.height as f64 - (tr.origin.y + tr.size.height)).floor() as isize)
+        .clamp(0, c.height as isize) as usize;
+    let ny1 = ((c.height as f64 - tr.origin.y).ceil() as isize).clamp(0, c.height as isize) as usize;
+    c.clip_mem_rect = match c.clip_mem_rect {
+        Some([ox0, oy0, ox1, oy1]) => Some([ox0.max(nx0), oy0.max(ny0), ox1.min(nx1), oy1.min(ny1)]),
+        None => Some([nx0, ny0, nx1, ny1]),
+    };
+}
 
-pub extern "C" fn cg_context_clip_to_rect(_ctx: *mut c_void, _rect: CGRect) {}
+pub extern "C" fn cg_context_clip_to_rects(ctx: *mut c_void, rects: *const CGRect, count: usize) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if rects.is_null() || count == 0 {
+        return;
+    }
+    let mut u = unsafe { *rects };
+    for i in 1..count.min(1024) {
+        u = cg_rect_union(u, unsafe { *rects.add(i) });
+    }
+    intersect_clip_mem(c, u);
+}
+
+pub extern "C" fn cg_context_clip_to_rect(ctx: *mut c_void, rect: CGRect) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        intersect_clip_mem(c, rect);
+    }
+}
+
+pub extern "C" fn cg_context_clip(ctx: *mut c_void) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    let subpaths = flatten_path_elems(&c.path_elems, Some(c.ctm), Some(c.height as f64));
+    c.path_elems.clear();
+    c.path_cur_pt = None;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (pts, _) in &subpaths {
+        for &(x, y) in pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if min_x.is_finite() && max_x > min_x && max_y > min_y {
+        let nx0 = (min_x.floor() as isize).clamp(0, c.width as isize) as usize;
+        let nx1 = (max_x.ceil() as isize).clamp(0, c.width as isize) as usize;
+        let ny0 = (min_y.floor() as isize).clamp(0, c.height as isize) as usize;
+        let ny1 = (max_y.ceil() as isize).clamp(0, c.height as isize) as usize;
+        c.clip_mem_rect = match c.clip_mem_rect {
+            Some([ox0, oy0, ox1, oy1]) => Some([ox0.max(nx0), oy0.max(ny0), ox1.min(nx1), oy1.min(ny1)]),
+            None => Some([nx0, ny0, nx1, ny1]),
+        };
+    }
+}
 
 pub extern "C" fn cg_context_begin_transparency_layer_with_rect(
     _ctx: *mut c_void,
@@ -802,16 +1365,40 @@ pub extern "C" fn cg_context_set_bool_opt(_ctx: *mut c_void, _v: u8) {}
 
 pub extern "C" fn cg_context_save_gstate(ctx: *mut c_void) {
     if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
-        c.gstate_stack.push((c.ctm, c.fill_rgba, c.blend_mode));
+        c.gstate_stack.push(CGGState {
+            ctm: c.ctm,
+            fill_rgba: c.fill_rgba,
+            stroke_rgba: c.stroke_rgba,
+            line_width: c.line_width,
+            line_cap: c.line_cap,
+            line_join: c.line_join,
+            dash_phase: c.dash_phase,
+            dash_lengths: c.dash_lengths.clone(),
+            blend_mode: c.blend_mode,
+            shadow_offset: c.shadow_offset,
+            shadow_blur: c.shadow_blur,
+            shadow_rgba: c.shadow_rgba,
+            clip_mem_rect: c.clip_mem_rect,
+        });
     }
 }
 
 pub extern "C" fn cg_context_restore_gstate(ctx: *mut c_void) {
     if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
-        if let Some((ctm, rgba, blend_mode)) = c.gstate_stack.pop() {
-            c.ctm = ctm;
-            c.fill_rgba = rgba;
-            c.blend_mode = blend_mode;
+        if let Some(gs) = c.gstate_stack.pop() {
+            c.ctm = gs.ctm;
+            c.fill_rgba = gs.fill_rgba;
+            c.stroke_rgba = gs.stroke_rgba;
+            c.line_width = gs.line_width;
+            c.line_cap = gs.line_cap;
+            c.line_join = gs.line_join;
+            c.dash_phase = gs.dash_phase;
+            c.dash_lengths = gs.dash_lengths;
+            c.blend_mode = gs.blend_mode;
+            c.shadow_offset = gs.shadow_offset;
+            c.shadow_blur = gs.shadow_blur;
+            c.shadow_rgba = gs.shadow_rgba;
+            c.clip_mem_rect = gs.clip_mem_rect;
         }
     }
 }
@@ -846,6 +1433,81 @@ pub extern "C" fn cg_context_set_fill_color_with_color(ctx: *mut c_void, color: 
     }
 }
 
+pub extern "C" fn cg_context_set_rgb_stroke_color(
+    ctx: *mut c_void,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.stroke_rgba = [r, g, b, a];
+    }
+}
+
+pub extern "C" fn cg_context_set_gray_stroke_color(ctx: *mut c_void, gray: f64, alpha: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.stroke_rgba = [gray, gray, gray, alpha];
+    }
+}
+
+pub extern "C" fn cg_context_set_stroke_color_with_color(ctx: *mut c_void, color: *const c_void) {
+    if let (Some(c), Some(col)) = (unsafe { as_bitmap_ctx(ctx) }, unsafe { as_cg_color(color) }) {
+        c.stroke_rgba = col.rgba;
+    }
+}
+
+pub extern "C" fn cg_context_set_line_width(ctx: *mut c_void, width: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        if width.is_finite() && width >= 0.0 {
+            c.line_width = width;
+        }
+    }
+}
+
+pub extern "C" fn cg_context_set_line_cap(ctx: *mut c_void, cap: i32) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.line_cap = cap;
+    }
+}
+
+pub extern "C" fn cg_context_set_line_join(ctx: *mut c_void, join: i32) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.line_join = join;
+    }
+}
+
+pub extern "C" fn cg_context_set_line_dash(
+    ctx: *mut c_void,
+    phase: f64,
+    lengths: *const f64,
+    count: usize,
+) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.dash_phase = phase;
+        c.dash_lengths.clear();
+        if !lengths.is_null() && count > 0 && count <= 256 {
+            let slice = unsafe { core::slice::from_raw_parts(lengths, count) };
+            if slice.iter().all(|v| v.is_finite() && *v >= 0.0) && slice.iter().sum::<f64>() > 0.0 {
+                c.dash_lengths.extend_from_slice(slice);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cg_context_set_shadow_with_color(
+    ctx: *mut c_void,
+    offset: CGSize,
+    blur: f64,
+    color: *const c_void,
+) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.shadow_offset = offset;
+        c.shadow_blur = blur.max(0.0);
+        c.shadow_rgba = unsafe { as_cg_color(color) }.map(|col| col.rgba);
+    }
+}
+
 pub extern "C" fn cg_context_set_text_matrix(ctx: *mut c_void, t: CGAffineTransform) {
     if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
         c.text_matrix = t;
@@ -861,12 +1523,17 @@ pub extern "C" fn cg_context_set_text_position(ctx: *mut c_void, x: f64, y: f64)
 }
 
 #[inline]
-fn blend_ctx_pixel(c: &CGBitmapCtx, mx: usize, my: usize, cov_u8: u8) {
+fn blend_ctx_pixel_rgba(c: &CGBitmapCtx, mx: usize, my: usize, rgba: [f64; 4], cov_u8: u8) {
     if cov_u8 == 0 || c.data_ptr.is_null() || mx >= c.width || my >= c.height {
         return;
     }
+    if let Some([cx0, cy0, cx1, cy1]) = c.clip_mem_rect {
+        if mx < cx0 || mx >= cx1 || my < cy0 || my >= cy1 {
+            return;
+        }
+    }
     let off = my * c.bytes_per_row + mx * c.bytes_per_pixel;
-    let alpha = ((cov_u8 as f64 / 255.0) * c.fill_rgba[3]).clamp(0.0, 1.0);
+    let alpha = ((cov_u8 as f64 / 255.0) * rgba[3]).clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
     }
@@ -876,9 +1543,9 @@ fn blend_ctx_pixel(c: &CGBitmapCtx, mx: usize, my: usize, cov_u8: u8) {
         unsafe { *c.data_ptr.add(off) = (out * 255.0 + 0.5) as u8 };
     } else if c.bytes_per_pixel == 4 {
         let p = unsafe { c.data_ptr.add(off) };
-        let sr = c.fill_rgba[0].clamp(0.0, 1.0) * alpha;
-        let sg = c.fill_rgba[1].clamp(0.0, 1.0) * alpha;
-        let sb = c.fill_rgba[2].clamp(0.0, 1.0) * alpha;
+        let sr = rgba[0].clamp(0.0, 1.0) * alpha;
+        let sg = rgba[1].clamp(0.0, 1.0) * alpha;
+        let sb = rgba[2].clamp(0.0, 1.0) * alpha;
         let inv = 1.0 - alpha;
         unsafe {
             let db = *p as f64 / 255.0;
@@ -889,6 +1556,461 @@ fn blend_ctx_pixel(c: &CGBitmapCtx, mx: usize, my: usize, cov_u8: u8) {
             *p.add(1) = ((sg + dg * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             *p.add(2) = ((sr + dr * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             *p.add(3) = ((alpha + da * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+}
+
+#[inline]
+fn blend_ctx_pixel(c: &CGBitmapCtx, mx: usize, my: usize, cov_u8: u8) {
+    blend_ctx_pixel_rgba(c, mx, my, c.fill_rgba, cov_u8);
+}
+
+fn stroke_mem_segment(c: &CGBitmapCtx, x0: f64, y0: f64, x1: f64, y1: f64, half_w: f64) {
+    let hw = half_w.max(0.5);
+    let pad = hw + 1.0;
+    let bx0 = ((x0.min(x1) - pad).floor() as isize).clamp(0, c.width as isize) as usize;
+    let bx1 = ((x0.max(x1) + pad).ceil() as isize).clamp(0, c.width as isize) as usize;
+    let by0 = ((y0.min(y1) - pad).floor() as isize).clamp(0, c.height as isize) as usize;
+    let by1 = ((y0.max(y1) + pad).ceil() as isize).clamp(0, c.height as isize) as usize;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len2 = dx * dx + dy * dy;
+    for py in by0..by1 {
+        let cy = py as f64 + 0.5;
+        for px in bx0..bx1 {
+            let cx = px as f64 + 0.5;
+            let t = if len2 > 1e-9 {
+                ((cx - x0) * dx + (cy - y0) * dy) / len2
+            } else {
+                0.0
+            };
+            let tc = t.clamp(0.0, 1.0);
+            let qx = x0 + tc * dx;
+            let qy = y0 + tc * dy;
+            let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
+            let cov = (hw + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.004 {
+                blend_ctx_pixel_rgba(c, px, py, c.stroke_rgba, (cov * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+}
+
+fn fill_subpaths_to_ctx(c: &CGBitmapCtx, subpaths: &[(Vec<(f64, f64)>, bool)], eo_fill: bool) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (pts, _) in subpaths {
+        for &(x, y) in pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        return;
+    }
+    let x0 = (min_x.floor() as isize).clamp(0, c.width as isize) as usize;
+    let x1 = (max_x.ceil() as isize).clamp(0, c.width as isize) as usize;
+    let y0 = (min_y.floor() as isize).clamp(0, c.height as isize) as usize;
+    let y1 = (max_y.ceil() as isize).clamp(0, c.height as isize) as usize;
+    let mut xs: Vec<(f64, i32)> = Vec::new();
+    for py in y0..y1 {
+        let sy = py as f64 + 0.5;
+        xs.clear();
+        for (pts, _) in subpaths {
+            if pts.len() < 2 {
+                continue;
+            }
+            let n = pts.len();
+            for i in 0..n {
+                let (ax, ay) = pts[i];
+                let (bx, by) = pts[(i + 1) % n];
+                if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                    let t = (sy - ay) / (by - ay);
+                    let ix = ax + t * (bx - ax);
+                    let dir = if by > ay { 1 } else { -1 };
+                    xs.push((ix, dir));
+                }
+            }
+        }
+        if xs.is_empty() {
+            continue;
+        }
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if eo_fill {
+            let mut idx = 0usize;
+            while idx + 1 < xs.len() {
+                let sx0 = (xs[idx].0.floor() as isize).clamp(x0 as isize, x1 as isize) as usize;
+                let sx1 = (xs[idx + 1].0.ceil() as isize).clamp(x0 as isize, x1 as isize) as usize;
+                for px in sx0..sx1 {
+                    blend_ctx_pixel_rgba(c, px, py, c.fill_rgba, 255);
+                }
+                idx += 2;
+            }
+        } else {
+            let mut wind = 0i32;
+            for i in 0..xs.len().saturating_sub(1) {
+                wind += xs[i].1;
+                if wind != 0 {
+                    let sx0 = (xs[i].0.floor() as isize).clamp(x0 as isize, x1 as isize) as usize;
+                    let sx1 = (xs[i + 1].0.ceil() as isize).clamp(x0 as isize, x1 as isize) as usize;
+                    for px in sx0..sx1 {
+                        blend_ctx_pixel_rgba(c, px, py, c.fill_rgba, 255);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn stroke_subpaths_to_ctx(c: &CGBitmapCtx, subpaths: &[(Vec<(f64, f64)>, bool)]) {
+    let scale = ((c.ctm.a * c.ctm.a + c.ctm.b * c.ctm.b).sqrt()
+        + (c.ctm.c * c.ctm.c + c.ctm.d * c.ctm.d).sqrt())
+        * 0.5;
+    let half_w = (c.line_width * scale.max(0.5) * 0.5).max(0.5);
+    let dashed = !c.dash_lengths.is_empty();
+    let dash_total: f64 = c.dash_lengths.iter().sum();
+    for (pts, _) in subpaths {
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut dist_acc = c.dash_phase.rem_euclid(dash_total.max(1.0));
+        for w in pts.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if !dashed || dash_total <= 1e-6 {
+                stroke_mem_segment(c, x0, y0, x1, y1, half_w);
+            } else {
+                let seg_len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+                if seg_len <= 1e-6 {
+                    continue;
+                }
+                let mut s = 0.0f64;
+                while s < seg_len {
+                    // Find current dash index and remaining length in this dash/gap
+                    let mut rem_phase = dist_acc.rem_euclid(dash_total);
+                    let mut dash_idx = 0usize;
+                    while dash_idx + 1 < c.dash_lengths.len() && rem_phase >= c.dash_lengths[dash_idx] {
+                        rem_phase -= c.dash_lengths[dash_idx];
+                        dash_idx += 1;
+                    }
+                    let span = (c.dash_lengths[dash_idx] - rem_phase).max(0.5).min(seg_len - s);
+                    if (dash_idx & 1) == 0 {
+                        let t0 = s / seg_len;
+                        let t1 = (s + span) / seg_len;
+                        stroke_mem_segment(
+                            c,
+                            x0 + (x1 - x0) * t0,
+                            y0 + (y1 - y0) * t0,
+                            x0 + (x1 - x0) * t1,
+                            y0 + (y1 - y0) * t1,
+                            half_w,
+                        );
+                    }
+                    s += span;
+                    dist_acc += span;
+                }
+            }
+        }
+    }
+}
+
+pub extern "C" fn cg_context_begin_path(ctx: *mut c_void) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.path_elems.clear();
+        c.path_cur_pt = None;
+    }
+}
+
+pub extern "C" fn cg_context_add_path(ctx: *mut c_void, path: *const c_void) {
+    if let (Some(c), Some(p)) = (unsafe { as_bitmap_ctx(ctx) }, unsafe { as_cg_path(path) }) {
+        c.path_elems.extend_from_slice(&p.elems);
+        if let Some((ty, pts)) = p.elems.last() {
+            c.path_cur_pt = match *ty {
+                0 | 1 => Some(pts[0]),
+                2 => Some(pts[1]),
+                3 => Some(pts[2]),
+                _ => c.path_cur_pt,
+            };
+        }
+    }
+}
+
+pub extern "C" fn cg_context_add_rect(ctx: *mut c_void, rect: CGRect) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        push_rect_elems(&mut c.path_elems, core::ptr::null(), rect);
+        c.path_cur_pt = Some(rect.origin);
+    }
+}
+
+pub extern "C" fn cg_context_move_to_point(ctx: *mut c_void, x: f64, y: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        let pt = CGPoint { x, y };
+        c.path_elems.push((0, [pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+        c.path_cur_pt = Some(pt);
+    }
+}
+
+pub extern "C" fn cg_context_add_line_to_point(ctx: *mut c_void, x: f64, y: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        let pt = CGPoint { x, y };
+        c.path_elems.push((1, [pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+        c.path_cur_pt = Some(pt);
+    }
+}
+
+pub extern "C" fn cg_context_add_lines(ctx: *mut c_void, points: *const CGPoint, count: usize) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if points.is_null() || count == 0 {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(points, count.min(65536)) };
+    c.path_elems.push((0, [slice[0], CG_POINT_ZERO, CG_POINT_ZERO]));
+    for &pt in &slice[1..] {
+        c.path_elems.push((1, [pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+    }
+    c.path_cur_pt = slice.last().copied();
+}
+
+pub extern "C" fn cg_context_add_curve_to_point(
+    ctx: *mut c_void,
+    cp1x: f64,
+    cp1y: f64,
+    cp2x: f64,
+    cp2y: f64,
+    x: f64,
+    y: f64,
+) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        let p1 = CGPoint { x: cp1x, y: cp1y };
+        let p2 = CGPoint { x: cp2x, y: cp2y };
+        let end = CGPoint { x, y };
+        c.path_elems.push((3, [p1, p2, end]));
+        c.path_cur_pt = Some(end);
+    }
+}
+
+pub extern "C" fn cg_context_add_arc(
+    ctx: *mut c_void,
+    x: f64,
+    y: f64,
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+    clockwise: c_int,
+) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if radius <= 0.0 || !radius.is_finite() {
+        return;
+    }
+    let mut sweep = end_angle - start_angle;
+    let tau = core::f64::consts::TAU;
+    if clockwise != 0 {
+        while sweep > 0.0 {
+            sweep -= tau;
+        }
+        if sweep < -tau {
+            sweep = -tau;
+        }
+    } else {
+        while sweep < 0.0 {
+            sweep += tau;
+        }
+        if sweep > tau {
+            sweep = tau;
+        }
+    }
+    let steps = ((sweep.abs() / (core::f64::consts::PI / 16.0)).ceil() as usize).clamp(4, 64);
+    let sx = x + radius * start_angle.cos();
+    let sy = y + radius * start_angle.sin();
+    let start_pt = CGPoint { x: sx, y: sy };
+    if c.path_cur_pt.is_none() {
+        c.path_elems.push((0, [start_pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+    } else {
+        c.path_elems.push((1, [start_pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+    }
+    let mut last_pt = start_pt;
+    for i in 1..=steps {
+        let ang = start_angle + sweep * (i as f64 / steps as f64);
+        last_pt = CGPoint {
+            x: x + radius * ang.cos(),
+            y: y + radius * ang.sin(),
+        };
+        c.path_elems.push((1, [last_pt, CG_POINT_ZERO, CG_POINT_ZERO]));
+    }
+    c.path_cur_pt = Some(last_pt);
+}
+
+pub extern "C" fn cg_context_add_arc_to_point(
+    ctx: *mut c_void,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    radius: f64,
+) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    let p0 = c.path_cur_pt.unwrap_or(CGPoint { x: x1, y: y1 });
+    let v1x = p0.x - x1;
+    let v1y = p0.y - y1;
+    let v2x = x2 - x1;
+    let v2y = y2 - y1;
+    let len1 = (v1x * v1x + v1y * v1y).sqrt();
+    let len2 = (v2x * v2x + v2y * v2y).sqrt();
+    if radius <= 1e-6 || len1 <= 1e-6 || len2 <= 1e-6 {
+        let p1 = CGPoint { x: x1, y: y1 };
+        c.path_elems.push((1, [p1, CG_POINT_ZERO, CG_POINT_ZERO]));
+        c.path_cur_pt = Some(p1);
+        return;
+    }
+    let u1x = v1x / len1;
+    let u1y = v1y / len1;
+    let u2x = v2x / len2;
+    let u2y = v2y / len2;
+    let cross = u1x * u2y - u1y * u2x;
+    let dot = (u1x * u2x + u1y * u2y).clamp(-1.0, 1.0);
+    if cross.abs() <= 1e-6 {
+        let p1 = CGPoint { x: x1, y: y1 };
+        c.path_elems.push((1, [p1, CG_POINT_ZERO, CG_POINT_ZERO]));
+        c.path_cur_pt = Some(p1);
+        return;
+    }
+    let half_angle = dot.acos() * 0.5;
+    let tan_dist = radius / half_angle.tan().max(1e-6);
+    let t1 = CGPoint { x: x1 + u1x * tan_dist, y: y1 + u1y * tan_dist };
+    let t2 = CGPoint { x: x1 + u2x * tan_dist, y: y1 + u2y * tan_dist };
+    let bx = u1x + u2x;
+    let by = u1y + u2y;
+    let blen = (bx * bx + by * by).sqrt().max(1e-6);
+    let cdist = radius / half_angle.sin().max(1e-6);
+    let cx = x1 + (bx / blen) * cdist;
+    let cy = y1 + (by / blen) * cdist;
+    let a1 = (t1.y - cy).atan2(t1.x - cx);
+    let a2 = (t2.y - cy).atan2(t2.x - cx);
+    let clockwise = if cross > 0.0 { 1 } else { 0 };
+    cg_context_add_arc(ctx, cx, cy, radius, a1, a2, clockwise);
+}
+
+pub extern "C" fn cg_context_close_path(ctx: *mut c_void) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.path_elems.push((4, [CG_POINT_ZERO; 3]));
+    }
+}
+
+pub extern "C" fn cg_context_draw_path(ctx: *mut c_void, mode: i32) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() || c.path_elems.is_empty() {
+        c.path_elems.clear();
+        c.path_cur_pt = None;
+        return;
+    }
+    let subpaths = flatten_path_elems(&c.path_elems, Some(c.ctm), Some(c.height as f64));
+    c.path_elems.clear();
+    c.path_cur_pt = None;
+    match mode {
+        0 => fill_subpaths_to_ctx(c, &subpaths, false),
+        1 => fill_subpaths_to_ctx(c, &subpaths, true),
+        2 => stroke_subpaths_to_ctx(c, &subpaths),
+        3 => {
+            fill_subpaths_to_ctx(c, &subpaths, false);
+            stroke_subpaths_to_ctx(c, &subpaths);
+        }
+        4 => {
+            fill_subpaths_to_ctx(c, &subpaths, true);
+            stroke_subpaths_to_ctx(c, &subpaths);
+        }
+        _ => {}
+    }
+}
+
+pub extern "C" fn cg_context_fill_path(ctx: *mut c_void) {
+    cg_context_draw_path(ctx, 0);
+}
+
+pub extern "C" fn cg_context_eo_fill_path(ctx: *mut c_void) {
+    cg_context_draw_path(ctx, 1);
+}
+
+pub extern "C" fn cg_context_stroke_path(ctx: *mut c_void) {
+    cg_context_draw_path(ctx, 2);
+}
+
+pub extern "C" fn cg_context_stroke_line_segments(
+    ctx: *mut c_void,
+    points: *const CGPoint,
+    count: usize,
+) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() || points.is_null() || count < 2 {
+        return;
+    }
+    let pairs = (count / 2).min(32768);
+    let scale = ((c.ctm.a * c.ctm.a + c.ctm.b * c.ctm.b).sqrt()
+        + (c.ctm.c * c.ctm.c + c.ctm.d * c.ctm.d).sqrt())
+        * 0.5;
+    let half_w = (c.line_width * scale.max(0.5) * 0.5).max(0.5);
+    let h = c.height as f64;
+    for i in 0..pairs {
+        let p0 = unsafe { *points.add(i * 2) };
+        let p1 = unsafe { *points.add(i * 2 + 1) };
+        let x0 = p0.x * c.ctm.a + p0.y * c.ctm.c + c.ctm.tx;
+        let y0 = h - (p0.x * c.ctm.b + p0.y * c.ctm.d + c.ctm.ty);
+        let x1 = p1.x * c.ctm.a + p1.y * c.ctm.c + c.ctm.tx;
+        let y1 = h - (p1.x * c.ctm.b + p1.y * c.ctm.d + c.ctm.ty);
+        stroke_mem_segment(c, x0, y0, x1, y1, half_w);
+    }
+}
+
+pub extern "C" fn cg_context_draw_linear_gradient(
+    ctx: *mut c_void,
+    gradient: *const c_void,
+    start_point: CGPoint,
+    end_point: CGPoint,
+    options: u32,
+) {
+    let (Some(c), Some(grad)) = (unsafe { as_bitmap_ctx(ctx) }, unsafe { as_cg_gradient(gradient) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() || grad.stops.is_empty() {
+        return;
+    }
+    let h = c.height as f64;
+    let sx = start_point.x * c.ctm.a + start_point.y * c.ctm.c + c.ctm.tx;
+    let sy = h - (start_point.x * c.ctm.b + start_point.y * c.ctm.d + c.ctm.ty);
+    let ex = end_point.x * c.ctm.a + end_point.y * c.ctm.c + c.ctm.tx;
+    let ey = h - (end_point.x * c.ctm.b + end_point.y * c.ctm.d + c.ctm.ty);
+    let dx = ex - sx;
+    let dy = ey - sy;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-9 {
+        return;
+    }
+    let draw_before = (options & 1) != 0;
+    let draw_after = (options & 2) != 0;
+    let [x0, y0, x1, y1] = c.clip_mem_rect.unwrap_or([0, 0, c.width, c.height]);
+    for py in y0..y1.min(c.height) {
+        let cy = py as f64 + 0.5;
+        for px in x0..x1.min(c.width) {
+            let cx = px as f64 + 0.5;
+            let t = ((cx - sx) * dx + (cy - sy) * dy) / len2;
+            if (t < 0.0 && !draw_before) || (t > 1.0 && !draw_after) {
+                continue;
+            }
+            let rgba = sample_gradient(&grad.stops, t.clamp(0.0, 1.0));
+            blend_ctx_pixel_rgba(c, px, py, rgba, 255);
         }
     }
 }
@@ -950,12 +2072,12 @@ pub extern "C" fn cg_context_stroke_rect(ctx: *mut c_void, rect: CGRect) {
         return;
     }
     for x in x0..x1 {
-        blend_ctx_pixel(c, x, y0, 255);
-        blend_ctx_pixel(c, x, y1 - 1, 255);
+        blend_ctx_pixel_rgba(c, x, y0, c.stroke_rgba, 255);
+        blend_ctx_pixel_rgba(c, x, y1 - 1, c.stroke_rgba, 255);
     }
     for y in y0..y1 {
-        blend_ctx_pixel(c, x0, y, 255);
-        blend_ctx_pixel(c, x1 - 1, y, 255);
+        blend_ctx_pixel_rgba(c, x0, y, c.stroke_rgba, 255);
+        blend_ctx_pixel_rgba(c, x1 - 1, y, c.stroke_rgba, 255);
     }
 }
 
@@ -1015,7 +2137,7 @@ pub extern "C" fn cg_context_stroke_ellipse_in_rect(ctx: *mut c_void, rect: CGRe
             let dx = ((x as f64 + 0.5) - cx) / rx;
             let d = dx * dx + dy * dy;
             if d <= 1.0 && d >= (1.0 - tol) * (1.0 - tol) {
-                blend_ctx_pixel(c, x, y, 255);
+                blend_ctx_pixel_rgba(c, x, y, c.stroke_rgba, 255);
             }
         }
     }
@@ -2120,11 +3242,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGContextClearRect", cg_context_clear_rect);
     reg!("_CGContextDrawImage", cg_context_draw_image);
     reg!("_CGBitmapContextCreateImage", cg_bitmap_context_create_image);
-    reg!("_CGContextAddRect", cg_noop_void);
-    reg!("_CGContextAddPath", cg_noop_void);
-    reg!("_CGContextBeginPath", cg_noop_void);
-    reg!("_CGContextFillPath", cg_noop_void);
-    reg!("_CGContextClip", cg_noop_void);
+    reg!("_CGContextAddRect", cg_context_add_rect);
+    reg!("_CGContextAddPath", cg_context_add_path);
+    reg!("_CGContextBeginPath", cg_context_begin_path);
+    reg!("_CGContextFillPath", cg_context_fill_path);
+    reg!("_CGContextClip", cg_context_clip);
     reg!("_CGContextClipToRect", cg_context_clip_to_rect);
     reg!("_CGContextClipToRects", cg_context_clip_to_rects);
     reg!("_CGContextBeginTransparencyLayerWithRect", cg_context_begin_transparency_layer_with_rect);
@@ -2198,11 +3320,12 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGImageDestinationCreateWithData", cg_return_null);
     reg!("_CGImageDestinationCreateWithURL", cg_return_null);
     reg!("_CGImageDestinationFinalize", cg_return_one_u8);
-    reg!("_CGImageSourceCreateImageAtIndex", cg_return_null);
-    reg!("_CGImageSourceCreateWithData", cg_return_null);
-    reg!("_CGImageSourceCreateWithURL", cg_return_null);
-    reg!("_CGImageSourceCopyPropertiesAtIndex", cg_return_null);
-    reg!("_CGImageSourceGetCount", cg_return_zero_usize);
+    // Keep real ImageIO decoders registered earlier by `host_bridges::register_symbols`.
+    s.entry("_CGImageSourceCreateImageAtIndex").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceCreateWithData").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceCreateWithURL").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceCopyPropertiesAtIndex").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceGetCount").or_insert(cg_return_zero_usize as *const () as usize);
     // Additional CoreGraphics geometry, context drawing, paths & gradients
     reg!("_CGRectContainsPoint", cg_rect_contains_point);
     reg!("_CGRectIntegral", cg_rect_integral);
@@ -2212,46 +3335,46 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGRectUnion", cg_rect_union);
     reg!("_CGWarpMouseCursorPosition", cg_warp_mouse_cursor_position);
     reg!("_CGDirectDisplayCopyCurrentMetalDevice", cg_return_null);
-    reg!("_CGGradientCreateWithColorComponents", cg_return_null);
-    reg!("_CGGradientRelease", cg_noop_void);
-    reg!("_CGContextAddArc", cg_noop_void);
-    reg!("_CGContextAddArcToPoint", cg_noop_void);
-    reg!("_CGContextAddCurveToPoint", cg_noop_void);
-    reg!("_CGContextAddLineToPoint", cg_noop_void);
-    reg!("_CGContextAddLines", cg_noop_void);
-    reg!("_CGContextClosePath", cg_noop_void);
-    reg!("_CGContextDrawLinearGradient", cg_noop_void);
-    reg!("_CGContextDrawPath", cg_noop_void);
-    reg!("_CGContextEOFillPath", cg_noop_void);
+    reg!("_CGGradientCreateWithColorComponents", cg_gradient_create_with_color_components);
+    reg!("_CGGradientRelease", cg_gradient_release);
+    reg!("_CGContextAddArc", cg_context_add_arc);
+    reg!("_CGContextAddArcToPoint", cg_context_add_arc_to_point);
+    reg!("_CGContextAddCurveToPoint", cg_context_add_curve_to_point);
+    reg!("_CGContextAddLineToPoint", cg_context_add_line_to_point);
+    reg!("_CGContextAddLines", cg_context_add_lines);
+    reg!("_CGContextClosePath", cg_context_close_path);
+    reg!("_CGContextDrawLinearGradient", cg_context_draw_linear_gradient);
+    reg!("_CGContextDrawPath", cg_context_draw_path);
+    reg!("_CGContextEOFillPath", cg_context_eo_fill_path);
     reg!("_CGContextFillEllipseInRect", cg_context_fill_ellipse_in_rect);
     reg!("_CGContextGetClipBoundingBox", cg_context_get_clip_bounding_box);
-    reg!("_CGContextMoveToPoint", cg_noop_void);
-    reg!("_CGContextSetGrayStrokeColor", cg_noop_void);
-    reg!("_CGContextSetLineCap", cg_noop_void);
-    reg!("_CGContextSetLineDash", cg_noop_void);
-    reg!("_CGContextSetLineJoin", cg_noop_void);
-    reg!("_CGContextSetLineWidth", cg_noop_void);
-    reg!("_CGContextSetRGBStrokeColor", cg_noop_void);
-    reg!("_CGContextSetShadowWithColor", cg_noop_void);
-    reg!("_CGContextSetStrokeColorWithColor", cg_noop_void);
+    reg!("_CGContextMoveToPoint", cg_context_move_to_point);
+    reg!("_CGContextSetGrayStrokeColor", cg_context_set_gray_stroke_color);
+    reg!("_CGContextSetLineCap", cg_context_set_line_cap);
+    reg!("_CGContextSetLineDash", cg_context_set_line_dash);
+    reg!("_CGContextSetLineJoin", cg_context_set_line_join);
+    reg!("_CGContextSetLineWidth", cg_context_set_line_width);
+    reg!("_CGContextSetRGBStrokeColor", cg_context_set_rgb_stroke_color);
+    reg!("_CGContextSetShadowWithColor", cg_context_set_shadow_with_color);
+    reg!("_CGContextSetStrokeColorWithColor", cg_context_set_stroke_color_with_color);
     reg!("_CGContextStrokeEllipseInRect", cg_context_stroke_ellipse_in_rect);
-    reg!("_CGContextStrokeLineSegments", cg_noop_void);
-    reg!("_CGContextStrokePath", cg_noop_void);
+    reg!("_CGContextStrokeLineSegments", cg_context_stroke_line_segments);
+    reg!("_CGContextStrokePath", cg_context_stroke_path);
     reg!("_CGContextStrokeRect", cg_context_stroke_rect);
-    reg!("_CGPathCreateMutable", cg_return_null);
-    reg!("_CGPathCreateCopy", cg_return_null);
-    reg!("_CGPathCreateWithEllipseInRect", cg_return_null);
-    reg!("_CGPathCreateWithRect", cg_return_null);
-    reg!("_CGPathCreateWithRoundedRect", cg_return_null);
+    reg!("_CGPathCreateMutable", cg_path_create_mutable);
+    reg!("_CGPathCreateCopy", cg_path_create_copy);
+    reg!("_CGPathCreateWithEllipseInRect", cg_path_create_with_ellipse_in_rect);
+    reg!("_CGPathCreateWithRect", cg_path_create_with_rect);
+    reg!("_CGPathCreateWithRoundedRect", cg_path_create_with_rounded_rect);
     reg!("_CGPathIsEmpty", cg_path_is_empty);
-    reg!("_CGPathContainsPoint", cg_return_zero_u8);
-    reg!("_CGPathMoveToPoint", cg_noop_void);
-    reg!("_CGPathAddLineToPoint", cg_noop_void);
-    reg!("_CGPathAddCurveToPoint", cg_noop_void);
-    reg!("_CGPathAddEllipseInRect", cg_noop_void);
-    reg!("_CGPathAddRoundedRect", cg_noop_void);
-    reg!("_CGPathAddRect", cg_noop_void);
-    reg!("_CGPathCloseSubpath", cg_noop_void);
+    reg!("_CGPathContainsPoint", cg_path_contains_point);
+    reg!("_CGPathMoveToPoint", cg_path_move_to_point);
+    reg!("_CGPathAddLineToPoint", cg_path_add_line_to_point);
+    reg!("_CGPathAddCurveToPoint", cg_path_add_curve_to_point);
+    reg!("_CGPathAddEllipseInRect", cg_path_add_ellipse_in_rect);
+    reg!("_CGPathAddRoundedRect", cg_path_add_rounded_rect);
+    reg!("_CGPathAddRect", cg_path_add_rect);
+    reg!("_CGPathCloseSubpath", cg_path_close_subpath);
     reg!("_CGPathApply", cg_path_apply);
     reg!("_CGPathRetain", cg_path_retain);
     reg!("_CGPathRelease", cg_path_release);
@@ -2541,21 +3664,26 @@ pub extern "C" fn cg_rect_union(a: CGRect, b: CGRect) -> CGRect {
 }
 
 pub extern "C" fn cg_context_get_clip_bounding_box(ctx: *const c_void) -> CGRect {
-    if ctx.is_null() {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx as *mut c_void) }) else {
         return CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
             size: CGSize { width: 1024.0, height: 768.0 },
         };
+    };
+    if let Some([x0, y0, x1, y1]) = c.clip_mem_rect {
+        let w = x1.saturating_sub(x0) as f64;
+        let h = y1.saturating_sub(y0) as f64;
+        let y_cg = (c.height.saturating_sub(y1)) as f64;
+        return CGRect {
+            origin: CGPoint { x: x0 as f64, y: y_cg },
+            size: CGSize { width: w, height: h },
+        };
     }
-    let (w, h) = (
-        cg_bitmap_context_get_width(ctx) as f64,
-        cg_bitmap_context_get_height(ctx) as f64,
-    );
     CGRect {
         origin: CGPoint { x: 0.0, y: 0.0 },
         size: CGSize {
-            width: if w > 0.0 { w } else { 1024.0 },
-            height: if h > 0.0 { h } else { 768.0 },
+            width: if c.width > 0 { c.width as f64 } else { 1024.0 },
+            height: if c.height > 0 { c.height as f64 } else { 768.0 },
         },
     }
 }
@@ -2967,5 +4095,84 @@ mod tests {
         assert_eq!(looked, surf);
         assert!(release_iosurface_if_valid(looked));
         assert!(release_iosurface_if_valid(surf));
+    }
+
+    #[test]
+    fn cg_path_stroke_fill_and_linear_gradient() {
+        let mut buf = vec![0u8; 32 * 32 * 4];
+        let ctx = cg_bitmap_context_create(
+            buf.as_mut_ptr() as *mut c_void,
+            32,
+            32,
+            8,
+            32 * 4,
+            core::ptr::null(),
+            0x2002,
+        );
+        assert!(!ctx.is_null());
+
+        // Rounded rect path hit-test + fill
+        let rr = cg_path_create_with_rounded_rect(
+            CGRect {
+                origin: CGPoint { x: 4.0, y: 4.0 },
+                size: CGSize { width: 24.0, height: 24.0 },
+            },
+            4.0,
+            4.0,
+            core::ptr::null(),
+        );
+        assert!(!rr.is_null());
+        assert_eq!(cg_path_is_empty(rr), 0);
+        assert_eq!(cg_path_contains_point(rr, core::ptr::null(), CGPoint { x: 16.0, y: 16.0 }, 0), 1);
+        assert_eq!(cg_path_contains_point(rr, core::ptr::null(), CGPoint { x: 1.0, y: 1.0 }, 0), 0);
+
+        cg_context_set_rgb_fill_color(ctx, 1.0, 0.0, 0.0, 1.0);
+        cg_context_add_path(ctx, rr);
+        cg_context_fill_path(ctx);
+        // Center pixel (16, 16) should be red in BGRA: [0, 0, 255, 255]
+        let mid = (16 * 32 + 16) * 4;
+        assert_eq!(&buf[mid..mid + 4], &[0, 0, 255, 255]);
+        // Corner pixel (0, 0) should remain transparent
+        assert_eq!(&buf[0..4], &[0, 0, 0, 0]);
+        cg_path_release(rr);
+
+        // Stroke line segment in green
+        cg_context_set_rgb_stroke_color(ctx, 0.0, 1.0, 0.0, 1.0);
+        cg_context_set_line_width(ctx, 2.0);
+        let segs = [CGPoint { x: 2.0, y: 16.0 }, CGPoint { x: 30.0, y: 16.0 }];
+        cg_context_stroke_line_segments(ctx, segs.as_ptr(), 2);
+        assert!(buf[mid + 1] > 200);
+
+        // Linear gradient from blue (y=0) to white (y=32) clipped to top half
+        cg_context_save_gstate(ctx);
+        cg_context_clip_to_rect(
+            ctx,
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 16.0 },
+                size: CGSize { width: 32.0, height: 16.0 },
+            },
+        );
+        let comps: [f64; 8] = [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let locs: [f64; 2] = [0.0, 1.0];
+        let grad = cg_gradient_create_with_color_components(
+            core::ptr::null(),
+            comps.as_ptr(),
+            locs.as_ptr(),
+            2,
+        );
+        assert!(!grad.is_null());
+        cg_context_draw_linear_gradient(
+            ctx,
+            grad,
+            CGPoint { x: 0.0, y: 16.0 },
+            CGPoint { x: 0.0, y: 32.0 },
+            3,
+        );
+        cg_gradient_release(grad);
+        cg_context_restore_gstate(ctx);
+        // Top row (mem y=0, CG y=31.5) should be near white
+        assert!(buf[0] > 230 && buf[1] > 230 && buf[2] > 230);
+
+        cg_context_release(ctx);
     }
 }
