@@ -195,7 +195,132 @@ pub extern "C" fn swift_string_hash_value(count_and_flags: u64, object: u64) -> 
 }
 
 /// `String.hash(into hasher: inout Hasher)`
-pub extern "C" fn swift_string_hash_into(_hasher: *mut c_void) {}
+/// On x86_64 Swift ABI: `rdi` = `inout Hasher` (`*mut [u64; 9]`), `rsi` = `count_and_flags`, `rdx` = `object`.
+pub extern "C" fn swift_string_hash_into(
+    hasher: *mut [u64; 9],
+    count_and_flags: u64,
+    object: u64,
+) {
+    if hasher.is_null() {
+        return;
+    }
+    let s = read_swift_string(SwiftString {
+        count_and_flags,
+        object,
+    });
+    let st = unsafe { &mut *hasher };
+    let mut h = st[0];
+    if h == 0 {
+        h = 0xcbf2_9ce4_8422_2325;
+    }
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= (s.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    st[0] = h;
+    st[1] = st[1].wrapping_add(1);
+}
+
+extern "C" fn swift_hasher_init_seed_impl(out: *mut [u64; 9], seed: u64) {
+    if out.is_null() {
+        return;
+    }
+    unsafe {
+        (*out) = [0u64; 9];
+        (*out)[0] = seed ^ 0xcbf2_9ce4_8422_2325;
+        (*out)[1] = 1;
+    }
+}
+
+#[unsafe(naked)]
+pub unsafe extern "C" fn swift_hasher_init_seed() {
+    core::arch::naked_asm!(
+        "mov rsi, rdi",
+        "mov rdi, rax",
+        "jmp {inner}",
+        inner = sym swift_hasher_init_seed_impl,
+    );
+}
+
+extern "C" fn swift_hasher_combine_usize_impl(hasher: *mut [u64; 9], val: u64) {
+    if hasher.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *hasher };
+    let mut h = st[0];
+    h ^= val.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = h.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    st[0] = h;
+    st[1] = st[1].wrapping_add(1);
+}
+
+#[unsafe(naked)]
+pub unsafe extern "C" fn swift_hasher_combine_usize() {
+    core::arch::naked_asm!(
+        "mov rsi, rdi",
+        "mov rdi, r13",
+        "jmp {inner}",
+        inner = sym swift_hasher_combine_usize_impl,
+    );
+}
+
+extern "C" fn swift_hasher_finalize_impl(hasher: *mut [u64; 9]) -> isize {
+    if hasher.is_null() {
+        return 0;
+    }
+    let st = unsafe { &*hasher };
+    let mut z = st[0] ^ st[1].wrapping_mul(0x94d0_49bb_1331_11eb);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as isize
+}
+
+#[unsafe(naked)]
+pub unsafe extern "C" fn swift_hasher_finalize() -> isize {
+    core::arch::naked_asm!(
+        "mov rdi, r13",
+        "jmp {inner}",
+        inner = sym swift_hasher_finalize_impl,
+    );
+}
+
+pub extern "C" fn swift_stdlib_is_os_version_at_least(
+    major: usize,
+    minor: usize,
+    patch: usize,
+) -> u8 {
+    let os = darwin_sys::os_version::active_os_strings();
+    let cur = (os.major as usize, os.minor as usize, os.patch as usize);
+    let req = (major, minor, patch);
+    u8::from(cur >= req)
+}
+
+#[repr(C)]
+pub struct SwiftOperatingSystemVersion {
+    pub major: isize,
+    pub minor: isize,
+    pub patch: isize,
+}
+
+pub extern "C" fn swift_stdlib_operating_system_version() -> SwiftOperatingSystemVersion {
+    let os = darwin_sys::os_version::active_os_strings();
+    SwiftOperatingSystemVersion {
+        major: os.major as isize,
+        minor: os.minor as isize,
+        patch: os.patch as isize,
+    }
+}
+
+pub extern "C" fn swift_noop_zero() -> usize {
+    0
+}
+
+pub extern "C" fn swift_assertion_failure_noop() -> ! {
+    // Do not abort host process on benign runtime checks unless truly unrecoverable; loop/exit cleanly.
+    eprintln!("[macrun-swift] Swift assertionFailure intercepted");
+    std::process::exit(1)
+}
 
 /// `_StringObject.sharedUTF8.getter -> UnsafeBufferPointer<UInt8>` (`{ ptr, count }`)
 #[repr(C)]
@@ -1392,6 +1517,128 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_$sSS6appendyySSF", swift_string_append_noop);
     reg!("_$sSS9hashValueSivg", swift_string_hash_value);
     reg!("_$sSS4hash4intoys6HasherVz_tF", swift_string_hash_into);
+    reg!("_$ss6HasherV5_seedABSi_tcfC", swift_hasher_init_seed);
+    reg!("_$ss6HasherV8_combineyySuF", swift_hasher_combine_usize);
+    reg!("_$ss6HasherV9_finalizeSiyF", swift_hasher_finalize);
+    reg!(
+        "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF",
+        swift_stdlib_is_os_version_at_least
+    );
+    reg!("__swift_stdlib_operatingSystemVersion", swift_stdlib_operating_system_version);
+    reg!(
+        "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_E16ComparisonResultOtF",
+        swift_string_compare_internal
+    );
+    reg!(
+        "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF",
+        swift_string_compare_internal
+    );
+    reg!("_$ss17_assertionFailure__5flagss5NeverOs12StaticStringV_SSs6UInt32VtF", swift_assertion_failure_noop);
+    reg!("_$ss53KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTSys5NeverOypXpF", swift_assertion_failure_noop);
+
+    // Additional Swift stdlib descriptors, witness tables & runtime helpers for libswiftCore=native
+    const SWIFT_CORE_DATA_SYMS: &[&str] = &[
+        "_$s15_ObjectiveCTypes01_A11CBridgeablePTl",
+        "_$s8RawValueSYTl",
+        "_$sBoWV",
+        "_$sSHMp",
+        "_$sSHSQTb",
+        "_$sSQMp",
+        "_$sSSSHsWP",
+        "_$sSSSysMc",
+        "_$sSYMp",
+        "_$sSayxGSKsMc",
+        "_$sSayxGSTsMc",
+        "_$sSis23CustomStringConvertiblesWP",
+        "_$sSsN",
+        "_$ss11AnyHashableVN",
+        "_$ss11AnyHashableVSHsWP",
+        "_$ss11_StringGutsVN",
+        "_$ss18_DictionaryStorageCMn",
+        "_$ss20_SwiftNewtypeWrapperMp",
+        "_$ss20_SwiftNewtypeWrapperPSYTb",
+        "_$ss20_SwiftNewtypeWrapperPs35_HasCustomAnyHashableRepresentationTb",
+        "_$ss21_ObjectiveCBridgeableMp",
+        "_$ss23_ContiguousArrayStorageCMn",
+        "_$ss26DefaultStringInterpolationVN",
+        "_$ss26DefaultStringInterpolationVs16TextOutputStreamsWP",
+        "_$ss35_HasCustomAnyHashableRepresentationMp",
+        "_$ss5ErrorMp",
+        "_$ss5UInt8VMn",
+        "_$ss6UInt32VMn",
+        "_$ss6UInt64VMn",
+        "_$ss7CVarArgMp",
+        "__swift_FORCE_LOAD_$_swiftAVFoundation",
+        "__swift_FORCE_LOAD_$_swiftCoreAudio",
+        "__swift_FORCE_LOAD_$_swiftCoreFoundation",
+        "__swift_FORCE_LOAD_$_swiftCoreImage",
+        "__swift_FORCE_LOAD_$_swiftCoreMIDI",
+        "__swift_FORCE_LOAD_$_swiftCoreMedia",
+        "__swift_FORCE_LOAD_$_swiftDispatch",
+        "__swift_FORCE_LOAD_$_swiftFoundation",
+        "__swift_FORCE_LOAD_$_swiftIOKit",
+        "__swift_FORCE_LOAD_$_swiftMetal",
+        "__swift_FORCE_LOAD_$_swiftOSLog",
+        "__swift_FORCE_LOAD_$_swiftObjectiveC",
+        "__swift_FORCE_LOAD_$_swiftQuartzCore",
+        "__swift_FORCE_LOAD_$_swiftSpatial",
+        "__swift_FORCE_LOAD_$_swiftUniformTypeIdentifiers",
+        "__swift_FORCE_LOAD_$_swiftXPC",
+        "__swift_FORCE_LOAD_$_swift_Builtin_float",
+        "__swift_FORCE_LOAD_$_swiftos",
+        "__swift_FORCE_LOAD_$_swiftsimd",
+    ];
+    for sym in SWIFT_CORE_DATA_SYMS {
+        s.entry(sym).or_insert((&raw const SWIFT_DUMMY_CONFORMANCE) as usize);
+    }
+    const SWIFT_CORE_FN_SYMS: &[&str] = &[
+        "_$sSH13_rawHashValue4seedS2i_tFTq",
+        "_$sSH4hash4intoys6HasherVz_tFTq",
+        "_$sSH9hashValueSivgTq",
+        "_$sSKsSS7ElementRtzrlE6joined9separatorS2S_tF",
+        "_$sSQ2eeoiySbx_xtFZTq",
+        "_$sSS5index5afterSS5IndexVAD_tF",
+        "_$sSS6insert_2atySJ_SS5IndexVtF",
+        "_$sSSySJSS5IndexVcig",
+        "_$sSSySsSnySS5IndexVGcig",
+        "_$sSY8rawValue03RawB0QzvgTq",
+        "_$sSY8rawValuexSg03RawB0Qz_tcfCTq",
+        "_$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ",
+        "_$sSqMa",
+        "_$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTj",
+        "_$ss10_HashTableV12previousHole6beforeAB6BucketVAF_tF",
+        "_$ss11AnyHashableV11descriptionSSvg",
+        "_$ss11_StringGutsV4growyySiF",
+        "_$ss11_StringGutsV8copyUTF84intoSiSgSrys5UInt8VG_tF",
+        "_$ss12_ArrayBufferV18_typeCheckSlowPathyySiF",
+        "_$ss15_AnySequenceBoxC13_makeIterators0aE0VyxGyFTj",
+        "_$ss15_print_unlockedyyx_q_zts16TextOutputStreamR_r0_lF",
+        "_$ss18_CocoaArrayWrapperV13_copyContents8subRange12initializingSpyyXlGSnySiG_AFtF",
+        "_$ss18_DictionaryStorageC4copy8originalAByxq_Gs05__RawaB0C_tFZ",
+        "_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ",
+        "_$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ",
+        "_$ss19_AnyIteratorBoxBaseC4nextxSgyFTj",
+        "_$ss20_SwiftNewtypeWrapperPsSHRzSH8RawValueSYRpzrlE20_toCustomAnyHashables0hI0VSgyF",
+        "_$ss21_ObjectiveCBridgeableP016_forceBridgeFromA1C_6resulty01_A5CTypeQz_xSgztFZTq",
+        "_$ss21_ObjectiveCBridgeableP024_conditionallyBridgeFromA1C_6resultSb01_A5CTypeQz_xSgztFZTq",
+        "_$ss21_ObjectiveCBridgeableP026_unconditionallyBridgeFromA1Cyx01_A5CTypeQzSgFZTq",
+        "_$ss21_ObjectiveCBridgeableP09_bridgeToA1C01_A5CTypeQzyFTq",
+        "_$ss22_minimumMergeRunLengthyS2iF",
+        "_$ss23CustomStringConvertibleP11descriptionSSvgTj",
+        "_$ss35_HasCustomAnyHashableRepresentationP03_tobcD0s0cD0VSgyFTq",
+        "_$ss5ErrorP19_getEmbeddedNSErroryXlSgyFTq",
+        "_$ss5ErrorP5_codeSivgTq",
+        "_$ss5ErrorP7_domainSSvgTq",
+        "_$ss5ErrorP9_userInfoyXlSgvgTq",
+        "_$ss5ErrorPsE19_getEmbeddedNSErroryXlSgyF",
+        "_$ss5ErrorPsE5_codeSivg",
+        "_$ss5ErrorPsE7_domainSSvg",
+        "_$ss5ErrorPsE9_userInfoyXlSgvg",
+        "_$ss9_typeName_9qualifiedSSypXp_SbtF",
+    ];
+    for sym in SWIFT_CORE_FN_SYMS {
+        s.entry(sym).or_insert(swift_noop_zero as *const () as usize);
+    }
     reg!("_$ss13_StringObjectV10sharedUTF8SRys5UInt8VGvg", swift_string_object_shared_utf8);
     reg!(
         "_$ss22_stringCompareInternal____9expectingSbs11_StringGutsV_SnySiGAdEs01_E16ComparisonResultOtF",
@@ -1569,6 +1816,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 
     // libswiftDispatch.dylib (`DispatchQueue`, `DispatchQoS`, `DispatchWorkItemFlags`)
     reg!("_OBJC_CLASS_$_OS_dispatch_queue", &raw const crate::objc::OBJC_CLASS_NSOBJECT);
+    reg!("_OBJC_CLASS_$__TtCs12_SwiftObject", &raw const crate::objc::OBJC_CLASS_NSOBJECT);
+    reg!("_OBJC_METACLASS_$__TtCs12_SwiftObject", &raw const crate::objc::OBJC_CLASS_NSOBJECT);
     reg!("_$s8Dispatch0A13WorkItemFlagsVMa", swift_metadata_accessor_dummy);
     reg!("_$s8Dispatch0A13WorkItemFlagsVMn", &raw const DUMMY_STRUCT_DESCRIPTOR);
     reg!("_$s8Dispatch0A13WorkItemFlagsVs10SetAlgebraAAMc", &raw const SWIFT_SET_ALGEBRA_CONFORMANCE);
@@ -1664,5 +1913,25 @@ mod tests {
         swift_once(&raw const PRED as *mut AtomicUsize, init, core::ptr::null_mut());
         swift_once(&raw const PRED as *mut AtomicUsize, init, core::ptr::null_mut());
         assert_eq!(HITS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn swift_hasher_and_os_version_check() {
+        let mut h1 = [0u64; 9];
+        let mut h2 = [0u64; 9];
+        swift_hasher_init_seed_impl(&raw mut h1, 0x1234_5678);
+        swift_hasher_init_seed_impl(&raw mut h2, 0x1234_5678);
+        let s1 = swift_string_from_str("QLab.MediaLogger");
+        let s2 = swift_string_from_str("QLab.OtherLogger");
+        swift_string_hash_into(&raw mut h1, s1.count_and_flags, s1.object);
+        swift_string_hash_into(&raw mut h2, s2.count_and_flags, s2.object);
+        swift_hasher_combine_usize_impl(&raw mut h1, 7);
+        swift_hasher_combine_usize_impl(&raw mut h2, 7);
+        let f1 = swift_hasher_finalize_impl(&raw mut h1);
+        let f2 = swift_hasher_finalize_impl(&raw mut h2);
+        assert_ne!(f1, 0);
+        assert_ne!(f1, f2);
+        assert_eq!(swift_stdlib_is_os_version_at_least(11, 0, 0), 1);
+        assert_eq!(swift_stdlib_is_os_version_at_least(99, 0, 0), 0);
     }
 }
