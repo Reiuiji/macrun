@@ -606,11 +606,7 @@ static URL_SESSION_TASKS: Mutex<Option<HashMap<usize, UrlSessionTaskSpec>>> = Mu
 static NSIMAGE_CGIMAGES: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static TAB_VIEW_ITEMS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 static TAB_VIEW_SELECTED: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-static AV_ASSET_DURATIONS: Mutex<Option<HashMap<usize, f64>>> = Mutex::new(None);
-static AV_ASSET_PATHS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
-static AV_IMAGE_GEN_ASSETS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-static AV_PLAYER_ITEMS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-static AV_PLAYER_PLAYING: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+// AVFoundation state is managed in crate::avfoundation.
 static MTL_DEVICE_NAMES: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
 
 /// Create a Vulkan-backed `MTLDevice` ObjC object exposing the real host GPU name.
@@ -3782,6 +3778,14 @@ extern "C" fn objc_intrinsic_content_size(
     darwin_gui::coregraphics::CGSize { width: -1.0, height: -1.0 }
 }
 
+extern "C" fn objc_set_time_range_imp(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    range: crate::media::CMTimeRange,
+) {
+    crate::avfoundation::av_set_time_range(self_obj as usize, range);
+}
+
 #[inline]
 fn builtin_float_imp(sname: &str) -> usize {
     match sname {
@@ -3798,6 +3802,9 @@ fn builtin_float_imp(sname: &str) -> usize {
             objc_scroller_width as *const () as usize
         }
         "contentSize" | "fittingSize" => objc_view_content_size as *const () as usize,
+        "naturalSize" | "presentationSize" => crate::avfoundation::av_track_natural_size as *const () as usize,
+        "nominalFrameRate" => crate::avfoundation::av_track_nominal_frame_rate as *const () as usize,
+        "setTimeRange:" => objc_set_time_range_imp as *const () as usize,
         "intrinsicContentSize" => objc_intrinsic_content_size as *const () as usize,
         "decodeDoubleForKey:" => objc_decode_double_for_key as *const () as usize,
         "decodeFloatForKey:" => objc_decode_float_for_key as *const () as usize,
@@ -4107,7 +4114,7 @@ pub extern "C" fn objc_alloc_init(cls: *mut c_void) -> *mut c_void {
     objc_opt_new(cls as *const c_void)
 }
 
-fn is_objc_class(obj: *const c_void) -> bool {
+pub(crate) fn is_objc_class(obj: *const c_void) -> bool {
     if !is_valid_ptr(obj as usize) {
         return false;
     }
@@ -9997,6 +10004,9 @@ pub extern "C" fn objc_msg_send_builtin(
             self_obj as usize, a1 as usize
         );
     }
+    if let Some(res) = crate::avfoundation::try_dispatch_selector(self_obj, sname, a1, a2, a3) {
+        return res;
+    }
     match sname {
         "getCharacters:range:" => {
             cf::cf_string_get_characters(
@@ -11679,107 +11689,13 @@ pub extern "C" fn objc_msg_send_builtin(
                 .unwrap_or(isize::MAX);
             idx as *mut c_void
         }
-        // --- Tier 4: AVURLAsset (FFmpeg probe) & WKWebView ---
-        "URLAssetWithURL:options:" | "assetWithURL:" => {
-            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
-            if !a1.is_null() {
-                let path_cf = cf::cf_url_copy_file_system_path(a1 as *const c_void, 0);
-                let path = cf::read_cf_string(path_cf).unwrap_or_default();
-                if !path.is_empty() {
-                    AV_ASSET_PATHS
-                        .lock()
-                        .unwrap()
-                        .get_or_insert_with(HashMap::new)
-                        .insert(obj as usize, path.clone());
-                    if let Some(probe) = crate::host_bridges::probe_media_file(&path) {
-                        AV_ASSET_DURATIONS
-                            .lock()
-                            .unwrap()
-                            .get_or_insert_with(HashMap::new)
-                            .insert(obj as usize, probe.duration_secs);
-                    }
-                }
-            }
-            obj
-        }
-        "assetImageGeneratorWithAsset:" => {
-            let img_gen = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
-            if !a1.is_null() {
-                AV_IMAGE_GEN_ASSETS
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(HashMap::new)
-                    .insert(img_gen as usize, a1 as usize);
-            }
-            img_gen
-        }
-        "copyCGImageAtTime:actualTime:error:" => {
-            let asset_ptr = AV_IMAGE_GEN_ASSETS
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|m| m.get(&(self_obj as usize)).copied());
-            let path = asset_ptr.and_then(|ap| {
-                AV_ASSET_PATHS
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|m| m.get(&ap).cloned())
-            });
-            if let Some(path) = path {
-                crate::host_bridges::decode_video_frame_to_cgimage(&path, 0.0, 320, 180)
-            } else {
-                core::ptr::null_mut()
-            }
-        }
-        "playerItemWithURL:" => {
-            let item = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
-            if !a1.is_null() {
-                let path_cf = cf::cf_url_copy_file_system_path(a1 as *const c_void, 0);
-                let path = cf::read_cf_string(path_cf).unwrap_or_default();
-                if !path.is_empty() {
-                    AV_ASSET_PATHS.lock().unwrap().get_or_insert_with(HashMap::new).insert(item as usize, path.clone());
-                    if let Some(probe) = crate::host_bridges::probe_media_file(&path) {
-                        AV_ASSET_DURATIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(item as usize, probe.duration_secs);
-                    }
-                }
-            }
-            item
-        }
-        "playerWithURL:" | "playerWithPlayerItem:" => {
-            let player = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
-            let item = if sname == "playerWithURL:" && !a1.is_null() {
-                let it = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
-                let path_cf = cf::cf_url_copy_file_system_path(a1 as *const c_void, 0);
-                let path = cf::read_cf_string(path_cf).unwrap_or_default();
-                if !path.is_empty() {
-                    AV_ASSET_PATHS.lock().unwrap().get_or_insert_with(HashMap::new).insert(it as usize, path);
-                }
-                it as usize
-            } else {
-                a1 as usize
-            };
-            AV_PLAYER_ITEMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(player as usize, item);
-            player
-        }
-        "currentItem" => {
-            AV_PLAYER_ITEMS
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|m| m.get(&(self_obj as usize)).copied())
-                .unwrap_or(0) as *mut c_void
-        }
-        "play" => {
-            AV_PLAYER_PLAYING.lock().unwrap().get_or_insert_with(HashMap::new).insert(self_obj as usize, true);
-            core::ptr::null_mut()
-        }
-        "pause" => {
-            AV_PLAYER_PLAYING.lock().unwrap().get_or_insert_with(HashMap::new).insert(self_obj as usize, false);
-            core::ptr::null_mut()
-        }
-        // --- Opt-in Metal -> Vulkan MTLDevice methods ---
-        "newCommandQueue" | "newBufferWithLength:options:" | "newTextureWithDescriptor:" | "newDefaultLibrary" => {
+        // --- Opt-in Metal -> Vulkan MTLDevice & MTLTextureDescriptor methods ---
+        "newCommandQueue"
+        | "newBufferWithLength:options:"
+        | "newTextureWithDescriptor:"
+        | "newTextureWithDescriptor:iosurface:plane:"
+        | "texture2DDescriptorWithPixelFormat:width:height:mipmapped:"
+        | "newDefaultLibrary" => {
             objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
         }
         "supportsFamily:" => 1usize as *mut c_void,
@@ -17979,6 +17895,20 @@ pub extern "C" fn objc_msg_send_stret(
     }
     if !sret.is_null() {
         match sname {
+            "duration" => {
+                if let Some(t) = crate::avfoundation::av_duration_cmtime(self_obj as usize) {
+                    unsafe { *(sret as *mut crate::media::CMTime) = t };
+                } else {
+                    unsafe { core::ptr::write_bytes(sret as *mut u8, 0, 24) };
+                }
+            }
+            "timeRange" => {
+                if let Some(r) = crate::avfoundation::av_time_range(self_obj as usize) {
+                    unsafe { *(sret as *mut crate::media::CMTimeRange) = r };
+                } else {
+                    unsafe { core::ptr::write_bytes(sret as *mut u8, 0, 48) };
+                }
+            }
             "operatingSystemVersion" => unsafe {
                 let os = darwin_sys::os_version::active_os_strings();
                 let ver = sret as *mut NsOperatingSystemVersion;
@@ -21809,9 +21739,9 @@ mod tests {
         );
         assert_eq!(msg_send0(player, c"currentItem"), dummy_item);
         let _ = msg_send0(player, c"play");
-        assert_eq!(AV_PLAYER_PLAYING.lock().unwrap().as_ref().and_then(|m| m.get(&(player as usize)).copied()), Some(true));
+        assert_eq!(crate::avfoundation::is_player_playing(player as usize), Some(true));
         let _ = msg_send0(player, c"pause");
-        assert_eq!(AV_PLAYER_PLAYING.lock().unwrap().as_ref().and_then(|m| m.get(&(player as usize)).copied()), Some(false));
+        assert_eq!(crate::avfoundation::is_player_playing(player as usize), Some(false));
 
         // Xcode 27.2 AppKit NSOutlineView / NSTableView contract tests
         let ov = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);

@@ -371,6 +371,28 @@ pub extern "C" fn cm_block_buffer_replace_data_bytes(
 // ============================================================================
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioStreamBasicDesc {
+    pub sample_rate: f64,
+    pub format_id: u32,
+    pub format_flags: u32,
+    pub bytes_per_packet: u32,
+    pub frames_per_packet: u32,
+    pub bytes_per_frame: u32,
+    pub channels_per_frame: u32,
+    pub bits_per_channel: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioChannelLayoutHeader {
+    pub channel_layout_tag: u32,
+    pub channel_bitmap: u32,
+    pub number_channel_descriptions: u32,
+}
+
+#[repr(C)]
 struct CmFormatDescObj {
     magic: u64,
     refcount: AtomicUsize,
@@ -380,6 +402,8 @@ struct CmFormatDescObj {
     nal_unit_header_length: c_int,
     param_sets: Vec<Vec<u8>>,
     extensions: Mutex<HashMap<usize, usize>>,
+    audio_asbd: Option<AudioStreamBasicDesc>,
+    channel_layout: AudioChannelLayoutHeader,
 }
 
 unsafe fn as_format_desc<'a>(ptr: *const c_void) -> Option<&'a CmFormatDescObj> {
@@ -572,9 +596,65 @@ pub extern "C" fn cm_video_format_description_create(
         nal_unit_header_length: 4,
         param_sets: Vec::new(),
         extensions: Mutex::new(HashMap::new()),
+        audio_asbd: None,
+        channel_layout: AudioChannelLayoutHeader::default(),
     })) as *mut c_void;
     unsafe { *format_desc_out = ptr };
     0
+}
+
+pub extern "C" fn cm_audio_format_description_create_simple(
+    sample_rate: f64,
+    channels: u32,
+    bits_per_channel: u32,
+    is_float: bool,
+    is_non_interleaved: bool,
+) -> *mut c_void {
+    let ch = channels.max(1);
+    let bpc = if bits_per_channel == 0 { 32 } else { bits_per_channel };
+    let mut flags = 0u32;
+    if is_float {
+        flags |= 1 << 0; // kAudioFormatFlagIsFloat
+    } else {
+        flags |= 1 << 2; // kAudioFormatFlagIsSignedInteger
+    }
+    flags |= 1 << 3; // kAudioFormatFlagIsPacked
+    if is_non_interleaved {
+        flags |= 1 << 5; // kAudioFormatFlagIsNonInterleaved
+    }
+    let bpf = if is_non_interleaved { bpc / 8 } else { (bpc / 8) * ch };
+    let asbd = AudioStreamBasicDesc {
+        sample_rate: if sample_rate > 0.0 { sample_rate } else { 44100.0 },
+        format_id: u32::from_be_bytes(*b"lpcm"),
+        format_flags: flags,
+        bytes_per_packet: bpf,
+        frames_per_packet: 1,
+        bytes_per_frame: bpf,
+        channels_per_frame: ch,
+        bits_per_channel: bpc,
+        reserved: 0,
+    };
+    let tag = match ch {
+        1 => (100u32 << 16) | 1, // kAudioChannelLayoutTag_Mono
+        2 => (101u32 << 16) | 2, // kAudioChannelLayoutTag_Stereo
+        _ => (147u32 << 16) | ch, // kAudioChannelLayoutTag_DiscreteInOrder | ch
+    };
+    Box::into_raw(Box::new(CmFormatDescObj {
+        magic: K_CM_FORMAT_DESC_MAGIC,
+        refcount: AtomicUsize::new(1),
+        codec_type: u32::from_be_bytes(*b"lpcm"),
+        width: 0,
+        height: 0,
+        nal_unit_header_length: 0,
+        param_sets: Vec::new(),
+        extensions: Mutex::new(HashMap::new()),
+        audio_asbd: Some(asbd),
+        channel_layout: AudioChannelLayoutHeader {
+            channel_layout_tag: tag,
+            channel_bitmap: 0,
+            number_channel_descriptions: 0,
+        },
+    })) as *mut c_void
 }
 
 pub extern "C" fn cm_video_format_description_create_for_image_buffer(
@@ -624,6 +704,8 @@ pub extern "C" fn cm_video_format_description_create_from_h264_parameter_sets(
         nal_unit_header_length,
         param_sets,
         extensions: Mutex::new(HashMap::new()),
+        audio_asbd: None,
+        channel_layout: AudioChannelLayoutHeader::default(),
     })) as *mut c_void;
     unsafe { *format_desc_out = ptr };
     0
@@ -660,6 +742,8 @@ pub extern "C" fn cm_video_format_description_create_from_hevc_parameter_sets(
         nal_unit_header_length,
         param_sets,
         extensions: Mutex::new(HashMap::new()),
+        audio_asbd: None,
+        channel_layout: AudioChannelLayoutHeader::default(),
     })) as *mut c_void;
     unsafe { *format_desc_out = ptr };
     0
@@ -767,6 +851,8 @@ struct CmSampleBufferObj {
     image_buffer: *mut c_void,
     format_desc: *mut c_void,
     pts: CMTime,
+    duration: CMTime,
+    num_samples: isize,
     attachments_array: *mut c_void,
 }
 
@@ -817,6 +903,12 @@ pub extern "C" fn cm_sample_buffer_create(
         image_buffer: core::ptr::null_mut(),
         format_desc,
         pts,
+        duration: if num_sample_timing_entries > 0 && !sample_timing_array.is_null() {
+            unsafe { (*sample_timing_array).duration }
+        } else {
+            K_CM_TIME_INVALID
+        },
+        num_samples: _num_samples.max(0),
         attachments_array: core::ptr::null_mut(),
     })) as *mut c_void;
     unsafe { *sample_buffer_out = ptr };
@@ -881,6 +973,12 @@ pub extern "C" fn cm_sample_buffer_create_for_image_buffer(
         image_buffer,
         format_desc,
         pts,
+        duration: if !sample_timing.is_null() {
+            unsafe { (*sample_timing).duration }
+        } else {
+            K_CM_TIME_INVALID
+        },
+        num_samples: 1,
         attachments_array: core::ptr::null_mut(),
     })) as *mut c_void;
     unsafe { *sample_buffer_out = ptr };
@@ -1463,23 +1561,64 @@ pub extern "C" fn vt_decompression_session_create(
     _video_format_desc: *const c_void,
     _video_decoder_spec: *const c_void,
     _dest_image_buffer_attrs: *const c_void,
-    _output_callback: *const c_void,
+    output_callback: *const c_void,
     session_out: *mut *mut c_void,
 ) -> c_int {
-    if !session_out.is_null() {
-        unsafe { *session_out = core::ptr::null_mut() };
+    if session_out.is_null() {
+        return -12902;
     }
-    K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR
+    let ptr = Box::into_raw(Box::new(VtSessionObj {
+        magic: K_VT_SESSION_MAGIC,
+        refcount: AtomicUsize::new(1),
+    })) as *mut c_void;
+    if !output_callback.is_null() {
+        #[repr(C)]
+        struct VtCbRecord {
+            cb: usize,
+            refcon: usize,
+        }
+        let rec = unsafe { &*(output_callback as *const VtCbRecord) };
+        if rec.cb != 0 {
+            VT_DECOMP_CALLBACKS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(ptr as usize, (rec.cb, rec.refcon));
+        }
+    }
+    unsafe { *session_out = ptr };
+    0
 }
 
+static VT_DECOMP_CALLBACKS: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+
 pub extern "C" fn vt_decompression_session_decode_frame(
-    _session: *mut c_void,
-    _sample_buffer: *const c_void,
+    session: *mut c_void,
+    sample_buffer: *const c_void,
     _decode_flags: u32,
-    _source_frame_refcon: *mut c_void,
-    _info_flags_out: *mut u32,
+    source_frame_refcon: *mut c_void,
+    info_flags_out: *mut u32,
 ) -> c_int {
-    K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR
+    if !info_flags_out.is_null() {
+        unsafe { *info_flags_out = 0 };
+    }
+    let img_buf = cm_sample_buffer_get_image_buffer(sample_buffer);
+    if img_buf.is_null() {
+        return K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR;
+    }
+    let pts = cm_sample_buffer_get_presentation_time_stamp(sample_buffer);
+    let dur = cm_sample_buffer_get_duration(sample_buffer);
+    if let Some((cb, refcon)) = VT_DECOMP_CALLBACKS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(session as usize)).copied())
+    {
+        let f: extern "C" fn(*mut c_void, *mut c_void, i32, u32, *mut c_void, CMTime, CMTime) =
+            unsafe { core::mem::transmute(cb) };
+        f(refcon as *mut c_void, source_frame_refcon, 0, 0, img_buf, pts, dur);
+    }
+    0
 }
 
 pub extern "C" fn vt_compression_session_create(
@@ -1680,23 +1819,152 @@ pub extern "C" fn cm_return_one_u8() -> u8 {
     1
 }
 
-pub extern "C" fn cm_sample_buffer_get_duration(_sbuf: *const c_void) -> CMTime {
-    CMTime { value: 0, timescale: 600, flags: 1, epoch: 0 }
+pub extern "C" fn cm_sample_buffer_get_duration(sbuf: *const c_void) -> CMTime {
+    unsafe { as_sample_buf(sbuf) }
+        .map(|s| s.duration)
+        .unwrap_or(CMTime { value: 0, timescale: 600, flags: 1, epoch: 0 })
+}
+
+pub extern "C" fn cm_sample_buffer_get_num_samples(sbuf: *const c_void) -> isize {
+    unsafe { as_sample_buf(sbuf) }
+        .map(|s| s.num_samples)
+        .unwrap_or(0)
+}
+
+pub extern "C" fn cm_audio_format_description_get_stream_basic_description(
+    desc: *const c_void,
+) -> *const AudioStreamBasicDesc {
+    let Some(fd) = (unsafe { as_format_desc(desc) }) else {
+        return core::ptr::null();
+    };
+    match fd.audio_asbd {
+        Some(ref asbd) => asbd as *const AudioStreamBasicDesc,
+        None => core::ptr::null(),
+    }
+}
+
+pub extern "C" fn cm_audio_format_description_get_channel_layout(
+    desc: *const c_void,
+    size_out: *mut usize,
+) -> *const AudioChannelLayoutHeader {
+    let Some(fd) = (unsafe { as_format_desc(desc) }) else {
+        if !size_out.is_null() {
+            unsafe { *size_out = 0 };
+        }
+        return core::ptr::null();
+    };
+    if fd.audio_asbd.is_none() {
+        if !size_out.is_null() {
+            unsafe { *size_out = 0 };
+        }
+        return core::ptr::null();
+    }
+    if !size_out.is_null() {
+        unsafe { *size_out = core::mem::size_of::<AudioChannelLayoutHeader>() };
+    }
+    &fd.channel_layout as *const AudioChannelLayoutHeader
+}
+
+pub extern "C" fn cm_format_description_get_extensions(desc: *const c_void) -> *mut c_void {
+    let Some(fd) = (unsafe { as_format_desc(desc) }) else {
+        return core::ptr::null_mut();
+    };
+    let map = fd.extensions.lock().unwrap();
+    let keys: Vec<*const c_void> = map.keys().map(|&k| k as *const c_void).collect();
+    let vals: Vec<*const c_void> = map.values().map(|&v| v as *const c_void).collect();
+    cf::cf_dictionary_create(
+        core::ptr::null(),
+        keys.as_ptr(),
+        vals.as_ptr(),
+        keys.len() as isize,
+        core::ptr::null(),
+        core::ptr::null(),
+    )
+}
+
+#[repr(C)]
+struct AudioBufferC {
+    m_number_channels: u32,
+    m_data_byte_size: u32,
+    m_data: *mut c_void,
+}
+
+#[repr(C)]
+struct AudioBufferListC {
+    m_number_buffers: u32,
+    m_buffers: [AudioBufferC; 1],
 }
 
 pub extern "C" fn cm_sample_buffer_get_audio_buffer_list(
-    _sbuf: *const c_void,
+    sbuf: *const c_void,
     out_size_needed: *mut usize,
-    _buf_list: *mut c_void,
-    _buf_list_size: usize,
+    buf_list: *mut c_void,
+    buf_list_size: usize,
     _struct_alloc: *const c_void,
     _block_alloc: *const c_void,
     _flags: u32,
     out_block_buf: *mut *mut c_void,
 ) -> i32 {
-    if !out_size_needed.is_null() { unsafe { *out_size_needed = 0 }; }
-    if !out_block_buf.is_null() { unsafe { *out_block_buf = core::ptr::null_mut() }; }
-    -12731 // kCMSampleBufferError_RequiredParameterMissing
+    if !out_block_buf.is_null() {
+        unsafe { *out_block_buf = core::ptr::null_mut() };
+    }
+    let Some(sb) = (unsafe { as_sample_buf(sbuf) }) else {
+        if !out_size_needed.is_null() {
+            unsafe { *out_size_needed = 0 };
+        }
+        return -12731;
+    };
+    let bb = sb.data_buffer;
+    if bb.is_null() {
+        if !out_size_needed.is_null() {
+            unsafe { *out_size_needed = 0 };
+        }
+        return -12731;
+    }
+    let asbd = unsafe { as_format_desc(sb.format_desc) }.and_then(|fd| fd.audio_asbd);
+    let ch = asbd.map(|a| a.channels_per_frame.max(1)).unwrap_or(2);
+    let non_interleaved = asbd.is_some_and(|a| (a.format_flags & (1 << 5)) != 0);
+    let nbufs = if non_interleaved { ch as usize } else { 1 };
+    let needed = 8 + nbufs * core::mem::size_of::<AudioBufferC>();
+    if !out_size_needed.is_null() {
+        unsafe { *out_size_needed = needed };
+    }
+    if buf_list.is_null() || buf_list_size < needed {
+        return if buf_list.is_null() { 0 } else { -12736 }; // kCMSampleBufferError_BufferHasNoSampleSizes / size query
+    }
+    let mut ptr_out: *mut c_char = core::ptr::null_mut();
+    let mut total_len: usize = 0;
+    if cm_block_buffer_get_data_pointer(bb, 0, core::ptr::null_mut(), &raw mut total_len, &raw mut ptr_out) != 0
+        || ptr_out.is_null()
+    {
+        return -12731;
+    }
+    unsafe {
+        let abl = buf_list as *mut AudioBufferListC;
+        (*abl).m_number_buffers = nbufs as u32;
+        let bufs_ptr = &raw mut (*abl).m_buffers as *mut AudioBufferC;
+        if non_interleaved && nbufs > 1 {
+            let per_ch = total_len / nbufs;
+            for i in 0..nbufs {
+                *bufs_ptr.add(i) = AudioBufferC {
+                    m_number_channels: 1,
+                    m_data_byte_size: per_ch as u32,
+                    m_data: (ptr_out as *mut u8).add(i * per_ch) as *mut c_void,
+                };
+            }
+        } else {
+            *bufs_ptr = AudioBufferC {
+                m_number_channels: ch,
+                m_data_byte_size: total_len as u32,
+                m_data: ptr_out as *mut c_void,
+            };
+        }
+    }
+    if !out_block_buf.is_null() {
+        cf::cf_retain(bb);
+        unsafe { *out_block_buf = bb };
+    }
+    0
 }
 
 pub extern "C" fn cm_video_format_get_presentation_dims(
@@ -1711,6 +1979,8 @@ pub extern "C" fn cm_video_format_get_presentation_dims(
     }
 }
 
+static CV_METAL_TEXTURES: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
 pub extern "C" fn cv_metal_texture_cache_create(
     _alloc: *const c_void,
     _cache_attrs: *const c_void,
@@ -1718,16 +1988,21 @@ pub extern "C" fn cv_metal_texture_cache_create(
     _tex_attrs: *const c_void,
     out_cache: *mut *mut c_void,
 ) -> i32 {
-    if !out_cache.is_null() {
-        unsafe { *out_cache = core::ptr::null_mut() };
+    if out_cache.is_null() {
+        return -6661;
     }
-    -6660 // kCVReturnError
+    let ptr = Box::into_raw(Box::new(VtSessionObj {
+        magic: K_VT_SESSION_MAGIC,
+        refcount: AtomicUsize::new(1),
+    })) as *mut c_void;
+    unsafe { *out_cache = ptr };
+    0
 }
 
 pub extern "C" fn cv_metal_texture_cache_create_tex(
     _alloc: *const c_void,
     _cache: *const c_void,
-    _src_img: *const c_void,
+    src_img: *const c_void,
     _tex_attrs: *const c_void,
     _pixel_fmt: usize,
     _w: usize,
@@ -1735,10 +2010,34 @@ pub extern "C" fn cv_metal_texture_cache_create_tex(
     _plane: usize,
     out_tex: *mut *mut c_void,
 ) -> i32 {
-    if !out_tex.is_null() {
-        unsafe { *out_tex = core::ptr::null_mut() };
+    if out_tex.is_null() {
+        return -6661;
     }
-    -6660
+    let cv_tex = Box::into_raw(Box::new(VtSessionObj {
+        magic: K_VT_SESSION_MAGIC,
+        refcount: AtomicUsize::new(1),
+    })) as *mut c_void;
+    let mtl_tex = crate::objc::objc_alloc((&raw const crate::objc::OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let _ = src_img;
+    CV_METAL_TEXTURES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(cv_tex as usize, mtl_tex as usize);
+    unsafe { *out_tex = cv_tex };
+    0
+}
+
+pub extern "C" fn cv_metal_texture_get_texture(cv_tex: *const c_void) -> *mut c_void {
+    if cv_tex.is_null() {
+        return core::ptr::null_mut();
+    }
+    CV_METAL_TEXTURES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(cv_tex as usize)).copied())
+        .unwrap_or(0) as *mut c_void
 }
 
 pub extern "C" fn cv_metal_texture_cache_flush(_cache: *const c_void, _opts: u64) {}
@@ -1760,15 +2059,29 @@ pub extern "C" fn cv_pixel_buffer_create_with_bytes(
 
 pub extern "C" fn vt_decompression_decode_with_handler(
     _session: *const c_void,
-    _sample_buf: *const c_void,
+    sample_buf: *const c_void,
     _decode_flags: u32,
     info_flags_out: *mut u32,
-    _output_handler: *const c_void,
+    output_handler: *const c_void,
 ) -> i32 {
     if !info_flags_out.is_null() {
         unsafe { *info_flags_out = 0 };
     }
-    -12909 // kVTVideoDecoderBadDataErr
+    let img_buf = cm_sample_buffer_get_image_buffer(sample_buf);
+    if img_buf.is_null() {
+        return -12909; // kVTVideoDecoderBadDataErr
+    }
+    if !output_handler.is_null() && is_valid_heap_ptr(output_handler) {
+        let invoke = unsafe { *((output_handler as usize + 16) as *const usize) };
+        if invoke != 0 {
+            let pts = cm_sample_buffer_get_presentation_time_stamp(sample_buf);
+            let dur = cm_sample_buffer_get_duration(sample_buf);
+            let f: extern "C" fn(*const c_void, i32, u32, *mut c_void, CMTime, CMTime) =
+                unsafe { core::mem::transmute(invoke) };
+            f(output_handler, 0, 0, img_buf, pts, dur);
+        }
+    }
+    0
 }
 
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
@@ -1972,19 +2285,19 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CMTimeRangeMake", cm_time_range_make);
     reg!("_CMTimeRangeGetEnd", cm_time_range_get_end);
     reg!("_CMTimeCopyDescription", cm_time_copy_description);
-    reg!("_CMAudioFormatDescriptionGetChannelLayout", cm_return_null);
-    reg!("_CMAudioFormatDescriptionGetStreamBasicDescription", cm_return_null);
-    reg!("_CMFormatDescriptionGetExtensions", cm_return_null);
+    reg!("_CMAudioFormatDescriptionGetChannelLayout", cm_audio_format_description_get_channel_layout);
+    reg!("_CMAudioFormatDescriptionGetStreamBasicDescription", cm_audio_format_description_get_stream_basic_description);
+    reg!("_CMFormatDescriptionGetExtensions", cm_format_description_get_extensions);
     reg!("_CMSampleBufferCallForEachSample", cm_return_zero_isize);
     reg!("_CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer", cm_sample_buffer_get_audio_buffer_list);
     reg!("_CMSampleBufferGetDuration", cm_sample_buffer_get_duration);
-    reg!("_CMSampleBufferGetNumSamples", cm_return_zero_isize);
+    reg!("_CMSampleBufferGetNumSamples", cm_sample_buffer_get_num_samples);
     reg!("_CMSampleBufferIsValid", cm_return_one_u8);
     reg!("_CMVideoFormatDescriptionGetPresentationDimensions", cm_video_format_get_presentation_dims);
     reg!("_CVMetalTextureCacheCreate", cv_metal_texture_cache_create);
     reg!("_CVMetalTextureCacheCreateTextureFromImage", cv_metal_texture_cache_create_tex);
     reg!("_CVMetalTextureCacheFlush", cv_metal_texture_cache_flush);
-    reg!("_CVMetalTextureGetTexture", cm_return_null);
+    reg!("_CVMetalTextureGetTexture", cv_metal_texture_get_texture);
     reg!("_CVPixelBufferCreateWithBytes", cv_pixel_buffer_create_with_bytes);
     reg!(
         "_VTDecompressionSessionWaitForAsynchronousFrames",

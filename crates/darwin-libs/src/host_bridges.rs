@@ -631,6 +631,205 @@ pub fn ffmpeg_available() -> bool {
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct HostMediaStreamInfo {
+    pub index: i32,
+    pub codec_type: String,
+    pub codec_name: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_secs: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostMediaDetail {
+    pub duration_secs: f64,
+    pub streams: Vec<HostMediaStreamInfo>,
+}
+
+fn parse_ffprobe_rate(s: &str) -> f64 {
+    let t = s.trim();
+    if let Some((num, den)) = t.split_once('/') {
+        let n = num.parse::<f64>().unwrap_or(0.0);
+        let d = den.parse::<f64>().unwrap_or(1.0);
+        if d > 0.0 { n / d } else { 0.0 }
+    } else {
+        t.parse::<f64>().unwrap_or(0.0)
+    }
+}
+
+/// Probe full stream metadata (audio sample rate/channels, video dimensions/fps, duration) via `ffprobe`.
+pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
+    if path.is_empty() || !std::path::Path::new(path).exists() {
+        return None;
+    }
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=index,codec_type,codec_name,sample_rate,channels,width,height,r_frame_rate,duration",
+            "-of",
+            "default=noprint_wrappers=1",
+            path,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut fmt_duration = 0.0_f64;
+    let mut streams: Vec<HostMediaStreamInfo> = Vec::new();
+    let mut cur: Option<HostMediaStreamInfo> = None;
+
+    for line in txt.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("index=") {
+            if let Some(prev) = cur.take() {
+                streams.push(prev);
+            }
+            cur = Some(HostMediaStreamInfo {
+                index: v.trim().parse::<i32>().unwrap_or(streams.len() as i32),
+                codec_type: String::new(),
+                codec_name: String::new(),
+                sample_rate: 44100,
+                channels: 2,
+                width: 0,
+                height: 0,
+                fps: 30.0,
+                duration_secs: 0.0,
+            });
+        } else if let Some(s) = cur.as_mut() {
+            if let Some(v) = line.strip_prefix("codec_type=") {
+                s.codec_type = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("codec_name=") {
+                s.codec_name = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("sample_rate=") {
+                if let Ok(sr) = v.trim().parse::<u32>() {
+                    if sr > 0 {
+                        s.sample_rate = sr;
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("channels=") {
+                if let Ok(ch) = v.trim().parse::<u32>() {
+                    if ch > 0 {
+                        s.channels = ch;
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("width=") {
+                s.width = v.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("height=") {
+                s.height = v.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("r_frame_rate=") {
+                let r = parse_ffprobe_rate(v);
+                if r > 0.0 && r.is_finite() {
+                    s.fps = r;
+                }
+            } else if let Some(v) = line.strip_prefix("duration=") {
+                let d = v.trim().parse::<f64>().unwrap_or(0.0);
+                if d.is_finite() && d > 0.0 {
+                    s.duration_secs = d;
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("duration=") {
+            let d = v.trim().parse::<f64>().unwrap_or(0.0);
+            if d.is_finite() && d > 0.0 {
+                fmt_duration = d;
+            }
+        }
+    }
+    if let Some(last) = cur.take() {
+        streams.push(last);
+    }
+    if fmt_duration <= 0.0 {
+        fmt_duration = streams
+            .iter()
+            .map(|s| s.duration_secs)
+            .fold(0.0_f64, f64::max);
+    }
+    Some(HostMediaDetail {
+        duration_secs: fmt_duration,
+        streams,
+    })
+}
+
+/// Decode audio from any media file into interleaved IEEE `f32` PCM via `ffmpeg`.
+pub fn decode_audio_pcm_f32(
+    path: &str,
+    sample_rate: u32,
+    channels: u32,
+    start_secs: f64,
+    max_secs: Option<f64>,
+) -> Option<Vec<f32>> {
+    if path.is_empty() || sample_rate == 0 || channels == 0 {
+        return None;
+    }
+    let mut args = vec!["-v".to_string(), "error".to_string()];
+    if start_secs > 0.001 && start_secs.is_finite() {
+        args.push("-ss".to_string());
+        args.push(format!("{start_secs:.3}"));
+    }
+    if let Some(dur) = max_secs {
+        if dur > 0.0 && dur.is_finite() {
+            args.push("-t".to_string());
+            args.push(format!("{dur:.3}"));
+        }
+    }
+    args.extend([
+        "-i".to_string(),
+        path.to_string(),
+        "-vn".to_string(),
+        "-f".to_string(),
+        "f32le".to_string(),
+        "-acodec".to_string(),
+        "pcm_f32le".to_string(),
+        "-ar".to_string(),
+        sample_rate.to_string(),
+        "-ac".to_string(),
+        channels.to_string(),
+        "pipe:1".to_string(),
+    ]);
+    let out = std::process::Command::new("ffmpeg").args(&args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let n = out.stdout.len() / 4;
+    let mut samples = Vec::with_capacity(n);
+    for chunk in out.stdout.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some(samples)
+}
+
+/// Spawn a live host audio output sink (`pw-play` preferred, `aplay` fallback) accepting raw `f32le` PCM on stdin.
+pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::process::Child> {
+    let sr_s = sample_rate.max(8000).to_string();
+    let ch_s = channels.clamp(1, 32).to_string();
+    if let Ok(child) = std::process::Command::new("pw-play")
+        .args(["--rate", &sr_s, "--channels", &ch_s, "--format", "f32", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Some(child);
+    }
+    std::process::Command::new("aplay")
+        .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", &sr_s, "-c", &ch_s, "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
 /// Probe media duration/streams using host `ffprobe` / `ffmpeg` (reliable across libavformat ABI versions).
 pub fn probe_media_file(path: &str) -> Option<HostMediaProbe> {
     let out = std::process::Command::new("ffprobe")

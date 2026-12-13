@@ -11,7 +11,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 // ============================================================================
@@ -1054,37 +1056,440 @@ pub extern "C" fn music_track_get_sequence(
     NO_ERR
 }
 
+#[derive(Clone)]
+struct AudioFileRecord {
+    path: String,
+    duration_secs: f64,
+    sample_rate: f64,
+    channels: u32,
+    total_frames: i64,
+    file_asbd: crate::media::AudioStreamBasicDesc,
+    client_asbd: crate::media::AudioStreamBasicDesc,
+    pcm_f32: Option<Vec<f32>>,
+    cursor_frame: usize,
+}
+
+static AUDIO_FILES: Mutex<Option<HashMap<usize, AudioFileRecord>>> = Mutex::new(None);
+static NEXT_AUDIO_FILE_ID: AtomicUsize = AtomicUsize::new(0x4146_0001);
+
+fn resolve_url_host_path(url: *const c_void) -> Option<String> {
+    if url.is_null() {
+        return None;
+    }
+    let fs_cf = crate::cf::cf_url_copy_file_system_path(url, 0);
+    let raw = crate::cf::read_cf_string(fs_cf).or_else(|| crate::cf::read_cf_url_path(url))?;
+    if !fs_cf.is_null() {
+        crate::cf::cf_release(fs_cf);
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let host = darwin_sys::vfs::translate_path_str(&raw);
+    if std::path::Path::new(&host).exists() {
+        Some(host)
+    } else if std::path::Path::new(&raw).exists() {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn build_audio_file_record(path: String) -> Option<AudioFileRecord> {
+    let detail = crate::host_bridges::probe_media_streams(&path)?;
+    let astream = detail.streams.iter().find(|s| s.codec_type == "audio")?;
+    let sr = (astream.sample_rate.max(8000)) as f64;
+    let ch = astream.channels.clamp(1, 32);
+    let dur = if astream.duration_secs > 0.0 {
+        astream.duration_secs
+    } else {
+        detail.duration_secs
+    };
+    let total_frames = (dur * sr).round() as i64;
+    let file_asbd = crate::media::AudioStreamBasicDesc {
+        sample_rate: sr,
+        format_id: u32::from_be_bytes(*b"lpcm"),
+        format_flags: (1 << 0) | (1 << 3), // float32 packed interleaved
+        bytes_per_packet: 4 * ch,
+        frames_per_packet: 1,
+        bytes_per_frame: 4 * ch,
+        channels_per_frame: ch,
+        bits_per_channel: 32,
+        reserved: 0,
+    };
+    Some(AudioFileRecord {
+        path,
+        duration_secs: dur,
+        sample_rate: sr,
+        channels: ch,
+        total_frames,
+        file_asbd,
+        client_asbd: file_asbd,
+        pcm_f32: None,
+        cursor_frame: 0,
+    })
+}
+
 pub extern "C" fn audio_file_open_url(
-    _url: *const c_void,
+    url: *const c_void,
     _perms: i8,
     _hint: u32,
     out_id: *mut *mut c_void,
 ) -> i32 {
-    if !out_id.is_null() {
-        unsafe { *out_id = core::ptr::null_mut() };
+    if out_id.is_null() {
+        return PARAM_ERR;
     }
-    -43 // fnfErr
+    unsafe { *out_id = core::ptr::null_mut() };
+    let Some(path) = resolve_url_host_path(url) else {
+        return -43; // fnfErr
+    };
+    let Some(rec) = build_audio_file_record(path) else {
+        return -195; // kAudioFileUnsupportedFileTypeError
+    };
+    let id = NEXT_AUDIO_FILE_ID.fetch_add(1, Ordering::Relaxed);
+    AUDIO_FILES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(id, rec);
+    unsafe { *out_id = id as *mut c_void };
+    NO_ERR
+}
+
+pub extern "C" fn audio_file_close(af: *const c_void) -> i32 {
+    let id = af as usize;
+    if let Some(m) = AUDIO_FILES.lock().unwrap().as_mut() {
+        m.remove(&id);
+    }
+    NO_ERR
 }
 
 pub extern "C" fn audio_file_get_property_info(
-    _af: *const c_void,
-    _prop: u32,
+    af: *const c_void,
+    prop: u32,
     out_size: *mut u32,
     out_writable: *mut u32,
 ) -> i32 {
-    if !out_size.is_null() { unsafe { *out_size = 0 }; }
-    if !out_writable.is_null() { unsafe { *out_writable = 0 }; }
-    PARAM_ERR
+    if !out_writable.is_null() {
+        unsafe { *out_writable = 0 };
+    }
+    let guard = AUDIO_FILES.lock().unwrap();
+    let Some(_rec) = guard.as_ref().and_then(|m| m.get(&(af as usize))) else {
+        if !out_size.is_null() {
+            unsafe { *out_size = 0 };
+        }
+        return PARAM_ERR;
+    };
+    let sz: u32 = match &prop.to_be_bytes() {
+        b"dfmt" => core::mem::size_of::<crate::media::AudioStreamBasicDesc>() as u32,
+        b"bcnt" | b"pcnt" | b"pdur" => 8,
+        b"chan" => 12,
+        b"mgic" => 0,
+        _ => {
+            if !out_size.is_null() {
+                unsafe { *out_size = 0 };
+            }
+            return PARAM_ERR;
+        }
+    };
+    if !out_size.is_null() {
+        unsafe { *out_size = sz };
+    }
+    NO_ERR
 }
 
 pub extern "C" fn audio_file_get_property(
-    _af: *const c_void,
-    _prop: u32,
+    af: *const c_void,
+    prop: u32,
     io_size: *mut u32,
-    _out_data: *mut c_void,
+    out_data: *mut c_void,
 ) -> i32 {
-    if !io_size.is_null() { unsafe { *io_size = 0 }; }
-    PARAM_ERR
+    let guard = AUDIO_FILES.lock().unwrap();
+    let Some(rec) = guard.as_ref().and_then(|m| m.get(&(af as usize))) else {
+        if !io_size.is_null() {
+            unsafe { *io_size = 0 };
+        }
+        return PARAM_ERR;
+    };
+    if io_size.is_null() || out_data.is_null() {
+        return PARAM_ERR;
+    }
+    let avail = unsafe { *io_size } as usize;
+    match &prop.to_be_bytes() {
+        b"dfmt" => {
+            let need = core::mem::size_of::<crate::media::AudioStreamBasicDesc>();
+            if avail < need {
+                return PARAM_ERR;
+            }
+            unsafe {
+                *(out_data as *mut crate::media::AudioStreamBasicDesc) = rec.file_asbd;
+                *io_size = need as u32;
+            }
+            NO_ERR
+        }
+        b"bcnt" => {
+            if avail < 8 {
+                return PARAM_ERR;
+            }
+            let bytes = (rec.total_frames.max(0) as u64) * (rec.channels as u64) * 4;
+            unsafe {
+                *(out_data as *mut u64) = bytes;
+                *io_size = 8;
+            }
+            NO_ERR
+        }
+        b"pcnt" => {
+            if avail < 8 {
+                return PARAM_ERR;
+            }
+            unsafe {
+                *(out_data as *mut u64) = rec.total_frames.max(0) as u64;
+                *io_size = 8;
+            }
+            NO_ERR
+        }
+        b"pdur" => {
+            if avail < 8 {
+                return PARAM_ERR;
+            }
+            unsafe {
+                *(out_data as *mut f64) = rec.duration_secs;
+                *io_size = 8;
+            }
+            NO_ERR
+        }
+        b"chan" => {
+            if avail < 12 {
+                return PARAM_ERR;
+            }
+            let tag = match rec.channels {
+                1 => (100u32 << 16) | 1,
+                2 => (101u32 << 16) | 2,
+                c => (147u32 << 16) | c,
+            };
+            unsafe {
+                *(out_data as *mut crate::media::AudioChannelLayoutHeader) =
+                    crate::media::AudioChannelLayoutHeader {
+                        channel_layout_tag: tag,
+                        channel_bitmap: 0,
+                        number_channel_descriptions: 0,
+                    };
+                *io_size = 12;
+            }
+            NO_ERR
+        }
+        _ => PARAM_ERR,
+    }
+}
+
+pub extern "C" fn ext_audio_file_open_url(url: *const c_void, out_id: *mut *mut c_void) -> i32 {
+    audio_file_open_url(url, 1, 0, out_id)
+}
+
+pub extern "C" fn ext_audio_file_wrap_audio_file_id(
+    af: *const c_void,
+    _for_writing: u8,
+    out_ext: *mut *mut c_void,
+) -> i32 {
+    if out_ext.is_null() {
+        return PARAM_ERR;
+    }
+    let Some(rec) = AUDIO_FILES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(af as usize)).cloned())
+    else {
+        unsafe { *out_ext = core::ptr::null_mut() };
+        return PARAM_ERR;
+    };
+    let id = NEXT_AUDIO_FILE_ID.fetch_add(1, Ordering::Relaxed);
+    AUDIO_FILES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(id, rec);
+    unsafe { *out_ext = id as *mut c_void };
+    NO_ERR
+}
+
+pub extern "C" fn ext_audio_file_dispose(ext: *const c_void) -> i32 {
+    audio_file_close(ext)
+}
+
+pub extern "C" fn ext_audio_file_get_property(
+    ext: *const c_void,
+    prop: u32,
+    io_size: *mut u32,
+    out_data: *mut c_void,
+) -> i32 {
+    let guard = AUDIO_FILES.lock().unwrap();
+    let Some(rec) = guard.as_ref().and_then(|m| m.get(&(ext as usize))) else {
+        return PARAM_ERR;
+    };
+    if io_size.is_null() || out_data.is_null() {
+        return PARAM_ERR;
+    }
+    let avail = unsafe { *io_size } as usize;
+    match &prop.to_be_bytes() {
+        b"ffmt" => {
+            let need = core::mem::size_of::<crate::media::AudioStreamBasicDesc>();
+            if avail < need { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut crate::media::AudioStreamBasicDesc) = rec.file_asbd;
+                *io_size = need as u32;
+            }
+            NO_ERR
+        }
+        b"cfmt" => {
+            let need = core::mem::size_of::<crate::media::AudioStreamBasicDesc>();
+            if avail < need { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut crate::media::AudioStreamBasicDesc) = rec.client_asbd;
+                *io_size = need as u32;
+            }
+            NO_ERR
+        }
+        b"#frm" => {
+            if avail < 8 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut i64) = rec.total_frames;
+                *io_size = 8;
+            }
+            NO_ERR
+        }
+        _ => {
+            drop(guard);
+            audio_file_get_property(ext, prop, io_size, out_data)
+        }
+    }
+}
+
+pub extern "C" fn ext_audio_file_set_property(
+    ext: *mut c_void,
+    prop: u32,
+    size: u32,
+    data: *const c_void,
+) -> i32 {
+    if data.is_null() {
+        return PARAM_ERR;
+    }
+    let mut guard = AUDIO_FILES.lock().unwrap();
+    let Some(rec) = guard.as_mut().and_then(|m| m.get_mut(&(ext as usize))) else {
+        return PARAM_ERR;
+    };
+    if &prop.to_be_bytes() == b"cfmt" && (size as usize) >= core::mem::size_of::<crate::media::AudioStreamBasicDesc>() {
+        let asbd = unsafe { *(data as *const crate::media::AudioStreamBasicDesc) };
+        rec.client_asbd = asbd;
+        rec.pcm_f32 = None; // Re-decode at requested client sample rate / channels on next read
+        NO_ERR
+    } else {
+        NO_ERR
+    }
+}
+
+pub extern "C" fn ext_audio_file_seek(ext: *mut c_void, frame_offset: i64) -> i32 {
+    let mut guard = AUDIO_FILES.lock().unwrap();
+    let Some(rec) = guard.as_mut().and_then(|m| m.get_mut(&(ext as usize))) else {
+        return PARAM_ERR;
+    };
+    rec.cursor_frame = frame_offset.max(0) as usize;
+    NO_ERR
+}
+
+#[repr(C)]
+struct AudioBufC {
+    m_number_channels: u32,
+    m_data_byte_size: u32,
+    m_data: *mut c_void,
+}
+
+#[repr(C)]
+struct AudioBufListC {
+    m_number_buffers: u32,
+    m_buffers: [AudioBufC; 1],
+}
+
+pub extern "C" fn ext_audio_file_read(
+    ext: *mut c_void,
+    io_num_frames: *mut u32,
+    io_data: *mut c_void,
+) -> i32 {
+    if io_num_frames.is_null() || io_data.is_null() {
+        return PARAM_ERR;
+    }
+    let req_frames = unsafe { *io_num_frames } as usize;
+    let (path, sr, ch, client_asbd, cursor, need_decode) = {
+        let guard = AUDIO_FILES.lock().unwrap();
+        let Some(rec) = guard.as_ref().and_then(|m| m.get(&(ext as usize))) else {
+            unsafe { *io_num_frames = 0 };
+            return PARAM_ERR;
+        };
+        let sr = if rec.client_asbd.sample_rate > 0.0 {
+            rec.client_asbd.sample_rate.round() as u32
+        } else {
+            rec.sample_rate.round() as u32
+        };
+        let ch = rec.client_asbd.channels_per_frame.max(1);
+        (rec.path.clone(), sr, ch, rec.client_asbd, rec.cursor_frame, rec.pcm_f32.is_none())
+    };
+    if need_decode {
+        let decoded = crate::host_bridges::decode_audio_pcm_f32(&path, sr, ch, 0.0, None).unwrap_or_default();
+        let mut guard = AUDIO_FILES.lock().unwrap();
+        if let Some(rec) = guard.as_mut().and_then(|m| m.get_mut(&(ext as usize))) {
+            rec.pcm_f32 = Some(decoded);
+        }
+    }
+    let mut guard = AUDIO_FILES.lock().unwrap();
+    let Some(rec) = guard.as_mut().and_then(|m| m.get_mut(&(ext as usize))) else {
+        unsafe { *io_num_frames = 0 };
+        return PARAM_ERR;
+    };
+    let ch_usize = ch as usize;
+    let pcm = rec.pcm_f32.as_deref().unwrap_or(&[]);
+    let total_frames = pcm.len() / ch_usize.max(1);
+    if cursor >= total_frames || req_frames == 0 {
+        unsafe { *io_num_frames = 0 };
+        return NO_ERR;
+    }
+    let avail_frames = (total_frames - cursor).min(req_frames);
+    let non_interleaved = (client_asbd.format_flags & (1 << 5)) != 0;
+    let is_float = (client_asbd.format_flags & (1 << 0)) != 0 || client_asbd.bits_per_channel == 32;
+    unsafe {
+        let abl = io_data as *mut AudioBufListC;
+        let nbufs = (*abl).m_number_buffers as usize;
+        let bufs = &raw mut (*abl).m_buffers as *mut AudioBufC;
+        if non_interleaved {
+            for b in 0..nbufs.min(ch_usize) {
+                let dst = (*bufs.add(b)).m_data as *mut f32;
+                if !dst.is_null() {
+                    for f in 0..avail_frames {
+                        *dst.add(f) = pcm[(cursor + f) * ch_usize + b];
+                    }
+                    (*bufs.add(b)).m_data_byte_size = (avail_frames * 4) as u32;
+                }
+            }
+        } else if is_float {
+            let dst = (*bufs).m_data as *mut f32;
+            if !dst.is_null() {
+                let n = avail_frames * ch_usize;
+                core::ptr::copy_nonoverlapping(pcm[cursor * ch_usize..].as_ptr(), dst, n);
+                (*bufs).m_data_byte_size = (n * 4) as u32;
+            }
+        } else {
+            // 16-bit signed integer fallback
+            let dst = (*bufs).m_data as *mut i16;
+            if !dst.is_null() {
+                for i in 0..(avail_frames * ch_usize) {
+                    let v = (pcm[cursor * ch_usize + i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    *dst.add(i) = v;
+                }
+                (*bufs).m_data_byte_size = (avail_frames * ch_usize * 2) as u32;
+            }
+        }
+        *io_num_frames = avail_frames as u32;
+    }
+    rec.cursor_frame = cursor + avail_frames;
+    NO_ERR
 }
 
 pub extern "C" fn audio_component_copy_name(
@@ -1120,21 +1525,389 @@ pub extern "C" fn audio_unit_get_parameter(
     NO_ERR
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AudioObjectPropertyAddress {
+    m_selector: u32,
+    m_scope: u32,
+    m_element: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AudioTimeStampC {
+    m_sample_time: f64,
+    m_host_time: u64,
+    m_rate_scalar: f64,
+    m_word_clock_time: u64,
+    m_smpte_time: SMPTETime,
+    m_flags: u32,
+    m_reserved: u32,
+}
+
+#[derive(Clone)]
+struct IoProcEntry {
+    dev: u32,
+    proc_ptr: usize,
+    client_data: usize,
+    running: Arc<AtomicBool>,
+}
+
+static IO_PROCS: Mutex<Option<HashMap<usize, IoProcEntry>>> = Mutex::new(None);
+static NEXT_IO_PROC_ID: AtomicUsize = AtomicUsize::new(0x494F_0001);
+
+pub extern "C" fn audio_object_has_property(
+    object_id: u32,
+    address: *const AudioObjectPropertyAddress,
+) -> u8 {
+    if address.is_null() {
+        return 0;
+    }
+    let addr = unsafe { *address };
+    let sel = addr.m_selector.to_be_bytes();
+    let ok = match (object_id, &sel) {
+        (1, b"dev#" | b"dOut" | b"sOut") => true,
+        (1.., b"lnam" | b"uid " | b"muid" | b"lmak" | b"nsrt" | b"nsr#" | b"slay" | b"sfmt" | b"fsiz" | b"saft" | b"ltnc" | b"stms" | b"livn" | b"hogm" | b"jack") => true,
+        _ => false,
+    };
+    u8::from(ok)
+}
+
+pub extern "C" fn audio_object_get_property_data_size(
+    object_id: u32,
+    address: *const AudioObjectPropertyAddress,
+    _qual_size: u32,
+    _qual_data: *const c_void,
+    out_data_size: *mut u32,
+) -> i32 {
+    if address.is_null() || out_data_size.is_null() {
+        return PARAM_ERR;
+    }
+    let addr = unsafe { *address };
+    let sz: u32 = match (object_id, &addr.m_selector.to_be_bytes()) {
+        (1, b"dev#" | b"dOut" | b"sOut") => 4,
+        (_, b"lnam" | b"uid " | b"muid" | b"lmak") => 8, // CFStringRef
+        (_, b"nsrt") => 8,                               // Float64
+        (_, b"nsr#") => 16,                              // AudioValueRange { min: f64, max: f64 }
+        (_, b"slay") => 24,                              // AudioBufferList { mNumberBuffers: 1, mBuffers[1] }
+        (_, b"sfmt") => core::mem::size_of::<crate::media::AudioStreamBasicDesc>() as u32,
+        (_, b"fsiz" | b"saft" | b"ltnc" | b"livn") => 4,
+        (_, b"stms") => 4,
+        _ => {
+            unsafe { *out_data_size = 0 };
+            return 0x7768_6f3f_u32 as i32; // kAudioHardwareUnknownPropertyError ('who?')
+        }
+    };
+    unsafe { *out_data_size = sz };
+    NO_ERR
+}
+
+pub extern "C" fn audio_object_get_property_data(
+    object_id: u32,
+    address: *const AudioObjectPropertyAddress,
+    _qual_size: u32,
+    _qual_data: *const c_void,
+    io_data_size: *mut u32,
+    out_data: *mut c_void,
+) -> i32 {
+    if address.is_null() || io_data_size.is_null() || out_data.is_null() {
+        return PARAM_ERR;
+    }
+    let addr = unsafe { *address };
+    let avail = unsafe { *io_data_size } as usize;
+    let is_input = &addr.m_scope.to_be_bytes() == b"inpt";
+    match (object_id, &addr.m_selector.to_be_bytes()) {
+        (1, b"dev#" | b"dOut" | b"sOut") => {
+            if avail < 4 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut u32) = 1; // Default device ID 1
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        (_, b"lnam") => {
+            if avail < 8 { return PARAM_ERR; }
+            let name = crate::host_bridges::list_host_audio_devices()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "macrun Audio Output".to_string());
+            let s = crate::cf::create_cf_string_from_str(&name);
+            unsafe {
+                *(out_data as *mut *mut c_void) = s;
+                *io_data_size = 8;
+            }
+            NO_ERR
+        }
+        (_, b"uid ") => {
+            if avail < 8 { return PARAM_ERR; }
+            let s = crate::cf::create_cf_string_from_str("macrun-default-audio-device");
+            unsafe {
+                *(out_data as *mut *mut c_void) = s;
+                *io_data_size = 8;
+            }
+            NO_ERR
+        }
+        (_, b"muid") => {
+            if avail < 8 { return PARAM_ERR; }
+            let s = crate::cf::create_cf_string_from_str("macrun-pipewire-alsa");
+            unsafe {
+                *(out_data as *mut *mut c_void) = s;
+                *io_data_size = 8;
+            }
+            NO_ERR
+        }
+        (_, b"lmak") => {
+            if avail < 8 { return PARAM_ERR; }
+            let s = crate::cf::create_cf_string_from_str("macrun");
+            unsafe {
+                *(out_data as *mut *mut c_void) = s;
+                *io_data_size = 8;
+            }
+            NO_ERR
+        }
+        (_, b"nsrt") => {
+            if avail < 8 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut f64) = 48000.0;
+                *io_data_size = 8;
+            }
+            NO_ERR
+        }
+        (_, b"nsr#") => {
+            if avail < 16 { return PARAM_ERR; }
+            unsafe {
+                let p = out_data as *mut f64;
+                *p = 44100.0;
+                *p.add(1) = 96000.0;
+                *io_data_size = 16;
+            }
+            NO_ERR
+        }
+        (_, b"slay") => {
+            if avail < 24 { return PARAM_ERR; }
+            unsafe {
+                let abl = out_data as *mut AudioBufListC;
+                if is_input {
+                    (*abl).m_number_buffers = 0;
+                    *io_data_size = 8;
+                } else {
+                    (*abl).m_number_buffers = 1;
+                    (*abl).m_buffers[0] = AudioBufC {
+                        m_number_channels: 2,
+                        m_data_byte_size: 0,
+                        m_data: core::ptr::null_mut(),
+                    };
+                    *io_data_size = 24;
+                }
+            }
+            NO_ERR
+        }
+        (_, b"sfmt") => {
+            let need = core::mem::size_of::<crate::media::AudioStreamBasicDesc>();
+            if avail < need { return PARAM_ERR; }
+            let asbd = crate::media::AudioStreamBasicDesc {
+                sample_rate: 48000.0,
+                format_id: u32::from_be_bytes(*b"lpcm"),
+                format_flags: (1 << 0) | (1 << 3), // float32 packed
+                bytes_per_packet: 8,
+                frames_per_packet: 1,
+                bytes_per_frame: 8,
+                channels_per_frame: 2,
+                bits_per_channel: 32,
+                reserved: 0,
+            };
+            unsafe {
+                *(out_data as *mut crate::media::AudioStreamBasicDesc) = asbd;
+                *io_data_size = need as u32;
+            }
+            NO_ERR
+        }
+        (_, b"fsiz") => {
+            if avail < 4 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut u32) = 512;
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        (_, b"saft" | b"ltnc") => {
+            if avail < 4 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut u32) = 0;
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        (_, b"livn") => {
+            if avail < 4 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut u32) = 1;
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        (_, b"stms") => {
+            if avail < 4 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut u32) = if is_input { 0 } else { 1 };
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        _ => 0x7768_6f3f_u32 as i32,
+    }
+}
+
 pub extern "C" fn audio_device_create_io_proc_id(
-    _dev: u32,
-    _proc: *const c_void,
-    _client_data: *mut c_void,
+    dev: u32,
+    proc: *const c_void,
+    client_data: *mut c_void,
     out_proc_id: *mut *mut c_void,
 ) -> i32 {
-    if !out_proc_id.is_null() {
-        unsafe { *out_proc_id = Box::into_raw(Box::new(1u64)) as *mut c_void };
+    if out_proc_id.is_null() {
+        return PARAM_ERR;
+    }
+    let id = NEXT_IO_PROC_ID.fetch_add(1, Ordering::Relaxed);
+    IO_PROCS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(
+            id,
+            IoProcEntry {
+                dev,
+                proc_ptr: proc as usize,
+                client_data: client_data as usize,
+                running: Arc::new(AtomicBool::new(false)),
+            },
+        );
+    unsafe { *out_proc_id = id as *mut c_void };
+    NO_ERR
+}
+
+pub extern "C" fn audio_device_destroy_io_proc_id(_dev: u32, proc_id: *mut c_void) -> i32 {
+    if let Some(entry) = IO_PROCS.lock().unwrap().as_mut().and_then(|m| m.remove(&(proc_id as usize))) {
+        entry.running.store(false, Ordering::Release);
     }
     NO_ERR
 }
 
-pub extern "C" fn audio_device_get_current_time(_dev: u32, out_time: *mut [u8; 64]) -> i32 {
+pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
+    let entry_opt = IO_PROCS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(proc_id as usize)).cloned());
+    let Some(entry) = entry_opt else {
+        return NO_ERR;
+    };
+    if entry.proc_ptr == 0 || entry.running.swap(true, Ordering::AcqRel) {
+        return NO_ERR;
+    }
+    let _ = std::thread::Builder::new().name("coreaudio-hal".into()).spawn(move || {
+        const FRAMES: usize = 512;
+        const CH: usize = 2;
+        const SR: u32 = 48000;
+        let mut sink = crate::host_bridges::spawn_host_audio_sink(SR, CH as u32);
+        let mut out_pcm = vec![0.0_f32; FRAMES * CH];
+        let mut sample_pos: f64 = 0.0;
+        let period = std::time::Duration::from_nanos((FRAMES as u64 * 1_000_000_000) / (SR as u64));
+        let mut next_tick = Instant::now();
+        let io_fn: extern "C" fn(
+            u32,
+            *const AudioTimeStampC,
+            *const AudioBufListC,
+            *const AudioTimeStampC,
+            *mut AudioBufListC,
+            *const AudioTimeStampC,
+            *mut c_void,
+        ) -> i32 = unsafe { core::mem::transmute(entry.proc_ptr) };
+
+        while entry.running.load(Ordering::Acquire) {
+            out_pcm.fill(0.0);
+            let now_ns = current_host_time_ns();
+            let ts = AudioTimeStampC {
+                m_sample_time: sample_pos,
+                m_host_time: now_ns,
+                m_rate_scalar: 1.0,
+                m_word_clock_time: 0,
+                m_smpte_time: SMPTETime::default(),
+                m_flags: 7,
+                m_reserved: 0,
+            };
+            let in_abl = AudioBufListC {
+                m_number_buffers: 0,
+                m_buffers: [AudioBufC {
+                    m_number_channels: 0,
+                    m_data_byte_size: 0,
+                    m_data: core::ptr::null_mut(),
+                }],
+            };
+            let mut out_abl = AudioBufListC {
+                m_number_buffers: 1,
+                m_buffers: [AudioBufC {
+                    m_number_channels: CH as u32,
+                    m_data_byte_size: (FRAMES * CH * 4) as u32,
+                    m_data: out_pcm.as_mut_ptr() as *mut c_void,
+                }],
+            };
+            let _ = io_fn(
+                entry.dev,
+                &raw const ts,
+                &raw const in_abl,
+                &raw const ts,
+                &raw mut out_abl,
+                &raw const ts,
+                entry.client_data as *mut c_void,
+            );
+            if let Some(ref mut child) = sink {
+                if let Some(ref mut stdin) = child.stdin {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(out_pcm.as_ptr() as *const u8, out_pcm.len() * 4)
+                    };
+                    if stdin.write_all(bytes).is_err() {
+                        sink = None;
+                    }
+                }
+            }
+            sample_pos += FRAMES as f64;
+            next_tick += period;
+            let now = Instant::now();
+            if next_tick > now {
+                std::thread::sleep(next_tick - now);
+            } else {
+                next_tick = now;
+            }
+        }
+        if let Some(mut child) = sink {
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    });
+    NO_ERR
+}
+
+pub extern "C" fn audio_device_stop(_dev: u32, proc_id: *mut c_void) -> i32 {
+    if let Some(entry) = IO_PROCS.lock().unwrap().as_ref().and_then(|m| m.get(&(proc_id as usize))) {
+        entry.running.store(false, Ordering::Release);
+    }
+    NO_ERR
+}
+
+pub extern "C" fn audio_device_get_current_time(_dev: u32, out_time: *mut AudioTimeStampC) -> i32 {
     if !out_time.is_null() {
-        unsafe { *out_time = [0u8; 64] };
+        unsafe {
+            *out_time = AudioTimeStampC {
+                m_sample_time: 0.0,
+                m_host_time: current_host_time_ns(),
+                m_rate_scalar: 1.0,
+                m_word_clock_time: 0,
+                m_smpte_time: SMPTETime::default(),
+                m_flags: 7,
+                m_reserved: 0,
+            };
+        }
     }
     NO_ERR
 }
@@ -1182,11 +1955,17 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 
     // AudioToolbox: AudioFile & ExtAudioFile
     reg!("_AudioFileOpenURL", audio_file_open_url);
-    reg!("_AudioFileClose", audio_return_ok);
+    reg!("_AudioFileClose", audio_file_close);
     reg!("_AudioFileGetPropertyInfo", audio_file_get_property_info);
     reg!("_AudioFileGetProperty", audio_file_get_property);
-    reg!("_ExtAudioFileSeek", audio_return_ok);
-    reg!("_ExtAudioFileWrapAudioFileID", au_create_out_ptr_arg3);
+    reg!("_ExtAudioFileOpenURL", ext_audio_file_open_url);
+    reg!("_ExtAudioFileWrapAudioFileID", ext_audio_file_wrap_audio_file_id);
+    reg!("_ExtAudioFileDispose", ext_audio_file_dispose);
+    reg!("_ExtAudioFileGetPropertyInfo", audio_file_get_property_info);
+    reg!("_ExtAudioFileGetProperty", ext_audio_file_get_property);
+    reg!("_ExtAudioFileSetProperty", ext_audio_file_set_property);
+    reg!("_ExtAudioFileSeek", ext_audio_file_seek);
+    reg!("_ExtAudioFileRead", ext_audio_file_read);
 
     // AudioToolbox: MusicSequence / MusicPlayer / MusicTrack / MusicEventIterator
     reg!("_NewMusicSequence", music_new_handle);
@@ -1241,12 +2020,17 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_AudioUnitGetParameter", audio_unit_get_parameter);
     reg!("_AudioUnitSetParameter", audio_return_ok);
 
-    // CoreAudio device IO
+    // CoreAudio HAL & device IO
+    reg!("_AudioObjectHasProperty", audio_object_has_property);
+    reg!("_AudioObjectGetPropertyDataSize", audio_object_get_property_data_size);
+    reg!("_AudioObjectGetPropertyData", audio_object_get_property_data);
+    reg!("_AudioObjectAddPropertyListener", audio_return_ok);
+    reg!("_AudioObjectRemovePropertyListener", audio_return_ok);
     reg!("_AudioDeviceCreateIOProcID", audio_device_create_io_proc_id);
-    reg!("_AudioDeviceDestroyIOProcID", audio_return_ok);
+    reg!("_AudioDeviceDestroyIOProcID", audio_device_destroy_io_proc_id);
     reg!("_AudioDeviceGetCurrentTime", audio_device_get_current_time);
-    reg!("_AudioDeviceStart", audio_return_ok);
-    reg!("_AudioDeviceStop", audio_return_ok);
+    reg!("_AudioDeviceStart", audio_device_start);
+    reg!("_AudioDeviceStop", audio_device_stop);
 }
 
 #[cfg(test)]
@@ -1303,5 +2087,89 @@ mod tests {
         assert!((secs - 3661.5).abs() < 1e-3);
 
         assert_eq!(ca_clock_dispose(clk), NO_ERR);
+    }
+
+    #[test]
+    fn coreaudio_hal_default_device_and_audio_file_read() {
+        let addr_dout = AudioObjectPropertyAddress {
+            m_selector: u32::from_be_bytes(*b"dOut"),
+            m_scope: u32::from_be_bytes(*b"glob"),
+            m_element: 0,
+        };
+        let mut dev_id: u32 = 0;
+        let mut sz: u32 = 4;
+        assert_eq!(
+            audio_object_get_property_data(
+                1,
+                &raw const addr_dout,
+                0,
+                core::ptr::null(),
+                &raw mut sz,
+                (&raw mut dev_id) as *mut c_void,
+            ),
+            NO_ERR
+        );
+        assert_eq!(dev_id, 1);
+
+        let addr_nsrt = AudioObjectPropertyAddress {
+            m_selector: u32::from_be_bytes(*b"nsrt"),
+            m_scope: u32::from_be_bytes(*b"outp"),
+            m_element: 0,
+        };
+        let mut sr: f64 = 0.0;
+        sz = 8;
+        assert_eq!(
+            audio_object_get_property_data(
+                1,
+                &raw const addr_nsrt,
+                0,
+                core::ptr::null(),
+                &raw mut sz,
+                (&raw mut sr) as *mut c_void,
+            ),
+            NO_ERR
+        );
+        assert!((sr - 48000.0).abs() < 1e-6);
+
+        let wav_path = std::env::temp_dir().join("macrun_audio_test.wav");
+        let _ = std::fs::remove_file(&wav_path);
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+                "sine=frequency=440:duration=0.1:sample_rate=44100",
+                "-ac", "2", wav_path.to_str().unwrap(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return;
+        }
+        let p_cf = crate::cf::create_cf_string_from_str(wav_path.to_str().unwrap());
+        let url = crate::cf::cf_url_create_with_file_system_path(core::ptr::null(), p_cf, 0, 0);
+        let mut af: *mut c_void = core::ptr::null_mut();
+        assert_eq!(audio_file_open_url(url, 1, 0, &raw mut af), NO_ERR);
+        assert!(!af.is_null());
+
+        let mut ext: *mut c_void = core::ptr::null_mut();
+        assert_eq!(ext_audio_file_wrap_audio_file_id(af, 0, &raw mut ext), NO_ERR);
+        assert!(!ext.is_null());
+
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let mut abl = AudioBufListC {
+            m_number_buffers: 1,
+            m_buffers: [AudioBufC {
+                m_number_channels: 2,
+                m_data_byte_size: (buf.len() * 4) as u32,
+                m_data: buf.as_mut_ptr() as *mut c_void,
+            }],
+        };
+        let mut nframes: u32 = 512;
+        assert_eq!(ext_audio_file_read(ext, &raw mut nframes, (&raw mut abl) as *mut c_void), NO_ERR);
+        assert_eq!(nframes, 512);
+        assert!(buf.iter().any(|&v| v.abs() > 0.01));
+
+        assert_eq!(ext_audio_file_dispose(ext), NO_ERR);
+        assert_eq!(audio_file_close(af), NO_ERR);
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

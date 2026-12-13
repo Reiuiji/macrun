@@ -666,37 +666,6 @@ pub extern "C" fn iokit_service_get_matching_services(
 
 static K_MISC_TOKENS: [usize; 8] = [201, 202, 203, 204, 205, 206, 207, 208];
 
-extern "C" fn audio_object_get_property_data_size(
-    _object_id: u32,
-    _address: *const c_void,
-    _qual_size: u32,
-    _qual_data: *const c_void,
-    out_data_size: *mut u32,
-) -> i32 {
-    if !out_data_size.is_null() {
-        unsafe { *out_data_size = 0 };
-    }
-    0
-}
-
-extern "C" fn audio_object_get_property_data(
-    _object_id: u32,
-    _address: *const c_void,
-    _qual_size: u32,
-    _qual_data: *const c_void,
-    io_data_size: *mut u32,
-    out_data: *mut c_void,
-) -> i32 {
-    if !io_data_size.is_null() {
-        let sz = unsafe { *io_data_size } as usize;
-        if !out_data.is_null() && sz > 0 && sz <= 4096 {
-            unsafe { core::ptr::write_bytes(out_data as *mut u8, 0, sz) };
-        }
-        unsafe { *io_data_size = 0 };
-    }
-    0
-}
-
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -792,16 +761,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_IOHIDElementGetReportID", iokit_return_zero);
     reg!("_IOHIDElementGetReportSize", iokit_return_zero);
     reg!("_IOHIDElementGetReportCount", iokit_return_zero);
-    reg!("_ExtAudioFileOpenURL", iokit_return_zero);
-    reg!("_ExtAudioFileGetProperty", iokit_return_zero);
-    reg!("_ExtAudioFileSetProperty", iokit_return_zero);
-    reg!("_ExtAudioFileRead", iokit_return_zero);
-    reg!("_ExtAudioFileDispose", iokit_return_zero);
-    reg!("_AudioObjectGetPropertyData", audio_object_get_property_data);
-    reg!("_AudioObjectGetPropertyDataSize", audio_object_get_property_data_size);
-    reg!("_AudioObjectHasProperty", iokit_return_zero);
-    reg!("_AudioObjectAddPropertyListener", iokit_return_zero);
-    reg!("_AudioObjectRemovePropertyListener", iokit_return_zero);
+    // ExtAudioFile* & AudioObject* are registered by darwin_libs::audio::register_symbols.
     reg!("_IOHIDManagerCreate", iokit_return_null);
     reg!("_IOHIDManagerOpen", iokit_return_zero);
     reg!("_IOHIDManagerClose", iokit_return_zero);

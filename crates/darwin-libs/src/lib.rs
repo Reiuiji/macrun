@@ -7,6 +7,7 @@
 
 pub mod appkit_ext;
 pub mod audio;
+pub mod avfoundation;
 pub mod car;
 pub mod cf;
 pub mod cf_ext;
