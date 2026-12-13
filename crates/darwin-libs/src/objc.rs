@@ -4305,6 +4305,7 @@ struct OutlineRowDisplay {
     armed: bool,
     flagged: bool,
     auto_load: bool,
+    has_file_targets: bool,
 }
 static OUTLINE_ROW_ITEMS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 static OUTLINE_ROW_DISPLAY: Mutex<Option<HashMap<usize, Vec<OutlineRowDisplay>>>> = Mutex::new(None);
@@ -4369,6 +4370,15 @@ fn looks_like_qlab_toolbox_rows(rows: &[OutlineRowDisplay]) -> bool {
         && rows.get(2).is_some_and(|r| r.name.contains("Mic Cue"))
 }
 
+fn looks_like_cue_lists_sidebar(rows: &[OutlineRowDisplay]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|r| {
+            r.q_type.eq_ignore_ascii_case("Cue List")
+                || r.q_type.eq_ignore_ascii_case("Cue Cart")
+                || r.name == "Main Cue List"
+        })
+}
+
 fn active_cue_list_outline() -> Option<(usize, Vec<OutlineRowDisplay>)> {
     let entries: Vec<(usize, Vec<OutlineRowDisplay>)> = OUTLINE_ROW_DISPLAY
         .lock()
@@ -4381,6 +4391,7 @@ fn active_cue_list_outline() -> Option<(usize, Vec<OutlineRowDisplay>)> {
         .filter(|(tv, rows)| {
             !rows.is_empty()
                 && !looks_like_qlab_toolbox_rows(rows)
+                && !looks_like_cue_lists_sidebar(rows)
                 && is_cue_list_outline_view(*tv)
         })
         .max_by_key(|(_, rows)| rows.len())
@@ -4395,7 +4406,11 @@ fn any_cue_list_outline_tv() -> Option<(usize, usize)> {
         .unwrap_or_default();
     entries
         .into_iter()
-        .filter(|(tv, rows)| !looks_like_qlab_toolbox_rows(rows) && is_cue_list_outline_view(*tv))
+        .filter(|(tv, rows)| {
+            !looks_like_qlab_toolbox_rows(rows)
+                && !looks_like_cue_lists_sidebar(rows)
+                && is_cue_list_outline_view(*tv)
+        })
         .max_by_key(|(_, rows)| rows.len())
         .map(|(tv, rows)| (tv, rows.len()))
 }
@@ -4483,7 +4498,70 @@ fn commit_inspector_field_to_cue(live_tv: usize, cue_ptr: usize, field: Inspecto
     }
 }
 
-#[allow(dead_code)]
+fn attach_file_target_to_cue(live_tv: usize, cue_ptr: usize, q_type: &str) {
+    if cue_ptr == 0 || !is_valid_ptr(cue_ptr) {
+        return;
+    }
+    let st = FilePanelState {
+        is_save: false,
+        title: format!("Choose {} Target File", if q_type.is_empty() { "Cue" } else { q_type }),
+        name_field: String::new(),
+        can_choose_files: true,
+        can_choose_dirs: false,
+        allows_multiple: false,
+        urls: Vec::new(),
+    };
+    let trace = std::env::var("MACRUN_TRACE_GUI").is_ok();
+    let chosen = run_linux_file_panel(&st);
+    let Some(path) = chosen.into_iter().next() else {
+        return;
+    };
+    if trace {
+        eprintln!("[macrun-gui] attach_file_target: chosen={path:?} cue=0x{cue_ptr:x}");
+    }
+    let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
+    let url = msg_send1(
+        nsurl_cls,
+        sel_register_name(c"fileURLWithPath:".as_ptr()),
+        cf::create_cf_string_from_str(&path),
+    );
+    if url.is_null() {
+        return;
+    }
+    // Create F53Alias via +[F53Alias aliasWithURL:] and attach via -[Cue setFileTarget:]
+    let alias_cls = objc_look_up_class(c"F53Alias".as_ptr()) as *mut c_void;
+    let alias_obj = if !alias_cls.is_null() {
+        let awu_sel = sel_register_name(c"aliasWithURL:".as_ptr());
+        let awu_imp = resolve_macho_imp(alias_cls, awu_sel);
+        if awu_imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                unsafe { core::mem::transmute(awu_imp) };
+            f(alias_cls, awu_sel, url)
+        } else {
+            core::ptr::null_mut()
+        }
+    } else {
+        core::ptr::null_mut()
+    };
+    if trace {
+        eprintln!("[macrun-gui] attach_file_target: alias=0x{:x} url=0x{:x}", alias_obj as usize, url as usize);
+    }
+    let target_arg = if !alias_obj.is_null() { alias_obj } else { url };
+    let sft_sel = sel_register_name(c"setFileTarget:".as_ptr());
+    let sft_imp = resolve_macho_imp(cue_ptr as *mut c_void, sft_sel);
+    if sft_imp != 0 {
+        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+            unsafe { core::mem::transmute(sft_imp) };
+        f(cue_ptr as *mut c_void, sft_sel, target_arg);
+    }
+    if trace {
+        eprintln!("[macrun-gui] attached file target {path:?} -> cue=0x{cue_ptr:x} (alias=0x{:x})", alias_obj as usize);
+    }
+    if live_tv != 0 {
+        let _ = reload_outline_view_rows(live_tv);
+    }
+}
+
 fn active_selected_cue_ptr(live_tv: usize) -> usize {
     let rows = OUTLINE_ROW_ITEMS
         .lock()
@@ -4670,8 +4748,25 @@ fn draw_qlab_cue_inspector(
         if ty + 18 < iry + irh - 4 {
             let tlw = darwin_gui::coretext::measure_text_px(11.5, "Target:");
             darwin_gui::coretext::draw_text_bgra(pixels, w, h, (mbox_x - 8 - tlw).max(mx), ty + 15, 11.5, lbl_col, "Target:");
-            let tgt = if cue.target.is_empty() { "(not applicable)" } else { cue.target.as_str() };
-            darwin_gui::coretext::draw_text_bgra(pixels, w, h, mbox_x + 2, ty + 15, 11.5, lbl_col, tgt);
+            if cue.has_file_targets || matches!(cue.q_type.as_str(), "Video" | "Audio" | "MIDI File") {
+                let btn_w = 96;
+                let path_w = (mbox_w - btn_w - 6).max(60);
+                fill_rect_bgra(pixels, w, h, mbox_x, ty, path_w, box_h, box_fill);
+                stroke_rect_bgra(pixels, w, h, mbox_x, ty, path_w, box_h, box_bdr);
+                let tgt = if cue.target.is_empty() { "(no file target)" } else { cue.target.as_str() };
+                let tcol = if cue.target.is_empty() { lbl_col } else { val_col };
+                darwin_gui::coretext::draw_text_bgra(pixels, w, h, mbox_x + 8, ty + 15, 11.5, tcol, tgt);
+                let cbx = mbox_x + path_w + 6;
+                fill_rect_bgra(pixels, w, h, cbx, ty, btn_w, box_h, [0x4A, 0x44, 0x44, 0xFF]);
+                stroke_rect_bgra(pixels, w, h, cbx, ty, btn_w, box_h, [0x6A, 0x64, 0x64, 0xFF]);
+                let blw = darwin_gui::coretext::measure_text_px(11.0, "Choose File...");
+                darwin_gui::coretext::draw_text_bgra(
+                    pixels, w, h, cbx + ((btn_w - blw) / 2).max(4), ty + 15, 11.0, val_col, "Choose File...",
+                );
+            } else {
+                let tgt = if cue.target.is_empty() { "(not applicable)" } else { cue.target.as_str() };
+                darwin_gui::coretext::draw_text_bgra(pixels, w, h, mbox_x + 2, ty + 15, 11.5, lbl_col, tgt);
+            }
         }
 
         let ny = body_y + 52;
@@ -4716,7 +4811,13 @@ fn draw_qlab_cue_inspector(
             let lw = darwin_gui::coretext::measure_text_px(11.5, label);
             darwin_gui::coretext::draw_text_bgra(pixels, w, h, cbx - 8 - lw, cy + 13, 11.5, lbl_col, label);
             fill_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, if *checked { [0xFF, 0x84, 0x0A, 0xFF] } else { box_fill });
-            stroke_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, box_bdr);
+            stroke_rect_bgra(pixels, w, h, cbx, cy + 2, 13, 13, if *checked { [0xFF, 0x9F, 0x38, 0xFF] } else { box_bdr });
+            if *checked {
+                fill_rect_bgra(pixels, w, h, cbx + 3, cy + 8, 2, 3, [0xFF, 0xFF, 0xFF, 0xFF]);
+                fill_rect_bgra(pixels, w, h, cbx + 5, cy + 10, 2, 2, [0xFF, 0xFF, 0xFF, 0xFF]);
+                fill_rect_bgra(pixels, w, h, cbx + 7, cy + 7, 2, 3, [0xFF, 0xFF, 0xFF, 0xFF]);
+                fill_rect_bgra(pixels, w, h, cbx + 9, cy + 5, 2, 3, [0xFF, 0xFF, 0xFF, 0xFF]);
+            }
         }
     }
 }
@@ -4742,7 +4843,10 @@ fn reload_outline_view_rows(tv: usize) -> bool {
                     let n = read_guest_string_prop(item, c"displayName");
                     if !n.is_empty() { n } else { read_guest_string_prop(item, c"listName") }
                 };
-                let qtype = read_guest_string_prop(item, c"qType");
+                let qtype = {
+                    let t = read_guest_string_prop(item, c"type");
+                    if !t.is_empty() { t } else { read_guest_string_prop(item, c"qType") }
+                };
                 let pre_w = read_guest_f64_prop(item, c"preWait");
                 let dur = read_guest_f64_prop(item, c"duration");
                 let post_w = read_guest_f64_prop(item, c"postWait");
@@ -4751,10 +4855,37 @@ fn reload_outline_view_rows(tv: usize) -> bool {
                 let armed = (msg_send0(item as *mut c_void, c"armed") as usize & 0xff) != 0;
                 let flagged = (msg_send0(item as *mut c_void, c"flagged") as usize & 0xff) != 0;
                 let auto_load = (msg_send0(item as *mut c_void, c"autoLoad") as usize & 0xff) != 0;
+                let hft_sel = sel_register_name(c"hasFileTargets".as_ptr());
+                let hft_imp = resolve_macho_imp(item as *mut c_void, hft_sel);
+                let has_file_targets = if hft_imp != 0 {
+                    let f: extern "C" fn(*mut c_void, *const c_char) -> u8 =
+                        unsafe { core::mem::transmute(hft_imp) };
+                    f(item as *mut c_void, hft_sel) != 0
+                } else {
+                    matches!(qtype.as_str(), "Audio" | "Video" | "MIDI File")
+                };
+                let target_str = {
+                    let t1 = read_guest_string_prop(item, c"fileTargetName");
+                    if !t1.is_empty() {
+                        t1
+                    } else {
+                        let t2 = read_guest_string_prop(item, c"lastKnownFileTargetName");
+                        if !t2.is_empty() {
+                            t2
+                        } else {
+                            let p = read_guest_string_prop(item, c"fileTargetPath");
+                            std::path::Path::new(&p)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&p)
+                                .to_string()
+                        }
+                    }
+                };
                 rows.push(OutlineRowDisplay {
                     number: if qnum.is_empty() { format!("{}", i + 1) } else { qnum },
                     name: qname,
-                    target: String::new(),
+                    target: target_str,
                     pre_wait: format_cue_time(pre_w),
                     duration: format_cue_time(dur),
                     post_wait: format_cue_time(post_w),
@@ -4765,6 +4896,7 @@ fn reload_outline_view_rows(tv: usize) -> bool {
                     armed,
                     flagged,
                     auto_load,
+                    has_file_targets,
                 });
             }
             let count = items.len();
@@ -4862,6 +4994,7 @@ fn reload_outline_view_rows(tv: usize) -> bool {
                 armed: true,
                 flagged: false,
                 auto_load: false,
+                has_file_targets: false,
             });
         }
     }
@@ -7114,8 +7247,14 @@ fn render_dirty_nib_windows() {
                                 &standby_display,
                             );
                         } else if has_cue_list && ry >= (h as i32) - 36 && c.title.contains("cue") {
-                            let approx_w = (c.title.len() as i32) * 7;
-                            let cx = ((w as i32) - approx_w) / 2;
+                            let live_status = active_cue_list_outline()
+                                .map(|(_, rows)| {
+                                    let n = rows.len();
+                                    format!("{n} {} in 1 list", if n == 1 { "cue" } else { "cues" })
+                                })
+                                .unwrap_or_else(|| c.title.clone());
+                            let tw = darwin_gui::coretext::measure_text_px(12.0, &live_status);
+                            let cx = ((w as i32) - tw) / 2;
                             darwin_gui::coretext::draw_text_bgra(
                                 &mut pixels,
                                 w,
@@ -7124,7 +7263,7 @@ fn render_dirty_nib_windows() {
                                 ry + 12,
                                 12.0,
                                 [0xC4, 0xC0, 0xC0, 0xFF],
-                                &c.title,
+                                &live_status,
                             );
                         } else {
                             let is_launcher_tab = matches!(c.title.as_str(), "Recent Workspaces" | "Templates");
@@ -7169,9 +7308,9 @@ fn render_dirty_nib_windows() {
                                         lines_out.push(cur);
                                     }
                                 }
-                                let line_h = (font_sz * 1.24).round().max(12.0) as i32;
-                                let mut ly = ry + (font_sz as i32) + 1;
-                                let max_y = (ry + rh + 6).min((h as i32) - 4);
+                                let line_h = (font_sz * 1.15).round().max(11.0) as i32;
+                                let mut ly = ry + (font_sz as i32);
+                                let max_y = (ry + rh + 14).min((h as i32) - 4);
                                 for ln in lines_out {
                                     if ly > max_y {
                                         break;
@@ -7278,7 +7417,12 @@ fn render_dirty_nib_windows() {
                     } else {
                         ry
                     };
-                    if has_cue_list && !is_go && ry >= 130 && ry <= 280 && c.title.is_empty() && rw <= 40 && rh <= 28 {
+                    if has_cue_list
+                        && !is_go
+                        && (c.class_name == "CueRowButton"
+                            || c.class_name == "CueRowDisclosureButton"
+                            || (ry >= 150 && ry <= 380 && rw <= 44 && rh <= 32))
+                    {
                         continue;
                     }
                     if is_go {
@@ -7371,7 +7515,18 @@ fn render_dirty_nib_windows() {
                     } else {
                         ""
                     };
-                    let car_btn_img = if !is_go && !drew_panel_icon {
+                    let is_checkbox_btn = !is_go
+                        && !c.bordered
+                        && !has_cue_list
+                        && rw >= 80
+                        && rh <= 28
+                        && !icon_label.is_empty()
+                        && !icon_label.contains("Check for Updates")
+                        && !icon_label.contains("Documentation")
+                        && !icon_label.contains("Tutorials")
+                        && !icon_label.contains("Support")
+                        && !icon_label.contains("->");
+                    let car_btn_img = if !is_go && !drew_panel_icon && !is_checkbox_btn {
                         lookup_car_image(&c.image_name).or_else(|| {
                             if is_cue_toolbar_btn && !icon_label.is_empty() {
                                 let mapped = match icon_label {
@@ -7581,8 +7736,38 @@ fn render_dirty_nib_windows() {
                                 // White playhead triangle at far left of selected row
                                 fill_rect_bgra(&mut pixels, w, h, 2, row_y + 6, 4, 12, [0xFF, 0xFF, 0xFF, 0xFF]);
                             }
+                            let row_icon_key = if !orow.q_type.is_empty() {
+                                match orow.q_type.as_str() {
+                                    "MIDI File" => "midi-file",
+                                    "GoTo" => "goto",
+                                    other => other,
+                                }
+                            } else if orow.is_group {
+                                "Group"
+                            } else {
+                                ""
+                            };
+                            if !row_icon_key.is_empty() {
+                                if let Some(img) = lookup_car_image(row_icon_key) {
+                                    let iw = (img.width as i32 / if img.scale >= 200 { 2 } else { 1 }).clamp(12, 16);
+                                    let ih = (img.height as i32 / if img.scale >= 200 { 2 } else { 1 }).clamp(12, 16);
+                                    darwin_gui::coregraphics::blit_bgra_scaled_alpha(
+                                        &mut pixels,
+                                        w,
+                                        h,
+                                        36 - iw / 2,
+                                        row_y + (rh_clip - ih) / 2,
+                                        iw,
+                                        ih,
+                                        &img.bgra,
+                                        img.width,
+                                        img.height,
+                                    );
+                                } else {
+                                    draw_cue_toolbar_icon(&mut pixels, w, h, 36, row_y + 12, tcol, orow.q_type.as_str());
+                                }
+                            }
                             if orow.is_group {
-                                draw_cue_toolbar_icon(&mut pixels, w, h, 36, row_y + 12, tcol, "Group");
                                 stroke_rect_bgra(&mut pixels, w, h, 130, row_y + 2, 348, rh_clip - 4, [0x38, 0xA8, 0x38, 0xFF]);
                             }
                             darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 68, row_y + 17, 12.5, tcol, &orow.number);
@@ -7593,7 +7778,14 @@ fn render_dirty_nib_windows() {
                             };
                             darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 140, row_y + 17, 12.5, tcol, nm);
                             if !orow.target.is_empty() {
-                                darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 490, row_y + 17, 12.0, dim_col, &orow.target);
+                                let tgt_disp: String = if orow.target.chars().count() > 9 {
+                                    let mut t: String = orow.target.chars().take(8).collect();
+                                    t.push('…');
+                                    t
+                                } else {
+                                    orow.target.clone()
+                                };
+                                darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 490, row_y + 17, 11.5, dim_col, &tgt_disp);
                             }
                             darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 558, row_y + 17, 12.0, dim_col, &orow.pre_wait);
                             darwin_gui::coretext::draw_text_bgra(&mut pixels, w, h, 656, row_y + 17, 12.0, tcol, &orow.duration);
@@ -7621,26 +7813,9 @@ fn render_dirty_nib_windows() {
                     if dragging { [0xFF, 0xFF, 0xFF, 0xFF] } else { [0xCC, 0xC8, 0xC8, 0xFF] },
                 );
 
-                // Only draw fallback Rust Inspector if guest InspectorController has NOT populated real inspector subviews
-                let guest_has_inspector = controls.iter().any(|c| {
-                    c.class_name == "InspectorContainerView"
-                        && VIEW_SUBVIEWS
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|m| m.get(&c.view))
-                            .is_some_and(|subs| {
-                                subs.iter().any(|s| {
-                                    !VIEW_HIDDEN.lock().unwrap().as_ref().and_then(|hm| hm.get(s).copied()).unwrap_or(false)
-                                        && NIB_VIEW_META
-                                            .lock()
-                                            .unwrap()
-                                            .as_ref()
-                                            .and_then(|mm| mm.get(s))
-                                            .is_some_and(|md| !md.class_name.contains("TabBarView") && !md.title.contains("No Cue"))
-                                })
-                            })
-                });
+                // Fallback Rust Inspector is active whenever QLab's InspectorContainerView still only shows "No Cue Selected".
+                let guest_has_inspector = !controls.iter().any(|c| c.title == "No Cue Selected")
+                    && controls.iter().any(|c| c.class_name == "InspectorContainerView");
                 if !guest_has_inspector {
                     let iry = split_y + 5;
                     let irh = ((h as i32) - 34 - iry).max(48);
@@ -9300,6 +9475,9 @@ pub fn pump_x11_events() -> usize {
                         sync_view_subtree_gl_rects(v);
                         invoke_window_delegate_sel(nswin, c"windowDidResize:");
                     }
+                    if let Some(m) = WORKSPACE_SPLIT_Y.lock().unwrap().as_mut() {
+                        m.remove(&nswin);
+                    }
                     post_ns_notification("NSWindowDidResizeNotification", nswin as *mut c_void);
                     mark_window_dirty(nswin);
                 }
@@ -9364,7 +9542,144 @@ pub fn pump_x11_events() -> usize {
                         mark_window_dirty(nswin);
                         continue;
                     }
-                    // Forward clicks directly to live Cocoa views / guest responders unless a fallback inspector is active.
+                    // When the fallback Rust Cue Inspector is rendered (guest InspectorController has not populated pane views),
+                    // handle clicks on Inspector tabs, 'Choose File...' target picker, fields, Continue mode, and checkboxes.
+                    let guest_has_insp = {
+                        let ctrls = collect_live_controls_for_window(nswin, frame.size.width, frame.size.height);
+                        !ctrls.iter().any(|c| c.title == "No Cue Selected")
+                            && ctrls.iter().any(|c| c.class_name == "InspectorContainerView")
+                    };
+                    if !guest_has_insp {
+                        if let Some((live_tv, rows)) = active_cue_list_outline() {
+                            let split_y = WORKSPACE_SPLIT_Y
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|m| m.get(&nswin).copied())
+                                .unwrap_or_else(|| ((frame.size.height as i32) * 55 / 100).clamp(180, (frame.size.height as i32 - 120).max(200)));
+                            let iry = split_y + 5;
+                            let body_y = iry + 26 + 10;
+                            let irw = frame.size.width as i32;
+                            let irh = ((frame.size.height as i32) - 34 - iry).max(48);
+                            let mx = 216;
+                            let mw = (irw - 398).max(160);
+                            if y >= iry && y <= iry + 26 {
+                                let mut tx = 6;
+                                for tidx in 0..4usize {
+                                    if x >= tx && x <= tx + 66 {
+                                        INSPECTOR_ACTIVE_TAB.store(tidx, Ordering::Relaxed);
+                                        *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
+                                        mark_window_dirty(nswin);
+                                        break;
+                                    }
+                                    tx += 70;
+                                }
+                                continue;
+                            }
+                            let active_tab = INSPECTOR_ACTIVE_TAB.load(Ordering::Relaxed).min(3);
+                            let sr_tmp = TABLE_SELECTED_ROW
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|sm| sm.get(&live_tv).copied())
+                                .filter(|&r| r >= 0 && (r as usize) < rows.len())
+                                .unwrap_or((rows.len() - 1) as isize) as usize;
+                            let cue_ptr_tmp = active_selected_cue_ptr(live_tv);
+                            if active_tab == 0 && cue_ptr_tmp != 0 && is_valid_ptr(cue_ptr_tmp) {
+                                // Target 'Choose File...' button (Audio / Video / MIDI File cues)
+                                let row_ref = rows.get(sr_tmp);
+                                let supports_file = row_ref.is_some_and(|r| {
+                                    r.has_file_targets || matches!(r.q_type.as_str(), "Video" | "Audio" | "MIDI File")
+                                });
+                                let ty = body_y + 26;
+                                let mbox_x = mx + 46;
+                                let mbox_w = mw - 46;
+                                if supports_file && y >= ty && y <= ty + 24 && x >= mbox_x && x <= mbox_x + mbox_w {
+                                    let qt = row_ref.map(|r| r.q_type.clone()).unwrap_or_default();
+                                    attach_file_target_to_cue(live_tv, cue_ptr_tmp, &qt);
+                                    mark_window_dirty(nswin);
+                                    continue;
+                                }
+                                // Continue mode popup
+                                if y >= body_y + 104 && y <= body_y + 128 && x >= 78 && x <= 198 {
+                                    let next_mode = (row_ref.map(|c| c.continue_mode).unwrap_or(0) + 1) % 3;
+                                    let sel = sel_register_name(c"setContinueMode:".as_ptr());
+                                    let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                    if imp != 0 {
+                                        let f: extern "C" fn(*mut c_void, *const c_char, usize) =
+                                            unsafe { core::mem::transmute(imp) };
+                                        f(cue_ptr_tmp as *mut c_void, sel, next_mode);
+                                    }
+                                    let _ = reload_outline_view_rows(live_tv);
+                                    mark_window_dirty(nswin);
+                                    continue;
+                                }
+                                // Checkboxes (Flagged, Auto-load, Armed)
+                                let cbx = irw - 28;
+                                if x >= cbx - 6 && x <= cbx + 18 {
+                                    let mut handled_cb = false;
+                                    if y >= body_y + 24 && y <= body_y + 44 {
+                                        let nv = !row_ref.map(|c| c.flagged).unwrap_or(false);
+                                        let sel = sel_register_name(c"setFlagged:".as_ptr());
+                                        let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                        if imp != 0 {
+                                            let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
+                                            f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
+                                        }
+                                        handled_cb = true;
+                                    } else if y >= body_y + 48 && y <= body_y + 68 {
+                                        let nv = !row_ref.map(|c| c.auto_load).unwrap_or(false);
+                                        let sel = sel_register_name(c"setAutoLoad:".as_ptr());
+                                        let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                        if imp != 0 {
+                                            let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
+                                            f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
+                                        }
+                                        handled_cb = true;
+                                    } else if y >= body_y + 72 && y <= body_y + 92 {
+                                        let nv = !row_ref.map(|c| c.armed).unwrap_or(true);
+                                        let sel = sel_register_name(c"setArmed:".as_ptr());
+                                        let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
+                                        if imp != 0 {
+                                            let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
+                                            f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
+                                        }
+                                        handled_cb = true;
+                                    }
+                                    if handled_cb {
+                                        let _ = reload_outline_view_rows(live_tv);
+                                        mark_window_dirty(nswin);
+                                        continue;
+                                    }
+                                }
+                                let hit_field: Option<(InspectorField, String)> = if y >= body_y && y <= body_y + 22 && x >= mbox_x && x <= mbox_x + mbox_w {
+                                    let cur = row_ref.map(|c| c.name.as_str()).unwrap_or("");
+                                    let init = if cur.starts_with("(Untitled") { String::new() } else { cur.to_string() };
+                                    Some((InspectorField::Name, init))
+                                } else if y >= body_y && y <= body_y + 22 && x >= 78 && x <= 198 {
+                                    Some((InspectorField::Number, row_ref.map(|c| c.number.clone()).unwrap_or_default()))
+                                } else if y >= body_y + 26 && y <= body_y + 48 && x >= 78 && x <= 198 {
+                                    Some((InspectorField::Duration, row_ref.map(|c| c.duration.clone()).unwrap_or_default()))
+                                } else if y >= body_y + 52 && y <= body_y + 74 && x >= 78 && x <= 198 {
+                                    Some((InspectorField::PreWait, row_ref.map(|c| c.pre_wait.clone()).unwrap_or_default()))
+                                } else if y >= body_y + 78 && y <= body_y + 100 && x >= 78 && x <= 198 {
+                                    Some((InspectorField::PostWait, row_ref.map(|c| c.post_wait.clone()).unwrap_or_default()))
+                                } else if y >= body_y + 52 && y <= (iry + irh - 8) && x >= mbox_x && x <= mbox_x + mbox_w {
+                                    let cur_notes = read_guest_string_prop(cue_ptr_tmp, c"notes");
+                                    Some((InspectorField::Notes, cur_notes))
+                                } else {
+                                    None
+                                };
+                                if let Some((fld, init_val)) = hit_field {
+                                    *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = Some((nswin, live_tv, cue_ptr_tmp, fld, init_val));
+                                    mark_window_dirty(nswin);
+                                    continue;
+                                } else if INSPECTOR_ACTIVE_FIELD.lock().unwrap().take().is_some() {
+                                    mark_window_dirty(nswin);
+                                }
+                            }
+                        }
+                    }
                 }
                 let mut target = hit_test_guest_view(nswin, x as f64, cocoa_y, sel).or_else(|| view_for_window(nswin));
                 if button == 3 {
@@ -16496,7 +16811,7 @@ pub extern "C" fn objc_msg_send_builtin(
                 objc_alloc((&raw const OBJC_CLASS_NSTHREAD) as *mut c_void)
             }
         }
-        "isEqual:" | "isEqualTo:" => {
+        "isEqual:" | "isEqualTo:" | "isEqualToData:" | "isEqualToURL:" => {
             let eq = if self_obj == a1 {
                 1usize
             } else if let (Some(a), Some(b)) = (

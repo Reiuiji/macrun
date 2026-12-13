@@ -1634,8 +1634,26 @@ pub extern "C" fn cf_equal(a: *const c_void, b: *const c_void) -> u8 {
     if a == b {
         return 1;
     }
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
     if let (Some(sa), Some(sb)) = (read_cf_string(a), read_cf_string(b)) {
-        return if sa == sb { 1 } else { 0 };
+        return u8::from(sa == sb);
+    }
+    if let (Some(da), Some(db)) = (read_cf_data_bytes(a), read_cf_data_bytes(b)) {
+        return u8::from(da == db);
+    }
+    if let (Some(ua), Some(ub)) = (read_cf_url_path(a), read_cf_url_path(b)) {
+        return u8::from(ua == ub);
+    }
+    if cf_get_type_id(a) == cf_number_get_type_id() && cf_get_type_id(b) == cf_number_get_type_id() {
+        let mut fa: f64 = 0.0;
+        let mut fb: f64 = 0.0;
+        if cf_number_get_value(a, 6, (&raw mut fa) as *mut c_void) != 0
+            && cf_number_get_value(b, 6, (&raw mut fb) as *mut c_void) != 0
+        {
+            return u8::from(fa == fb);
+        }
     }
     0
 }
