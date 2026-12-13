@@ -2213,11 +2213,24 @@ pub fn pump_runloop_for(rl: usize) -> usize {
     pump_runloop_inner(rl)
 }
 
+static MAIN_THREAD_DRAIN_HOOK: OnceLock<fn() -> usize> = OnceLock::new();
+
+pub fn register_main_thread_drain_hook(hook: fn() -> usize) {
+    let _ = MAIN_THREAD_DRAIN_HOOK.set(hook);
+}
+
+pub fn wake_main_runloop() {
+    cf_run_loop_wake_up(cf_run_loop_get_main());
+}
+
 /// Fire signaled `CFRunLoopSource`s, due `CFRunLoopTimer`s, and ready `CFSocket`s owned by `rl` without firing observers.
 fn pump_runloop_inner(rl: usize) -> usize {
     let mut fired = 0usize;
 
     if rl == cf_run_loop_get_main() as usize {
+        if let Some(hook) = MAIN_THREAD_DRAIN_HOOK.get() {
+            fired += hook();
+        }
         fired += crate::dispatch::drain_main_queue();
     }
 

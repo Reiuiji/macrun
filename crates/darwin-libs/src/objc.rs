@@ -4476,6 +4476,7 @@ fn commit_inspector_field_to_cue(live_tv: usize, cue_ptr: usize, field: Inspecto
     }
 }
 
+#[allow(dead_code)]
 fn active_selected_cue_ptr(live_tv: usize) -> usize {
     let rows = OUTLINE_ROW_ITEMS
         .lock()
@@ -6564,9 +6565,9 @@ fn render_dirty_nib_windows() {
                         None
                     };
                     let (prx, pry, prw, prh) = if has_cue_list && c.class_name == "CueListHeaderView" {
-                        (0, ry.max(108), w as i32, rh.max(24))
+                        (0, ry, w as i32, rh.max(24))
                     } else if has_cue_list && c.class_name == "CueListOutlineView" {
-                        let top = ry.max(132);
+                        let top = ry;
                         let bot = custom_split_y.unwrap_or_else(|| (ry + rh).max(top + 60));
                         (rx, top, rw, (bot - top).max(36))
                     } else if has_cue_list && c.class_name == "InspectorContainerView" && rw >= 200 {
@@ -7533,8 +7534,7 @@ fn render_dirty_nib_windows() {
                             .find(|c| c.class_name == "CueListHeaderView")
                             .map(|c| (h as f64 - c.y).round() as i32)
                     })
-                    .unwrap_or(185)
-                    .max(132);
+                    .unwrap_or(185);
                 let split_y = WORKSPACE_SPLIT_Y
                     .lock()
                     .unwrap()
@@ -7614,12 +7614,33 @@ fn render_dirty_nib_windows() {
                     if dragging { [0xFF, 0xFF, 0xFF, 0xFF] } else { [0xCC, 0xC8, 0xC8, 0xFF] },
                 );
 
-                // Redraw Cue Inspector cleanly on top of InspectorContainerView
-                let iry = split_y + 5;
-                let irh = ((h as i32) - 34 - iry).max(48);
-                fill_rect_bgra(&mut pixels, w, h, 0, iry, w as i32, irh, [0x2A, 0x27, 0x27, 0xFF]);
-                if let Some(sel_cue) = rows.get(sel_row) {
-                    draw_qlab_cue_inspector(&mut pixels, w, h, 0, iry, w as i32, irh, sel_cue);
+                // Only draw fallback Rust Inspector if guest InspectorController has NOT populated real inspector subviews
+                let guest_has_inspector = controls.iter().any(|c| {
+                    c.class_name == "InspectorContainerView"
+                        && VIEW_SUBVIEWS
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&c.view))
+                            .is_some_and(|subs| {
+                                subs.iter().any(|s| {
+                                    !VIEW_HIDDEN.lock().unwrap().as_ref().and_then(|hm| hm.get(s).copied()).unwrap_or(false)
+                                        && NIB_VIEW_META
+                                            .lock()
+                                            .unwrap()
+                                            .as_ref()
+                                            .and_then(|mm| mm.get(s))
+                                            .is_some_and(|md| !md.class_name.contains("TabBarView") && !md.title.contains("No Cue"))
+                                })
+                            })
+                });
+                if !guest_has_inspector {
+                    let iry = split_y + 5;
+                    let irh = ((h as i32) - 34 - iry).max(48);
+                    fill_rect_bgra(&mut pixels, w, h, 0, iry, w as i32, irh, [0x2A, 0x27, 0x27, 0xFF]);
+                    if let Some(sel_cue) = rows.get(sel_row) {
+                        draw_qlab_cue_inspector(&mut pixels, w, h, 0, iry, w as i32, irh, sel_cue);
+                    }
                 }
             }
         }
@@ -7749,24 +7770,16 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
         m.remove(&nswin);
     }
 
-    // 2. Check Button / SegmentedControl / PopUpButton / Checkbox
-    let has_cue_list = controls.iter().any(|c| c.class_name == "CueListOutlineView");
+    // 2. Check Button / SegmentedControl / PopUpButton / Checkbox using exact laid-out control bounds
     if let Some(btn) = controls
         .iter()
         .rev()
         .find(|c| {
-            let cy_top = h - (c.y + c.h);
-            let is_cue_bar = has_cue_list && cy_top >= 56.0 && cy_top <= 98.0 && !c.class_name.contains("GoButton");
-            let (hit_y_lo, hit_y_hi) = if is_cue_bar {
-                (h - 98.0, h - 74.0)
-            } else {
-                (c.y, c.y + c.h)
-            };
             c.kind == crate::nib::NibViewKind::Button
                 && x >= c.x
                 && x <= c.x + c.w
-                && cocoa_y >= hit_y_lo
-                && cocoa_y <= hit_y_hi
+                && cocoa_y >= c.y
+                && cocoa_y <= c.y + c.h
         })
         .cloned()
     {
@@ -7899,11 +7912,6 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
 
     // 3. Check NSTableView / NSOutlineView row click -> select row + notify delegate
     let click_y = h - cocoa_y;
-    let custom_sy = WORKSPACE_SPLIT_Y
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&nswin).copied());
     if let Some(tbl) = controls
         .iter()
         .rev()
@@ -7916,19 +7924,14 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
             if !is_tbl {
                 return false;
             }
-            if c.class_name == "CueListOutlineView" {
-                let top = 132.0;
-                let bot = custom_sy.map(|sy| sy as f64).unwrap_or_else(|| (h - c.y).max(top + 60.0));
-                x >= 0.0 && x <= w && click_y >= top && click_y <= bot
-            } else {
-                x >= c.x && x <= c.x + c.w && cocoa_y >= c.y && cocoa_y <= c.y + c.h
-            }
+            x >= c.x && x <= c.x + c.w && cocoa_y >= c.y && cocoa_y <= c.y + c.h
         })
         .cloned()
     {
         let hdr_h = if tbl.columns.iter().any(|(t, _)| !t.is_empty()) { 22.0 } else { 0.0 };
+        let tbl_top = h - (tbl.y + tbl.h);
         let offset_from_top = if tbl.class_name == "CueListOutlineView" {
-            click_y - (132.0 + hdr_h)
+            click_y - tbl_top
         } else {
             (tbl.y + tbl.h - hdr_h) - cocoa_y
         };
@@ -8077,8 +8080,22 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                         }
                     }
                 }
+                WINDOW_FIRST_RESPONDER
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(nswin, target_tv);
                 notify_table_selection_changed(target_tv, is_outline);
                 dispatch_control_action(tbl.action, tbl.target, target_tv);
+                // Also notify guest mouseUp: if implemented (e.g. CueListOutlineView refreshInspectorControllerWithCurrentlySelectedCues)
+                let mu_sel = sel_register_name(c"mouseUp:".as_ptr());
+                let mu_imp = resolve_macho_imp(target_tv as *mut c_void, mu_sel);
+                if mu_imp != 0 {
+                    let ev_ptr = CURRENT_EVENT.load(Ordering::Acquire) as *mut c_void;
+                    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                        unsafe { core::mem::transmute(mu_imp) };
+                    f(target_tv as *mut c_void, mu_sel, ev_ptr);
+                }
                 mark_window_dirty(nswin);
                 return true;
             }
@@ -9037,7 +9054,54 @@ fn take_autoclick_events() -> Vec<darwin_gui::x11_backend::X11Event> {
     ]
 }
 
+type MainSelectorJob = (
+    usize,
+    usize,
+    usize,
+    Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+);
+static MAIN_THREAD_SELECTOR_QUEUE: Mutex<std::collections::VecDeque<MainSelectorJob>> =
+    Mutex::new(std::collections::VecDeque::new());
+static MAIN_THREAD_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+
+pub fn drain_main_thread_selectors() -> usize {
+    let mut fired = 0usize;
+    loop {
+        let job = MAIN_THREAD_SELECTOR_QUEUE.lock().unwrap().pop_front();
+        let Some((target, sel_ptr, arg, done_pair)) = job else {
+            break;
+        };
+        if target != 0 && sel_ptr != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+            let _ = f(target as *mut c_void, sel_ptr as *const c_char, arg as *mut c_void);
+            fired += 1;
+        }
+        if target != 0 && is_valid_ptr(target) {
+            objc_release(target as *mut c_void);
+        }
+        if arg != 0 && is_valid_ptr(arg) {
+            objc_release(arg as *mut c_void);
+        }
+        if let Some(pair) = done_pair {
+            let (lock, cv) = &*pair;
+            let mut g = lock.lock().unwrap();
+            *g = true;
+            cv.notify_all();
+        }
+    }
+    fired
+}
+
+pub fn ensure_main_thread_selector_hook() {
+    MAIN_THREAD_HOOK_ONCE.call_once(|| {
+        cf::register_main_thread_drain_hook(drain_main_thread_selectors);
+    });
+}
+
 pub fn pump_x11_events() -> usize {
+    ensure_main_thread_selector_hook();
+    let _ = drain_main_thread_selectors();
     let mut events = darwin_gui::x11_backend::pump_events();
     events.extend(take_autoclick_events());
     let count = events.len();
@@ -9293,134 +9357,7 @@ pub fn pump_x11_events() -> usize {
                         mark_window_dirty(nswin);
                         continue;
                     }
-                    // Check click on QLab Cue Inspector editable boxes (Name, Number, Duration, Pre-Wait, Post-Wait, Notes)
-                    if let Some((live_tv, rows)) = active_cue_list_outline() {
-                        let split_y = WORKSPACE_SPLIT_Y
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|m| m.get(&nswin).copied())
-                            .unwrap_or_else(|| ((frame.size.height as i32) * 45 / 100).clamp(180, (frame.size.height as i32 - 120).max(200)));
-                        let iry = split_y + 5;
-                        let body_y = iry + 26 + 10;
-                        let irw = frame.size.width as i32;
-                        let irh = ((frame.size.height as i32) - 34 - iry).max(48);
-                        let mx = 216;
-                        let mw = (irw - 398).max(160);
-                        // 1) Inspector tab clicks (Basics | Triggers | Mode | Timeline)
-                        if y >= iry && y <= iry + 26 {
-                            let mut tx = 6;
-                            for tidx in 0..4usize {
-                                if x >= tx && x <= tx + 66 {
-                                    INSPECTOR_ACTIVE_TAB.store(tidx, Ordering::Relaxed);
-                                    *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
-                                    mark_window_dirty(nswin);
-                                    break;
-                                }
-                                tx += 70;
-                            }
-                            continue;
-                        }
-                        let active_tab = INSPECTOR_ACTIVE_TAB.load(Ordering::Relaxed).min(3);
-                        let sr_tmp = TABLE_SELECTED_ROW
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|sm| sm.get(&live_tv).copied())
-                            .filter(|&r| r >= 0 && (r as usize) < rows.len())
-                            .unwrap_or((rows.len() - 1) as isize) as usize;
-                        let cue_ptr_tmp = active_selected_cue_ptr(live_tv);
-                        if active_tab == 0 && cue_ptr_tmp != 0 && is_valid_ptr(cue_ptr_tmp) {
-                            // 2) Continue popup selector click -> cycles Do not continue -> Auto-continue -> Auto-follow
-                            if y >= body_y + 104 && y <= body_y + 128 && x >= 78 && x <= 198 {
-                                let next_mode = (rows.get(sr_tmp).map(|c| c.continue_mode).unwrap_or(0) + 1) % 3;
-                                let sel = sel_register_name(c"setContinueMode:".as_ptr());
-                                let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
-                                if imp != 0 {
-                                    let f: extern "C" fn(*mut c_void, *const c_char, usize) =
-                                        unsafe { core::mem::transmute(imp) };
-                                    f(cue_ptr_tmp as *mut c_void, sel, next_mode);
-                                }
-                                let _ = reload_outline_view_rows(live_tv);
-                                mark_window_dirty(nswin);
-                                continue;
-                            }
-                            // 3) Checkboxes (Flagged, Auto-load, Armed)
-                            let cbx = irw - 28;
-                            if x >= cbx - 6 && x <= cbx + 18 {
-                                let mut handled_cb = false;
-                                if y >= body_y + 24 && y <= body_y + 44 {
-                                    let nv = !rows.get(sr_tmp).map(|c| c.flagged).unwrap_or(false);
-                                    let sel = sel_register_name(c"setFlagged:".as_ptr());
-                                    let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
-                                    if imp != 0 {
-                                        let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
-                                        f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
-                                    }
-                                    handled_cb = true;
-                                } else if y >= body_y + 48 && y <= body_y + 68 {
-                                    let nv = !rows.get(sr_tmp).map(|c| c.auto_load).unwrap_or(false);
-                                    let sel = sel_register_name(c"setAutoLoad:".as_ptr());
-                                    let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
-                                    if imp != 0 {
-                                        let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
-                                        f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
-                                    }
-                                    handled_cb = true;
-                                } else if y >= body_y + 72 && y <= body_y + 92 {
-                                    let nv = !rows.get(sr_tmp).map(|c| c.armed).unwrap_or(true);
-                                    let sel = sel_register_name(c"setArmed:".as_ptr());
-                                    let imp = resolve_macho_imp(cue_ptr_tmp as *mut c_void, sel);
-                                    if imp != 0 {
-                                        let f: extern "C" fn(*mut c_void, *const c_char, u8) = unsafe { core::mem::transmute(imp) };
-                                        f(cue_ptr_tmp as *mut c_void, sel, nv as u8);
-                                    }
-                                    handled_cb = true;
-                                }
-                                if handled_cb {
-                                    let _ = reload_outline_view_rows(live_tv);
-                                    mark_window_dirty(nswin);
-                                    continue;
-                                }
-                            }
-                        }
-                        let sr = TABLE_SELECTED_ROW
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|sm| sm.get(&live_tv).copied())
-                            .filter(|&r| r >= 0 && (r as usize) < rows.len())
-                            .unwrap_or((rows.len() - 1) as isize) as usize;
-                        let cue = rows.get(sr);
-                        let cue_ptr = active_selected_cue_ptr(live_tv);
-                        let hit_field: Option<(InspectorField, String)> = if active_tab != 0 {
-                            None
-                        } else if y >= body_y && y <= body_y + 22 && x >= mx + 46 && x <= mx + mw {
-                            let cur = cue.map(|c| c.name.as_str()).unwrap_or("");
-                            let init = if cur.starts_with("(Untitled") { String::new() } else { cur.to_string() };
-                            Some((InspectorField::Name, init))
-                        } else if y >= body_y && y <= body_y + 22 && x >= 78 && x <= 198 {
-                            Some((InspectorField::Number, cue.map(|c| c.number.clone()).unwrap_or_default()))
-                        } else if y >= body_y + 26 && y <= body_y + 48 && x >= 78 && x <= 198 {
-                            Some((InspectorField::Duration, cue.map(|c| c.duration.clone()).unwrap_or_default()))
-                        } else if y >= body_y + 52 && y <= body_y + 74 && x >= 78 && x <= 198 {
-                            Some((InspectorField::PreWait, cue.map(|c| c.pre_wait.clone()).unwrap_or_default()))
-                        } else if y >= body_y + 78 && y <= body_y + 100 && x >= 78 && x <= 198 {
-                            Some((InspectorField::PostWait, cue.map(|c| c.post_wait.clone()).unwrap_or_default()))
-                        } else if y >= body_y + 52 && y <= (iry + irh - 8) && x >= mx + 46 && x <= mx + mw {
-                            let cur_notes = read_guest_string_prop(cue_ptr, c"notes");
-                            Some((InspectorField::Notes, cur_notes))
-                        } else {
-                            None
-                        };
-                        if let Some((fld, init_val)) = hit_field {
-                            *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = Some((nswin, live_tv, cue_ptr, fld, init_val));
-                            mark_window_dirty(nswin);
-                            continue;
-                        } else if INSPECTOR_ACTIVE_FIELD.lock().unwrap().take().is_some() {
-                            mark_window_dirty(nswin);
-                        }
-                    }
+                    // Forward clicks directly to live Cocoa views / guest responders unless a fallback inspector is active.
                 }
                 let mut target = hit_test_guest_view(nswin, x as f64, cocoa_y, sel).or_else(|| view_for_window(nswin));
                 if button == 3 {
@@ -9860,7 +9797,34 @@ pub fn pump_x11_events() -> usize {
                         }
                     }
                 }
-                if let Some(view) = view_for_window(nswin) {
+                let responder = {
+                    let fr = WINDOW_FIRST_RESPONDER
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&nswin).copied())
+                        .unwrap_or(0);
+                    let mut cur = fr;
+                    let mut found = None;
+                    let kd_sel = sel_register_name(c"keyDown:".as_ptr());
+                    for _ in 0..24 {
+                        if cur == 0 || !is_valid_ptr(cur) {
+                            break;
+                        }
+                        if resolve_macho_imp(cur as *mut c_void, kd_sel) != 0 {
+                            found = Some(cur);
+                            break;
+                        }
+                        cur = VIEW_TO_SUPER
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&cur).copied())
+                            .unwrap_or(0);
+                    }
+                    found.or_else(|| view_for_window(nswin))
+                };
+                if let Some(view) = responder {
                     if std::env::var("MACRUN_TRACE_GUI").is_ok() {
                         eprintln!(
                             "[macrun-gui] keyDown(win_id={win_id}, keycode={keycode}, keysym=0x{keysym:x}, mac=0x{mac_code:x}, text={text:?}, view=0x{view:x})"
@@ -9902,7 +9866,34 @@ pub fn pump_x11_events() -> usize {
                     timestamp: event_timestamp_secs(),
                 });
                 CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
-                if let Some(view) = view_for_window(nswin) {
+                let responder = {
+                    let fr = WINDOW_FIRST_RESPONDER
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&nswin).copied())
+                        .unwrap_or(0);
+                    let mut cur = fr;
+                    let mut found = None;
+                    let ku_sel = sel_register_name(c"keyUp:".as_ptr());
+                    for _ in 0..24 {
+                        if cur == 0 || !is_valid_ptr(cur) {
+                            break;
+                        }
+                        if resolve_macho_imp(cur as *mut c_void, ku_sel) != 0 {
+                            found = Some(cur);
+                            break;
+                        }
+                        cur = VIEW_TO_SUPER
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&cur).copied())
+                            .unwrap_or(0);
+                    }
+                    found.or_else(|| view_for_window(nswin))
+                };
+                if let Some(view) = responder {
                     if std::env::var("MACRUN_TRACE_GUI").is_ok() {
                         eprintln!(
                             "[macrun-gui] keyUp(win_id={win_id}, keycode={keycode}, keysym=0x{keysym:x}, mac=0x{mac_code:x}, text={text:?}, view=0x{view:x})"
@@ -10097,7 +10088,17 @@ pub extern "C" fn objc_msg_send_builtin(
             cf::cf_string_get_cstring_ptr(s, 0x0800_0100) as *mut c_void
         }
         "UTF8String" => cf::cf_string_get_cstring_ptr(self_obj, 0x0800_0100) as *mut c_void,
-        "length" => cf::cf_string_get_length(self_obj) as usize as *mut c_void,
+        "length" => {
+            if cf::cf_get_type_id(self_obj) == cf::cf_data_get_type_id() {
+                cf::cf_data_get_length(self_obj) as usize as *mut c_void
+            } else {
+                cf::cf_string_get_length(self_obj) as usize as *mut c_void
+            }
+        }
+        "bytes" => cf::cf_data_get_byte_ptr(self_obj) as *mut c_void,
+        "dataWithBytes:length:" | "initWithBytes:length:" => {
+            cf::cf_data_create(core::ptr::null(), a1 as *const u8, a2 as isize)
+        }
         "countByEnumeratingWithState:objects:count:" => {
             // NSFastEnumerationState: { state: usize, itemsPtr: *const *const c_void, mutationsPtr: *const usize, extra: [usize; 5] }
             #[repr(C)]
@@ -16351,15 +16352,119 @@ pub extern "C" fn objc_msg_send_builtin(
             }
         }
         "performSelectorOnMainThread:withObject:waitUntilDone:"
-        | "performSelectorOnMainThread:withObject:waitUntilDone:modes:"
-        | "performSelectorInBackground:withObject:" => {
+        | "performSelectorOnMainThread:withObject:waitUntilDone:modes:" => {
+            ensure_main_thread_selector_hook();
             if !a1.is_null() {
-                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
-                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
-                let _ = f(self_obj, a1 as *const c_char, a2 as *mut c_void);
+                if cf::is_main_thread() {
+                    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                    let _ = f(self_obj, a1 as *const c_char, a2 as *mut c_void);
+                } else {
+                    let wait = (a3 & 0xff) != 0;
+                    let pair = if wait {
+                        Some(std::sync::Arc::new((
+                            std::sync::Mutex::new(false),
+                            std::sync::Condvar::new(),
+                        )))
+                    } else {
+                        None
+                    };
+                    objc_retain(self_obj);
+                    if a2 != 0 && is_valid_ptr(a2) {
+                        objc_retain(a2 as *mut c_void);
+                    }
+                    MAIN_THREAD_SELECTOR_QUEUE.lock().unwrap().push_back((
+                        self_obj as usize,
+                        a1 as usize,
+                        a2,
+                        pair.clone(),
+                    ));
+                    cf::wake_main_runloop();
+                    if let Some(p) = pair {
+                        let (lock, cv) = &*p;
+                        let mut g = lock.lock().unwrap();
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+                        while !*g {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (ng, res) = cv.wait_timeout(g, rem).unwrap();
+                            g = ng;
+                            if res.timed_out() && !*g {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             core::ptr::null_mut()
         }
+        "performSelectorInBackground:withObject:" => {
+            if !a1.is_null() {
+                let tgt = self_obj as usize;
+                let sel_u = a1 as usize;
+                let arg_u = a2;
+                objc_retain(self_obj);
+                if arg_u != 0 && is_valid_ptr(arg_u) {
+                    objc_retain(arg_u as *mut c_void);
+                }
+                let _ = std::thread::Builder::new().name("nsbg".into()).spawn(move || {
+                    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                    let _ = f(tgt as *mut c_void, sel_u as *const c_char, arg_u as *mut c_void);
+                    objc_release(tgt as *mut c_void);
+                    if arg_u != 0 && is_valid_ptr(arg_u) {
+                        objc_release(arg_u as *mut c_void);
+                    }
+                });
+            }
+            core::ptr::null_mut()
+        }
+        "detachNewThreadSelector:toTarget:withObject:" => {
+            ensure_main_thread_selector_hook();
+            if !a1.is_null() && a2 != 0 {
+                let sel_u = a1 as usize;
+                let tgt_u = a2;
+                let arg_u = a3;
+                if is_valid_ptr(tgt_u) {
+                    objc_retain(tgt_u as *mut c_void);
+                }
+                if arg_u != 0 && is_valid_ptr(arg_u) {
+                    objc_retain(arg_u as *mut c_void);
+                }
+                let _ = std::thread::Builder::new().name("nsthread".into()).spawn(move || {
+                    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                    let _ = f(tgt_u as *mut c_void, sel_u as *const c_char, arg_u as *mut c_void);
+                    if is_valid_ptr(tgt_u) {
+                        objc_release(tgt_u as *mut c_void);
+                    }
+                    if arg_u != 0 && is_valid_ptr(arg_u) {
+                        objc_release(arg_u as *mut c_void);
+                    }
+                });
+            }
+            core::ptr::null_mut()
+        }
+        "sleepForTimeInterval:" => {
+            if xmm0.is_finite() && xmm0 > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(xmm0.min(60.0)));
+            }
+            core::ptr::null_mut()
+        }
+        "sleepUntilDate:" => {
+            if let Some(target_abs) = ns_date_abs_time(a1 as usize) {
+                let now_abs = cf::cf_absolute_time_get_current();
+                let dt = target_abs - now_abs;
+                if dt > 0.0 && dt.is_finite() {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(dt.min(60.0)));
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setThreadPriority:" => 1usize as *mut c_void,
+        "threadPriority" => core::ptr::null_mut(),
         "performSelector:onThread:withObject:waitUntilDone:"
         | "performSelector:onThread:withObject:waitUntilDone:modes:" => {
             if !a1.is_null() {
@@ -16547,6 +16652,40 @@ pub extern "C" fn objc_msg_send_builtin(
         "fileURLWithPath:" | "initFileURLWithPath:" => {
             cf::cf_url_create_with_file_system_path(core::ptr::null(), a1, 0, 0)
         }
+        "bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:" => {
+            if a4 != 0 && is_valid_ptr(a4) {
+                unsafe { *(a4 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let path = cf::read_cf_string(cf::cf_url_copy_file_system_path(self_obj, 0))
+                .or_else(|| cf::read_cf_url_path(self_obj))
+                .unwrap_or_default();
+            if path.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                let mut payload = b"MACRUN_BM:".to_vec();
+                payload.extend_from_slice(path.as_bytes());
+                cf::cf_data_create(core::ptr::null(), payload.as_ptr(), payload.len() as isize)
+            }
+        }
+        "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:" => {
+            if a4 >= 0x10000 && a4 < 0x0000_7fff_ffff_ffff {
+                unsafe { *(a4 as *mut u8) = 0 };
+            }
+            let len = cf::cf_data_get_length(a1).max(0) as usize;
+            let ptr = cf::cf_data_get_byte_ptr(a1);
+            if ptr.is_null() || len == 0 {
+                core::ptr::null_mut()
+            } else {
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                let raw_path = bytes.strip_prefix(b"MACRUN_BM:").unwrap_or(bytes);
+                let s = String::from_utf8_lossy(raw_path);
+                let clean = s.strip_prefix("file://").unwrap_or(&s);
+                let path_cf = cf::create_cf_string_from_str(clean);
+                cf::cf_url_create_with_file_system_path(core::ptr::null(), path_cf, 0, 0)
+            }
+        }
+        "startAccessingSecurityScopedResource" => 1usize as *mut c_void,
+        "stopAccessingSecurityScopedResource" => core::ptr::null_mut(),
         "openURL:" | "launchApplication:" | "openFile:" => {
             let raw_path = if sname == "openURL:" {
                 let fs_str = cf::cf_url_copy_file_system_path(a1, 0);
@@ -17448,6 +17587,15 @@ pub extern "C" fn objc_msg_send_builtin(
                     vec.insert(target_pos, v);
                 }
             }
+            let is_split = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .is_some_and(|m| m.class_name.contains("SplitView"));
+            if is_split {
+                let _ = msg_send0(self_obj, c"adjustSubviews");
+            }
             if let Some(win) = VIEW_TO_WINDOW
                 .lock()
                 .unwrap()
@@ -17472,6 +17620,15 @@ pub extern "C" fn objc_msg_send_builtin(
                         .and_then(|m| m.get(&(self_obj as usize)).copied())
                 });
             remove_from_superview_impl(a1 as usize);
+            let is_split = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .is_some_and(|m| m.class_name.contains("SplitView"));
+            if is_split {
+                let _ = msg_send0(self_obj, c"adjustSubviews");
+            }
             if let Some(win) = win_opt {
                 mark_window_dirty(win);
             }
@@ -21713,5 +21870,56 @@ mod tests {
         assert_eq!(msg_send1(cls, sel_register_name(c"isSubclassOfClass:".as_ptr()), cls) as usize, 1);
         let _ = msg_send1(cls, sel_register_name(c"setVersion:".as_ptr()), 7usize as *mut c_void);
         assert_eq!(msg_send0(cls, c"version") as usize, 7);
+    }
+
+    #[test]
+    fn nsurl_bookmark_roundtrip_and_nsthread_main_queue() {
+        let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
+        let p = cf::create_cf_string_from_str("/tmp/test_audio.wav");
+        let url = msg_send1(nsurl_cls, sel_register_name(c"fileURLWithPath:".as_ptr()), p);
+        assert!(!url.is_null());
+
+        let bm_sel = sel_register_name(
+            c"bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:".as_ptr(),
+        );
+        let bm_fn: extern "C" fn(*mut c_void, *const c_char, usize, *mut c_void, *mut c_void, *mut *mut c_void) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let mut err: *mut c_void = core::ptr::null_mut();
+        let bm = bm_fn(url, bm_sel, 0, core::ptr::null_mut(), core::ptr::null_mut(), &raw mut err);
+        assert!(!bm.is_null());
+        assert!(err.is_null());
+        assert!(msg_send0(bm, c"length") as usize > 10);
+
+        let res_sel = sel_register_name(
+            c"URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:".as_ptr(),
+        );
+        let res_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize, *mut c_void, *mut u8, *mut *mut c_void) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let mut stale: u8 = 1;
+        let resolved = res_fn(nsurl_cls, res_sel, bm, 0, core::ptr::null_mut(), &raw mut stale, &raw mut err);
+        assert!(!resolved.is_null());
+        assert_eq!(stale, 0);
+        let resolved_path = cf::read_cf_string(msg_send0(resolved, c"path")).unwrap_or_default();
+        assert_eq!(resolved_path, "/tmp/test_audio.wav");
+
+        // Test background thread queueing onto main thread selector queue
+        let target = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        let desc_sel = sel_register_name(c"description".as_ptr());
+        let p_sel = sel_register_name(c"performSelectorOnMainThread:withObject:waitUntilDone:".as_ptr());
+        let pf: extern "C" fn(*mut c_void, *const c_char, *const c_char, *mut c_void, u8) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let t_u = target as usize;
+        let p_u = p_sel as usize;
+        let d_u = desc_sel as usize;
+        let h = std::thread::spawn(move || {
+            let _ = pf(t_u as *mut c_void, p_u as *const c_char, d_u as *const c_char, core::ptr::null_mut(), 1);
+        });
+        for _ in 0..40 {
+            if drain_main_thread_selectors() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.join().unwrap();
     }
 }
