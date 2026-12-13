@@ -10,8 +10,8 @@ pub mod versions;
 pub use installer::{InstallOptions, InstallReport, install_package, install_runtime_libs};
 pub use libraries::{
     LibraryEntry, LibraryStatus, default_libraries_dir, find_library, install_library_into_prefix,
-    library_catalog, list_installed_macho_dylibs, list_prefix_libraries,
-    remove_library_from_prefix,
+    library_catalog, list_catalog_library_files, list_installed_macho_dylibs,
+    list_prefix_libraries, remove_library_from_prefix,
 };
 pub use prefix::{
     DisplayBackendMode, InstalledApp, PrefixLayout, PrefixSummary, create_native_prefix,

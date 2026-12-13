@@ -147,11 +147,11 @@ pub fn list_prefix_libraries(prefix: &PrefixLayout) -> Vec<LibraryStatus> {
         .collect()
 }
 
-/// List all real Mach-O `.dylib` files installed in `<prefix>/usr/lib/swift` and `<prefix>/usr/local/lib`.
+/// List all real Mach-O `.dylib` files installed in `<prefix>/usr/lib/swift`, `<prefix>/usr/lib`, and `<prefix>/usr/local/lib`.
 pub fn list_installed_macho_dylibs(prefix: &PrefixLayout) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let root = prefix.macos_root();
-    for rel in ["usr/lib/swift", "usr/local/lib"] {
+    for rel in ["usr/lib/swift", "usr/lib", "usr/local/lib"] {
         let dir = root.join(rel);
         if let Ok(rd) = fs::read_dir(&dir) {
             for e in rd.flatten() {
@@ -163,7 +163,22 @@ pub fn list_installed_macho_dylibs(prefix: &PrefixLayout) -> Vec<PathBuf> {
         }
     }
     out.sort();
+    out.dedup();
     out
+}
+
+/// Return the `.dylib` filenames installed by a catalog runtime package (via its manifest).
+pub fn list_catalog_library_files(prefix: &PrefixLayout, id: &str) -> Vec<String> {
+    let Some(entry) = find_library(id) else {
+        return Vec::new();
+    };
+    let manifest = prefix_manifest_path(prefix, entry);
+    fs::read_to_string(&manifest)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// Download (or use `local_source`), selectively extract Mach-O `.dylib`s into the shared cache,

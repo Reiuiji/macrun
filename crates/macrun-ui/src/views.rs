@@ -704,6 +704,18 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
                 .build(kit),
         );
 
+    let overrides_map = AppState::read_lib_overrides(&summary.root);
+    let override_for = |lib_name: &str| -> Option<&str> {
+        let base_no_ext = lib_name.strip_suffix(".dylib").unwrap_or(lib_name);
+        overrides_map.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(lib_name) || k.eq_ignore_ascii_case(base_no_ext) {
+                Some(v.as_str())
+            } else {
+                None
+            }
+        })
+    };
+
     let mut list = col().key("libraries-list").w_full().gap(space::S2);
     for (idx, st) in statuses.iter().enumerate() {
         let id = st.entry.id;
@@ -720,19 +732,41 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
         };
 
         let action_btn = if st.installed_in_prefix {
-            Button::new("Remove")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .disabled(busy)
-                .on_press(move |s: &mut AppState| s.remove_catalog_library(id))
-                .build(kit)
+            let pkg_files = darwin_prefix::list_catalog_library_files(&layout, id);
+            let pkg_all_macho = !pkg_files.is_empty()
+                && pkg_files.iter().all(|f| override_for(f) != Some("native"));
+            row()
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    Button::new("Use Libraries")
+                        .variant(if pkg_all_macho {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Regular)
+                        .disabled(busy)
+                        .on_press(move |s: &mut AppState| s.use_catalog_library(id, !pkg_all_macho))
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Remove")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .disabled(busy)
+                        .on_press(move |s: &mut AppState| s.remove_catalog_library(id))
+                        .build(kit),
+                )
         } else {
-            Button::new(if st.cached { "Install (Cached)" } else { "Download & Install" })
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .disabled(busy)
-                .on_press(move |s: &mut AppState| s.install_catalog_library(id))
-                .build(kit)
+            row().child(
+                Button::new(if st.cached { "Install (Cached)" } else { "Download & Install" })
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .disabled(busy)
+                    .on_press(move |s: &mut AppState| s.install_catalog_library(id))
+                    .build(kit),
+            )
         };
 
         let card = row()
@@ -776,17 +810,6 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
         list = list.child(card);
     }
 
-    let overrides_map = AppState::read_lib_overrides(&summary.root);
-    let override_for = |lib_name: &str| -> Option<&str> {
-        let base_no_ext = lib_name.strip_suffix(".dylib").unwrap_or(lib_name);
-        overrides_map.iter().find_map(|(k, v)| {
-            if k.eq_ignore_ascii_case(lib_name) || k.eq_ignore_ascii_case(base_no_ext) {
-                Some(v.as_str())
-            } else {
-                None
-            }
-        })
-    };
     let all_forced_native = !active_dylibs.is_empty()
         && active_dylibs.iter().all(|p| {
             p.file_name()
@@ -794,6 +817,31 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
                 .and_then(&override_for)
                 == Some("native")
         });
+    let swift_dylibs: Vec<&PathBuf> = active_dylibs
+        .iter()
+        .filter(|p| {
+            let is_swift_dir = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) == Some("swift");
+            let is_swift_name = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("libswift"));
+            is_swift_dir || is_swift_name
+        })
+        .collect();
+    let all_swift_macho = !swift_dylibs.is_empty()
+        && swift_dylibs.iter().all(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(&override_for)
+                != Some("native")
+        });
+    let native_count = active_dylibs
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(&override_for)
+                == Some("native")
+        })
+        .count();
+    let macho_count = active_dylibs.len().saturating_sub(native_count);
 
     let mut overrides_card = col()
         .key("library-variant-swap-card")
@@ -817,8 +865,10 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
                         .gap(2.0)
                         .child(
                             text(format!(
-                                "Library Variant Testing — macrun Rust vs. Apple / Prefix Mach-O ({})",
-                                active_dylibs.len()
+                                "Library Variant Testing — macrun Rust vs. Apple / Prefix Mach-O ({} total: {} Mach-O, {} Rust)",
+                                active_dylibs.len(),
+                                macho_count,
+                                native_count
                             ))
                             .font(type_::LABEL)
                             .color(pal.t.text),
@@ -835,6 +885,18 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
                     row()
                         .gap(space::S2)
                         .center_y()
+                        .child(
+                            Button::new("Enable All Swift")
+                                .variant(if all_swift_macho {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Regular)
+                                .disabled(busy || swift_dylibs.is_empty())
+                                .on_press(|s: &mut AppState| s.set_swift_libs_mode(true))
+                                .build(kit),
+                        )
                         .child(
                             Button::new("Use macrun Rust")
                                 .variant(if all_forced_native {
@@ -885,7 +947,7 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
                 .color(pal.t.text_secondary),
         );
     } else {
-        for (i, p) in active_dylibs.iter().take(12).enumerate() {
+        for (i, p) in active_dylibs.iter().enumerate() {
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -925,13 +987,6 @@ fn libraries_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette)
                             .child(badge),
                     )
                     .child(toggle_btn),
-            );
-        }
-        if active_dylibs.len() > 12 {
-            overrides_card = overrides_card.child(
-                text(format!("… and {} more (use the top buttons to swap all)", active_dylibs.len() - 12))
-                    .font(CAPTION_FONT)
-                    .color(pal.t.text_secondary),
             );
         }
     }

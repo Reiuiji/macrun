@@ -1024,6 +1024,88 @@ impl AppState {
         }
     }
 
+    /// Enable or disable all `.dylib`s belonging to a specific catalog runtime (e.g. `swift-6.1`) as a whole.
+    pub fn use_catalog_library(&mut self, id: &'static str, use_libraries: bool) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before changing library overrides.");
+            return;
+        };
+        let layout = PrefixLayout::new(root.clone());
+        let mut names = darwin_prefix::list_catalog_library_files(&layout, id);
+        if names.is_empty() {
+            names = darwin_prefix::list_installed_macho_dylibs(&layout)
+                .into_iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+                .filter(|n| n.starts_with("libswift"))
+                .collect();
+        }
+        if names.is_empty() {
+            self.set_banner(true, format!("No installed files found for {id}."));
+            return;
+        }
+        let mode = if use_libraries { "macho" } else { "native" };
+        let mut entries = Self::read_lib_overrides(&root);
+        for name in &names {
+            entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+            entries.push((name.clone(), mode.to_string()));
+        }
+        let msg = if use_libraries {
+            format!("Enabled {id} Mach-O libraries as a whole ({} dylibs -> Apple/Swift Mach-O).", names.len())
+        } else {
+            format!("Swapped {id} libraries as a whole to macrun Rust ({} dylibs -> native).", names.len())
+        };
+        match Self::write_lib_overrides(&root, &entries) {
+            Ok(()) => {
+                self.log_line(format!("[libs] {msg}"));
+                self.set_banner(false, msg);
+            }
+            Err(e) => self.set_banner(true, e),
+        }
+    }
+
+    /// Bulk-enable all installed Swift runtime dylibs (`libswift*`) while preserving non-Swift overrides for A/B testing.
+    pub fn set_swift_libs_mode(&mut self, use_macho: bool) {
+        let Some(root) = self.current_root() else {
+            self.set_banner(true, "Create or select a Mac before changing library overrides.");
+            return;
+        };
+        let layout = PrefixLayout::new(root.clone());
+        let swift_names: Vec<String> = darwin_prefix::list_installed_macho_dylibs(&layout)
+            .into_iter()
+            .filter_map(|p| {
+                let is_swift_dir = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) == Some("swift");
+                let fname = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string())?;
+                if is_swift_dir || fname.starts_with("libswift") {
+                    Some(fname)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if swift_names.is_empty() {
+            self.set_banner(true, "No Swift runtime dylibs installed in this prefix yet.");
+            return;
+        }
+        let mode = if use_macho { "macho" } else { "native" };
+        let mut entries = Self::read_lib_overrides(&root);
+        for name in &swift_names {
+            entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+            entries.push((name.clone(), mode.to_string()));
+        }
+        let msg = if use_macho {
+            format!("Enabled all {} Swift Mach-O libraries (non-Swift overrides preserved for A/B testing).", swift_names.len())
+        } else {
+            format!("Swapped all {} Swift libraries to macrun Rust (native).", swift_names.len())
+        };
+        match Self::write_lib_overrides(&root, &entries) {
+            Ok(()) => {
+                self.log_line(format!("[libs] {msg}"));
+                self.set_banner(false, msg);
+            }
+            Err(e) => self.set_banner(true, e),
+        }
+    }
+
 
 
     pub fn install_local_library(&mut self, path: PathBuf) {
