@@ -4332,6 +4332,8 @@ static VIEW_TAGS: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 static VIEW_DISABLED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static TABLE_COLUMN_OBJS: Mutex<Option<HashMap<usize, Vec<(usize, String, String, f64)>>>> = Mutex::new(None);
 static TABLE_CELL_ROWS: Mutex<Option<HashMap<usize, Vec<Vec<String>>>>> = Mutex::new(None);
+static TABLE_CELL_POPUPS: Mutex<Option<HashMap<(usize, usize, usize), usize>>> = Mutex::new(None);
+static VIEW_TABLE_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 static CUE_TARGET_PATHS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
 static NSSCREEN_REGISTRY: Mutex<Option<Vec<(usize, darwin_gui::x11_backend::HostDisplayInfo, usize)>>> =
     Mutex::new(None);
@@ -4524,6 +4526,65 @@ fn resolve_cue_media_path(cue_ptr: usize) -> Option<String> {
     None
 }
 
+fn read_guest_nsnumber_f64(obj: usize, sel_cstr: &CStr) -> Option<f64> {
+    if obj == 0 || !is_valid_ptr(obj) {
+        return None;
+    }
+    let sel = sel_register_name(sel_cstr.as_ptr());
+    let imp = resolve_macho_imp(obj as *mut c_void, sel);
+    if imp == 0 {
+        return None;
+    }
+    let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+        unsafe { core::mem::transmute(imp) };
+    let num = f(obj as *mut c_void, sel);
+    read_ns_number_f64(num)
+}
+
+fn read_guest_nsnumber_bool(obj: usize, sel_cstr: &CStr) -> Option<bool> {
+    read_guest_nsnumber_f64(obj, sel_cstr).map(|v| v != 0.0)
+}
+
+fn read_guest_obj_prop(obj: usize, sel_cstr: &CStr) -> usize {
+    if obj == 0 || !is_valid_ptr(obj) {
+        return 0;
+    }
+    let sel = sel_register_name(sel_cstr.as_ptr());
+    let imp = resolve_macho_imp(obj as *mut c_void, sel);
+    if imp == 0 {
+        return 0;
+    }
+    let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+        unsafe { core::mem::transmute(imp) };
+    f(obj as *mut c_void, sel) as usize
+}
+
+fn resolve_cue_audio_sink(cue_ptr: usize) -> Option<String> {
+    let patch = read_guest_obj_prop(cue_ptr, c"audioOutputPatch");
+    if patch == 0 || !is_valid_ptr(patch) {
+        return None;
+    }
+    if read_guest_nsnumber_bool(patch, c"useSystemDevice") == Some(true) {
+        return crate::host_bridges::enumerate_host_audio_devices()
+            .into_iter()
+            .find(|d| d.output_channels > 0 && d.is_default_output)
+            .map(|d| d.node_name);
+    }
+    let desc = read_guest_obj_prop(patch, c"deviceDescription");
+    if desc != 0 && is_valid_ptr(desc) {
+        let name = read_guest_string_prop(desc, c"deviceName");
+        if !name.is_empty() {
+            if let Some(dev) = crate::host_bridges::enumerate_host_audio_devices()
+                .into_iter()
+                .find(|d| d.output_channels > 0 && (d.description == name || d.node_name == name || name.contains(&d.description)))
+            {
+                return Some(dev.node_name);
+            }
+        }
+    }
+    None
+}
+
 fn trigger_selected_cue_media_playback() {
     let Some((live_tv, rows)) = active_cue_list_outline() else {
         return;
@@ -4532,6 +4593,58 @@ fn trigger_selected_cue_media_playback() {
     if cue_ptr == 0 {
         return;
     }
+    let cls_name = obj_class_label(cue_ptr as *mut c_void);
+    if cls_name == "FadeCue" {
+        let target_ptr = read_guest_obj_prop(cue_ptr, c"cueTarget");
+        let dur = read_guest_nsnumber_f64(cue_ptr, c"duration")
+            .unwrap_or(5.0)
+            .clamp(0.05, 600.0) as f32;
+        let stop_when_done = read_guest_nsnumber_bool(cue_ptr, c"stopTargetWhenDone").unwrap_or(false);
+        let do_op = read_guest_nsnumber_bool(cue_ptr, c"doOpacity").unwrap_or(false);
+        let do_tr = read_guest_nsnumber_bool(cue_ptr, c"doTranslation").unwrap_or(false);
+        let do_sc = read_guest_nsnumber_bool(cue_ptr, c"doScale").unwrap_or(false);
+        let do_rot = read_guest_nsnumber_bool(cue_ptr, c"doRotation").unwrap_or(false);
+        let fade = crate::video_player::FadeCueSpec {
+            duration_secs: dur,
+            stop_target_when_done: stop_when_done,
+            target_opacity: if do_op {
+                read_guest_nsnumber_f64(cue_ptr, c"opacity").map(|v| v as f32)
+            } else if stop_when_done {
+                Some(0.0)
+            } else {
+                None
+            },
+            target_tx: if do_tr {
+                read_guest_nsnumber_f64(cue_ptr, c"translationX").map(|v| v as f32)
+            } else {
+                None
+            },
+            target_ty: if do_tr {
+                read_guest_nsnumber_f64(cue_ptr, c"translationY").map(|v| v as f32)
+            } else {
+                None
+            },
+            target_sx: if do_sc {
+                read_guest_nsnumber_f64(cue_ptr, c"scaleX").map(|v| v as f32)
+            } else {
+                None
+            },
+            target_sy: if do_sc {
+                read_guest_nsnumber_f64(cue_ptr, c"scaleY").map(|v| v as f32)
+            } else {
+                None
+            },
+            target_rot_deg: if do_rot {
+                read_guest_nsnumber_f64(cue_ptr, c"rotation").map(|v| v as f32)
+            } else {
+                None
+            },
+            target_volume_gain: if stop_when_done { Some(0.0) } else { None },
+        };
+        let _ = crate::video_player::start_fade_cue(target_ptr, fade);
+        return;
+    }
+
     let Some(path) = resolve_cue_media_path(cue_ptr) else {
         return;
     };
@@ -4553,7 +4666,57 @@ fn trigger_selected_cue_media_playback() {
                 .unwrap_or("Video")
                 .to_string()
         });
-    let _ = crate::video_player::start_media_cue(cue_ptr, &path, &title, 0.0);
+    let start_secs = read_guest_nsnumber_f64(cue_ptr, c"startTime")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let end_secs = read_guest_nsnumber_f64(cue_ptr, c"endTime")
+        .filter(|v| v.is_finite() && *v > start_secs + 0.05);
+    let play_count = read_guest_nsnumber_f64(cue_ptr, c"playCount")
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map(|v| v.round() as u32)
+        .unwrap_or(1);
+    let infinite_loop = read_guest_nsnumber_bool(cue_ptr, c"infiniteLoop").unwrap_or(false);
+    let opacity = read_guest_nsnumber_f64(cue_ptr, c"opacity")
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let translation_x = read_guest_nsnumber_f64(cue_ptr, c"translationX")
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let translation_y = read_guest_nsnumber_f64(cue_ptr, c"translationY")
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let scale_x = read_guest_nsnumber_f64(cue_ptr, c"scaleX")
+        .filter(|v| v.is_finite() && v.abs() > 1e-4)
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let scale_y = read_guest_nsnumber_f64(cue_ptr, c"scaleY")
+        .filter(|v| v.is_finite() && v.abs() > 1e-4)
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let rotation_deg = read_guest_nsnumber_f64(cue_ptr, c"rotation")
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let audio_sink = resolve_cue_audio_sink(cue_ptr);
+    let spec = crate::video_player::CuePlaybackSpec {
+        start_secs,
+        end_secs,
+        play_count,
+        infinite_loop,
+        opacity,
+        translation_x,
+        translation_y,
+        scale_x,
+        scale_y,
+        rotation_deg,
+        volume_gain: 1.0,
+        audio_sink,
+        display_id: None,
+    };
+    let _ = crate::video_player::start_media_cue_with_spec(cue_ptr, &path, &title, spec);
 }
 
 
@@ -8931,6 +9094,53 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                         unsafe { core::mem::transmute(mu_imp) };
                     f(target_tv as *mut c_void, mu_sel, ev_ptr);
                 }
+                // If user clicked a table cell hosting an NSPopUpButton (e.g. Audio Output Patch Device), open its menu
+                if tbl.columns.len() >= 2 {
+                    let total_cw: f64 = tbl
+                        .columns
+                        .iter()
+                        .map(|(_, cw)| (*cw).max(12.0))
+                        .sum::<f64>()
+                        .max(1.0);
+                    let avail_w = (tbl.w - 2.0).max(1.0);
+                    let mut col_x = tbl.x + 1.0;
+                    let mut clicked_col: Option<usize> = None;
+                    for (ci, (_, cw)) in tbl.columns.iter().enumerate() {
+                        let step = ((*cw).max(12.0) / total_cw) * avail_w;
+                        if x >= col_x && x < col_x + step {
+                            clicked_col = Some(ci);
+                            break;
+                        }
+                        col_x += step;
+                    }
+                    if let Some(ci) = clicked_col {
+                        let pop_opt = TABLE_CELL_POPUPS
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&(target_tv, row, ci)).copied());
+                        if let Some(pop_view) = pop_opt {
+                            let menu_opt = VIEW_MENUS
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(|m| m.get(&pop_view).copied())
+                                .filter(|&mp| mp != 0);
+                            if let (Some(menu_ptr), Some(wid)) = (menu_opt, win_id_for_window(nswin)) {
+                                let inset = darwin_gui::x11_backend::window_top_inset(wid) as i32;
+                                menubar::open_context_menu(
+                                    nswin,
+                                    wid,
+                                    menu_ptr,
+                                    x as i32,
+                                    (h - cocoa_y) as i32 + inset,
+                                    notify_menu_will_open,
+                                    notify_menu_did_close,
+                                );
+                            }
+                        }
+                    }
+                }
                 mark_window_dirty(nswin);
                 return true;
             }
@@ -9425,13 +9635,43 @@ fn notify_menu_did_close(menu_ptr: usize) {
 }
 
 fn invoke_menu_action(item_ptr: usize, target: usize, action: usize) {
-    if action == 0 {
+    let mut eff_action = action;
+    let mut eff_target = target;
+    if item_ptr != 0 {
+        let pmenu = menubar::item_parent_menu(item_ptr);
+        if pmenu != 0 {
+            let pop_view = VIEW_MENUS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.iter().find(|(_, mp)| **mp == pmenu).map(|(v, _)| *v));
+            if let Some(pv) = pop_view {
+                if eff_action == 0 {
+                    if let Some(meta) = NIB_VIEW_META.lock().unwrap().as_ref().and_then(|m| m.get(&pv)) {
+                        if meta.action != 0 {
+                            eff_action = meta.action;
+                            if eff_target == 0 {
+                                eff_target = meta.target;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if eff_action == 0 {
         return;
     }
-    let recv = resolve_action_target(target, action as *const c_char);
-    let send_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+    let send_act_sel = sel_register_name(c"sendAction:to:from:".as_ptr());
+    let f: extern "C" fn(*mut c_void, *const c_char, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
         unsafe { core::mem::transmute(objc_msg_send as *const ()) };
-    send_fn(recv, action as *const c_char, item_ptr as *mut c_void);
+    let _ = f(
+        nsapp_ptr(),
+        send_act_sel,
+        eff_action as *const c_char,
+        eff_target as *mut c_void,
+        item_ptr as *mut c_void,
+    );
     let kw = KEY_WINDOW.load(Ordering::Acquire);
     if kw != 0 {
         mark_window_dirty(kw);
@@ -15640,6 +15880,50 @@ pub extern "C" fn objc_msg_send_builtin(
                 .and_then(|m| m.get(&(self_obj as usize)).copied())
                 .unwrap_or(0) as *mut c_void
         }
+        "selectedItem" => {
+            let idx = POPUP_SELECTED
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .unwrap_or(0);
+            let mp = VIEW_MENUS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .unwrap_or(0);
+            if mp != 0 {
+                let items = menubar::menu_items(mp);
+                items.get(idx).or_else(|| items.first()).copied().unwrap_or(0) as *mut c_void
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "rowForView:" => {
+            let view_ptr = a1 as usize;
+            let row = VIEW_TABLE_ROW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&view_ptr).copied())
+                .or_else(|| {
+                    TABLE_CLICKED_ROW
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&(self_obj as usize)).copied())
+                })
+                .or_else(|| {
+                    TABLE_SELECTED_ROW
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&(self_obj as usize)).copied())
+                })
+                .unwrap_or(-1);
+            (row as usize) as *mut c_void
+        }
         "titleOfSelectedItem" => {
             let idx = POPUP_SELECTED.lock().unwrap().as_ref()
                 .and_then(|m| m.get(&(self_obj as usize)).copied())
@@ -16096,6 +16380,16 @@ pub extern "C" fn objc_msg_send_builtin(
                     };
                     let pop = objc_alloc(pop_cls);
                     if !pop.is_null() {
+                        let (pop_action, pop_target) = if low_id.contains("device") && a2 != 0 && is_valid_ptr(a2) {
+                            let spd = sel_register_name(c"setPatchDevice:".as_ptr());
+                            if resolve_macho_imp(a2 as *mut c_void, spd) != 0 {
+                                (spd as usize, a2)
+                            } else {
+                                (0, 0)
+                            }
+                        } else {
+                            (0, 0)
+                        };
                         NIB_VIEW_META
                             .lock()
                             .unwrap()
@@ -16114,8 +16408,8 @@ pub extern "C" fn objc_msg_send_builtin(
                                     columns: Vec::new(),
                                     font_size: 0.0,
                                     alignment: 0,
-                                    action: 0,
-                                    target: 0,
+                                    action: pop_action,
+                                    target: pop_target,
                                 },
                             );
                         let pmenu = objc_alloc((&raw const OBJC_CLASS_NSMENU) as *mut c_void);
@@ -16345,8 +16639,54 @@ pub extern "C" fn objc_msg_send_builtin(
                                 isize,
                             ) -> *mut c_void = unsafe { core::mem::transmute(vft_imp) };
                             if col_objs.len() >= 2 {
-                                for &col_ptr in &col_objs {
+                                for (col_i, &col_ptr) in col_objs.iter().enumerate() {
                                     let cell = vf(del as *mut c_void, vft_sel, self_obj, col_ptr as *mut c_void, row as isize);
+                                    if !cell.is_null() {
+                                        let c_addr = cell as usize;
+                                        VIEW_TABLE_ROW
+                                            .lock()
+                                            .unwrap()
+                                            .get_or_insert_with(HashMap::new)
+                                            .insert(c_addr, row as isize);
+                                        let subs_c: Vec<usize> = VIEW_SUBVIEWS
+                                            .lock()
+                                            .unwrap()
+                                            .as_ref()
+                                            .and_then(|m| m.get(&c_addr).cloned())
+                                            .unwrap_or_default();
+                                        for sub in subs_c {
+                                            VIEW_TABLE_ROW
+                                                .lock()
+                                                .unwrap()
+                                                .get_or_insert_with(HashMap::new)
+                                                .insert(sub, row as isize);
+                                            let is_pop = NIB_VIEW_META
+                                                .lock()
+                                                .unwrap()
+                                                .as_ref()
+                                                .and_then(|mp| mp.get(&sub))
+                                                .is_some_and(|m| m.class_name.contains("PopUpButton"));
+                                            if is_pop {
+                                                TABLE_CELL_POPUPS
+                                                    .lock()
+                                                    .unwrap()
+                                                    .get_or_insert_with(HashMap::new)
+                                                    .insert((tv, row, col_i), sub);
+                                                if let Some(w) = VIEW_TO_WINDOW
+                                                    .lock()
+                                                    .unwrap()
+                                                    .as_ref()
+                                                    .and_then(|m| m.get(&tv).copied())
+                                                {
+                                                    VIEW_TO_WINDOW
+                                                        .lock()
+                                                        .unwrap()
+                                                        .get_or_insert_with(HashMap::new)
+                                                        .insert(sub, w);
+                                                }
+                                            }
+                                        }
+                                    }
                                     let txt = extract_cell_text(cell);
                                     if label.is_empty() && !txt.is_empty() {
                                         label = txt.clone();
@@ -17731,11 +18071,49 @@ pub extern "C" fn objc_msg_send_builtin(
             if action.is_null() {
                 return core::ptr::null_mut();
             }
+            let mut effective_sender = a3;
+            let mut popup_table_to_reload: Option<usize> = None;
+            if a3 != 0 && is_ns_menu_item(a3 as *mut c_void) {
+                let pmenu = menubar::item_parent_menu(a3);
+                if pmenu != 0 {
+                    let pop_view = VIEW_MENUS
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.iter().find(|(_, mp)| **mp == pmenu).map(|(v, _)| *v));
+                    if let Some(pv) = pop_view {
+                        let idx = menubar::menu_index_of_item(pmenu, a3);
+                        if idx >= 0 {
+                            POPUP_SELECTED
+                                .lock()
+                                .unwrap()
+                                .get_or_insert_with(HashMap::new)
+                                .insert(pv, idx as usize);
+                        }
+                        let t = menubar::item_title(a3);
+                        if !t.is_empty() {
+                            if let Some(meta) = NIB_VIEW_META.lock().unwrap().as_mut().and_then(|m| m.get_mut(&pv)) {
+                                meta.title = t;
+                            }
+                        }
+                        popup_table_to_reload = TABLE_CELL_POPUPS
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.iter().find(|(_, v)| **v == pv).map(|((tv, _, _), _)| *tv));
+                        if sel_str(action) == "setPatchDevice:" {
+                            effective_sender = pv;
+                        }
+                    }
+                }
+            }
             if sel_str(action) == "setPatchDevice:" && a3 != 0 {
                 let title = menubar::item_title(a3);
-                if let Some(dev) = crate::host_bridges::enumerate_host_audio_devices()
+                if title.starts_with("System Output") || title.contains("No selected device") {
+                    crate::video_player::set_selected_audio_sink(String::new());
+                } else if let Some(dev) = crate::host_bridges::enumerate_host_audio_devices()
                     .into_iter()
-                    .find(|d| d.description == title || d.node_name == title || title.contains(&d.description))
+                    .find(|d| d.output_channels > 0 && (d.description == title || d.node_name == title || title.contains(&d.description)))
                 {
                     crate::video_player::set_selected_audio_sink(dev.node_name);
                 }
@@ -17778,7 +18156,10 @@ pub extern "C" fn objc_msg_send_builtin(
             let recv = resolve_action_target(a2, action);
             let send_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
                 unsafe { core::mem::transmute(objc_msg_send as *const ()) };
-            send_fn(recv, action, a3 as *mut c_void);
+            send_fn(recv, action, effective_sender as *mut c_void);
+            if let Some(tv) = popup_table_to_reload {
+                let _ = msg_send0(tv as *mut c_void, c"reloadData");
+            }
             1usize as *mut c_void
         }
         "stop:" => {
