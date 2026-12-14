@@ -1252,6 +1252,7 @@ pub extern "C" fn cf_number_get_value(
     let (iv, fv) = match obj.payload {
         CfPayload::NumberI64(v) => (v, v as f64),
         CfPayload::NumberF64(v) => (v as i64, v),
+        CfPayload::Boolean(b) => (if b { 1 } else { 0 }, if b { 1.0 } else { 0.0 }),
         _ => return 0,
     };
     unsafe {
@@ -5037,8 +5038,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_kCFBundleVersionKey", &raw const K_CF_BUNDLE_VERSION_KEY);
     reg!("_kCFBooleanTrue", &raw const K_CF_BOOLEAN_TRUE);
     reg!("_kCFBooleanFalse", &raw const K_CF_BOOLEAN_FALSE);
-    reg!("___kCFBooleanTrue", &raw const K_CF_BOOLEAN_TRUE);
-    reg!("___kCFBooleanFalse", &raw const K_CF_BOOLEAN_FALSE);
+    reg!("___kCFBooleanTrue", &raw const CF_BOOLEAN_TRUE_OBJ);
+    reg!("___kCFBooleanFalse", &raw const CF_BOOLEAN_FALSE_OBJ);
 
     reg!("_CFRetain", cf_retain);
     reg!("_CFRelease", cf_release);

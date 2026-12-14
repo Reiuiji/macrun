@@ -11680,6 +11680,91 @@ pub extern "C" fn objc_msg_send_builtin(
                 .insert(obj as usize, items);
             obj
         }
+        "indexesOfObjectsPassingTest:" | "indexesOfObjectsWithOptions:passingTest:" => {
+            let block = if sname == "indexesOfObjectsPassingTest:" {
+                a1 as usize
+            } else {
+                a2
+            };
+            let mut matched: Vec<usize> = Vec::new();
+            if !self_obj.is_null() && is_valid_ptr(block) {
+                let invoke = unsafe { *((block + 16) as *const usize) };
+                if invoke != 0 {
+                    let mut items: Vec<*mut c_void> = Vec::new();
+                    if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                        let n = cf::cf_array_get_count(self_obj).max(0);
+                        for i in 0..n {
+                            items.push(cf::cf_array_get_value_at_index(self_obj, i) as *mut c_void);
+                        }
+                    } else if is_valid_ptr(self_obj as usize)
+                        && unsafe { *(self_obj as *const usize) } == (&raw const OBJC_CLASS_NSCONSTANTARRAY) as usize
+                    {
+                        let count = unsafe { *((self_obj as usize + 8) as *const usize) }.min(4096);
+                        let ptrs = unsafe { *((self_obj as usize + 16) as *const *const *mut c_void) };
+                        if !ptrs.is_null() {
+                            for i in 0..count {
+                                items.push(unsafe { *ptrs.add(i) });
+                            }
+                        }
+                    }
+                    let f: extern "C" fn(*mut c_void, *mut c_void, usize, *mut u8) -> u8 =
+                        unsafe { core::mem::transmute(invoke) };
+                    let mut stop: u8 = 0;
+                    for (idx, item) in items.into_iter().enumerate() {
+                        if f(block as *mut c_void, item, idx, &raw mut stop) != 0 {
+                            matched.push(idx);
+                        }
+                        if stop != 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            INDEX_SETS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(obj as usize, matched);
+            obj
+        }
+        "indexOfObjectPassingTest:" => {
+            let block = a1 as usize;
+            if !self_obj.is_null() && is_valid_ptr(block) {
+                let invoke = unsafe { *((block + 16) as *const usize) };
+                if invoke != 0 {
+                    let mut items: Vec<*mut c_void> = Vec::new();
+                    if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                        let n = cf::cf_array_get_count(self_obj).max(0);
+                        for i in 0..n {
+                            items.push(cf::cf_array_get_value_at_index(self_obj, i) as *mut c_void);
+                        }
+                    } else if is_valid_ptr(self_obj as usize)
+                        && unsafe { *(self_obj as *const usize) } == (&raw const OBJC_CLASS_NSCONSTANTARRAY) as usize
+                    {
+                        let count = unsafe { *((self_obj as usize + 8) as *const usize) }.min(4096);
+                        let ptrs = unsafe { *((self_obj as usize + 16) as *const *const *mut c_void) };
+                        if !ptrs.is_null() {
+                            for i in 0..count {
+                                items.push(unsafe { *ptrs.add(i) });
+                            }
+                        }
+                    }
+                    let f: extern "C" fn(*mut c_void, *mut c_void, usize, *mut u8) -> u8 =
+                        unsafe { core::mem::transmute(invoke) };
+                    let mut stop: u8 = 0;
+                    for (idx, item) in items.into_iter().enumerate() {
+                        if f(block as *mut c_void, item, idx, &raw mut stop) != 0 {
+                            return idx as *mut c_void;
+                        }
+                        if stop != 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            usize::MAX as *mut c_void
+        }
         "enumerateObjectsUsingBlock:" | "enumerateObjectsWithOptions:usingBlock:" => {
             let block = if sname == "enumerateObjectsUsingBlock:" {
                 a1 as usize
@@ -13148,6 +13233,17 @@ pub extern "C" fn objc_msg_send_builtin(
             if self_obj.is_null() {
                 return core::ptr::null_mut();
             }
+            if self_obj as usize == (&raw const crate::objc_extra::NS_ARRAY0_STRUCT) as usize {
+                return cf::cf_array_create_mutable(core::ptr::null(), 0, core::ptr::null());
+            }
+            if self_obj as usize == (&raw const crate::objc_extra::NS_DICTIONARY0_STRUCT) as usize {
+                return cf::cf_dictionary_create_mutable(
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                );
+            }
             let set_clone = MUTABLE_SETS
                 .lock()
                 .unwrap()
@@ -13201,6 +13297,35 @@ pub extern "C" fn objc_msg_send_builtin(
                     }
                 }
                 return d;
+            }
+            if is_valid_ptr(self_obj as usize) && !is_objc_class(self_obj) {
+                let isa = unsafe { *(self_obj as *const usize) };
+                if isa == (&raw const OBJC_CLASS_NSCONSTANTARRAY) as usize {
+                    let count = unsafe { *((self_obj as usize + 8) as *const usize) }.min(4096);
+                    let ptrs = unsafe { *((self_obj as usize + 16) as *const *const *const c_void) };
+                    let arr = cf::cf_array_create_mutable(core::ptr::null(), count as isize, core::ptr::null());
+                    if !ptrs.is_null() {
+                        for i in 0..count {
+                            cf::cf_array_append_value(arr, unsafe { *ptrs.add(i) });
+                        }
+                    }
+                    return arr;
+                }
+                if isa == (&raw const OBJC_CLASS_NSARRAY) as usize
+                    || isa == (&raw const OBJC_CLASS_NSMUTABLEARRAY) as usize
+                {
+                    return cf::cf_array_create_mutable(core::ptr::null(), 0, core::ptr::null());
+                }
+                if isa == (&raw const OBJC_CLASS_NSDICTIONARY) as usize
+                    || isa == (&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEDICTIONARY) as usize
+                {
+                    return cf::cf_dictionary_create_mutable(
+                        core::ptr::null(),
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                    );
+                }
             }
             if let Some(s) = cf::read_cf_string(self_obj) {
                 return cf::create_cf_string_from_str(&s);
@@ -13917,10 +14042,55 @@ pub extern "C" fn objc_msg_send_builtin(
         | "boolValue" => {
             let mut out: i64 = 0;
             if cf::cf_number_get_value(self_obj, 4, (&raw mut out) as *mut c_void) != 0 {
-                out as usize as *mut c_void
-            } else {
-                core::ptr::null_mut()
+                if sname == "boolValue" {
+                    return (if out != 0 { 1usize } else { 0usize }) as *mut c_void;
+                }
+                return out as usize as *mut c_void;
             }
+            if is_valid_ptr(self_obj as usize) && !is_objc_class(self_obj) {
+                let isa = unsafe { *(self_obj as *const usize) };
+                if isa == (&raw const OBJC_CLASS_NSCONSTANTINTNUM) as usize {
+                    let v = unsafe { *((self_obj as *const u8).add(16) as *const i64) };
+                    return if sname == "boolValue" {
+                        (if v != 0 { 1usize } else { 0usize }) as *mut c_void
+                    } else {
+                        v as usize as *mut c_void
+                    };
+                }
+                if isa == (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTDOUBLENUMBER) as usize {
+                    let v = unsafe { *((self_obj as *const u8).add(8) as *const f64) };
+                    return if sname == "boolValue" {
+                        (if v != 0.0 { 1usize } else { 0usize }) as *mut c_void
+                    } else {
+                        (v as i64) as usize as *mut c_void
+                    };
+                }
+                if isa == (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTFLOATNUMBER) as usize {
+                    let v = unsafe { *((self_obj as *const u8).add(8) as *const f32) };
+                    return if sname == "boolValue" {
+                        (if v != 0.0 { 1usize } else { 0usize }) as *mut c_void
+                    } else {
+                        (v as i64) as usize as *mut c_void
+                    };
+                }
+            }
+            if let Some(s) = cf::read_cf_string(self_obj) {
+                let trimmed = s.trim_start();
+                if sname == "boolValue" {
+                    let b = trimmed
+                        .chars()
+                        .find(|c| *c != '+' && *c != '-' && *c != '0')
+                        .is_some_and(|c| matches!(c, 'Y' | 'y' | 'T' | 't' | '1'..='9'));
+                    return (if b { 1usize } else { 0usize }) as *mut c_void;
+                }
+                let v = trimmed
+                    .split(|c: char| !c.is_ascii_digit() && c != '-' && c != '+')
+                    .next()
+                    .and_then(|tok| tok.parse::<i64>().ok())
+                    .unwrap_or(0);
+                return v as usize as *mut c_void;
+            }
+            core::ptr::null_mut()
         }
         "description" => cf::create_cf_string_from_str("<ObjCObject>"),
         "beginActivityWithOptions:reason:" => (&raw const NSPROCESSINFO_SINGLETON) as *mut c_void,
@@ -14225,8 +14395,24 @@ pub extern "C" fn objc_msg_send_builtin(
         }
         "indexOfItemWithRepresentedObject:" => {
             let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
-            (menubar::menu_index_of_item_with_represented_object(m, a1 as usize)
-                as usize) as *mut c_void
+            let exact = menubar::menu_index_of_item_with_represented_object(m, a1 as usize);
+            if exact >= 0 || a1.is_null() {
+                return (exact as usize) as *mut c_void;
+            }
+            let eq_sel = sel_register_name(c"isEqual:".as_ptr());
+            for (idx, item_ptr) in menubar::menu_items(m).into_iter().enumerate() {
+                let rep = menubar::item_represented_object(item_ptr);
+                if rep == 0 {
+                    continue;
+                }
+                if cf::cf_equal(rep as *const c_void, a1 as *const c_void) != 0 {
+                    return idx as *mut c_void;
+                }
+                if (msg_send1(rep as *mut c_void, eq_sel, a1) as usize & 0xff) != 0 {
+                    return idx as *mut c_void;
+                }
+            }
+            (-1isize as usize) as *mut c_void
         }
         "indexOfItemWithTag:" => {
             let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
@@ -15819,7 +16005,12 @@ pub extern "C" fn objc_msg_send_builtin(
             objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void)
         }
         "beginUpdates" => core::ptr::null_mut(),
-        "endUpdates" | "noteNumberOfRowsChanged" | "reloadDataForRowIndexes:columnIndexes:" => {
+        "endUpdates"
+        | "noteNumberOfRowsChanged"
+        | "reloadDataForRowIndexes:columnIndexes:"
+        | "insertRowsAtIndexes:withAnimation:"
+        | "removeRowsAtIndexes:withAnimation:"
+        | "moveRowAtIndex:toIndex:" => {
             let tv = self_obj as usize;
             if !reload_outline_view_rows(tv) {
                 let has_ds = TABLE_DATASOURCES
@@ -19444,7 +19635,62 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             core::ptr::null_mut()
         }
-        "self" | "autorelease" | "copy" => self_obj,
+        "copy" => {
+            if self_obj.is_null() {
+                return core::ptr::null_mut();
+            }
+            if is_ns_menu(self_obj) {
+                let dst = objc_alloc((&raw const OBJC_CLASS_NSMENU) as *mut c_void);
+                if !dst.is_null() {
+                    menubar::clone_menu_into(self_obj as usize, dst as usize, || {
+                        objc_alloc((&raw const OBJC_CLASS_NSMENUITEM) as *mut c_void) as usize
+                    });
+                    return dst;
+                }
+            }
+            let set_clone = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).cloned());
+            if let Some(items) = set_clone {
+                let dst = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                if !dst.is_null() {
+                    MUTABLE_SETS
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(dst as usize, items);
+                }
+                return dst;
+            }
+            let tid = cf::cf_get_type_id(self_obj);
+            if tid == cf::cf_array_get_type_id() {
+                return cf::cf_array_create_mutable_copy(core::ptr::null(), 0, self_obj);
+            }
+            if tid == cf::cf_dictionary_get_type_id() {
+                let n = cf::cf_dictionary_get_count(self_obj).max(0) as usize;
+                let mut keys = vec![core::ptr::null::<c_void>(); n];
+                let mut vals = vec![core::ptr::null::<c_void>(); n];
+                if n > 0 {
+                    cf::cf_dictionary_get_keys_and_values(
+                        self_obj,
+                        keys.as_mut_ptr(),
+                        vals.as_mut_ptr(),
+                    );
+                }
+                return cf::cf_dictionary_create(
+                    core::ptr::null(),
+                    keys.as_ptr(),
+                    vals.as_ptr(),
+                    n as isize,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                );
+            }
+            self_obj
+        }
+        "self" | "autorelease" => self_obj,
         _ => {
             if trace_unknown_sel() {
                 eprintln!("[macrun-unknown-sel] -[{} {sname}] (self=0x{:x})", obj_class_label(self_obj), self_obj as usize);
@@ -23525,5 +23771,58 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         h.join().unwrap();
+    }
+
+    #[test]
+    fn array0_mutable_copy_cfboolean_and_indexes_passing_test() {
+        // 1. NS_ARRAY0_STRUCT mutableCopy produces a real mutable CFArray that survives insert + copy
+        let a0 = (&raw const crate::objc_extra::NS_ARRAY0_STRUCT) as *mut c_void;
+        let m = msg_send0(a0, c"mutableCopy");
+        assert_ne!(m, a0);
+        let item = cf::create_cf_string_from_str("Patch 1");
+        let ins_sel = sel_register_name(c"insertObject:atIndex:".as_ptr());
+        let ins_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        ins_fn(m, ins_sel, item, 0);
+        let snap = msg_send0(m, c"copy");
+        assert_ne!(snap, m);
+        assert_eq!(msg_send0(snap, c"count") as usize, 1);
+
+        // Mutating m further does not mutate snap
+        let item2 = cf::create_cf_string_from_str("Patch 2");
+        ins_fn(m, ins_sel, item2, 1);
+        assert_eq!(msg_send0(m, c"count") as usize, 2);
+        assert_eq!(msg_send0(snap, c"count") as usize, 1);
+
+        // 2. CFBoolean direct struct (___kCFBooleanTrue / ___kCFBooleanFalse) boolValue
+        let b_true = cf::K_CF_BOOLEAN_TRUE.0 as *mut c_void;
+        let b_false = cf::K_CF_BOOLEAN_FALSE.0 as *mut c_void;
+        assert_eq!(msg_send0(b_true, c"boolValue") as usize, 1);
+        assert_eq!(msg_send0(b_false, c"boolValue") as usize, 0);
+        assert_eq!(msg_send0(b_true, c"integerValue") as usize, 1);
+
+        // 3. indexesOfObjectsPassingTest: invokes predicate block
+        #[repr(C)]
+        struct TestBlock {
+            isa: usize,
+            flags: i32,
+            reserved: i32,
+            invoke: usize,
+        }
+        extern "C" fn match_patch2(_blk: *mut c_void, obj: *mut c_void, _idx: usize, _stop: *mut u8) -> u8 {
+            if cf::read_cf_string(obj).as_deref() == Some("Patch 2") { 1 } else { 0 }
+        }
+        let blk = TestBlock {
+            isa: 0,
+            flags: 0,
+            reserved: 0,
+            invoke: match_patch2 as *const () as usize,
+        };
+        let idx_sel = sel_register_name(c"indexesOfObjectsPassingTest:".as_ptr());
+        let idx_set = msg_send1(m, idx_sel, (&raw const blk) as *mut c_void);
+        assert_eq!(msg_send0(idx_set, c"count") as usize, 1);
+        let contains_sel = sel_register_name(c"containsIndex:".as_ptr());
+        assert_eq!(msg_send1(idx_set, contains_sel, 1usize as *mut c_void) as usize, 1);
+        assert_eq!(msg_send1(idx_set, contains_sel, 0usize as *mut c_void) as usize, 0);
     }
 }

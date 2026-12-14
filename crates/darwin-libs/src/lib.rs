@@ -6091,6 +6091,7 @@ impl LibSystemResolver {
         reg!("_if_indextoname", net::darwin_if_indextoname);
         reg!("_gethostbyname", net::darwin_gethostbyname);
         reg!("_inet_addr", net::darwin_inet_addr);
+        reg!("_inet_ntoa", net::darwin_inet_ntoa);
         reg!("_remove", darwin_remove);
         reg!("_chown", darwin_chown);
         reg!("_utime", darwin_utime);

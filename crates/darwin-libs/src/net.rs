@@ -1701,6 +1701,22 @@ pub extern "C" fn darwin_inet_addr(cp: *const c_char) -> u32 {
     unsafe { host_inet_addr(cp) }
 }
 
+pub extern "C" fn darwin_inet_ntoa(in_addr: u32) -> *mut c_char {
+    use std::cell::RefCell;
+    thread_local! {
+        static BUF: RefCell<[u8; 32]> = const { RefCell::new([0u8; 32]) };
+    }
+    let [a, b, c, d] = in_addr.to_ne_bytes();
+    let s = format!("{a}.{b}.{c}.{d}\0");
+    BUF.with(|cell| {
+        let mut arr = cell.borrow_mut();
+        let bytes = s.as_bytes();
+        let len = bytes.len().min(arr.len());
+        arr[..len].copy_from_slice(&bytes[..len]);
+        arr.as_mut_ptr() as *mut c_char
+    })
+}
+
 struct ThreadLocalHostent {
     hostent: *mut DarwinHostent,
     bytes: Vec<*mut [u8]>,
@@ -2695,5 +2711,22 @@ mod tests {
         );
 
         assert_eq!(translate_sockopt(DARWIN_IPPROTO_TCP, 0x10), (6, 4));
+    }
+
+    #[test]
+    fn inet_ntoa_formats_ipv4_network_order() {
+        let addr_loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+        let s1 = unsafe { CStr::from_ptr(darwin_inet_ntoa(addr_loopback)) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(s1, "127.0.0.1");
+
+        let addr_lan = u32::from_ne_bytes([10, 165, 13, 117]);
+        let s2 = unsafe { CStr::from_ptr(darwin_inet_ntoa(addr_lan)) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(s2, "10.165.13.117");
     }
 }

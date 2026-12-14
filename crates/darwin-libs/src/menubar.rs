@@ -358,6 +358,43 @@ pub fn menu_items(menu_ptr: usize) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+pub fn clone_menu_into(src_menu: usize, dst_menu: usize, mut alloc_item: impl FnMut() -> usize) {
+    let (title, autoenables, src_items) = {
+        let g = MENUS.lock().unwrap();
+        let Some(src) = g.as_ref().and_then(|m| m.get(&src_menu)) else {
+            return;
+        };
+        (src.title.clone(), src.autoenables_items, src.items.clone())
+    };
+    let item_copies: Vec<NsMenuItemData> = {
+        let ig = MENU_ITEMS.lock().unwrap();
+        src_items
+            .iter()
+            .filter_map(|id| ig.as_ref().and_then(|m| m.get(id).cloned()))
+            .collect()
+    };
+    let mut dst_items = Vec::with_capacity(item_copies.len());
+    {
+        let mut ig = MENU_ITEMS.lock().unwrap();
+        let imap = ig.get_or_insert_with(HashMap::new);
+        for mut item in item_copies {
+            let new_id = alloc_item();
+            if new_id == 0 {
+                continue;
+            }
+            item.parent_menu = dst_menu;
+            imap.insert(new_id, item);
+            dst_items.push(new_id);
+        }
+    }
+    let mut mg = MENUS.lock().unwrap();
+    let mmap = mg.get_or_insert_with(HashMap::new);
+    let entry = mmap.entry(dst_menu).or_default();
+    entry.title = title;
+    entry.autoenables_items = autoenables;
+    entry.items = dst_items;
+}
+
 pub fn menu_number_of_items(menu_ptr: usize) -> usize {
     MENUS
         .lock()
