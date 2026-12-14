@@ -1,6 +1,83 @@
 use crate::objc::*;
 use super::MsgArgs;
 
+fn table_column_x_and_width(tv: usize, col_i: usize) -> (f64, f64) {
+    let cols = TABLE_COLUMN_OBJS.lock().get(&tv).cloned();
+    if let Some(cols) = cols {
+        if !cols.is_empty() {
+            let mut x = 0.0;
+            for (i, &(_, _, _, w)) in cols.iter().enumerate() {
+                let cw = if w > 1.0 { w } else { 120.0 };
+                if i == col_i {
+                    return (x, cw);
+                }
+                x += cw;
+            }
+        }
+    }
+    let fallback_w = WINDOW_FRAMES
+        .lock()
+        .get(&tv)
+        .map(|r| r.size.width)
+        .filter(|&w| w > 1.0)
+        .unwrap_or(240.0);
+    (0.0, fallback_w)
+}
+
+fn mount_and_layout_table_cell(
+    tv: usize,
+    col_i: usize,
+    row: usize,
+    cell_addr: usize,
+    col_x: f64,
+    col_w: f64,
+    row_h: f64,
+) {
+    if cell_addr == 0 {
+        return;
+    }
+    TABLE_CACHED_CELL_VIEWS
+        .lock()
+        .insert((tv, col_i, row), cell_addr);
+    VIEW_TABLE_ROW.lock().insert(cell_addr, row as isize);
+    WINDOW_FRAMES.lock().insert(
+        cell_addr,
+        darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint {
+                x: col_x,
+                y: (row as f64) * row_h,
+            },
+            size: darwin_gui::coregraphics::CGSize {
+                width: col_w.max(16.0),
+                height: row_h.max(16.0),
+            },
+        },
+    );
+    let tv_win = VIEW_TO_WINDOW.lock().get(&tv).copied();
+    let mut stack = vec![cell_addr];
+    let mut seen = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        VIEW_TABLE_ROW.lock().insert(v, row as isize);
+        if let Some(w) = tv_win {
+            VIEW_TO_WINDOW.lock().insert(v, w);
+        }
+        let is_pop = NIB_VIEW_META
+            .lock()
+            .get(&v)
+            .is_some_and(|m| m.class_name.contains("PopUpButton"));
+        if is_pop {
+            TABLE_CELL_POPUPS.lock().insert((tv, row, col_i), v);
+        }
+        if let Some(kids) = VIEW_SUBVIEWS.lock().get(&v).cloned() {
+            stack.extend(kids);
+        }
+    }
+    solve_container_layout(cell_addr);
+}
+
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
     let MsgArgs {
@@ -226,6 +303,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     meta.title = val.clone();
                 }
             }
+            if sname_cur == "setObjectValue:" {
+                if a1.is_null() {
+                    CELL_OBJECT_VALUES.lock().remove(&target_key);
+                } else {
+                    CELL_OBJECT_VALUES.lock().insert(target_key, a1 as usize);
+                }
+            }
             if sname_cur == "setStringValue:" || sname_cur == "setObjectValue:" {
                 let bound_val = if a1.is_null() {
                     cf::create_cf_string_from_str(&val)
@@ -239,6 +323,87 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 mark_window_dirty(win);
             }
             core::ptr::null_mut()
+        }
+        "objectValue" => {
+            let target_key = CELL_TO_CONTROL
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(self_obj as usize);
+            if let Some(obj) = CELL_OBJECT_VALUES.lock().get(&target_key).copied().filter(|&p| p != 0) {
+                return obj as *mut c_void;
+            }
+            let s = NIB_VIEW_META
+                .lock()
+                .get(&target_key)
+                .map(|m| m.title.clone())
+                .unwrap_or_default();
+            if s.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                cf::create_cf_string_from_str(&s)
+            }
+        }
+        "backgroundStyle" => {
+            let st = CELL_BACKGROUND_STYLE
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(0);
+            st as usize as *mut c_void
+        }
+        "setBackgroundStyle:" => {
+            CELL_BACKGROUND_STYLE
+                .lock()
+                .insert(self_obj as usize, a1 as isize);
+            core::ptr::null_mut()
+        }
+        "isSelected" => {
+            let sel = ROW_VIEW_SELECTED
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(false);
+            (if sel { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setSelected:" => {
+            let sel = (a1 as usize & 0xff) != 0;
+            ROW_VIEW_SELECTED.lock().insert(self_obj as usize, sel);
+            core::ptr::null_mut()
+        }
+        "isEmphasized" => {
+            let em = ROW_VIEW_EMPHASIZED
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(true);
+            (if em { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setEmphasized:" => {
+            let em = (a1 as usize & 0xff) != 0;
+            ROW_VIEW_EMPHASIZED.lock().insert(self_obj as usize, em);
+            core::ptr::null_mut()
+        }
+        "isGroupRowStyle" => {
+            let grp = ROW_VIEW_GROUP_STYLE
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(false);
+            (if grp { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setGroupRowStyle:" => {
+            let grp = (a1 as usize & 0xff) != 0;
+            ROW_VIEW_GROUP_STYLE.lock().insert(self_obj as usize, grp);
+            core::ptr::null_mut()
+        }
+        "interiorBackgroundStyle" => {
+            let sel = ROW_VIEW_SELECTED
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(false);
+            (if sel { 1usize } else { 0usize }) as *mut c_void
         }
         "title" => {
             if is_ns_menu(self_obj) {
@@ -845,10 +1010,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 cv = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
             }
             if !cv.is_null() {
-                TABLE_CACHED_CELL_VIEWS
-                    .lock()
-                    .insert((tv, col, row), cv as usize);
-                VIEW_TABLE_ROW.lock().insert(cv as usize, row as isize);
+                let (col_x, col_w) = table_column_x_and_width(tv, col);
+                mount_and_layout_table_cell(tv, col, row, cv as usize, col_x, col_w, 24.0);
             }
             cv
         }
@@ -1176,26 +1339,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                                 for (col_i, &col_ptr) in col_objs.iter().enumerate() {
                                     let cell = vf(del as *mut c_void, vft_sel, self_obj, col_ptr as *mut c_void, row as isize);
                                     if !cell.is_null() {
-                                        let c_addr = cell as usize;
-                                        VIEW_TABLE_ROW.lock()
-                                            .insert(c_addr, row as isize);
-                                        let subs_c: Vec<usize> = VIEW_SUBVIEWS.lock().get(&c_addr).cloned()
-                                            .unwrap_or_default();
-                                        for sub in subs_c {
-                                            VIEW_TABLE_ROW.lock()
-                                                .insert(sub, row as isize);
-                                            let is_pop = NIB_VIEW_META.lock().get(&sub)
-                                                .is_some_and(|m| m.class_name.contains("PopUpButton"));
-                                            if is_pop {
-                                                TABLE_CELL_POPUPS.lock()
-                                                    .insert((tv, row, col_i), sub);
-                                                let tv_win = VIEW_TO_WINDOW.lock().get(&tv).copied();
-                                                if let Some(w) = tv_win {
-                                                    VIEW_TO_WINDOW.lock()
-                                                        .insert(sub, w);
-                                                }
-                                            }
-                                        }
+                                        let (col_x, col_w) = table_column_x_and_width(tv, col_i);
+                                        mount_and_layout_table_cell(tv, col_i, row, cell as usize, col_x, col_w, 24.0);
                                     }
                                     let txt = extract_cell_text(cell);
                                     if label.is_empty() && !txt.is_empty() {
@@ -1206,6 +1351,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                             } else {
                                 let col_arg = col_objs.first().copied().unwrap_or(0) as *mut c_void;
                                 let cell = vf(del as *mut c_void, vft_sel, self_obj, col_arg, row as isize);
+                                if !cell.is_null() {
+                                    let (col_x, col_w) = table_column_x_and_width(tv, 0);
+                                    mount_and_layout_table_cell(tv, 0, row, cell as usize, col_x, col_w, 24.0);
+                                }
                                 label = extract_cell_text(cell);
                                 if !label.is_empty() {
                                     row_cols.push(label.clone());
@@ -1273,6 +1422,16 @@ pub(super) const SELECTORS: &[&str] = &[
     "setPlaceholderAttributedString:",
     "setAttributedStringValue:",
     "setObjectValue:",
+    "objectValue",
+    "backgroundStyle",
+    "setBackgroundStyle:",
+    "isSelected",
+    "setSelected:",
+    "isEmphasized",
+    "setEmphasized:",
+    "isGroupRowStyle",
+    "setGroupRowStyle:",
+    "interiorBackgroundStyle",
     "title",
     "setContentView:",
     "setDataSource:",

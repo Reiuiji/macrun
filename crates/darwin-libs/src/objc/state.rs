@@ -791,6 +791,16 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     TAB_VIEW_SELECTED.lock().remove(&ptr);
     SCROLL_VIEW_FLAGS.lock().remove(&ptr);
     SCROLL_VIEW_SCROLLERS.lock().remove(&ptr);
+    SCROLL_DOCUMENT_VIEWS.lock().remove(&ptr);
+    SCROLL_CLIP_VIEWS.lock().remove(&ptr);
+    SCROLL_ORIGINS.lock().remove(&ptr);
+    SCROLL_MAGNIFICATION.lock().remove(&ptr);
+    SCROLL_AUTOHIDES_SCROLLERS.lock().remove(&ptr);
+    CELL_OBJECT_VALUES.lock().remove(&ptr);
+    CELL_BACKGROUND_STYLE.lock().remove(&ptr);
+    ROW_VIEW_SELECTED.lock().remove(&ptr);
+    ROW_VIEW_EMPHASIZED.lock().remove(&ptr);
+    ROW_VIEW_GROUP_STYLE.lock().remove(&ptr);
 
     ASSOC_OBJECTS.lock().retain(|&(obj, _), _| obj != ptr);
     KVO_OBSERVERS.lock().remove(&ptr);

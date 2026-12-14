@@ -60,10 +60,11 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
             cg_ctx,
             flipped: false,
         };
+        let ns_gctx_ptr: *mut NsGraphicsContextObj = &raw mut ns_gctx;
         let prev_gctx = if !cg_ctx.is_null() {
             CURRENT_NS_GRAPHICS_CTX.with(|c| {
                 let prev = c.get();
-                c.set((&raw mut ns_gctx) as usize);
+                c.set(ns_gctx_ptr as usize);
                 prev
             })
         } else {
@@ -365,7 +366,7 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                     continue;
                 }
             }
-            let mut run_custom_draw = |pixels: &mut [u8], view: usize, x: f64, y: f64, cw: f64, ch: f64| -> bool {
+            let run_custom_draw = |pixels: &mut [u8], view: usize, x: f64, y: f64, cw: f64, ch: f64| -> bool {
                 let _ = pixels;
                 if cg_ctx.is_null() || view == 0 {
                     return false;
@@ -385,7 +386,7 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                     }
                 };
                 unsafe {
-                    (*(&raw mut ns_gctx)).flipped = is_flipped;
+                    (*ns_gctx_ptr).flipped = is_flipped;
                 }
                 darwin_gui::coregraphics::cg_context_save_gstate(cg_ctx);
                 darwin_gui::coregraphics::cg_context_set_rgb_fill_color(cg_ctx, 0.0, 0.0, 0.0, 0.0);
@@ -735,40 +736,94 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                             } else {
                                 let cell_cols = TABLE_CELL_ROWS.lock().get(&c.view)
                                     .and_then(|rows| rows.get(row_idx).cloned());
-                                if let Some(ccols) = cell_cols.filter(|v| v.len() >= 2 && c.columns.len() >= 2) {
+                                if c.columns.len() >= 2 {
                                     if rh_clip >= 14 {
                                         let total_cw: f64 = c.columns.iter().map(|(_, cw)| cw.max(18.0)).sum::<f64>().max(1.0);
                                         let scale_c = (rw as f64) / total_cw;
                                         let mut cx_c = rx as f64;
                                         for (ci, (_, col_w)) in c.columns.iter().enumerate() {
                                             let sw = (col_w.max(18.0) * scale_c).max(18.0);
-                                            if let Some(ctext) = ccols.get(ci).filter(|s| !s.is_empty()) {
-                                                darwin_gui::coretext::draw_text_bgra(
+                                            let cell_ptr = TABLE_CACHED_CELL_VIEWS
+                                                .lock()
+                                                .get(&(c.view, ci, row_idx))
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let painted_live = if cell_ptr != 0 {
+                                                super::widgets::paint_table_cell_view(
                                                     &mut pixels,
                                                     w,
                                                     h,
-                                                    cx_c.round() as i32 + 6,
-                                                    row_y + (row_h + 7) / 2,
-                                                    12.0,
-                                                    [0xEC, 0xEC, 0xF0, 0xFF],
-                                                    ctext,
-                                                );
+                                                    cell_ptr,
+                                                    cx_c.round() as i32,
+                                                    row_y,
+                                                    sw.round() as i32,
+                                                    rh_clip,
+                                                    is_sel,
+                                                    cg_ctx,
+                                                    ns_gctx_ptr,
+                                                )
+                                            } else {
+                                                false
+                                            };
+                                            if !painted_live {
+                                                if let Some(ctext) = cell_cols
+                                                    .as_ref()
+                                                    .and_then(|cc| cc.get(ci))
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    darwin_gui::coretext::draw_text_bgra(
+                                                        &mut pixels,
+                                                        w,
+                                                        h,
+                                                        cx_c.round() as i32 + 6,
+                                                        row_y + (row_h + 7) / 2,
+                                                        12.0,
+                                                        [0xEC, 0xEC, 0xF0, 0xFF],
+                                                        ctext,
+                                                    );
+                                                }
                                             }
                                             cx_c += sw;
                                         }
                                     }
-                                } else if let Some(rtxt) = row_texts.get(row_idx) {
-                                    if !rtxt.is_empty() && rh_clip >= 14 {
-                                        darwin_gui::coretext::draw_text_bgra(
+                                } else {
+                                    let cell_ptr = TABLE_CACHED_CELL_VIEWS
+                                        .lock()
+                                        .get(&(c.view, 0, row_idx))
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let painted_live = if cell_ptr != 0 && rh_clip >= 14 {
+                                        super::widgets::paint_table_cell_view(
                                             &mut pixels,
                                             w,
                                             h,
-                                            prx + 12,
-                                            row_y + (row_h + 10) / 2,
-                                            12.5,
-                                            [0xEC, 0xEC, 0xF0, 0xFF],
-                                            rtxt,
-                                        );
+                                            cell_ptr,
+                                            prx + 2,
+                                            row_y,
+                                            (prw - 4).max(4),
+                                            rh_clip,
+                                            is_sel,
+                                            cg_ctx,
+                                            ns_gctx_ptr,
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if !painted_live {
+                                        if let Some(rtxt) = row_texts.get(row_idx) {
+                                            if !rtxt.is_empty() && rh_clip >= 14 {
+                                                darwin_gui::coretext::draw_text_bgra(
+                                                    &mut pixels,
+                                                    w,
+                                                    h,
+                                                    prx + 12,
+                                                    row_y + (row_h + 10) / 2,
+                                                    12.5,
+                                                    [0xEC, 0xEC, 0xF0, 0xFF],
+                                                    rtxt,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }

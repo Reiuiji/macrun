@@ -895,6 +895,94 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             *slot as *mut c_void
         }
+        "documentView" => {
+            let sv = self_obj as usize;
+            if let Some(doc) = SCROLL_DOCUMENT_VIEWS.lock().get(&sv).copied().filter(|&p| p != 0) {
+                return doc as *mut c_void;
+            }
+            // Fallback: check clip view or first subview of NSScrollView.
+            let clip = SCROLL_CLIP_VIEWS.lock().get(&sv).copied().unwrap_or(0);
+            if clip != 0 {
+                if let Some(doc) = SCROLL_DOCUMENT_VIEWS.lock().get(&clip).copied().filter(|&p| p != 0) {
+                    return doc as *mut c_void;
+                }
+                if let Some(first) = VIEW_SUBVIEWS.lock().get(&clip).and_then(|v| v.first().copied()) {
+                    return first as *mut c_void;
+                }
+            }
+            VIEW_SUBVIEWS
+                .lock()
+                .get(&sv)
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0) as *mut c_void
+        }
+        "setDocumentView:" => {
+            let sv = self_obj as usize;
+            let doc = a1 as usize;
+            let clip = ensure_scroll_clip_view(sv);
+            let old_doc = SCROLL_DOCUMENT_VIEWS.lock().get(&sv).copied().unwrap_or(0);
+            if old_doc != 0 && old_doc != doc && clip != 0 {
+                VIEW_SUBVIEWS.lock().entry(clip).and_modify(|v| v.retain(|&x| x != old_doc));
+                VIEW_TO_SUPER.lock().remove(&old_doc);
+            }
+            if doc != 0 {
+                SCROLL_DOCUMENT_VIEWS.lock().insert(sv, doc);
+                if clip != 0 {
+                    SCROLL_DOCUMENT_VIEWS.lock().insert(clip, doc);
+                    add_subview_impl(clip, doc, None);
+                } else {
+                    add_subview_impl(sv, doc, None);
+                }
+            } else {
+                SCROLL_DOCUMENT_VIEWS.lock().remove(&sv);
+                if clip != 0 {
+                    SCROLL_DOCUMENT_VIEWS.lock().remove(&clip);
+                }
+            }
+            if let Some(win) = VIEW_TO_WINDOW.lock().get(&sv).copied() {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "autohidesScrollers" => {
+            let v = SCROLL_AUTOHIDES_SCROLLERS
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(true);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setAutohidesScrollers:" => {
+            SCROLL_AUTOHIDES_SCROLLERS
+                .lock()
+                .insert(self_obj as usize, (a1 as usize & 0xff) != 0);
+            core::ptr::null_mut()
+        }
+        "viewWithTag:" => {
+            let want = a1 as isize;
+            let root = self_obj as usize;
+            let mut stack = vec![root];
+            let mut seen = HashSet::new();
+            while let Some(v) = stack.pop() {
+                if v == 0 || !seen.insert(v) {
+                    continue;
+                }
+                let tag = VIEW_TAGS
+                    .lock()
+                    .get(&v)
+                    .copied()
+                    .unwrap_or_else(|| menubar::item_tag(v));
+                if tag == want {
+                    return v as *mut c_void;
+                }
+                if let Some(kids) = VIEW_SUBVIEWS.lock().get(&v).cloned() {
+                    for k in kids.into_iter().rev() {
+                        stack.push(k);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
         "layout" | "layoutSubtreeIfNeeded" => {
             let v = self_obj as usize;
             if is_valid_ptr(v) {
@@ -1134,6 +1222,11 @@ pub(super) const SELECTORS: &[&str] = &[
     "setHasHorizontalScroller:",
     "verticalScroller",
     "horizontalScroller",
+    "documentView",
+    "setDocumentView:",
+    "autohidesScrollers",
+    "setAutohidesScrollers:",
+    "viewWithTag:",
     "layout",
     "layoutSubtreeIfNeeded",
     "updateConstraints",

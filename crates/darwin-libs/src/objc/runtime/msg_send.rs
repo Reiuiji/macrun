@@ -41,6 +41,10 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "timestamp" => objc_event_timestamp as *const () as usize,
         "convertPoint:toView:" => objc_convert_point_to_view as *const () as usize,
         "convertPoint:fromView:" => objc_convert_point_from_view as *const () as usize,
+        "hitTest:" => objc_view_hit_test as *const () as usize,
+        "scrollToPoint:" => objc_scroll_to_point as *const () as usize,
+        "magnification" => objc_scroll_magnification as *const () as usize,
+        "setMagnification:" => objc_scroll_set_magnification as *const () as usize,
         "setFrameSize:" => objc_set_frame_size as *const () as usize,
         "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
         "resizeSubviewsWithOldSize:" => objc_resize_subviews_with_old_size as *const () as usize,
@@ -536,7 +540,17 @@ pub extern "C" fn objc_msg_send_stret(
                     })
                 };
                 let rect_val = if let Some(r) = stored {
-                    if sname == "bounds" || sname == "documentVisibleRect" {
+                    if sname == "documentVisibleRect" {
+                        let (ox, oy) = SCROLL_ORIGINS
+                            .lock()
+                            .get(&(self_obj as usize))
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
+                        darwin_gui::coregraphics::CGRect {
+                            origin: darwin_gui::coregraphics::CGPoint { x: ox, y: oy },
+                            size: r.size,
+                        }
+                    } else if sname == "bounds" {
                         darwin_gui::coregraphics::CGRect {
                             origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
                             size: r.size,

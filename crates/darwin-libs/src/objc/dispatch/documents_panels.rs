@@ -685,6 +685,19 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             (&raw const NSCURSOR_SINGLETON) as *mut c_void
         }
         "contentView" => {
+            let is_scroll = objc_opt_is_kind_of_class(
+                self_obj as *const c_void,
+                (&raw const crate::objc_extra::OBJC_CLASS_NSSCROLLVIEW) as *const c_void,
+            ) != 0
+                || SCROLL_CLIP_VIEWS.with(|m| m.contains_key(&(self_obj as usize)))
+                || SCROLL_DOCUMENT_VIEWS.with(|m| m.contains_key(&(self_obj as usize)))
+                || NIB_VIEW_META
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .is_some_and(|m| m.class_name.contains("ScrollView"));
+            if is_scroll {
+                return ensure_scroll_clip_view(self_obj as usize) as *mut c_void;
+            }
             let mut created = false;
             let view = {
                 let mut guard = WINDOW_VIEWS.lock();

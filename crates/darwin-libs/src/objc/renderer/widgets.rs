@@ -437,3 +437,235 @@ pub(super) fn paint_nib_button_control(
         }
     }
 }
+
+/// Generically paint a live instantiated `NSTableCellView` and its subview hierarchy
+/// (`NSTextField`, `NSImageView`, `NSButton`, `NSPopUpButton`, custom `drawRect:` views)
+/// inside the target column/row rect `(cell_x, cell_y, cell_w, cell_h)` (top-down pixels).
+/// Returns `true` if at least one subview or custom `drawRect:` produced visual output.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::objc) fn paint_table_cell_view(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    cell_view: usize,
+    cell_x: i32,
+    cell_y: i32,
+    cell_w: i32,
+    cell_h: i32,
+    is_sel: bool,
+    cg_ctx: *mut c_void,
+    ns_gctx: *mut NsGraphicsContextObj,
+) -> bool {
+    if cell_view == 0 || cell_w < 4 || cell_h < 6 {
+        return false;
+    }
+    if VIEW_HIDDEN.lock().get(&cell_view).copied().unwrap_or(false) {
+        return false;
+    }
+    let draw_sel = sel_register_name(c"drawRect:".as_ptr());
+    let flipped_sel = sel_register_name(c"isFlipped".as_ptr());
+
+    let mut painted = false;
+    let mut visited = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_node(
+        pixels: &mut [u8],
+        w: usize,
+        h: usize,
+        view: usize,
+        parent_x: i32,
+        parent_y: i32,
+        parent_w: i32,
+        parent_h: i32,
+        is_root: bool,
+        is_sel: bool,
+        cg_ctx: *mut c_void,
+        ns_gctx: *mut NsGraphicsContextObj,
+        draw_sel: *const c_char,
+        flipped_sel: *const c_char,
+        visited: &mut HashSet<usize>,
+        depth: usize,
+        painted: &mut bool,
+    ) {
+        if depth > 6 || view == 0 || !visited.insert(view) {
+            return;
+        }
+        if VIEW_HIDDEN.lock().get(&view).copied().unwrap_or(false) {
+            return;
+        }
+        let (rx, ry, rw, rh) = if is_root {
+            (parent_x, parent_y, parent_w, parent_h)
+        } else if let Some(fr) = WINDOW_FRAMES.lock().get(&view).copied() {
+            let lw = if fr.size.width > 1.0 {
+                (fr.size.width.round() as i32).min(parent_w)
+            } else {
+                (parent_w - 4).max(4)
+            };
+            let lh = if fr.size.height > 1.0 {
+                (fr.size.height.round() as i32).min(parent_h)
+            } else {
+                (parent_h - 2).max(6)
+            };
+            let lx = parent_x + (fr.origin.x.round() as i32).clamp(0, (parent_w - lw).max(0));
+            let ly = parent_y + (parent_h - lh - (fr.origin.y.round() as i32)).clamp(0, (parent_h - lh).max(0));
+            (lx, ly, lw, lh)
+        } else {
+            (parent_x + 4, parent_y + 1, (parent_w - 8).max(4), (parent_h - 2).max(6))
+        };
+
+        // Invoke guest `drawRect:` if the cell or subview overrides it.
+        if !cg_ctx.is_null() && is_valid_ptr(view) {
+            let imp = resolve_macho_imp(view as *mut c_void, draw_sel);
+            if imp != 0 {
+                let is_flipped = {
+                    let fimp = resolve_macho_imp(view as *mut c_void, flipped_sel);
+                    if fimp != 0 {
+                        let ff: extern "C" fn(*mut c_void, *const c_char) -> u8 =
+                            unsafe { core::mem::transmute(fimp) };
+                        ff(view as *mut c_void, flipped_sel) != 0
+                    } else {
+                        false
+                    }
+                };
+                if !ns_gctx.is_null() {
+                    unsafe {
+                        (*ns_gctx).flipped = is_flipped;
+                    }
+                }
+                let cg_y = (h as f64) - ((ry + rh) as f64);
+                darwin_gui::coregraphics::cg_context_save_gstate(cg_ctx);
+                darwin_gui::coregraphics::cg_context_clip_to_rect(
+                    cg_ctx,
+                    darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint { x: rx as f64, y: cg_y },
+                        size: darwin_gui::coregraphics::CGSize { width: rw as f64, height: rh as f64 },
+                    },
+                );
+                if is_flipped {
+                    darwin_gui::coregraphics::cg_context_translate_ctm(cg_ctx, rx as f64, cg_y + rh as f64);
+                    darwin_gui::coregraphics::cg_context_scale_ctm(cg_ctx, 1.0, -1.0);
+                } else {
+                    darwin_gui::coregraphics::cg_context_translate_ctm(cg_ctx, rx as f64, cg_y);
+                }
+                let f: extern "C" fn(*mut c_void, *const c_char, darwin_gui::coregraphics::CGRect) =
+                    unsafe { core::mem::transmute(imp) };
+                f(
+                    view as *mut c_void,
+                    draw_sel,
+                    darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                        size: darwin_gui::coregraphics::CGSize { width: rw as f64, height: rh as f64 },
+                    },
+                );
+                darwin_gui::coregraphics::cg_context_restore_gstate(cg_ctx);
+                *painted = true;
+            }
+        }
+
+        if let Some(meta) = NIB_VIEW_META.lock().get(&view).cloned() {
+            match meta.kind {
+                crate::nib::NibViewKind::Button => {
+                    let mut title = meta.title.clone();
+                    if title.is_empty() && meta.class_name.contains("PopUpButton") {
+                        let sel_idx = POPUP_SELECTED.lock().get(&view).copied().unwrap_or(0);
+                        if let Some(t) = POPUP_ITEMS
+                            .lock()
+                            .get(&view)
+                            .and_then(|v| v.get(sel_idx))
+                            .map(|(s, _)| s.clone())
+                            .filter(|s| !s.is_empty())
+                        {
+                            title = t;
+                        } else if let Some(mp) = VIEW_MENUS.lock().get(&view).copied().filter(|&p| p != 0) {
+                            let items = menubar::menu_items(mp);
+                            if let Some(&ip) = items.get(sel_idx).or_else(|| items.first()) {
+                                title = menubar::item_title(ip);
+                            }
+                        }
+                    }
+                    let entry = NibControlEntry {
+                        view,
+                        kind: meta.kind,
+                        class_name: meta.class_name,
+                        title,
+                        image_name: meta.image_name,
+                        bordered: meta.bordered,
+                        is_default: meta.is_default,
+                        segments: meta.segments,
+                        columns: meta.columns,
+                        x: rx as f64,
+                        y: (h as f64) - ((ry + rh) as f64),
+                        w: rw as f64,
+                        h: rh as f64,
+                        font_size: meta.font_size,
+                        alignment: meta.alignment,
+                        action: meta.action,
+                        target: meta.target,
+                    };
+                    paint_nib_button_control(pixels, w, h, &entry, rx, ry, rw, rh, false, false);
+                    *painted = true;
+                }
+                crate::nib::NibViewKind::ImageView => {
+                    if let Some(img) = lookup_car_image(&meta.image_name) {
+                        darwin_gui::coregraphics::blit_bgra_scaled_alpha(
+                            pixels, w, h, rx, ry, rw, rh, &img.bgra, img.width, img.height,
+                        );
+                        *painted = true;
+                    }
+                }
+                crate::nib::NibViewKind::Label
+                | crate::nib::NibViewKind::TextField
+                | crate::nib::NibViewKind::TextView => {
+                    let txt = if !meta.title.is_empty() {
+                        meta.title
+                    } else {
+                        TEXT_PLACEHOLDERS.lock().get(&view).cloned().unwrap_or_default()
+                    };
+                    if !txt.is_empty() {
+                        let font_sz = if meta.font_size > 4.0 {
+                            meta.font_size.clamp(9.5, 16.0)
+                        } else {
+                            12.0
+                        };
+                        let col = if is_sel {
+                            [0xFF, 0xFF, 0xFF, 0xFF]
+                        } else {
+                            [0xEC, 0xEC, 0xF0, 0xFF]
+                        };
+                        let baseline = ry + ((rh as f64 + font_sz * 0.72) * 0.5) as i32;
+                        darwin_gui::coretext::draw_text_bgra(
+                            pixels, w, h, rx + 4, baseline, font_sz, col, &txt,
+                        );
+                        *painted = true;
+                    }
+                }
+                crate::nib::NibViewKind::Container | crate::nib::NibViewKind::Panel => {}
+            }
+        }
+
+        let mut kids = VIEW_SUBVIEWS.lock().get(&view).cloned().unwrap_or_default();
+        if let Some(tf) = CELL_TEXT_FIELDS.lock().get(&view).copied().filter(|&p| p != 0) {
+            if !kids.contains(&tf) {
+                kids.push(tf);
+            }
+        }
+        if let Some(iv) = CELL_IMAGE_VIEWS.lock().get(&view).copied().filter(|&p| p != 0) {
+            if !kids.contains(&iv) {
+                kids.push(iv);
+            }
+        }
+        for k in kids {
+            paint_node(
+                pixels, w, h, k, rx, ry, rw, rh, false, is_sel, cg_ctx, ns_gctx, draw_sel,
+                flipped_sel, visited, depth + 1, painted,
+            );
+        }
+    }
+
+    paint_node(
+        pixels, w, h, cell_view, cell_x, cell_y, cell_w, cell_h, true, is_sel, cg_ctx, ns_gctx,
+        draw_sel, flipped_sel, &mut visited, 0, &mut painted,
+    );
+    painted
+}

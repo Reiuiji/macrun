@@ -29,6 +29,8 @@ mod view_layout;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod phase_tests;
 
 use archiver::*;
 use bindings::*;

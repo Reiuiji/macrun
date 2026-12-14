@@ -13,9 +13,16 @@ pub(in crate::objc) fn paint_qlab_workspace_overlay(
     if !has_cue_list && controls.iter().any(|c| c.class_name == "SettingsListView") {
         fill_rect_bgra(pixels, w, h, 0, (h as i32) - 38, w as i32, 1, [0x4E, 0x4A, 0x4A, 0xFF]);
     }
-    if has_cue_list {
+    if has_cue_list && std::env::var_os("MACRUN_DISABLE_QLAB_QUIRKS").is_none() {
         let live_outline = active_cue_list_outline();
         if let Some((live_tv, rows)) = live_outline {
+            let has_live_cells = TABLE_CACHED_CELL_VIEWS
+                .lock()
+                .keys()
+                .any(|&(tv, _, _)| tv == live_tv);
+            if has_live_cells {
+                return;
+            }
             let list_top = controls
                 .iter()
                 .find(|c| c.class_name == "CueListOutlineView")

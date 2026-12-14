@@ -1194,3 +1194,133 @@ pub(super) extern "C" fn objc_image_size(
             height: 32.0,
         })
 }
+
+pub(super) fn ensure_scroll_clip_view(scroll_view: usize) -> usize {
+    if scroll_view == 0 {
+        return 0;
+    }
+    if let Some(existing) = SCROLL_CLIP_VIEWS.lock().get(&scroll_view).copied().filter(|&p| p != 0) {
+        return existing;
+    }
+    let clip_cls = objc_look_up_class(c"NSClipView".as_ptr()) as *mut c_void;
+    let cls = if clip_cls.is_null() {
+        (&raw const OBJC_CLASS_NSVIEW) as *mut c_void
+    } else {
+        clip_cls
+    };
+    let clip = objc_alloc(cls) as usize;
+    if clip != 0 {
+        SCROLL_CLIP_VIEWS.lock().insert(scroll_view, clip);
+        let sv_frame = WINDOW_FRAMES.lock().get(&scroll_view).copied();
+        if let Some(sv_frame) = sv_frame {
+            WINDOW_FRAMES.lock().insert(
+                clip,
+                darwin_gui::coregraphics::CGRect {
+                    origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                    size: sv_frame.size,
+                },
+            );
+        }
+        add_subview_impl(scroll_view, clip, None);
+    }
+    clip
+}
+
+pub(super) extern "C" fn objc_scroll_to_point(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    pt: darwin_gui::coregraphics::CGPoint,
+) {
+    let v = self_obj as usize;
+    if v == 0 {
+        return;
+    }
+    let x = if pt.x.is_finite() { pt.x } else { 0.0 };
+    let y = if pt.y.is_finite() { pt.y } else { 0.0 };
+    SCROLL_ORIGINS.lock().insert(v, (x, y));
+    if let Some(sup) = VIEW_TO_SUPER.lock().get(&v).copied().filter(|&p| p != 0) {
+        if SCROLL_CLIP_VIEWS.lock().get(&sup).copied() == Some(v) {
+            SCROLL_ORIGINS.lock().insert(sup, (x, y));
+        }
+    }
+    if let Some(clip) = SCROLL_CLIP_VIEWS.lock().get(&v).copied().filter(|&p| p != 0) {
+        SCROLL_ORIGINS.lock().insert(clip, (x, y));
+    }
+    if let Some(win) = VIEW_TO_WINDOW.lock().get(&v).copied() {
+        mark_window_dirty(win);
+    }
+}
+
+pub(super) extern "C" fn objc_scroll_magnification(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> f64 {
+    SCROLL_MAGNIFICATION
+        .lock()
+        .get(&(self_obj as usize))
+        .copied()
+        .unwrap_or(1.0)
+}
+
+pub(super) extern "C" fn objc_scroll_set_magnification(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    mag: f64,
+) {
+    if self_obj.is_null() {
+        return;
+    }
+    let clamped = if mag.is_finite() && mag > 0.0 { mag } else { 1.0 };
+    SCROLL_MAGNIFICATION
+        .lock()
+        .insert(self_obj as usize, clamped);
+}
+
+/// `-[NSView hitTest:(NSPoint)point]` — `point` is in the receiver's superview coordinate space.
+pub(super) extern "C" fn objc_view_hit_test(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    pt: darwin_gui::coregraphics::CGPoint,
+) -> *mut c_void {
+    let root = self_obj as usize;
+    if root == 0 || !pt.x.is_finite() || !pt.y.is_finite() {
+        return core::ptr::null_mut();
+    }
+    if VIEW_HIDDEN.lock().get(&root).copied().unwrap_or(false) {
+        return core::ptr::null_mut();
+    }
+    let frame = WINDOW_FRAMES
+        .lock()
+        .get(&root)
+        .copied()
+        .unwrap_or(darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            size: darwin_gui::coregraphics::CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        });
+    if pt.x < frame.origin.x
+        || pt.y < frame.origin.y
+        || pt.x > frame.origin.x + frame.size.width
+        || pt.y > frame.origin.y + frame.size.height
+    {
+        return core::ptr::null_mut();
+    }
+    let local_pt = darwin_gui::coregraphics::CGPoint {
+        x: pt.x - frame.origin.x,
+        y: pt.y - frame.origin.y,
+    };
+    let subs = VIEW_SUBVIEWS
+        .lock()
+        .get(&root)
+        .cloned()
+        .unwrap_or_default();
+    for sub in subs.into_iter().rev() {
+        let hit = objc_view_hit_test(sub as *mut c_void, _sel, local_pt);
+        if !hit.is_null() {
+            return hit;
+        }
+    }
+    self_obj
+}

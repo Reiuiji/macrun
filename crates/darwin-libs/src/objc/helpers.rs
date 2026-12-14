@@ -652,6 +652,16 @@ pub(super) static BEZIER_PATH_RECTS: crate::StateMap<usize, BezierPathInfo> = cr
 pub(super) static NS_GRADIENTS: crate::StateMap<usize, Vec<(f64, [f64; 4])>> = crate::StateMap::new();
 pub(super) static SCROLL_VIEW_FLAGS: crate::StateMap<usize, (bool, bool)> = crate::StateMap::new();
 pub(super) static SCROLL_VIEW_SCROLLERS: crate::StateMap<usize, (usize, usize)> = crate::StateMap::new();
+pub(super) static SCROLL_DOCUMENT_VIEWS: crate::StateMap<usize, usize> = crate::StateMap::new();
+pub(super) static SCROLL_CLIP_VIEWS: crate::StateMap<usize, usize> = crate::StateMap::new();
+pub(super) static SCROLL_ORIGINS: crate::StateMap<usize, (f64, f64)> = crate::StateMap::new();
+pub(super) static SCROLL_MAGNIFICATION: crate::StateMap<usize, f64> = crate::StateMap::new();
+pub(super) static SCROLL_AUTOHIDES_SCROLLERS: crate::StateMap<usize, bool> = crate::StateMap::new();
+pub(super) static CELL_OBJECT_VALUES: crate::StateMap<usize, usize> = crate::StateMap::new();
+pub(super) static CELL_BACKGROUND_STYLE: crate::StateMap<usize, isize> = crate::StateMap::new();
+pub(super) static ROW_VIEW_SELECTED: crate::StateMap<usize, bool> = crate::StateMap::new();
+pub(super) static ROW_VIEW_EMPHASIZED: crate::StateMap<usize, bool> = crate::StateMap::new();
+pub(super) static ROW_VIEW_GROUP_STYLE: crate::StateMap<usize, bool> = crate::StateMap::new();
 
 thread_local! {
     pub(super) static IN_SPLIT_DELEGATE: Cell<bool> = const { Cell::new(false) };
