@@ -704,6 +704,16 @@ pub fn set_window_fullscreen_on_display(win_id: u64, display_id: u32) {
     }
 }
 
+/// Show a window directly in fullscreen on the specified 1-based `display_id`.
+pub fn show_window_fullscreen_on_display(win_id: u64, display_id: u32) {
+    if use_wayland() {
+        wayland_backend::show_window_fullscreen_on_display(win_id, display_id);
+        return;
+    }
+    set_window_fullscreen_on_display(win_id, display_id);
+    show_window(win_id);
+}
+
 pub fn unset_window_fullscreen(win_id: u64) {
     if use_wayland() {
         wayland_backend::unset_window_fullscreen(win_id);
@@ -1481,6 +1491,20 @@ pub fn present_bgra_region(
             );
         }
     });
+}
+
+/// Blit a 32-bit BGRA pixel buffer directly to a window below any top menu inset,
+/// scaling with aspect-ratio-preserving black letterbox/pillarbox when the compositor's
+/// surface size differs from `(width, height)` (e.g., fullscreen video on 3440x1440).
+pub fn present_bgra_fit(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pixels: *mut u8) {
+    if pixels.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    if use_wayland() {
+        wayland_backend::present_bgra_fit(win_id, width, height, bytes_per_row, pixels);
+        return;
+    }
+    present_bgra(win_id, width, height, bytes_per_row, pixels);
 }
 
 /// Blit a 32-bit BGRA pixel buffer directly to a window below any top menu inset.

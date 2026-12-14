@@ -8,16 +8,342 @@
 //! live per-sample gain ramping for smooth Fade cues and Panic fade-outs.
 
 use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::host_bridges;
 
+// Direct PipeWire-Pulse / PulseAudio simple playback API via dlopen("libpulse-simple.so.0").
+// Avoids depending on external CLI tools (`pw-play`/`aplay`) that may be absent inside containers
+// such as Arch distrobox (`archeon`) while connecting straight to `$XDG_RUNTIME_DIR/pulse/native`.
+#[repr(C)]
+struct PaSampleSpec {
+    format: c_int, // PA_SAMPLE_FLOAT32LE = 5
+    rate: u32,
+    channels: u8,
+}
+
+type PaSimpleNewFn = unsafe extern "C" fn(
+    server: *const c_char,
+    name: *const c_char,
+    dir: c_int, // PA_STREAM_PLAYBACK = 1
+    dev: *const c_char,
+    stream_name: *const c_char,
+    ss: *const PaSampleSpec,
+    map: *const c_void,
+    attr: *const c_void,
+    error: *mut c_int,
+) -> *mut c_void;
+
+type PaSimpleWriteFn = unsafe extern "C" fn(
+    s: *mut c_void,
+    data: *const c_void,
+    bytes: usize,
+    error: *mut c_int,
+) -> c_int;
+
+type PaSimpleFreeFn = unsafe extern "C" fn(s: *mut c_void);
+
+struct PaSimpleFns {
+    new: PaSimpleNewFn,
+    write: PaSimpleWriteFn,
+    free: PaSimpleFreeFn,
+}
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+fn load_pa_simple() -> Option<&'static PaSimpleFns> {
+    static PA: OnceLock<Option<PaSimpleFns>> = OnceLock::new();
+    PA.get_or_init(|| unsafe {
+        let candidates: [&CStr; 3] = [
+            c"libpulse-simple.so.0",
+            c"libpulse-simple.so",
+            c"/usr/lib/libpulse-simple.so.0",
+        ];
+        for lib in candidates {
+            let h = dlopen(lib.as_ptr(), 1 /* RTLD_LAZY */);
+            if h.is_null() {
+                continue;
+            }
+            let p_new = dlsym(h, c"pa_simple_new".as_ptr());
+            let p_write = dlsym(h, c"pa_simple_write".as_ptr());
+            let p_free = dlsym(h, c"pa_simple_free".as_ptr());
+            if !p_new.is_null() && !p_write.is_null() && !p_free.is_null() {
+                return Some(PaSimpleFns {
+                    new: core::mem::transmute(p_new),
+                    write: core::mem::transmute(p_write),
+                    free: core::mem::transmute(p_free),
+                });
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+enum AudioSinkWriter {
+    PulseSimple {
+        fns: &'static PaSimpleFns,
+        handle: *mut c_void,
+    },
+    ChildPipe(ChildStdin),
+}
+
+impl AudioSinkWriter {
+    fn write_pcm(&mut self, bytes: &[u8]) -> bool {
+        match self {
+            AudioSinkWriter::PulseSimple { fns, handle } => {
+                let mut err: c_int = 0;
+                unsafe { (fns.write)(*handle, bytes.as_ptr() as *const c_void, bytes.len(), &raw mut err) == 0 }
+            }
+            AudioSinkWriter::ChildPipe(stdin) => stdin.write_all(bytes).is_ok(),
+        }
+    }
+}
+
+impl Drop for AudioSinkWriter {
+    fn drop(&mut self) {
+        if let AudioSinkWriter::PulseSimple { fns, handle } = self {
+            if !handle.is_null() {
+                unsafe { (fns.free)(*handle) };
+                *handle = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn open_audio_sink(
+    sink_node: Option<&str>,
+    audio_sink_slot: &Arc<Mutex<Option<Child>>>,
+) -> Option<AudioSinkWriter> {
+    let target = sink_node.filter(|n| !n.is_empty() && *n != "macrun-default-audio-device");
+
+    // 1. Direct libpulse-simple.so.0 (PipeWire-Pulse / PulseAudio): works on host & containers.
+    if let Some(fns) = load_pa_simple() {
+        let ss = PaSampleSpec {
+            format: 5, // PA_SAMPLE_FLOAT32LE
+            rate: 48000,
+            channels: 2,
+        };
+        let dev_c = target.and_then(|s| CString::new(s).ok());
+        let mut err: c_int = 0;
+        let mut handle = unsafe {
+            (fns.new)(
+                core::ptr::null(),
+                c"QLab".as_ptr(),
+                1, // PA_STREAM_PLAYBACK
+                dev_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+                c"Playback".as_ptr(),
+                &raw const ss,
+                core::ptr::null(),
+                core::ptr::null(),
+                &raw mut err,
+            )
+        };
+        if handle.is_null() && dev_c.is_some() {
+            // Retry with system default sink if the saved sink name is unavailable
+            handle = unsafe {
+                (fns.new)(
+                    core::ptr::null(),
+                    c"QLab".as_ptr(),
+                    1,
+                    core::ptr::null(),
+                    c"Playback".as_ptr(),
+                    &raw const ss,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    &raw mut err,
+                )
+            };
+        }
+        if !handle.is_null() {
+            return Some(AudioSinkWriter::PulseSimple { fns, handle });
+        }
+    }
+
+    // 2. Fallback subprocess sinks: pw-play --raw, pw-cat -p --raw, paplay --raw, aplay, ffmpeg -f pulse
+    let mut pw_args: Vec<String> = vec!["--raw".into()];
+    if let Some(node) = target {
+        pw_args.push("--target".into());
+        pw_args.push(node.to_string());
+    }
+    pw_args.extend([
+        "--format".into(),
+        "f32".into(),
+        "--rate".into(),
+        "48000".into(),
+        "--channels".into(),
+        "2".into(),
+        "-".into(),
+    ]);
+    let mut pwcat_args: Vec<String> = vec!["-p".into()];
+    pwcat_args.extend(pw_args.iter().cloned());
+
+    let mut pa_args: Vec<String> = vec![
+        "--raw".into(),
+        "--format=float32le".into(),
+        "--rate=48000".into(),
+        "--channels=2".into(),
+    ];
+    if let Some(node) = target {
+        pa_args.push(format!("--device={node}"));
+    }
+
+    let ff_pulse_out = target.unwrap_or("default").to_string();
+    let spawn_pipe = |prog: &str, args: &[&str]| -> Option<Child> {
+        Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    };
+
+    let pw_refs: Vec<&str> = pw_args.iter().map(|s| s.as_str()).collect();
+    let pwcat_refs: Vec<&str> = pwcat_args.iter().map(|s| s.as_str()).collect();
+    let pa_refs: Vec<&str> = pa_args.iter().map(|s| s.as_str()).collect();
+
+    let mut sink_child = spawn_pipe("pw-play", &pw_refs)
+        .or_else(|| spawn_pipe("pw-cat", &pwcat_refs))
+        .or_else(|| spawn_pipe("paplay", &pa_refs))
+        .or_else(|| {
+            spawn_pipe(
+                "aplay",
+                &["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", "48000", "-c", "2", "-"],
+            )
+        })
+        .or_else(|| {
+            spawn_pipe(
+                "ffmpeg",
+                &[
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "pulse",
+                    &ff_pulse_out,
+                ],
+            )
+        })?;
+    let Some(sink_in) = sink_child.stdin.take() else {
+        let _ = sink_child.kill();
+        let _ = sink_child.wait();
+        return None;
+    };
+    *audio_sink_slot.lock().unwrap() = Some(sink_child);
+    Some(AudioSinkWriter::ChildPipe(sink_in))
+}
+
 static SELECTED_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
 static SELECTED_AUDIO_SINK: Mutex<Option<String>> = Mutex::new(None);
+static NEXT_PLAYBACK_ID: AtomicU64 = AtomicU64::new(1);
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn is_appledouble_sidecar(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_ok() && magic == [0x00, 0x05, 0x16, 0x07] {
+            return true;
+        }
+    }
+    meta.len() <= 8192
+}
+
+/// Normalize a media file path coming from QLab / NSURL / Linux file dialogs into a real host path:
+/// - Strips `file://localhost` or `file://` URL prefixes and percent-decodes UTF-8 escapes.
+/// - Translates macOS virtual paths (`/Users/...`, `/Volumes/...`) via `darwin_sys::vfs`.
+/// - Remaps macOS AppleDouble resource-fork sidecars (`._Foo.aif`, magic `00 05 16 07`) to the
+///   real sibling media file (`Foo.aif`) when present in the same directory.
+pub fn normalize_host_media_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('\0');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let decoded = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+        percent_decode_path(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        percent_decode_path(rest)
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut host = if std::path::Path::new(&decoded).exists() {
+        decoded
+    } else {
+        let translated = darwin_sys::vfs::translate_path_str(&decoded);
+        if std::path::Path::new(&translated).exists() {
+            translated
+        } else {
+            let pct = percent_decode_path(&decoded);
+            if pct != decoded && std::path::Path::new(&pct).exists() {
+                pct
+            } else {
+                let pct_tr = darwin_sys::vfs::translate_path_str(&pct);
+                if std::path::Path::new(&pct_tr).exists() {
+                    pct_tr
+                } else {
+                    translated
+                }
+            }
+        }
+    };
+
+    let p = std::path::Path::new(&host);
+    if let (Some(parent), Some(fname)) = (p.parent(), p.file_name().and_then(|s| s.to_str())) {
+        if let Some(real_name) = fname.strip_prefix("._") {
+            if !real_name.is_empty() {
+                let sibling = parent.join(real_name);
+                if sibling.is_file() && is_appledouble_sidecar(p) {
+                    let remapped = sibling.to_string_lossy().into_owned();
+                    eprintln!("[macrun-video] remapped AppleDouble sidecar {host:?} -> {remapped:?}");
+                    host = remapped;
+                }
+            }
+        }
+    }
+    host
+}
 
 /// Record the display ID selected in QLab Video Settings (`setSimpleStage:` / `"display:N"`).
 pub fn set_selected_display_id(display_id: u32) {
@@ -68,6 +394,7 @@ pub struct CuePlaybackSpec {
     pub volume_gain: f32,
     pub audio_sink: Option<String>,
     pub display_id: Option<u32>,
+    pub audio_only: bool,
 }
 
 impl Default for CuePlaybackSpec {
@@ -86,6 +413,7 @@ impl Default for CuePlaybackSpec {
             volume_gain: 1.0,
             audio_sink: None,
             display_id: None,
+            audio_only: false,
         }
     }
 }
@@ -215,6 +543,7 @@ impl PlaybackParams {
 }
 
 struct ActivePlayback {
+    playback_id: u64,
     cue_ptr: usize,
     path: String,
     stage_win_id: Option<u64>,
@@ -234,29 +563,43 @@ static ACTIVE_PLAYBACKS: Mutex<Option<HashMap<usize, ActivePlayback>>> = Mutex::
 static STAGE_WIN_ID: Mutex<Option<u64>> = Mutex::new(None);
 static PROBED_DURATIONS: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
 
+/// Remove `cue_ptr` from `ACTIVE_PLAYBACKS` only if it still belongs to `playback_id`
+/// (prevents a finishing old thread from clobbering a restarted cue's entry/stage window).
+fn remove_playback_if_matches(cue_ptr: usize, playback_id: u64) -> bool {
+    let mut g = ACTIVE_PLAYBACKS.lock().unwrap();
+    if let Some(m) = g.as_mut() {
+        if m.get(&cue_ptr).is_some_and(|p| p.playback_id == playback_id) {
+            m.remove(&cue_ptr);
+            return true;
+        }
+    }
+    false
+}
+
 /// Cached `ffprobe` media duration lookup (fast on repeat CueList redraws).
 pub fn cached_media_duration(path: &str) -> f64 {
-    if path.is_empty() || !std::path::Path::new(path).exists() {
+    let norm = normalize_host_media_path(path);
+    if norm.is_empty() || !std::path::Path::new(&norm).exists() {
         return 0.0;
     }
     if let Some(d) = PROBED_DURATIONS
         .lock()
         .unwrap()
         .as_ref()
-        .and_then(|m| m.get(path).copied())
+        .and_then(|m| m.get(&norm).copied())
     {
         return d;
     }
-    let dur = host_bridges::probe_media_streams(path)
+    let dur = host_bridges::probe_media_streams(&norm)
         .map(|d| d.duration_secs)
         .filter(|&d| d.is_finite() && d > 0.0)
-        .or_else(|| host_bridges::probe_media_file(path).map(|p| p.duration_secs))
+        .or_else(|| host_bridges::probe_media_file(&norm).map(|p| p.duration_secs))
         .unwrap_or(0.0);
     PROBED_DURATIONS
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
-        .insert(path.to_string(), dur);
+        .insert(norm, dur);
     dur
 }
 
@@ -272,18 +615,17 @@ fn ensure_stage_window(w: u32, h: u32, title: &str, fullscreen_display_id: Optio
     let wid = if let Some(wid) = *g {
         darwin_gui::x11_backend::resize_window(wid, w, h);
         darwin_gui::x11_backend::set_window_title(wid, title);
-        darwin_gui::x11_backend::show_window(wid);
         wid
     } else {
         let wid = darwin_gui::x11_backend::create_window_ex(80, 60, w, h, title, false, 0);
-        darwin_gui::x11_backend::show_window(wid);
         *g = Some(wid);
         wid
     };
     if let Some(did) = fullscreen_display_id {
-        darwin_gui::x11_backend::set_window_fullscreen_on_display(wid, did);
+        darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
     } else {
         darwin_gui::x11_backend::unset_window_fullscreen(wid);
+        darwin_gui::x11_backend::show_window(wid);
     }
     wid
 }
@@ -431,6 +773,9 @@ pub fn composite_bgra_frame(
 }
 
 fn spawn_audio_pipeline(
+    cue_ptr: usize,
+    playback_id: u64,
+    audio_only_cleanup: bool,
     path: String,
     start_secs: f64,
     end_secs: Option<f64>,
@@ -444,47 +789,14 @@ fn spawn_audio_pipeline(
     audio_sink: Arc<Mutex<Option<Child>>>,
 ) {
     std::thread::spawn(move || {
-        let mut pw_args: Vec<String> = Vec::new();
-        if let Some(ref node) = sink_node {
-            if !node.is_empty() && node != "macrun-default-audio-device" {
-                pw_args.push("--target".into());
-                pw_args.push(node.clone());
+        let Some(mut sink_in) = open_audio_sink(sink_node.as_deref(), &audio_sink) else {
+            eprintln!("[macrun-video] failed to open audio sink (libpulse-simple/pw-play/paplay/aplay/ffmpeg)");
+            if audio_only_cleanup {
+                stop_flag.store(true, Ordering::Release);
+                let _ = remove_playback_if_matches(cue_ptr, playback_id);
             }
-        }
-        pw_args.extend([
-            "--format".into(),
-            "f32".into(),
-            "--rate".into(),
-            "48000".into(),
-            "--channels".into(),
-            "2".into(),
-            "-".into(),
-        ]);
-
-        let sink_res = Command::new("pw-play")
-            .args(&pw_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .or_else(|_| {
-                Command::new("aplay")
-                    .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", "48000", "-c", "2", "-"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            });
-
-        let Ok(mut sink_child) = sink_res else {
             return;
         };
-        let Some(mut sink_in) = sink_child.stdin.take() else {
-            let _ = sink_child.kill();
-            let _ = sink_child.wait();
-            return;
-        };
-        *audio_sink.lock().unwrap() = Some(sink_child);
 
         let trim_dur = end_secs.and_then(|e| {
             let d = e - start_secs.max(0.0);
@@ -571,7 +883,7 @@ fn spawn_audio_pipeline(
                 } else {
                     cur_gain = target_gain;
                 }
-                if sink_in.write_all(&raw[..valid]).is_err() {
+                if !sink_in.write_pcm(&raw[..valid]) {
                     break 'loops;
                 }
             }
@@ -580,6 +892,10 @@ fn spawn_audio_pipeline(
         drop(sink_in);
         kill_child(&audio_ffmpeg);
         kill_child(&audio_sink);
+        if audio_only_cleanup {
+            stop_flag.store(true, Ordering::Release);
+            let _ = remove_playback_if_matches(cue_ptr, playback_id);
+        }
     });
 }
 
@@ -600,6 +916,8 @@ pub fn start_media_cue_with_spec(
     cue_title: &str,
     spec: CuePlaybackSpec,
 ) -> bool {
+    let norm_path = normalize_host_media_path(path);
+    let path = norm_path.as_str();
     if path.is_empty() || !std::path::Path::new(path).exists() {
         eprintln!("[macrun-video] file not found: {path:?}");
         return false;
@@ -617,20 +935,39 @@ pub fn start_media_cue_with_spec(
         _ => (probed_dur - spec.start_secs.max(0.0)).max(0.0),
     };
 
-    let vstream = detail
-        .as_ref()
-        .and_then(|d| d.streams.iter().find(|s| s.codec_type == "video"))
-        .cloned();
     let has_audio = detail
         .as_ref()
         .is_some_and(|d| d.streams.iter().any(|s| s.codec_type == "audio"));
-    let is_still = is_still_image_path(path);
+    let is_still = !spec.audio_only && is_still_image_path(path);
+    let vstream = if spec.audio_only {
+        None
+    } else {
+        detail
+            .as_ref()
+            .and_then(|d| {
+                d.streams.iter().find(|s| {
+                    if s.codec_type != "video" || s.is_attached_pic {
+                        return false;
+                    }
+                    // Skip embedded album cover art streams in audio containers (e.g. PNG/MJPEG in AIFF/MP3/FLAC)
+                    if has_audio
+                        && matches!(s.codec_name.as_str(), "png" | "mjpeg" | "bmp" | "webp")
+                        && (s.fps > 1000.0 || s.fps <= 0.0)
+                    {
+                        return false;
+                    }
+                    true
+                })
+            })
+            .cloned()
+    };
 
     if vstream.is_none() && !has_audio && !is_still {
         eprintln!("[macrun-video] no playable audio/video streams in {path:?}");
         return false;
     }
 
+    let playback_id = NEXT_PLAYBACK_ID.fetch_add(1, Ordering::Relaxed);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let params = Arc::new(Mutex::new(PlaybackParams::from_spec(&spec)));
@@ -639,7 +976,7 @@ pub fn start_media_cue_with_spec(
     let audio_sink = Arc::new(Mutex::new(None));
     let effective_sink = spec.audio_sink.clone().or_else(selected_audio_sink);
 
-    let stage_win_id = if let Some(ref vs) = vstream {
+    let video_setup = if let Some(ref vs) = vstream {
         let displays = darwin_gui::x11_backend::list_displays();
         let wanted_id = spec.display_id.unwrap_or_else(selected_display_id);
         let target_disp = displays
@@ -680,7 +1017,44 @@ pub fn start_media_cue_with_spec(
             spec.play_count, spec.infinite_loop, spec.opacity, spec.translation_x, spec.translation_y,
             spec.scale_x, spec.scale_y, spec.rotation_deg, has_audio, effective_sink, disp_tag, fullscreen_did, wid
         );
+        Some((wid, sw, sh, fps))
+    } else {
+        eprintln!(
+            "[macrun-video] playing audio-only {:?} (dur={:.2}s, start={:.2}s, end={:?}, sink={:?})",
+            path, duration_secs, spec.start_secs, spec.end_secs, effective_sink
+        );
+        None
+    };
 
+    let stage_win_id = video_setup.map(|(wid, _, _, _)| wid);
+
+    // Register ActivePlayback BEFORE spawning threads so a finishing old thread cannot race
+    // `hide_stage_window_if_idle()` against this newly opened stage window.
+    ACTIVE_PLAYBACKS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(
+            cue_ptr,
+            ActivePlayback {
+                playback_id,
+                cue_ptr,
+                path: path.to_string(),
+                stage_win_id,
+                duration_secs,
+                start_instant: Instant::now(),
+                paused_accum: Duration::ZERO,
+                pause_started: None,
+                stop_flag: Arc::clone(&stop_flag),
+                pause_flag: Arc::clone(&pause_flag),
+                params: Arc::clone(&params),
+                video_child: Arc::clone(&video_child),
+                audio_ffmpeg: Arc::clone(&audio_ffmpeg),
+                audio_sink: Arc::clone(&audio_sink),
+            },
+        );
+
+    if let Some((wid, sw, sh, fps)) = video_setup {
         let path_owned = path.to_string();
         let start_secs = spec.start_secs;
         let end_secs = spec.end_secs;
@@ -715,15 +1089,14 @@ pub fn start_media_cue_with_spec(
                             st.rot_deg,
                             st.opacity,
                         );
-                        darwin_gui::x11_backend::present_bgra(wid, sw, sh, sw * 4, out_buf.as_mut_ptr());
+                        darwin_gui::x11_backend::present_bgra_fit(wid, sw, sh, sw * 4, out_buf.as_mut_ptr());
                         std::thread::sleep(Duration::from_millis(33));
                     }
                 }
                 sf.store(true, Ordering::Release);
-                if let Some(m) = ACTIVE_PLAYBACKS.lock().unwrap().as_mut() {
-                    m.remove(&cue_ptr);
+                if remove_playback_if_matches(cue_ptr, playback_id) {
+                    hide_stage_window_if_idle();
                 }
-                hide_stage_window_if_idle();
                 return;
             }
 
@@ -820,7 +1193,7 @@ pub fn start_media_cue_with_spec(
                     if sf.load(Ordering::Acquire) {
                         break 'vloops;
                     }
-                    darwin_gui::x11_backend::present_bgra(wid, sw, sh, sw * 4, out_buf.as_mut_ptr());
+                    darwin_gui::x11_backend::present_bgra_fit(wid, sw, sh, sw * 4, out_buf.as_mut_ptr());
                     frames_shown += 1;
                     next_frame_at += frame_dur;
                 }
@@ -832,22 +1205,17 @@ pub fn start_media_cue_with_spec(
             kill_child(&vc);
             kill_child(&af);
             kill_child(&asink);
-            if let Some(m) = ACTIVE_PLAYBACKS.lock().unwrap().as_mut() {
-                m.remove(&cue_ptr);
+            if remove_playback_if_matches(cue_ptr, playback_id) {
+                hide_stage_window_if_idle();
             }
-            hide_stage_window_if_idle();
         });
-        Some(wid)
-    } else {
-        eprintln!(
-            "[macrun-video] playing audio-only {:?} (dur={:.2}s, start={:.2}s, end={:?}, sink={:?})",
-            path, duration_secs, spec.start_secs, spec.end_secs, effective_sink
-        );
-        None
-    };
+    }
 
     if has_audio {
         spawn_audio_pipeline(
+            cue_ptr,
+            playback_id,
+            stage_win_id.is_none(),
             path.to_string(),
             spec.start_secs,
             spec.end_secs,
@@ -861,29 +1229,6 @@ pub fn start_media_cue_with_spec(
             Arc::clone(&audio_sink),
         );
     }
-
-    ACTIVE_PLAYBACKS
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(
-            cue_ptr,
-            ActivePlayback {
-                cue_ptr,
-                path: path.to_string(),
-                stage_win_id,
-                duration_secs,
-                start_instant: Instant::now(),
-                paused_accum: Duration::ZERO,
-                pause_started: None,
-                stop_flag,
-                pause_flag,
-                params,
-                video_child,
-                audio_ffmpeg,
-                audio_sink,
-            },
-        );
     true
 }
 
@@ -1103,5 +1448,37 @@ mod tests {
         assert!(stop_end);
         assert!(end.opacity <= 0.01);
         assert!((end.tx - 100.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn normalize_host_media_path_decodes_file_urls_and_remaps_appledouble() {
+        let dir = std::env::temp_dir().join(format!(
+            "macrun_media_path_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_file = dir.join("01 Track [Live].aif");
+        let appledouble = dir.join("._01 Track [Live].aif");
+        std::fs::write(&real_file, b"FORM\x00\x00\x00\x10AIFF").unwrap();
+        let mut ad = vec![0x00u8, 0x05, 0x16, 0x07];
+        ad.resize(4096, 0);
+        std::fs::write(&appledouble, &ad).unwrap();
+
+        let remapped = normalize_host_media_path(appledouble.to_str().unwrap());
+        assert_eq!(remapped, real_file.to_str().unwrap());
+
+        let url = format!(
+            "file://{}",
+            real_file
+                .to_str()
+                .unwrap()
+                .replace(' ', "%20")
+                .replace('[', "%5B")
+                .replace(']', "%5D")
+        );
+        assert_eq!(normalize_host_media_path(&url), real_file.to_str().unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

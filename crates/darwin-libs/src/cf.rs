@@ -814,11 +814,29 @@ pub extern "C" fn cf_dictionary_create(
     if !keys.is_null() && !values.is_null() && num_values > 0 {
         for i in 0..num_values as usize {
             unsafe {
-                m.insert((*keys.add(i)) as usize, (*values.add(i)) as usize);
+                let k = *keys.add(i);
+                let v = *values.add(i);
+                if as_cf_obj(k).is_some() {
+                    let _ = cf_retain(k as *mut c_void);
+                }
+                m.insert(k as usize, v as usize);
             }
         }
     }
     alloc_cf(CfKind::Dictionary, CfPayload::Dictionary(m))
+}
+
+fn dict_find_key_addr(m: &HashMap<usize, usize>, key: *const c_void) -> Option<usize> {
+    if m.contains_key(&(key as usize)) {
+        return Some(key as usize);
+    }
+    let target = read_cf_string(key)?;
+    for &k in m.keys() {
+        if read_cf_string(k as *const c_void).as_deref() == Some(target.as_str()) {
+            return Some(k);
+        }
+    }
+    None
 }
 
 fn dict_find_value(m: &HashMap<usize, usize>, key: *const c_void) -> Option<usize> {
@@ -855,7 +873,9 @@ pub extern "C" fn cf_dictionary_get_count(dict: *const c_void) -> isize {
 pub extern "C" fn cf_dictionary_remove_value(dict: *mut c_void, key: *const c_void) {
     if let Some(obj) = unsafe { as_cf_obj(dict) } {
         if let CfPayload::Dictionary(ref mut m) = obj.payload {
-            m.remove(&(key as usize));
+            if let Some(existing_k) = dict_find_key_addr(m, key) {
+                m.remove(&existing_k);
+            }
         }
     }
 }
@@ -901,7 +921,14 @@ pub extern "C" fn cf_dictionary_set_value(
 ) {
     if let Some(obj) = unsafe { as_cf_obj(dict) } {
         if let CfPayload::Dictionary(ref mut m) = obj.payload {
-            m.insert(key as usize, val as usize);
+            if let Some(existing_k) = dict_find_key_addr(m, key) {
+                m.insert(existing_k, val as usize);
+            } else {
+                if unsafe { as_cf_obj(key) }.is_some() {
+                    let _ = cf_retain(key as *mut c_void);
+                }
+                m.insert(key as usize, val as usize);
+            }
         }
     }
 }
@@ -914,6 +941,9 @@ pub extern "C" fn cf_dictionary_add_value(
     if let Some(obj) = unsafe { as_cf_obj(dict) } {
         if let CfPayload::Dictionary(ref mut m) = obj.payload {
             if dict_find_value(m, key).is_none() {
+                if unsafe { as_cf_obj(key) }.is_some() {
+                    let _ = cf_retain(key as *mut c_void);
+                }
                 m.insert(key as usize, val as usize);
             }
         }

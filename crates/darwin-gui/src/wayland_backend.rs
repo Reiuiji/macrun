@@ -526,6 +526,7 @@ struct WlWindow {
     pending_config_size: Option<(u32, u32)>,
     top_inset: u32,
     title: String,
+    fullscreen_display_id: Option<u32>,
     /// Persistent full-surface BGRA backing store (`width * (content_h + top_inset) * 4`).
     canvas: Vec<u8>,
     canvas_w: u32,
@@ -1517,7 +1518,9 @@ impl WaylandState {
 
         // Recycle an idle buffer of matching size, or allocate a fresh one.
         let mut chosen_idx: Option<usize> = None;
+        let mut fallback_idx: Option<usize> = None;
         let mut to_destroy: Vec<ShmBuffer> = Vec::new();
+        let mut matching_count = 0usize;
         if let Some(win) = self.windows.get_mut(&win_id) {
             let mut i = 0;
             while i < win.buffers.len() {
@@ -1530,6 +1533,11 @@ impl WaylandState {
                         to_destroy.push(win.buffers.remove(i));
                         continue;
                     }
+                } else if b.width == w && b.height == h {
+                    matching_count += 1;
+                    if fallback_idx.is_none() {
+                        fallback_idx = Some(i);
+                    }
                 }
                 i += 1;
             }
@@ -1538,8 +1546,15 @@ impl WaylandState {
             unsafe { self.destroy_shm_buffer(old) };
         }
 
+        const MAX_SHM_BUFFERS_PER_WINDOW: usize = 4;
         let buf_idx = if let Some(idx) = chosen_idx {
             idx
+        } else if matching_count >= MAX_SHM_BUFFERS_PER_WINDOW {
+            if let Some(idx) = fallback_idx {
+                idx
+            } else {
+                return;
+            }
         } else {
             let Some(new_buf) = (unsafe { self.create_shm_buffer(w, h, opaque) }) else {
                 return;
@@ -1599,7 +1614,7 @@ impl WaylandState {
         if self.xdg_wm_base.is_null() {
             return;
         }
-        let (wl_surface, override_redirect, pos, content_size, top_inset, title) = {
+        let (wl_surface, override_redirect, pos, content_size, top_inset, title, fullscreen_did) = {
             let Some(win) = self.windows.get(&win_id) else {
                 return;
             };
@@ -1613,6 +1628,7 @@ impl WaylandState {
                 win.content_size,
                 win.top_inset,
                 win.title.clone(),
+                win.fullscreen_display_id,
             )
         };
         if wl_surface.is_null() {
@@ -1741,7 +1757,7 @@ impl WaylandState {
                 unsafe {
                     self.marshal(xdg_toplevel, XDG_TOPLEVEL_SET_APP_ID, core::ptr::null(), 0, &mut app_a);
                 }
-                if !override_redirect && !self.decoration_manager.is_null() {
+                if !override_redirect && fullscreen_did.is_none() && !self.decoration_manager.is_null() {
                     let mut dargs = [WlArgument::new_id(), WlArgument::obj(xdg_toplevel)];
                     decoration = unsafe {
                         self.marshal(
@@ -1764,6 +1780,23 @@ impl WaylandState {
                                 &mut mode,
                             );
                         }
+                    }
+                }
+                if let Some(did) = fullscreen_did {
+                    let out_ptr = self
+                        .output_infos
+                        .get(did.saturating_sub(1) as usize)
+                        .map(|r| r.proxy)
+                        .unwrap_or(core::ptr::null_mut());
+                    let mut fs_args = [WlArgument::obj(out_ptr)];
+                    unsafe {
+                        let _ = self.marshal(
+                            xdg_toplevel,
+                            XDG_TOPLEVEL_SET_FULLSCREEN,
+                            core::ptr::null(),
+                            0,
+                            &mut fs_args,
+                        );
                     }
                 }
             }
@@ -2186,42 +2219,82 @@ pub fn set_window_fullscreen_on_display(win_id: u64, display_id: u32) {
             .get(display_id.saturating_sub(1) as usize)
             .map(|r| r.proxy)
             .unwrap_or(core::ptr::null_mut());
-        if let Some(win) = st.windows.get(&win_id) {
-            if !win.xdg_toplevel.is_null() {
-                let mut args = [WlArgument::obj(out_ptr)];
-                let _ = st.marshal(
-                    win.xdg_toplevel,
-                    XDG_TOPLEVEL_SET_FULLSCREEN,
-                    core::ptr::null(),
-                    0,
-                    &mut args,
-                );
-                if !win.wl_surface.is_null() {
-                    let _ = st.marshal(win.wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
-                }
-                (st.wl_display_flush)(st.display);
+        let (xdg_toplevel, wl_surface) = if let Some(win) = st.windows.get_mut(&win_id) {
+            win.fullscreen_display_id = Some(display_id);
+            (win.xdg_toplevel, win.wl_surface)
+        } else {
+            return;
+        };
+        if !xdg_toplevel.is_null() {
+            let mut args = [WlArgument::obj(out_ptr)];
+            let _ = st.marshal(
+                xdg_toplevel,
+                XDG_TOPLEVEL_SET_FULLSCREEN,
+                core::ptr::null(),
+                0,
+                &mut args,
+            );
+            if !wl_surface.is_null() {
+                let _ = st.marshal(wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
             }
+            (st.wl_display_roundtrip)(st.display);
         }
+    });
+}
+
+/// Show a window directly in fullscreen on a specific Wayland display (`display_id` 1-based).
+/// Issues `xdg_toplevel::set_fullscreen` before the initial xdg-shell commit so compositors
+/// (such as KWin/Mutter) map the surface fullscreen on the exact target output immediately.
+pub fn show_window_fullscreen_on_display(win_id: u64, display_id: u32) {
+    let _ = with_wayland(|st| unsafe {
+        let need_reattach = if let Some(win) = st.windows.get_mut(&win_id) {
+            let prev = win.fullscreen_display_id;
+            win.fullscreen_display_id = Some(display_id);
+            win.visible = true;
+            !win.xdg_surface.is_null() && prev != Some(display_id)
+        } else {
+            return;
+        };
+        if need_reattach {
+            st.detach_xdg_role(win_id);
+        }
+        let needs_role = st
+            .windows
+            .get(&win_id)
+            .is_some_and(|w| w.xdg_surface.is_null());
+        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+            eprintln!(
+                "[macrun-gui] Wayland show_window_fullscreen(id={win_id}, display_id={display_id}, needs_role={needs_role})"
+            );
+        }
+        if needs_role {
+            st.attach_xdg_role(win_id);
+        }
+        st.commit_window_canvas(win_id);
     });
 }
 
 /// Exit fullscreen for a Wayland toplevel window.
 pub fn unset_window_fullscreen(win_id: u64) {
     let _ = with_wayland(|st| unsafe {
-        if let Some(win) = st.windows.get(&win_id) {
-            if !win.xdg_toplevel.is_null() {
-                let _ = st.marshal(
-                    win.xdg_toplevel,
-                    XDG_TOPLEVEL_UNSET_FULLSCREEN,
-                    core::ptr::null(),
-                    0,
-                    &mut [],
-                );
-                if !win.wl_surface.is_null() {
-                    let _ = st.marshal(win.wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
-                }
-                (st.wl_display_flush)(st.display);
+        let (xdg_toplevel, wl_surface) = if let Some(win) = st.windows.get_mut(&win_id) {
+            win.fullscreen_display_id = None;
+            (win.xdg_toplevel, win.wl_surface)
+        } else {
+            return;
+        };
+        if !xdg_toplevel.is_null() {
+            let _ = st.marshal(
+                xdg_toplevel,
+                XDG_TOPLEVEL_UNSET_FULLSCREEN,
+                core::ptr::null(),
+                0,
+                &mut [],
+            );
+            if !wl_surface.is_null() {
+                let _ = st.marshal(wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
             }
+            (st.wl_display_flush)(st.display);
         }
     });
 }
@@ -2270,6 +2343,7 @@ pub fn create_window_ex(
             pending_config_size: None,
             top_inset,
             title: title.to_string(),
+            fullscreen_display_id: None,
             canvas: Vec::new(),
             canvas_w: 0,
             canvas_h: 0,
@@ -2696,12 +2770,103 @@ pub fn present_bgra_region(
     });
 }
 
+/// Scale-blit a BGRA frame into `win.canvas` preserving aspect ratio, centered on opaque black
+/// when `(width, height)` differs from the compositor's configured canvas size (e.g., 1920x1080
+/// video on a 3440x1440 fullscreen display).
+fn blit_fit_into_canvas(
+    win: &mut WlWindow,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    pixels: *const u8,
+) {
+    WaylandState::ensure_canvas(win);
+    let top_inset = win.top_inset as i32;
+    let cw = win.canvas_w;
+    let ch = win.canvas_h.saturating_sub(win.top_inset);
+    if cw == 0 || ch == 0 || width == 0 || height == 0 {
+        return;
+    }
+    if cw == width && ch == height {
+        blit_into_canvas(win, 0, top_inset, width, height, bytes_per_row, pixels);
+        return;
+    }
+
+    // Fill active region with opaque black for clean letterbox/pillarbox
+    let dst_bpr = (win.canvas_w as usize) * 4;
+    let start_row = win.top_inset as usize;
+    let end_row = (start_row + ch as usize).min(win.canvas_h as usize);
+    for row in start_row..end_row {
+        let base = row * dst_bpr;
+        for px in win.canvas[base..base + dst_bpr].chunks_exact_mut(4) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 0xFF;
+        }
+    }
+
+    // Compute aspect-preserving target rectangle centered inside (cw, ch)
+    let scale = (cw as f64 / width as f64).min(ch as f64 / height as f64);
+    let dst_w = ((width as f64 * scale).round() as u32).clamp(1, cw);
+    let dst_h = ((height as f64 * scale).round() as u32).clamp(1, ch);
+    let off_x = ((cw - dst_w) / 2) as usize;
+    let off_y = start_row + ((ch - dst_h) / 2) as usize;
+
+    let src_bpr = bytes_per_row as usize;
+    let src_total = src_bpr.saturating_mul(height as usize);
+    let src_slice = unsafe { core::slice::from_raw_parts(pixels, src_total) };
+
+    // Precompute X source offsets in bytes for fast inner loop
+    let mut x_map: Vec<usize> = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w as usize {
+        let sx = ((dx as u64 * width as u64) / dst_w as u64).min((width - 1) as u64) as usize;
+        x_map.push(sx * 4);
+    }
+
+    for dy in 0..dst_h as usize {
+        let sy = ((dy as u64 * height as u64) / dst_h as u64).min((height - 1) as u64) as usize;
+        let src_row = sy * src_bpr;
+        let dst_row = (off_y + dy) * dst_bpr + off_x * 4;
+        if dst_row + (dst_w as usize) * 4 > win.canvas.len() {
+            continue;
+        }
+        for (dx, &sx_off) in x_map.iter().enumerate() {
+            let s = src_row + sx_off;
+            let d = dst_row + dx * 4;
+            if s + 4 <= src_slice.len() {
+                win.canvas[d] = src_slice[s];
+                win.canvas[d + 1] = src_slice[s + 1];
+                win.canvas[d + 2] = src_slice[s + 2];
+                win.canvas[d + 3] = 0xFF;
+            }
+        }
+    }
+    win.dirty = true;
+}
+
+/// Blit a 32-bit BGRA video frame to a Wayland stage window, scaling and centering on black
+/// whenever the compositor's fullscreen surface size differs from `(width, height)`.
+pub fn present_bgra_fit(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pixels: *mut u8) {
+    if pixels.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    let _ = with_wayland(|st| unsafe {
+        let _ = (st.wl_display_dispatch_pending)(st.display);
+        if let Some(win) = st.windows.get_mut(&win_id) {
+            blit_fit_into_canvas(win, width, height, bytes_per_row, pixels);
+        }
+        st.commit_window_canvas(win_id);
+    });
+}
+
 /// Blit a 32-bit BGRA pixel buffer to a Wayland window below any top menu inset.
 pub fn present_bgra(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pixels: *mut u8) {
     if pixels.is_null() || width == 0 || height == 0 {
         return;
     }
     let _ = with_wayland(|st| unsafe {
+        let _ = (st.wl_display_dispatch_pending)(st.display);
         if let Some(win) = st.windows.get_mut(&win_id) {
             let top_inset = win.top_inset as i32;
             blit_into_canvas(win, 0, top_inset, width, height, bytes_per_row, pixels);
@@ -2794,6 +2959,48 @@ mod tests {
     }
 
     #[test]
+    fn blit_fit_into_canvas_pillarboxes_16_9_on_21_9_display() {
+        let mut win = WlWindow {
+            wl_surface: core::ptr::null_mut(),
+            xdg_surface: core::ptr::null_mut(),
+            xdg_toplevel: core::ptr::null_mut(),
+            xdg_popup: core::ptr::null_mut(),
+            decoration: core::ptr::null_mut(),
+            override_redirect: false,
+            visible: true,
+            configured: true,
+            dirty: false,
+            pos: (0, 0),
+            content_size: (21, 9),
+            pending_config_size: None,
+            top_inset: 0,
+            title: String::new(),
+            fullscreen_display_id: Some(2),
+            canvas: Vec::new(),
+            canvas_w: 0,
+            canvas_h: 0,
+            buffers: Vec::new(),
+        };
+        // 16x9 bright red frame (BGRA: B=0, G=0, R=255, A=255)
+        let mut src = vec![0u8; 16 * 9 * 4];
+        for px in src.chunks_exact_mut(4) {
+            px[2] = 0xFF;
+            px[3] = 0xFF;
+        }
+        blit_fit_into_canvas(&mut win, 16, 9, 16 * 4, src.as_ptr());
+        assert_eq!((win.canvas_w, win.canvas_h), (21, 9));
+        // Leftmost pillarbox column (x=0, y=4) must be opaque black, not grey 0x20
+        let left = (4 * 21 + 0) * 4;
+        assert_eq!(&win.canvas[left..left + 4], &[0, 0, 0, 0xFF]);
+        // Center pixel (x=10, y=4) must be red from the source frame
+        let center = (4 * 21 + 10) * 4;
+        assert_eq!(&win.canvas[center..center + 4], &[0, 0, 0xFF, 0xFF]);
+        // Rightmost pillarbox column (x=20, y=4) must be opaque black
+        let right = (4 * 21 + 20) * 4;
+        assert_eq!(&win.canvas[right..right + 4], &[0, 0, 0, 0xFF]);
+    }
+
+    #[test]
     fn evdev_fallback_keysym_maps_common_keys() {
         assert_eq!(evdev_fallback_keysym(1, false), (0xff1b, "\x1b".to_string()));
         assert_eq!(evdev_fallback_keysym(28, false), (0xff0d, "\r".to_string()));
@@ -2821,6 +3028,7 @@ mod tests {
             pending_config_size: None,
             top_inset: 2,
             title: String::new(),
+            fullscreen_display_id: None,
             canvas: Vec::new(),
             canvas_w: 0,
             canvas_h: 0,

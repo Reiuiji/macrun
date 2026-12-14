@@ -642,6 +642,7 @@ pub struct HostMediaStreamInfo {
     pub height: u32,
     pub fps: f64,
     pub duration_secs: f64,
+    pub is_attached_pic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -671,7 +672,7 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=index,codec_type,codec_name,sample_rate,channels,width,height,r_frame_rate,duration",
+            "format=duration:stream=index,codec_type,codec_name,sample_rate,channels,width,height,r_frame_rate,duration:stream_disposition=attached_pic",
             "-of",
             "default=noprint_wrappers=0",
             path,
@@ -714,12 +715,17 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
                 height: 0,
                 fps: 30.0,
                 duration_secs: 0.0,
+                is_attached_pic: false,
             });
         } else if let Some(s) = cur.as_mut() {
             if let Some(v) = line.strip_prefix("codec_type=") {
                 s.codec_type = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("codec_name=") {
                 s.codec_name = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("DISPOSITION:attached_pic=") {
+                if v.trim() == "1" {
+                    s.is_attached_pic = true;
+                }
             } else if let Some(v) = line.strip_prefix("sample_rate=") {
                 if let Ok(sr) = v.trim().parse::<u32>() {
                     if sr > 0 {
@@ -817,12 +823,26 @@ pub fn decode_audio_pcm_f32(
     Some(samples)
 }
 
-/// Spawn a live host audio output sink (`pw-play` preferred, `aplay` fallback) accepting raw `f32le` PCM on stdin.
+/// Spawn a live host audio output sink (`pw-play` -> `paplay` -> `aplay`) accepting raw `f32le` PCM on stdin.
 pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::process::Child> {
     let sr_s = sample_rate.max(8000).to_string();
     let ch_s = channels.clamp(1, 32).to_string();
     if let Ok(child) = std::process::Command::new("pw-play")
-        .args(["--rate", &sr_s, "--channels", &ch_s, "--format", "f32", "-"])
+        .args(["--raw", "--rate", &sr_s, "--channels", &ch_s, "--format", "f32", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Some(child);
+    }
+    if let Ok(child) = std::process::Command::new("paplay")
+        .args([
+            "--raw",
+            "--format=float32le",
+            &format!("--rate={sr_s}"),
+            &format!("--channels={ch_s}"),
+        ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

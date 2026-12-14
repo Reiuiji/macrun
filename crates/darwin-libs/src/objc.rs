@@ -540,6 +540,8 @@ struct FilePanelState {
     allows_multiple: bool,
     title: String,
     name_field: String,
+    initial_dir: String,
+    filters: Vec<(String, String)>,
     urls: Vec<String>,
 }
 
@@ -724,12 +726,26 @@ fn dispatch_kvo_notify(target: *mut c_void, key_path: &str, observers: &[KvoObse
 }
 
 fn run_linux_file_panel(st: &FilePanelState) -> Vec<String> {
+    let normalize = |raw: Vec<String>| -> Vec<String> {
+        raw.into_iter()
+            .map(|p| {
+                if st.is_save || st.can_choose_dirs && !st.can_choose_files {
+                    p
+                } else {
+                    crate::video_player::normalize_host_media_path(&p)
+                }
+            })
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
     if let Ok(preset) = std::env::var("MACRUN_FILE_DIALOG_RESPONSE") {
-        return preset
-            .split(';')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        return normalize(
+            preset
+                .split(';')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
     }
     // Try zenity first, then kdialog.
     let mut zargs: Vec<String> = vec!["--file-selection".into()];
@@ -747,6 +763,18 @@ fn run_linux_file_panel(st: &FilePanelState) -> Vec<String> {
             zargs.push("--multiple".into());
             zargs.push("--separator=\n".into());
         }
+        if !st.initial_dir.is_empty() && std::path::Path::new(&st.initial_dir).is_dir() {
+            let mut dir = st.initial_dir.clone();
+            if !dir.ends_with('/') {
+                dir.push('/');
+            }
+            zargs.push(format!("--filename={dir}"));
+        }
+        for (label, globs) in &st.filters {
+            if !globs.is_empty() {
+                zargs.push(format!("--file-filter={label} | {globs}"));
+            }
+        }
     }
     if !st.title.is_empty() {
         zargs.push(format!("--title={}", st.title));
@@ -754,11 +782,12 @@ fn run_linux_file_panel(st: &FilePanelState) -> Vec<String> {
     if let Ok(out) = std::process::Command::new("zenity").args(&zargs).output() {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            return txt
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
+            return normalize(
+                txt.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+            );
         }
         return Vec::new();
     }
@@ -769,14 +798,31 @@ fn run_linux_file_panel(st: &FilePanelState) -> Vec<String> {
     } else {
         "--getopenfilename"
     };
-    if let Ok(out) = std::process::Command::new("kdialog").arg(kflag).arg(".").output() {
+    let kdir = if !st.initial_dir.is_empty() && std::path::Path::new(&st.initial_dir).is_dir() {
+        st.initial_dir.as_str()
+    } else {
+        "."
+    };
+    let mut kcmd = std::process::Command::new("kdialog");
+    kcmd.arg(kflag).arg(kdir);
+    if !st.is_save && !st.filters.is_empty() {
+        let joined: String = st
+            .filters
+            .iter()
+            .map(|(lbl, globs)| format!("{lbl} ({globs})"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        kcmd.arg(joined);
+    }
+    if let Ok(out) = kcmd.output() {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            return txt
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
+            return normalize(
+                txt.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+            );
         }
     }
     // Fallback to python3 + tkinter filedialog (works on Linux hosts without zenity/kdialog).
@@ -793,11 +839,12 @@ fn run_linux_file_panel(st: &FilePanelState) -> Vec<String> {
     if let Ok(out) = std::process::Command::new("python3").args(["-c", py_script]).output() {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            return txt
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
+            return normalize(
+                txt.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+            );
         }
     }
     Vec::new()
@@ -4490,18 +4537,17 @@ fn resolve_cue_media_path(cue_ptr: usize) -> Option<String> {
         .unwrap()
         .as_ref()
         .and_then(|m| m.get(&cue_ptr).cloned())
-        .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
     {
-        return Some(p);
+        let norm = crate::video_player::normalize_host_media_path(&p);
+        if !norm.is_empty() && std::path::Path::new(&norm).exists() {
+            return Some(norm);
+        }
     }
     let p1 = read_guest_string_prop(cue_ptr, c"fileTargetPath");
     if !p1.is_empty() {
-        let host = darwin_sys::vfs::translate_path_str(&p1);
-        if std::path::Path::new(&host).exists() {
+        let host = crate::video_player::normalize_host_media_path(&p1);
+        if !host.is_empty() && std::path::Path::new(&host).exists() {
             return Some(host);
-        }
-        if std::path::Path::new(&p1).exists() {
-            return Some(p1);
         }
     }
     let ft_sel = sel_register_name(c"fileTarget".as_ptr());
@@ -4513,12 +4559,9 @@ fn resolve_cue_media_path(cue_ptr: usize) -> Option<String> {
         if alias != 0 && is_valid_ptr(alias) {
             let p2 = read_guest_string_prop(alias, c"lastKnownFullPath");
             if !p2.is_empty() {
-                let host = darwin_sys::vfs::translate_path_str(&p2);
-                if std::path::Path::new(&host).exists() {
+                let host = crate::video_player::normalize_host_media_path(&p2);
+                if !host.is_empty() && std::path::Path::new(&host).exists() {
                     return Some(host);
-                }
-                if std::path::Path::new(&p2).exists() {
-                    return Some(p2);
                 }
             }
         }
@@ -4559,26 +4602,65 @@ fn read_guest_obj_prop(obj: usize, sel_cstr: &CStr) -> usize {
     f(obj as *mut c_void, sel) as usize
 }
 
+fn strip_qlab_audio_device_suffix(title: &str) -> &str {
+    let mut s = title.trim();
+    if let Some(base) = s.strip_suffix(" - (disconnected)") {
+        s = base.trim();
+    }
+    if let Some(idx) = s.rfind(" - (") {
+        let tail = &s[idx + 4..];
+        if tail.ends_with(" Out)") || tail.ends_with(" In)") {
+            s = s[..idx].trim();
+        }
+    }
+    s
+}
+
+fn match_host_audio_sink_in(
+    title: &str,
+    devs: &[crate::host_bridges::HostAudioDevice],
+) -> Option<String> {
+    let clean = strip_qlab_audio_device_suffix(title);
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(dev) = devs
+        .iter()
+        .find(|d| d.output_channels > 0 && (d.description == clean || d.node_name == clean))
+    {
+        return Some(dev.node_name.clone());
+    }
+    devs.iter()
+        .filter(|d| {
+            d.output_channels > 0
+                && !d.description.is_empty()
+                && (clean.contains(&d.description) || d.description.contains(clean))
+        })
+        .max_by_key(|d| d.description.len())
+        .map(|d| d.node_name.clone())
+}
+
+fn match_host_audio_sink(title: &str) -> Option<String> {
+    let devs = crate::host_bridges::enumerate_host_audio_devices();
+    match_host_audio_sink_in(title, &devs)
+}
+
 fn resolve_cue_audio_sink(cue_ptr: usize) -> Option<String> {
     let patch = read_guest_obj_prop(cue_ptr, c"audioOutputPatch");
     if patch == 0 || !is_valid_ptr(patch) {
         return None;
     }
+    // Returning None for `useSystemDevice` lets `video_player::selected_audio_sink()`
+    // (or PipeWire's default sink when unset) take effect instead of shadowing it.
     if read_guest_nsnumber_bool(patch, c"useSystemDevice") == Some(true) {
-        return crate::host_bridges::enumerate_host_audio_devices()
-            .into_iter()
-            .find(|d| d.output_channels > 0 && d.is_default_output)
-            .map(|d| d.node_name);
+        return None;
     }
     let desc = read_guest_obj_prop(patch, c"deviceDescription");
     if desc != 0 && is_valid_ptr(desc) {
         let name = read_guest_string_prop(desc, c"deviceName");
         if !name.is_empty() {
-            if let Some(dev) = crate::host_bridges::enumerate_host_audio_devices()
-                .into_iter()
-                .find(|d| d.output_channels > 0 && (d.description == name || d.node_name == name || name.contains(&d.description)))
-            {
-                return Some(dev.node_name);
+            if let Some(node) = match_host_audio_sink(&name) {
+                return Some(node);
             }
         }
     }
@@ -4715,6 +4797,7 @@ fn trigger_selected_cue_media_playback() {
         volume_gain: 1.0,
         audio_sink,
         display_id: None,
+        audio_only: cls_name == "AudioCue",
     };
     let _ = crate::video_player::start_media_cue_with_spec(cue_ptr, &path, &title, spec);
 }
@@ -4867,10 +4950,43 @@ fn attach_file_target_to_cue(live_tv: usize, cue_ptr: usize, q_type: &str) {
     if cue_ptr == 0 || !is_valid_ptr(cue_ptr) {
         return;
     }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let (initial_dir, filters) = match q_type {
+        "Audio" => (
+            format!("{home}/Music"),
+            vec![
+                (
+                    "Audio Files".to_string(),
+                    "*.wav *.aif *.aiff *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.caf".to_string(),
+                ),
+                ("All Files".to_string(), "*".to_string()),
+            ],
+        ),
+        "Video" => (
+            format!("{home}/Videos"),
+            vec![
+                (
+                    "Video & Image Files".to_string(),
+                    "*.mp4 *.mov *.webm *.mkv *.m4v *.avi *.png *.jpg *.jpeg *.webp *.tif *.tiff".to_string(),
+                ),
+                ("All Files".to_string(), "*".to_string()),
+            ],
+        ),
+        "MIDI File" => (
+            home.clone(),
+            vec![
+                ("MIDI Files".to_string(), "*.mid *.midi *.smf".to_string()),
+                ("All Files".to_string(), "*".to_string()),
+            ],
+        ),
+        _ => (home.clone(), vec![("All Files".to_string(), "*".to_string())]),
+    };
     let st = FilePanelState {
         is_save: false,
         title: format!("Choose {} Target File", if q_type.is_empty() { "Cue" } else { q_type }),
         name_field: String::new(),
+        initial_dir,
+        filters,
         can_choose_files: true,
         can_choose_dirs: false,
         allows_multiple: false,
@@ -4878,9 +4994,13 @@ fn attach_file_target_to_cue(live_tv: usize, cue_ptr: usize, q_type: &str) {
     };
     let trace = std::env::var("MACRUN_TRACE_GUI").is_ok();
     let chosen = run_linux_file_panel(&st);
-    let Some(path) = chosen.into_iter().next() else {
+    let Some(raw_path) = chosen.into_iter().next() else {
         return;
     };
+    let path = crate::video_player::normalize_host_media_path(&raw_path);
+    if path.is_empty() {
+        return;
+    }
     if trace {
         eprintln!("[macrun-gui] attach_file_target: chosen={path:?} cue=0x{cue_ptr:x}");
     }
@@ -9448,6 +9568,24 @@ fn app_delegate() -> usize {
         .unwrap_or(0)
 }
 
+fn restore_key_window_after_hide(closed_win: usize) {
+    if KEY_WINDOW.load(Ordering::Acquire) != closed_win {
+        return;
+    }
+    let next_win = WINDOW_VISIBLE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| {
+            m.iter()
+                .filter(|&(&w, &vis)| vis && w != closed_win && window_can_become_key(w))
+                .map(|(&w, _)| w)
+                .next()
+        })
+        .unwrap_or(0);
+    set_key_window(next_win);
+}
+
 /// Resolve an Objective-C menu/control target using AppKit's responder chain when `target == 0`.
 pub fn resolve_action_target(target: usize, action: *const c_char) -> *mut c_void {
     if target != 0 {
@@ -9457,6 +9595,93 @@ pub fn resolve_action_target(target: usize, action: *const c_char) -> *mut c_voi
         return nsapp_ptr();
     }
     let key_win = KEY_WINDOW.load(Ordering::Acquire);
+    let mut candidates: Vec<usize> = Vec::with_capacity(24);
+    let mut push_uniq = |obj: usize| {
+        if obj != 0 && is_valid_ptr(obj) && !candidates.contains(&obj) {
+            candidates.push(obj);
+        }
+    };
+
+    // 1. Key window's first responder and its superview chain (real AppKit responder chain)
+    if key_win != 0 {
+        let fr = WINDOW_FIRST_RESPONDER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&key_win).copied())
+            .unwrap_or(0);
+        let mut cur = fr;
+        for _ in 0..24 {
+            if cur == 0 || !is_valid_ptr(cur) {
+                break;
+            }
+            push_uniq(cur);
+            if let Some(ds) = TABLE_DATASOURCES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&cur).copied())
+            {
+                push_uniq(ds);
+            }
+            if let Some(del) = WINDOW_DELEGATES
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&cur).copied())
+            {
+                push_uniq(del);
+            }
+            cur = VIEW_TO_SUPER
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&cur).copied())
+                .unwrap_or(0);
+        }
+        // Fallback to active CueListOutlineView belonging to the key window
+        if let Some((live_tv, _)) = active_cue_list_outline() {
+            let tv_win = VIEW_TO_WINDOW
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&live_tv).copied())
+                .unwrap_or(0);
+            if tv_win == 0 || tv_win == key_win {
+                push_uniq(live_tv);
+                if let Some(ds) = TABLE_DATASOURCES
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&live_tv).copied())
+                {
+                    push_uniq(ds);
+                }
+                if let Some(del) = WINDOW_DELEGATES
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&live_tv).copied())
+                {
+                    push_uniq(del);
+                }
+            }
+        }
+    }
+
+    // 2. Key window, its windowController, delegate, and NSDocument
+    push_uniq(key_win);
+    let win_ctrl = if key_win != 0 {
+        WINDOW_TO_CTRL
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&key_win).copied())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    push_uniq(win_ctrl);
     let win_del = if key_win != 0 {
         WINDOW_DELEGATES
             .lock()
@@ -9467,18 +9692,34 @@ pub fn resolve_action_target(target: usize, action: *const c_char) -> *mut c_voi
     } else {
         0
     };
+    push_uniq(win_del);
+    if win_ctrl != 0 {
+        if let Some(doc) = WINDOW_CTRL_DOCS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&win_ctrl).copied())
+        {
+            push_uniq(doc);
+        }
+    }
+    if let Some(&doc) = OPEN_DOCUMENTS.lock().unwrap().first() {
+        push_uniq(doc);
+    }
+
+    // 3. Application delegate and NSApplication
     let app_del = app_delegate();
     let app_ptr = nsapp_ptr() as usize;
-    let candidates = [key_win, win_del, app_del, app_ptr];
+    push_uniq(app_del);
+    push_uniq(app_ptr);
 
-    for obj in candidates {
-        if obj != 0 && resolve_macho_imp(obj as *mut c_void, action) != 0 {
+    for &obj in &candidates {
+        if resolve_macho_imp(obj as *mut c_void, action) != 0 {
             return obj as *mut c_void;
         }
     }
-    for obj in candidates {
-        if obj != 0 && objc_opt_responds_to_selector(obj as *const c_void, action as *const c_void) != 0
-        {
+    for &obj in &candidates {
+        if objc_opt_responds_to_selector(obj as *const c_void, action as *const c_void) != 0 {
             return obj as *mut c_void;
         }
     }
@@ -9654,6 +9895,26 @@ fn invoke_menu_action(item_ptr: usize, target: usize, action: usize) {
                                 eff_target = meta.target;
                             }
                         }
+                    }
+                }
+                if eff_action == 0 {
+                    let idx = menubar::menu_index_of_item(pmenu, item_ptr);
+                    if idx >= 0 {
+                        POPUP_SELECTED
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(HashMap::new)
+                            .insert(pv, idx as usize);
+                    }
+                    let t = menubar::item_title(item_ptr);
+                    if !t.is_empty() {
+                        if let Some(meta) = NIB_VIEW_META.lock().unwrap().as_mut().and_then(|m| m.get_mut(&pv)) {
+                            meta.title = t;
+                        }
+                    }
+                    let kw = KEY_WINDOW.load(Ordering::Acquire);
+                    if kw != 0 {
+                        mark_window_dirty(kw);
                     }
                 }
             }
@@ -10118,11 +10379,16 @@ fn take_autoclick_events() -> Vec<darwin_gui::x11_backend::X11Event> {
     *when = std::time::Instant::now() + std::time::Duration::from_millis(600);
     drop(g);
     let kw = KEY_WINDOW.load(Ordering::Acquire);
-    let Some(win_id) = win_id_for_window(kw) else {
-        return Vec::new();
+    let (win_id, yy) = if let Some(dd_wid) = menubar::active_dropdown_win_id() {
+        (dd_wid, y)
+    } else {
+        let Some(wid) = win_id_for_window(kw) else {
+            return Vec::new();
+        };
+        let adj = if menubar::has_menubar(wid) { y + menubar::MENU_BAR_HEIGHT as i32 } else { y };
+        (wid, adj)
     };
-    let yy = if menubar::has_menubar(win_id) { y + menubar::MENU_BAR_HEIGHT as i32 } else { y };
-    eprintln!("[macrun-autoclick] click win=0x{kw:x} at ({x},{y})");
+    eprintln!("[macrun-autoclick] click win=0x{kw:x} (wid={win_id}) at ({x},{y})");
     vec![
         darwin_gui::x11_backend::X11Event::MouseDown { win_id, button: 1, x, y: yy, state: 0 },
         darwin_gui::x11_backend::X11Event::MouseUp { win_id, button: 1, x, y: yy, state: 0 },
@@ -10597,6 +10863,35 @@ pub fn pump_x11_events() -> usize {
                                     .get_or_insert_with(HashMap::new)
                                     .insert(live_tv, row as isize);
                                 *INSPECTOR_ACTIVE_FIELD.lock().unwrap() = None;
+                                WINDOW_FIRST_RESPONDER
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert_with(HashMap::new)
+                                    .insert(nswin, live_tv);
+                                let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                                INDEX_SETS
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert_with(HashMap::new)
+                                    .insert(iset as usize, vec![row]);
+                                let sel_rows = sel_register_name(c"selectRowIndexes:byExtendingSelection:".as_ptr());
+                                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, u8) =
+                                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                                f(live_tv as *mut c_void, sel_rows, iset, 0);
+                                let cfi_sel = sel_register_name(c"cueForIndex:".as_ptr());
+                                let cfi_imp = resolve_macho_imp(live_tv as *mut c_void, cfi_sel);
+                                let sc_sel = sel_register_name(c"selectCue:".as_ptr());
+                                let sc_imp = resolve_macho_imp(live_tv as *mut c_void, sc_sel);
+                                if cfi_imp != 0 && sc_imp != 0 {
+                                    let cfi_fn: extern "C" fn(*mut c_void, *const c_char, isize) -> *mut c_void =
+                                        unsafe { core::mem::transmute(cfi_imp) };
+                                    let cue = cfi_fn(live_tv as *mut c_void, cfi_sel, row as isize);
+                                    if !cue.is_null() {
+                                        let sc_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                                            unsafe { core::mem::transmute(sc_imp) };
+                                        sc_fn(live_tv as *mut c_void, sc_sel, cue);
+                                    }
+                                }
                             }
                             target = Some(live_tv);
                         }
@@ -11045,6 +11340,21 @@ pub fn pump_x11_events() -> usize {
                     trigger_selected_cue_media_playback();
                 } else if (keysym == 0x70 || keysym == 0x50) && (mods & (1 << 20)) == 0 && active_cue_list_outline().is_some() {
                     crate::video_player::toggle_pause_all();
+                } else if (keysym == 0xffff || keysym == 0xff08) && active_cue_list_outline().is_some() {
+                    if let Some((live_tv, _)) = active_cue_list_outline() {
+                        let cue_ptr = active_selected_cue_ptr(live_tv);
+                        if cue_ptr != 0 {
+                            crate::video_player::stop_cue(cue_ptr);
+                        }
+                        let del_sel = sel_register_name(c"delete:".as_ptr());
+                        let recv = resolve_action_target(0, del_sel);
+                        let send_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                        let _ = send_fn(recv, del_sel, live_tv as *mut c_void);
+                        let _ = reload_outline_view_rows(live_tv);
+                        mark_window_dirty(nswin);
+                        continue;
+                    }
                 }
                 if let Some(view) = responder {
                     if std::env::var("MACRUN_TRACE_GUI").is_ok() {
@@ -11167,14 +11477,27 @@ pub fn pump_x11_events() -> usize {
                     true
                 };
                 if should_close {
+                    post_ns_notification("NSWindowWillCloseNotification", nswin as *mut c_void);
+                    invoke_window_delegate_sel(nswin, c"windowWillClose:");
                     WINDOW_VISIBLE
                         .lock()
                         .unwrap()
                         .get_or_insert_with(HashMap::new)
                         .insert(nswin, false);
-                    WINDOW_IDS.lock().unwrap().as_mut().map(|m| m.remove(&nswin));
-                    menubar::unmark_window_menubar(win_id);
-                    darwin_gui::x11_backend::destroy_window(win_id);
+                    sync_primary_menubar_on_hide(nswin);
+                    let owned_by_ctrl = WINDOW_TO_CTRL
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key(&nswin));
+                    if owned_by_ctrl {
+                        darwin_gui::x11_backend::hide_window(win_id);
+                    } else {
+                        WINDOW_IDS.lock().unwrap().as_mut().map(|m| m.remove(&nswin));
+                        menubar::unmark_window_menubar(win_id);
+                        darwin_gui::x11_backend::destroy_window(win_id);
+                    }
+                    restore_key_window_after_hide(nswin);
                     let any_visible = WINDOW_VISIBLE
                         .lock()
                         .unwrap()
@@ -11561,18 +11884,189 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             core::ptr::null_mut()
         }
-        // NSMutableArray mutators (QLab GroupCue/CueList storage).
+        // NSMutableArray / NSMutableOrderedSet mutators (QLab GroupCue/CueList storage).
         "insertObject:atIndex:" => {
+            if let Some(items) = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                let v = a1 as usize;
+                let idx = a2.min(items.len());
+                if !items.contains(&v) {
+                    items.insert(idx, v);
+                }
+                return core::ptr::null_mut();
+            }
             let n = cf::cf_array_get_count(self_obj).max(0) as usize;
             let idx = a2.min(n);
             cf::cf_array_insert_value_at_index(self_obj, idx as isize, a1 as *const c_void);
             core::ptr::null_mut()
         }
-        "removeObjectAtIndex:" => {
-            cf::cf_array_remove_value_at_index(self_obj, a1 as isize);
+        "insertObjects:atIndexes:" => {
+            if !a1.is_null() && a2 != 0 {
+                let mut src_objs: Vec<*const c_void> = Vec::new();
+                if cf::cf_get_type_id(a1) == cf::cf_array_get_type_id() {
+                    let n = cf::cf_array_get_count(a1).max(0);
+                    for i in 0..n {
+                        src_objs.push(cf::cf_array_get_value_at_index(a1, i));
+                    }
+                } else if let Some(s_items) = MUTABLE_SETS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&(a1 as usize)).cloned())
+                {
+                    src_objs = s_items.into_iter().map(|p| p as *const c_void).collect();
+                }
+                let idxs = INDEX_SETS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&a2).cloned())
+                    .unwrap_or_default();
+                if let Some(items) = MUTABLE_SETS
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|m| m.get_mut(&(self_obj as usize)))
+                {
+                    for (obj, idx) in src_objs.into_iter().zip(idxs.into_iter()) {
+                        let v = obj as usize;
+                        if !items.contains(&v) {
+                            let pos = idx.min(items.len());
+                            items.insert(pos, v);
+                        }
+                    }
+                } else {
+                    for (obj, idx) in src_objs.into_iter().zip(idxs.into_iter()) {
+                        let n = cf::cf_array_get_count(self_obj).max(0) as usize;
+                        let pos = idx.min(n);
+                        cf::cf_array_insert_value_at_index(self_obj, pos as isize, obj);
+                    }
+                }
+            }
             core::ptr::null_mut()
         }
+        "removeObjectAtIndex:" => {
+            if let Some(items) = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                let idx = a1 as usize;
+                if idx < items.len() {
+                    items.remove(idx);
+                }
+                return core::ptr::null_mut();
+            }
+            let n = cf::cf_array_get_count(self_obj);
+            let idx = a1 as isize;
+            if idx >= 0 && idx < n {
+                cf::cf_array_remove_value_at_index(self_obj, idx);
+            }
+            core::ptr::null_mut()
+        }
+        "removeObjectsAtIndexes:" => {
+            let mut idxs = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(a1 as usize)).cloned())
+                .unwrap_or_default();
+            idxs.sort_unstable();
+            idxs.dedup();
+            if let Some(items) = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                for idx in idxs.into_iter().rev() {
+                    if idx < items.len() {
+                        items.remove(idx);
+                    }
+                }
+                return core::ptr::null_mut();
+            }
+            let n = cf::cf_array_get_count(self_obj).max(0) as usize;
+            for idx in idxs.into_iter().rev() {
+                if idx < n {
+                    cf::cf_array_remove_value_at_index(self_obj, idx as isize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "removeObjectsInRange:" => {
+            let loc = a1 as usize;
+            let len = a2;
+            if let Some(items) = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                let start = loc.min(items.len());
+                let end = loc.saturating_add(len).min(items.len());
+                if start < end {
+                    items.drain(start..end);
+                }
+                return core::ptr::null_mut();
+            }
+            let n = cf::cf_array_get_count(self_obj).max(0) as usize;
+            let start = loc.min(n);
+            let end = loc.saturating_add(len).min(n);
+            for idx in (start..end).rev() {
+                cf::cf_array_remove_value_at_index(self_obj, idx as isize);
+            }
+            core::ptr::null_mut()
+        }
+        "objectsAtIndexes:" => {
+            let idxs = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(a1 as usize)).cloned())
+                .unwrap_or_default();
+            let mut out: Vec<*const c_void> = Vec::with_capacity(idxs.len());
+            if let Some(items) = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).cloned())
+            {
+                for idx in idxs {
+                    if let Some(&v) = items.get(idx) {
+                        out.push(v as *const c_void);
+                    }
+                }
+            } else {
+                let n = cf::cf_array_get_count(self_obj).max(0) as usize;
+                for idx in idxs {
+                    if idx < n {
+                        out.push(cf::cf_array_get_value_at_index(self_obj, idx as isize));
+                    }
+                }
+            }
+            cf::cf_array_create(
+                core::ptr::null(),
+                out.as_ptr(),
+                out.len() as isize,
+                core::ptr::null(),
+            )
+        }
         "removeLastObject" => {
+            if let Some(items) = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                items.pop();
+                return core::ptr::null_mut();
+            }
             let n = cf::cf_array_get_count(self_obj);
             if n > 0 {
                 cf::cf_array_remove_value_at_index(self_obj, n - 1);
@@ -11622,6 +12116,118 @@ pub extern "C" fn objc_msg_send_builtin(
                 }
             }
             core::ptr::null_mut()
+        }
+        "sortedArrayUsingFunction:context:" | "sortUsingFunction:context:" => {
+            let cmp_ptr = a1 as usize;
+            let ctx = a2 as *mut c_void;
+            let mut items: Vec<*const c_void> = Vec::new();
+            let is_set = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).cloned())
+                .map(|v| {
+                    items = v.into_iter().map(|p| p as *const c_void).collect();
+                })
+                .is_some();
+            if !is_set {
+                if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                    let n = cf::cf_array_get_count(self_obj).max(0);
+                    for i in 0..n {
+                        items.push(cf::cf_array_get_value_at_index(self_obj, i));
+                    }
+                } else if is_valid_ptr(self_obj as usize)
+                    && unsafe { *(self_obj as *const usize) } == (&raw const OBJC_CLASS_NSCONSTANTARRAY) as usize
+                {
+                    let count = unsafe { *((self_obj as usize + 8) as *const usize) }.min(4096);
+                    let ptrs = unsafe { *((self_obj as usize + 16) as *const *const *const c_void) };
+                    if !ptrs.is_null() {
+                        for i in 0..count {
+                            items.push(unsafe { *ptrs.add(i) });
+                        }
+                    }
+                }
+            }
+            if cmp_ptr != 0 && items.len() > 1 {
+                let cmp_fn: extern "C" fn(*const c_void, *const c_void, *mut c_void) -> isize =
+                    unsafe { core::mem::transmute(cmp_ptr) };
+                items.sort_by(|&x, &y| cmp_fn(x, y, ctx).cmp(&0));
+            }
+            if sname == "sortUsingFunction:context:" {
+                if is_set {
+                    if let Some(v) = MUTABLE_SETS
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|m| m.get_mut(&(self_obj as usize)))
+                    {
+                        *v = items.into_iter().map(|p| p as usize).collect();
+                    }
+                } else if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                    cf::cf_array_remove_all_values(self_obj);
+                    for p in items {
+                        cf::cf_array_append_value(self_obj, p);
+                    }
+                }
+                return core::ptr::null_mut();
+            }
+            cf::cf_array_create(
+                core::ptr::null(),
+                items.as_ptr(),
+                items.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "sortedArrayUsingComparator:" | "sortUsingComparator:" => {
+            let block = a1 as usize;
+            let mut items: Vec<*const c_void> = Vec::new();
+            let is_set = MUTABLE_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).cloned())
+                .map(|v| {
+                    items = v.into_iter().map(|p| p as *const c_void).collect();
+                })
+                .is_some();
+            if !is_set && cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                let n = cf::cf_array_get_count(self_obj).max(0);
+                for i in 0..n {
+                    items.push(cf::cf_array_get_value_at_index(self_obj, i));
+                }
+            }
+            if is_valid_ptr(block) && items.len() > 1 {
+                let invoke = unsafe { *((block + 16) as *const usize) };
+                if invoke != 0 {
+                    let cmp_fn: extern "C" fn(*mut c_void, *const c_void, *const c_void) -> isize =
+                        unsafe { core::mem::transmute(invoke) };
+                    items.sort_by(|&x, &y| cmp_fn(block as *mut c_void, x, y).cmp(&0));
+                }
+            }
+            if sname == "sortUsingComparator:" {
+                if is_set {
+                    if let Some(v) = MUTABLE_SETS
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|m| m.get_mut(&(self_obj as usize)))
+                    {
+                        *v = items.into_iter().map(|p| p as usize).collect();
+                    }
+                } else if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                    cf::cf_array_remove_all_values(self_obj);
+                    for p in items {
+                        cf::cf_array_append_value(self_obj, p);
+                    }
+                }
+                return core::ptr::null_mut();
+            }
+            cf::cf_array_create(
+                core::ptr::null(),
+                items.as_ptr(),
+                items.len() as isize,
+                core::ptr::null(),
+            )
         }
         "indexOfObject:" | "indexOfObjectIdenticalTo:" => {
             const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff;
@@ -11808,6 +12414,118 @@ pub extern "C" fn objc_msg_send_builtin(
                 .and_then(|v| v.last().copied())
                 .unwrap_or(NS_NOT_FOUND) as *mut c_void
         }
+        "indexGreaterThanIndex:" => {
+            const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff;
+            let val = a1 as usize;
+            INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|v| v.iter().copied().find(|&x| x > val))
+                .unwrap_or(NS_NOT_FOUND) as *mut c_void
+        }
+        "indexLessThanIndex:" => {
+            const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff;
+            let val = a1 as usize;
+            INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|v| v.iter().rev().copied().find(|&x| x < val))
+                .unwrap_or(NS_NOT_FOUND) as *mut c_void
+        }
+        "indexGreaterThanOrEqualToIndex:" => {
+            const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff;
+            let val = a1 as usize;
+            INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|v| v.iter().copied().find(|&x| x >= val))
+                .unwrap_or(NS_NOT_FOUND) as *mut c_void
+        }
+        "indexLessThanOrEqualToIndex:" => {
+            const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff;
+            let val = a1 as usize;
+            INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)))
+                .and_then(|v| v.iter().rev().copied().find(|&x| x <= val))
+                .unwrap_or(NS_NOT_FOUND) as *mut c_void
+        }
+        "addIndexes:" => {
+            let other = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(a1 as usize)).cloned())
+                .unwrap_or_default();
+            if let Some(v) = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                for idx in other {
+                    if let Err(pos) = v.binary_search(&idx) {
+                        v.insert(pos, idx);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "removeIndexes:" => {
+            let other = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(a1 as usize)).cloned())
+                .unwrap_or_default();
+            if let Some(v) = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                v.retain(|idx| !other.contains(idx));
+            }
+            core::ptr::null_mut()
+        }
+        "addIndexesInRange:" => {
+            let loc = a1 as usize;
+            let len = a2;
+            if let Some(v) = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                for idx in loc..loc.saturating_add(len) {
+                    if let Err(pos) = v.binary_search(&idx) {
+                        v.insert(pos, idx);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "removeIndexesInRange:" => {
+            let loc = a1 as usize;
+            let end = loc.saturating_add(a2);
+            if let Some(v) = INDEX_SETS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|m| m.get_mut(&(self_obj as usize)))
+            {
+                v.retain(|&idx| idx < loc || idx >= end);
+            }
+            core::ptr::null_mut()
+        }
         "containsIndex:" => {
             let has = INDEX_SETS
                 .lock()
@@ -11855,17 +12573,24 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             core::ptr::null_mut()
         }
-        "enumerateIndexesUsingBlock:" => {
-            let block = a1 as usize;
+        "enumerateIndexesUsingBlock:" | "enumerateIndexesWithOptions:usingBlock:" => {
+            let (reverse, block) = if sname == "enumerateIndexesWithOptions:usingBlock:" {
+                (((a1 as usize) & 2) != 0, a2)
+            } else {
+                (false, a1 as usize)
+            };
             if is_valid_ptr(block) {
                 let invoke = unsafe { *((block + 16) as *const usize) };
                 if invoke != 0 {
-                    let vals = INDEX_SETS
+                    let mut vals = INDEX_SETS
                         .lock()
                         .unwrap()
                         .as_ref()
                         .and_then(|m| m.get(&(self_obj as usize)).cloned())
                         .unwrap_or_default();
+                    if reverse {
+                        vals.reverse();
+                    }
                     let f: extern "C" fn(*mut c_void, usize, *mut u8) =
                         unsafe { core::mem::transmute(invoke) };
                     let mut stop: u8 = 0;
@@ -12218,33 +12943,6 @@ pub extern "C" fn objc_msg_send_builtin(
             }
             out
         }
-        "sortUsingComparator:" => {
-            let blk = a1 as usize;
-            if !self_obj.is_null() && is_valid_ptr(blk) && cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
-                let inv = unsafe { *((blk + 16) as *const usize) };
-                if inv != 0 {
-                    let n = cf::cf_array_get_count(self_obj).max(0);
-                    if n > 1 {
-                        let mut items: Vec<*const c_void> = (0..n)
-                            .map(|i| cf::cf_array_get_value_at_index(self_obj, i))
-                            .collect();
-                        let f: extern "C" fn(*mut c_void, *const c_void, *const c_void) -> isize =
-                            unsafe { core::mem::transmute(inv) };
-                        items.sort_by(|&x, &y| {
-                            let ord = f(blk as *mut c_void, x, y);
-                            if ord < 0 { std::cmp::Ordering::Less }
-                            else if ord > 0 { std::cmp::Ordering::Greater }
-                            else { std::cmp::Ordering::Equal }
-                        });
-                        cf::cf_array_remove_all_values(self_obj);
-                        for v in items {
-                            cf::cf_array_append_value(self_obj, v);
-                        }
-                    }
-                }
-            }
-            core::ptr::null_mut()
-        }
         "conformsToProtocol:" => {
             // Check ObjC protocol struct { isa, const char *name, ... }
             let ok = if is_valid_ptr(a1 as usize) {
@@ -12541,7 +13239,13 @@ pub extern "C" fn objc_msg_send_builtin(
         "setOpacity:" => {
             let mut g = CA_LAYERS.lock().unwrap();
             let st = g.get_or_insert_with(HashMap::new).entry(self_obj as usize).or_default();
-            st.opacity = if xmm0.is_finite() { xmm0 } else { 1.0 };
+            let bits = xmm0.to_bits();
+            let v = if (bits >> 32) == 0 && bits != 0 {
+                f32::from_bits(bits as u32) as f64
+            } else {
+                xmm0
+            };
+            st.opacity = if v.is_finite() { v } else { 1.0 };
             core::ptr::null_mut()
         }
         "addSublayer:" => {
@@ -14209,8 +14913,12 @@ pub extern "C" fn objc_msg_send_builtin(
             let v = (a1 as usize as u8) as i64;
             cf::cf_number_create(core::ptr::null(), 4, (&raw const v) as *const c_void)
         }
-        "numberWithDouble:" | "numberWithFloat:" => {
+        "numberWithDouble:" | "initWithDouble:" => {
             let v = xmm0;
+            cf::cf_number_create(core::ptr::null(), 13, (&raw const v) as *const c_void)
+        }
+        "numberWithFloat:" | "initWithFloat:" => {
+            let v = f32::from_bits(xmm0.to_bits() as u32) as f64;
             cf::cf_number_create(core::ptr::null(), 13, (&raw const v) as *const c_void)
         }
         "stringFromNumber:" => {
@@ -15375,7 +16083,7 @@ pub extern "C" fn objc_msg_send_builtin(
                 darwin_gui::x11_backend::hide_window(wid);
             }
             if KEY_WINDOW.load(Ordering::Acquire) == self_obj as usize {
-                set_key_window(0);
+                restore_key_window_after_hide(self_obj as usize);
             } else if !window_can_become_key(self_obj as usize) {
                 let kw = KEY_WINDOW.load(Ordering::Acquire);
                 if kw != 0 {
@@ -15422,7 +16130,7 @@ pub extern "C" fn objc_msg_send_builtin(
                         darwin_gui::x11_backend::hide_window(wid);
                     }
                     if KEY_WINDOW.load(Ordering::Acquire) == target_win {
-                        set_key_window(0);
+                        restore_key_window_after_hide(target_win);
                     }
                 }
             }
@@ -17680,6 +18388,8 @@ pub extern "C" fn objc_msg_send_builtin(
                         allows_multiple: false,
                         title: if is_save { "Save".into() } else { "Open".into() },
                         name_field: String::new(),
+                        initial_dir: String::new(),
+                        filters: Vec::new(),
                         urls: Vec::new(),
                     },
                 );
@@ -18130,11 +18840,8 @@ pub extern "C" fn objc_msg_send_builtin(
                 let title = menubar::item_title(a3);
                 if title.starts_with("System Output") || title.contains("No selected device") {
                     crate::video_player::set_selected_audio_sink(String::new());
-                } else if let Some(dev) = crate::host_bridges::enumerate_host_audio_devices()
-                    .into_iter()
-                    .find(|d| d.output_channels > 0 && (d.description == title || d.node_name == title || title.contains(&d.description)))
-                {
-                    crate::video_player::set_selected_audio_sink(dev.node_name);
+                } else if let Some(node_name) = match_host_audio_sink(&title) {
+                    crate::video_player::set_selected_audio_sink(node_name);
                 }
             }
             if sel_str(action) == "setSimpleStage:" && a3 != 0 {
@@ -18172,12 +18879,26 @@ pub extern "C" fn objc_msg_send_builtin(
                     }
                 }
             }
+            let act_name = sel_str(action);
+            if matches!(act_name, "delete:" | "cut:") {
+                if let Some((live_tv, _)) = active_cue_list_outline() {
+                    let cue_ptr = active_selected_cue_ptr(live_tv);
+                    if cue_ptr != 0 {
+                        crate::video_player::stop_cue(cue_ptr);
+                    }
+                }
+            }
             let recv = resolve_action_target(a2, action);
             let send_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
                 unsafe { core::mem::transmute(objc_msg_send as *const ()) };
             send_fn(recv, action, effective_sender as *mut c_void);
             if let Some(tv) = popup_table_to_reload {
                 let _ = msg_send0(tv as *mut c_void, c"reloadData");
+            }
+            if matches!(act_name, "delete:" | "cut:" | "paste:" | "undo:" | "redo:") {
+                if let Some((live_tv, _)) = active_cue_list_outline() {
+                    let _ = reload_outline_view_rows(live_tv);
+                }
             }
             1usize as *mut c_void
         }
@@ -21335,17 +22056,57 @@ fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: *mut c_void
             }
         }
     }
-    // Invoke guest custom NSView subclass `initWithCoder:` (e.g. TabBarView::initWithCoder: -> setup,
-    // QLabHotKeyTextView::initWithCoder:, F53TableView::initWithCoder:) BEFORE wiring outlets, and
-    // queue guest views with `awakeFromNib` so they awaken AFTER outlets are connected.
+    // Invoke guest custom NSView subclass initializer BEFORE wiring outlets, and queue guest views
+    // with `awakeFromNib` so they awaken AFTER outlets are connected.
+    // On macOS, IB `NSCustomView` subclasses are instantiated via `initWithFrame:` — calling
+    // `initWithCoder:` skips a guest superclass's `initWithFrame:` when that superclass doesn't
+    // override `initWithCoder:` (e.g. `CueListOutlineView` -> `F53AltOutlineView::initWithFrame:`,
+    // which allocates `_selectedEntries`).
     let init_coder_sel = sel_register_name(c"initWithCoder:".as_ptr());
+    let init_frame_sel = sel_register_name(c"initWithFrame:".as_ptr());
     let awake_chk_sel = sel_register_name(c"awakeFromNib".as_ptr());
     let dummy_coder = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
     for (idx, role) in &plan.roles {
-        if let crate::nib::NibRole::View(_) = role {
+        if let crate::nib::NibRole::View(spec) = role {
             if let Some(&view_ptr) = live.get(idx) {
                 if !view_ptr.is_null() {
-                    if resolve_macho_imp(view_ptr, init_coder_sel) != 0 {
+                    let coder_imp = resolve_macho_imp(view_ptr, init_coder_sel);
+                    let frame_imp = resolve_macho_imp(view_ptr, init_frame_sel);
+                    let super_needs_frame = if frame_imp != 0 {
+                        let cls_ptr = unsafe { *(view_ptr as *const *const c_void) };
+                        let sup_ptr = if is_valid_ptr(cls_ptr as usize) {
+                            unsafe { *(cls_ptr as *const *const c_void).add(1) }
+                        } else {
+                            core::ptr::null()
+                        };
+                        if !sup_ptr.is_null() && is_valid_ptr(sup_ptr as usize) {
+                            let sup_frame = lookup_imp_from_class(sup_ptr as *const MachOObjcClass, "initWithFrame:");
+                            let sup_coder = lookup_imp_from_class(sup_ptr as *const MachOObjcClass, "initWithCoder:");
+                            sup_frame != 0 && sup_coder == 0
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if frame_imp != 0 && (coder_imp == 0 || super_needs_frame) {
+                        let rect = darwin_gui::coregraphics::CGRect {
+                            origin: darwin_gui::coregraphics::CGPoint {
+                                x: spec.x,
+                                y: spec.y,
+                            },
+                            size: darwin_gui::coregraphics::CGSize {
+                                width: spec.width,
+                                height: spec.height,
+                            },
+                        };
+                        let f: extern "C" fn(
+                            *mut c_void,
+                            *const c_char,
+                            darwin_gui::coregraphics::CGRect,
+                        ) -> *mut c_void = unsafe { core::mem::transmute(frame_imp) };
+                        let _ = f(view_ptr, init_frame_sel, rect);
+                    } else if coder_imp != 0 {
                         let _ = msg_send1(view_ptr, init_coder_sel, dummy_coder);
                     }
                     if resolve_macho_imp(view_ptr, awake_chk_sel) != 0 {
@@ -24224,5 +24985,73 @@ mod tests {
         let contains_sel = sel_register_name(c"containsIndex:".as_ptr());
         assert_eq!(msg_send1(idx_set, contains_sel, 1usize as *mut c_void) as usize, 1);
         assert_eq!(msg_send1(idx_set, contains_sel, 0usize as *mut c_void) as usize, 0);
+    }
+
+    #[test]
+    fn number_with_float_preserves_f32_abi_and_audio_sink_matching() {
+        let nsnum_cls = (&raw const OBJC_CLASS_NSNUMBER) as *mut c_void;
+        let sel_f = sel_register_name(c"numberWithFloat:".as_ptr());
+        let send_f32: extern "C" fn(*mut c_void, *const c_char, f32) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let num = send_f32(nsnum_cls, sel_f, 1.0_f32);
+        let val = read_ns_number_f64(num).expect("numberWithFloat:1.0 should decode");
+        assert!((val - 1.0).abs() < 1e-6, "expected 1.0, got {val}");
+
+        let num_half = send_f32(nsnum_cls, sel_f, 0.5_f32);
+        let val_half = read_ns_number_f64(num_half).expect("numberWithFloat:0.5 should decode");
+        assert!((val_half - 0.5).abs() < 1e-6, "expected 0.5, got {val_half}");
+
+        let devs = vec![
+            crate::host_bridges::HostAudioDevice {
+                device_id: 100,
+                node_name: "alsa_output.pci-0000_0c_00.1.hdmi-stereo-extra3".into(),
+                description: "Navi 48 HDMI/DP Audio Controller Digital Stereo (HDMI 4) [TD1655]".into(),
+                manufacturer: "HDMI / DisplayPort".into(),
+                sample_rate: 48000.0,
+                output_channels: 2,
+                input_channels: 0,
+                is_default_output: false,
+                is_default_input: false,
+            },
+            crate::host_bridges::HostAudioDevice {
+                device_id: 101,
+                node_name: "alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line2__sink".into(),
+                description: "SSL 2+ Line Outputs 3 + 4".into(),
+                manufacturer: "Solid State Logic".into(),
+                sample_rate: 48000.0,
+                output_channels: 2,
+                input_channels: 0,
+                is_default_output: false,
+                is_default_input: false,
+            },
+            crate::host_bridges::HostAudioDevice {
+                device_id: 102,
+                node_name: "alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line1__sink".into(),
+                description: "SSL 2+ Line Outputs 1/L + 2/R".into(),
+                manufacturer: "Solid State Logic".into(),
+                sample_rate: 48000.0,
+                output_channels: 2,
+                input_channels: 0,
+                is_default_output: true,
+                is_default_input: false,
+            },
+        ];
+        assert_eq!(
+            match_host_audio_sink_in(
+                "Navi 48 HDMI/DP Audio Controller Digital Stereo (HDMI 4) [TD1655] - (2 Out)",
+                &devs
+            )
+            .as_deref(),
+            Some("alsa_output.pci-0000_0c_00.1.hdmi-stereo-extra3")
+        );
+        assert_eq!(
+            match_host_audio_sink_in("SSL 2+ Line Outputs 3 + 4 - (2 Out)", &devs).as_deref(),
+            Some("alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line2__sink")
+        );
+        assert_eq!(
+            match_host_audio_sink_in("SSL 2+ Line Outputs 1/L + 2/R - (2 Out) - (disconnected)", &devs)
+                .as_deref(),
+            Some("alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line1__sink")
+        );
     }
 }

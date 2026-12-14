@@ -1033,6 +1033,10 @@ fn format_shortcut(key: &str, mods: usize) -> String {
 }
 
 fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
+    build_dropdown_rows_ex(menu_ptr, false)
+}
+
+fn build_dropdown_rows_ex(menu_ptr: usize, allow_actionless: bool) -> (Vec<DropdownRow>, u32, u32) {
     let item_ptrs = menu_items(menu_ptr);
     let raw_items: Vec<NsMenuItemData> = {
         let ig = MENU_ITEMS.lock().unwrap();
@@ -1124,7 +1128,7 @@ fn build_dropdown_rows(menu_ptr: usize) -> (Vec<DropdownRow>, u32, u32) {
                 y_top: y,
                 y_bottom: y + row_h,
                 is_separator: false,
-                enabled: it.enabled && (it.action != 0 || it.submenu != 0),
+                enabled: it.enabled && (allow_actionless || it.action != 0 || it.submenu != 0),
                 checked: it.state > 0,
                 title: clean_title,
                 shortcut,
@@ -1357,6 +1361,10 @@ pub fn has_active_dropdown() -> bool {
     !ACTIVE_DROPDOWNS.lock().unwrap().is_empty()
 }
 
+pub fn active_dropdown_win_id() -> Option<u64> {
+    ACTIVE_DROPDOWNS.lock().unwrap().last().map(|d| d.popup_win_id)
+}
+
 pub fn open_context_menu(
     owner_nswin: usize,
     owner_win_id: u64,
@@ -1371,7 +1379,7 @@ pub fn open_context_menu(
         return;
     }
     notify_will_open(menu_ptr);
-    let (rows, popup_w, popup_h) = build_dropdown_rows(menu_ptr);
+    let (rows, popup_w, popup_h) = build_dropdown_rows_ex(menu_ptr, true);
     if rows.is_empty() {
         notify_did_close(menu_ptr);
         return;
@@ -1627,7 +1635,7 @@ pub fn handle_x11_event(
                                 notify_will_open,
                                 notify_did_close,
                             );
-                        } else if row.action != 0 {
+                        } else {
                             let item_ptr = row.item_ptr;
                             let target = row.target;
                             let action = row.action;
