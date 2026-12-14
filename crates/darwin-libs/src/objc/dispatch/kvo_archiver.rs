@@ -412,12 +412,157 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "addSublayer:" => {
             if !a1.is_null() {
-                let mut g = CA_LAYERS.lock();
-                let st = g.entry(self_obj as usize).or_default();
-                if !st.sublayers.contains(&(a1 as usize)) {
-                    st.sublayers.push(a1 as usize);
+                calayer_insert_sublayer(self_obj as usize, a1 as usize, None);
+            }
+            core::ptr::null_mut()
+        }
+        "insertSublayer:atIndex:" => {
+            if !a1.is_null() {
+                calayer_insert_sublayer(self_obj as usize, a1 as usize, Some(a2));
+            }
+            core::ptr::null_mut()
+        }
+        "removeFromSuperlayer" => {
+            calayer_remove_from_superlayer(self_obj as usize);
+            core::ptr::null_mut()
+        }
+        "superlayer" => CA_LAYERS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|s| s.superlayer as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "sublayers" => {
+            let subs = CA_LAYERS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.sublayers.clone())
+                .unwrap_or_default();
+            let ptrs: Vec<*const c_void> = subs.iter().map(|&p| p as *const c_void).collect();
+            cf::cf_array_create(core::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, core::ptr::null())
+        }
+        "masksToBounds" => {
+            let m = CA_LAYERS
+                .lock()
+                .get(&(self_obj as usize))
+                .is_some_and(|s| s.masks_to_bounds);
+            (if m { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setMasksToBounds:" => {
+            CA_LAYERS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .masks_to_bounds = (a1 as usize & 0xff) != 0;
+            core::ptr::null_mut()
+        }
+        "setShadowColor:" => {
+            CA_LAYERS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .shadow_rgba = Some([0x00, 0x00, 0x00, 0x80]);
+            core::ptr::null_mut()
+        }
+        "setShadowOpacity:" => {
+            let bits = xmm0.to_bits();
+            let v = if (bits >> 32) == 0 && bits != 0 {
+                f32::from_bits(bits as u32) as f64
+            } else {
+                xmm0
+            };
+            CA_LAYERS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .shadow_opacity = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+            core::ptr::null_mut()
+        }
+        "setShadowRadius:" => {
+            CA_LAYERS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .shadow_radius = if xmm0.is_finite() && xmm0 >= 0.0 { xmm0 } else { 3.0 };
+            core::ptr::null_mut()
+        }
+        "animationWithKeyPath:" => {
+            let anim = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_CABASICANIMATION) as *mut c_void);
+            if !anim.is_null() {
+                let kp = cf::read_cf_string(a1).unwrap_or_default();
+                CA_ANIMATIONS.lock().insert(
+                    anim as usize,
+                    CaBasicAnimState {
+                        key_path: kp,
+                        ..Default::default()
+                    },
+                );
+            }
+            anim
+        }
+        "setFromValue:" => {
+            if let Some(v) = read_ns_number_f64(a1) {
+                CA_ANIMATIONS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .from_val = Some(v);
+            }
+            core::ptr::null_mut()
+        }
+        "fromValue" => {
+            if let Some(v) = CA_ANIMATIONS.lock().get(&(self_obj as usize)).and_then(|a| a.from_val) {
+                cf::cf_number_create(core::ptr::null(), 6, (&raw const v) as *const c_void)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "setToValue:" => {
+            if let Some(v) = read_ns_number_f64(a1) {
+                CA_ANIMATIONS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .to_val = Some(v);
+            }
+            core::ptr::null_mut()
+        }
+        "toValue" => {
+            if let Some(v) = CA_ANIMATIONS.lock().get(&(self_obj as usize)).and_then(|a| a.to_val) {
+                cf::cf_number_create(core::ptr::null(), 6, (&raw const v) as *const c_void)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "addAnimation:forKey:" => {
+            if !a1.is_null() {
+                let key = cf::read_cf_string(a2 as *const c_void)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("anim_{:x}", a1 as usize));
+                let now = current_cf_absolute_time();
+                CA_ANIMATIONS
+                    .lock()
+                    .entry(a1 as usize)
+                    .or_default()
+                    .start_time = now;
+                LAYER_ANIMATIONS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .insert(key, a1 as usize);
+                mark_layer_dirty(self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "removeAnimationForKey:" => {
+            if let Some(key) = cf::read_cf_string(a1) {
+                if let Some(m) = LAYER_ANIMATIONS.lock().get_mut(&(self_obj as usize)) {
+                    m.remove(&key);
                 }
             }
+            core::ptr::null_mut()
+        }
+        "removeAllAnimations" => {
+            LAYER_ANIMATIONS.lock().remove(&(self_obj as usize));
             core::ptr::null_mut()
         }
         "begin" | "commit" | "setNeedsLayout" | "setNeedsLayout:" | "setNeedsUpdateConstraints:" => {
@@ -1098,6 +1243,23 @@ pub(super) const SELECTORS: &[&str] = &[
     "setBorderWidth:",
     "setOpacity:",
     "addSublayer:",
+    "insertSublayer:atIndex:",
+    "removeFromSuperlayer",
+    "superlayer",
+    "sublayers",
+    "masksToBounds",
+    "setMasksToBounds:",
+    "setShadowColor:",
+    "setShadowOpacity:",
+    "setShadowRadius:",
+    "animationWithKeyPath:",
+    "setFromValue:",
+    "fromValue",
+    "setToValue:",
+    "toValue",
+    "addAnimation:forKey:",
+    "removeAnimationForKey:",
+    "removeAllAnimations",
     "begin",
     "commit",
     "setNeedsLayout",

@@ -10,6 +10,7 @@ use crate::{cf, menubar};
 
 mod archiver;
 mod bindings;
+mod calayer;
 mod classes;
 mod dispatch;
 mod doc_pasteboard;
@@ -36,6 +37,7 @@ mod phase_tests;
 
 use archiver::*;
 use bindings::*;
+use calayer::*;
 pub use classes::*;
 pub use dispatch::objc_msg_send_builtin;
 use doc_pasteboard::*;

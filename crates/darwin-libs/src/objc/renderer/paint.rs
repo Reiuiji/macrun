@@ -1267,6 +1267,17 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         paint_qlab_workspace_overlay(&mut pixels, w, h, nswin, &controls, has_cue_list);
 
         if !cg_ctx.is_null() {
+            if let Some(root_v) = view_for_window(nswin) {
+                if let Some(root_layer) = VIEW_LAYERS.lock().get(&root_v).copied().filter(|&l| l != 0) {
+                    let has_subs = CA_LAYERS
+                        .lock()
+                        .get(&root_layer)
+                        .is_some_and(|st| !st.sublayers.is_empty());
+                    if has_subs {
+                        composite_calayer_tree(root_layer, cg_ctx, 0.0, 0.0, 1.0, 0);
+                    }
+                }
+            }
             CURRENT_NS_GRAPHICS_CTX.with(|c| c.set(prev_gctx));
             darwin_gui::coregraphics::cg_context_release(cg_ctx);
         }
@@ -1306,6 +1317,7 @@ pub fn flush_dirty_layers() {
     if FLUSHING_LAYERS.swap(true, Ordering::AcqRel) {
         return;
     }
+    let _ = step_layer_animations(current_cf_absolute_time());
     let layers: Vec<usize> = {
         let mut dirty = DIRTY_LAYERS.lock().unwrap();
         core::mem::take(&mut *dirty)

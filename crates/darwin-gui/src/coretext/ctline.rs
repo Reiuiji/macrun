@@ -168,3 +168,341 @@ pub extern "C" fn ct_line_get_bounds_with_options(
         },
     }
 }
+
+// ============================================================================
+// Multi-Line `CTFramesetter` & `CTFrame` Rich Text Layout
+// ============================================================================
+
+const CT_FRAMESETTER_MAGIC: u64 = 0x4354_4653_4554_315f;
+const CT_FRAME_MAGIC: u64 = 0x4354_4652_414d_4531;
+
+pub(super) struct CtFramesetterObj {
+    magic: u64,
+    text: String,
+    font: *mut c_void,
+    fg_rgba: Option<[f64; 4]>,
+    ascent: f64,
+    descent: f64,
+    leading: f64,
+}
+
+pub(super) struct CtFrameObj {
+    magic: u64,
+    lines: Vec<*mut c_void>,
+    origins: Vec<CGPoint>,
+    bounds: CGRect,
+}
+
+unsafe fn as_ct_framesetter<'a>(p: *const c_void) -> Option<&'a CtFramesetterObj> {
+    if !valid_ptr(p) {
+        return None;
+    }
+    let o = unsafe { &*(p as *const CtFramesetterObj) };
+    if o.magic == CT_FRAMESETTER_MAGIC {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+unsafe fn as_ct_frame<'a>(p: *const c_void) -> Option<&'a CtFrameObj> {
+    if !valid_ptr(p) {
+        return None;
+    }
+    let o = unsafe { &*(p as *const CtFrameObj) };
+    if o.magic == CT_FRAME_MAGIC {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+fn build_ct_line_from_parts(
+    text: String,
+    font: *mut c_void,
+    fg_rgba: Option<[f64; 4]>,
+    ascent: f64,
+    descent: f64,
+    leading: f64,
+) -> *mut c_void {
+    let chars: Vec<u16> = text.encode_utf16().collect();
+    let mut glyphs = Vec::new();
+    let mut positions = Vec::new();
+    let mut width = 0.0f64;
+    if !chars.is_empty() {
+        glyphs.resize(chars.len(), 0);
+        let _ = ct_font_get_glyphs_for_chars(
+            font,
+            chars.as_ptr(),
+            glyphs.as_mut_ptr(),
+            chars.len() as isize,
+        );
+        let mut advances = vec![CGSize::default(); chars.len()];
+        width = ct_font_get_advances_for_glyphs(
+            font,
+            0,
+            glyphs.as_ptr(),
+            advances.as_mut_ptr(),
+            chars.len() as isize,
+        );
+        positions.reserve(chars.len());
+        let mut pen_x = 0.0f64;
+        for adv in &advances {
+            positions.push(CGPoint { x: pen_x, y: 0.0 });
+            pen_x += adv.width;
+        }
+    }
+    Box::into_raw(Box::new(CtLineObj {
+        magic: CT_LINE_MAGIC,
+        text,
+        glyphs,
+        positions,
+        font,
+        fg_rgba,
+        width,
+        ascent,
+        descent,
+        leading,
+    })) as *mut c_void
+}
+
+fn measure_run_width(text: &str, font: *mut c_void) -> f64 {
+    let chars: Vec<u16> = text.encode_utf16().collect();
+    if chars.is_empty() {
+        return 0.0;
+    }
+    let mut glyphs = vec![0u16; chars.len()];
+    let _ = ct_font_get_glyphs_for_chars(
+        font,
+        chars.as_ptr(),
+        glyphs.as_mut_ptr(),
+        chars.len() as isize,
+    );
+    let mut advances = vec![CGSize::default(); chars.len()];
+    ct_font_get_advances_for_glyphs(
+        font,
+        0,
+        glyphs.as_ptr(),
+        advances.as_mut_ptr(),
+        chars.len() as isize,
+    )
+}
+
+fn wrap_paragraphs(text: &str, font: *mut c_void, max_width: f64) -> Vec<String> {
+    let unlimited = !max_width.is_finite() || max_width <= 0.0 || max_width > 1e6;
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        if unlimited || measure_run_width(para, font) <= max_width {
+            lines.push(para.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else {
+                let cand = format!("{cur} {word}");
+                if measure_run_width(&cand, font) <= max_width {
+                    cur = cand;
+                } else {
+                    lines.push(cur);
+                    cur = word.to_string();
+                }
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+pub extern "C" fn ct_framesetter_create_with_attr_str(attr_str: *const c_void) -> *mut c_void {
+    let (text_opt, font_opt, fg_rgba) = cf_attr_bridge()
+        .and_then(|b| (b.read_attr_string)(attr_str))
+        .unwrap_or((None, None, None));
+    let text = text_opt
+        .or_else(|| cf_bridge().and_then(|b| (b.read_cf_string)(attr_str)))
+        .unwrap_or_default();
+    let font = if let Some(f) = font_opt.and_then(|fp| unsafe { as_ct_font(fp) }) {
+        alloc_font_for(&f.family, f.size, f.bold, f.italic, f.face_idx)
+    } else {
+        alloc_font_for("Adwaita Sans", 13.0, false, false, None)
+    };
+    let (ascent, descent, leading) = face_vertical_metrics(font);
+    Box::into_raw(Box::new(CtFramesetterObj {
+        magic: CT_FRAMESETTER_MAGIC,
+        text,
+        font,
+        fg_rgba,
+        ascent,
+        descent,
+        leading,
+    })) as *mut c_void
+}
+
+pub extern "C" fn ct_framesetter_suggest_frame_size(
+    framesetter: *const c_void,
+    range: CFRangeCt,
+    _frame_attrs: *const c_void,
+    constraints: CGSize,
+    fit_range: *mut CFRangeCt,
+) -> CGSize {
+    let Some(fs) = (unsafe { as_ct_framesetter(framesetter) }) else {
+        return CGSize::default();
+    };
+    let slice = slice_cf_range(&fs.text, range);
+    let wrapped = wrap_paragraphs(slice, fs.font, constraints.width);
+    let line_h = (fs.ascent + fs.descent + fs.leading).max(14.0);
+    let mut max_w = 0.0f64;
+    let mut used_lines = 0usize;
+    let max_h = if constraints.height > 0.0 && constraints.height.is_finite() {
+        constraints.height
+    } else {
+        f64::INFINITY
+    };
+    for ln in &wrapped {
+        if ((used_lines + 1) as f64) * line_h > max_h && used_lines > 0 {
+            break;
+        }
+        max_w = max_w.max(measure_run_width(ln, fs.font));
+        used_lines += 1;
+    }
+    if !fit_range.is_null() {
+        unsafe {
+            *fit_range = CFRangeCt {
+                location: range.location.max(0),
+                length: slice.encode_utf16().count() as isize,
+            };
+        }
+    }
+    CGSize {
+        width: if constraints.width > 0.0 && constraints.width.is_finite() {
+            max_w.min(constraints.width)
+        } else {
+            max_w
+        },
+        height: (used_lines.max(1) as f64) * line_h,
+    }
+}
+
+fn slice_cf_range(text: &str, range: CFRangeCt) -> &str {
+    if range.length <= 0 && range.location <= 0 {
+        return text;
+    }
+    let start = (range.location.max(0) as usize).min(text.len());
+    if range.length <= 0 {
+        &text[start..]
+    } else {
+        let end = (start + range.length as usize).min(text.len());
+        &text[start..end]
+    }
+}
+
+pub extern "C" fn ct_framesetter_create_frame(
+    framesetter: *const c_void,
+    range: CFRangeCt,
+    path: *const c_void,
+    _frame_attrs: *const c_void,
+) -> *mut c_void {
+    let Some(fs) = (unsafe { as_ct_framesetter(framesetter) }) else {
+        return core::ptr::null_mut();
+    };
+    let bounds = crate::coregraphics::cg_path_bounding_rect(path).unwrap_or(CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize {
+            width: 400.0,
+            height: 400.0,
+        },
+    });
+    let slice = slice_cf_range(&fs.text, range);
+    let wrapped = wrap_paragraphs(slice, fs.font, bounds.size.width);
+    let line_h = (fs.ascent + fs.descent + fs.leading).max(14.0);
+    let mut lines = Vec::new();
+    let mut origins = Vec::new();
+    let mut y = bounds.size.height - fs.ascent;
+    for ln in wrapped {
+        if y < -fs.descent && !lines.is_empty() {
+            break;
+        }
+        let line_ptr = build_ct_line_from_parts(
+            ln,
+            fs.font,
+            fs.fg_rgba,
+            fs.ascent,
+            fs.descent,
+            fs.leading,
+        );
+        lines.push(line_ptr);
+        origins.push(CGPoint { x: 0.0, y });
+        y -= line_h;
+    }
+    Box::into_raw(Box::new(CtFrameObj {
+        magic: CT_FRAME_MAGIC,
+        lines,
+        origins,
+        bounds,
+    })) as *mut c_void
+}
+
+pub extern "C" fn ct_frame_get_lines(frame: *const c_void) -> *mut c_void {
+    let Some(fr) = (unsafe { as_ct_frame(frame) }) else {
+        return core::ptr::null_mut();
+    };
+    let ptrs: Vec<*const c_void> = fr.lines.iter().map(|&p| p as *const c_void).collect();
+    if let Some(b) = cf_bridge() {
+        (b.create_cf_array)(&ptrs)
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+pub extern "C" fn ct_frame_get_line_origins(
+    frame: *const c_void,
+    range: CFRangeCt,
+    origins: *mut crate::coregraphics::CGPoint,
+) {
+    if origins.is_null() {
+        return;
+    }
+    let Some(fr) = (unsafe { as_ct_frame(frame) }) else {
+        return;
+    };
+    let start = range.location.max(0) as usize;
+    let count = if range.length <= 0 {
+        fr.origins.len().saturating_sub(start)
+    } else {
+        (range.length as usize).min(fr.origins.len().saturating_sub(start))
+    };
+    for i in 0..count {
+        unsafe {
+            *origins.add(i) = fr.origins[start + i];
+        }
+    }
+}
+
+pub extern "C" fn ct_frame_draw(frame: *const c_void, context: *mut c_void) {
+    let Some(fr) = (unsafe { as_ct_frame(frame) }) else {
+        return;
+    };
+    if context.is_null() {
+        return;
+    }
+    cg_context_save_gstate(context);
+    for (&line, &org) in fr.lines.iter().zip(fr.origins.iter()) {
+        crate::coregraphics::cg_context_set_text_position(
+            context,
+            fr.bounds.origin.x + org.x,
+            fr.bounds.origin.y + org.y,
+        );
+        ct_line_draw(line, context);
+    }
+    cg_context_restore_gstate(context);
+}

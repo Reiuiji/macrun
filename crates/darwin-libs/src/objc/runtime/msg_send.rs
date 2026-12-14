@@ -58,6 +58,12 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:" => {
             objc_bezier_append_arc as *const () as usize
         }
+        "position" => objc_calayer_position as *const () as usize,
+        "setPosition:" => objc_calayer_set_position as *const () as usize,
+        "anchorPoint" => objc_calayer_anchor_point as *const () as usize,
+        "setAnchorPoint:" => objc_calayer_set_anchor_point as *const () as usize,
+        "setDuration:" => objc_ca_anim_set_duration as *const () as usize,
+        "opacity" => objc_calayer_opacity as *const () as usize,
         "setFrameSize:" => objc_set_frame_size as *const () as usize,
         "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
         "resizeSubviewsWithOldSize:" => objc_resize_subviews_with_old_size as *const () as usize,

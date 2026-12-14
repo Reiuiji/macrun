@@ -61,7 +61,7 @@ pub(super) struct UndoManagerState {
 }
 pub(super) static UNDO_MANAGERS: crate::StateMap<usize, UndoManagerState> = crate::StateMap::new();
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct CaLayerState {
     pub(super) bg_rgba: Option<[u8; 4]>,
     pub(super) border_rgba: Option<[u8; 4]>,
@@ -69,6 +69,40 @@ pub(super) struct CaLayerState {
     pub(super) corner_radius: f64,
     pub(super) opacity: f64,
     pub(super) sublayers: Vec<usize>,
+    pub(super) superlayer: usize,
+    pub(super) bounds: darwin_gui::coregraphics::CGRect,
+    pub(super) position: darwin_gui::coregraphics::CGPoint,
+    pub(super) anchor_point: darwin_gui::coregraphics::CGPoint,
+    pub(super) masks_to_bounds: bool,
+    pub(super) shadow_rgba: Option<[u8; 4]>,
+    pub(super) shadow_opacity: f64,
+    pub(super) shadow_radius: f64,
+    pub(super) contents_cgimage: usize,
+}
+
+impl Default for CaLayerState {
+    fn default() -> Self {
+        Self {
+            bg_rgba: None,
+            border_rgba: None,
+            border_width: 0.0,
+            corner_radius: 0.0,
+            opacity: 1.0,
+            sublayers: Vec::new(),
+            superlayer: 0,
+            bounds: darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+            },
+            position: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            anchor_point: darwin_gui::coregraphics::CGPoint { x: 0.5, y: 0.5 },
+            masks_to_bounds: false,
+            shadow_rgba: None,
+            shadow_opacity: 0.0,
+            shadow_radius: 3.0,
+            contents_cgimage: 0,
+        }
+    }
 }
 pub(super) static CA_LAYERS: crate::StateMap<usize, CaLayerState> = crate::StateMap::new();
 
@@ -828,4 +862,5 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     cleanup_bindings_for_object(ptr);
     cleanup_doc_and_error(ptr);
     cleanup_drawing_ext(ptr);
+    cleanup_calayer_state(ptr);
 }

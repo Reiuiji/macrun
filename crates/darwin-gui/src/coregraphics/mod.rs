@@ -359,6 +359,14 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGContextAddLines", cg_context_add_lines);
     reg!("_CGContextClosePath", cg_context_close_path);
     reg!("_CGContextDrawLinearGradient", cg_context_draw_linear_gradient);
+    reg!("_CGContextDrawRadialGradient", cg_context_draw_radial_gradient);
+    reg!("_CGLayerCreateWithContext", cg_layer_create_with_context);
+    reg!("_CGLayerGetSize", cg_layer_get_size);
+    reg!("_CGLayerGetContext", cg_layer_get_context);
+    reg!("_CGLayerRetain", cg_layer_retain);
+    reg!("_CGLayerRelease", cg_layer_release);
+    reg!("_CGContextDrawLayerInRect", cg_context_draw_layer_in_rect);
+    reg!("_CGContextDrawLayerAtPoint", cg_context_draw_layer_at_point);
     reg!("_CGContextDrawPath", cg_context_draw_path);
     reg!("_CGContextEOFillPath", cg_context_eo_fill_path);
     reg!("_CGContextFillEllipseInRect", cg_context_fill_ellipse_in_rect);

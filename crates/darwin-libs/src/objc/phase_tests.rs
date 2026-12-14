@@ -343,3 +343,170 @@ fn phase2_nserror_pasteboard_document_bezier_and_nsimage_focus() {
     );
     assert!(!sym.is_null());
 }
+
+#[test]
+fn phase3_calayer_tree_compositor_and_basic_animation() {
+    let root = objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
+    let sub1 = objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
+    let sub2 = objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
+
+    let _ = msg_send1(root, sel_register_name(c"addSublayer:".as_ptr()), sub1);
+    let _ = msg_send2(root, sel_register_name(c"insertSublayer:atIndex:".as_ptr()), sub2, core::ptr::null_mut());
+    assert_eq!(msg_send0(sub2, c"superlayer"), root);
+    let subs = msg_send0(root, c"sublayers");
+    assert_eq!(cf::cf_array_get_count(subs), 2);
+    assert_eq!(cf::cf_array_get_value_at_index(subs, 0) as *mut c_void, sub2);
+    assert_eq!(cf::cf_array_get_value_at_index(subs, 1) as *mut c_void, sub1);
+
+    // Configure background + geometry and composite into an offscreen CGBitmapContext
+    {
+        let mut g = CA_LAYERS.lock();
+        let r = g.entry(root as usize).or_default();
+        r.bounds = darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            size: darwin_gui::coregraphics::CGSize { width: 64.0, height: 64.0 },
+        };
+        r.position = darwin_gui::coregraphics::CGPoint { x: 32.0, y: 32.0 };
+        r.bg_rgba = Some([0x40, 0x80, 0xC0, 0xFF]);
+
+        let c = g.entry(sub1 as usize).or_default();
+        c.bounds = darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            size: darwin_gui::coregraphics::CGSize { width: 20.0, height: 20.0 },
+        };
+        c.position = darwin_gui::coregraphics::CGPoint { x: 20.0, y: 20.0 };
+        c.bg_rgba = Some([0xFF, 0x30, 0x30, 0xFF]);
+    }
+    let mut buf = vec![0u8; 64 * 64 * 4];
+    let ctx = darwin_gui::coregraphics::cg_bitmap_context_create(
+        buf.as_mut_ptr() as *mut c_void,
+        64,
+        64,
+        8,
+        64 * 4,
+        core::ptr::null(),
+        0x2006,
+    );
+    composite_calayer_tree(root as usize, ctx, 0.0, 0.0, 1.0, 0);
+    darwin_gui::coregraphics::cg_context_release(ctx);
+    assert!(buf.iter().any(|&b| b != 0));
+
+    // CABasicAnimation 60 Hz interpolation
+    let anim = msg_send1(
+        (&raw const crate::objc_extra::OBJC_CLASS_CABASICANIMATION) as *mut c_void,
+        sel_register_name(c"animationWithKeyPath:".as_ptr()),
+        cf::create_cf_string_from_str("opacity"),
+    );
+    let v0 = 0.0f64;
+    let v1 = 1.0f64;
+    let n0 = cf::cf_number_create(core::ptr::null(), 6, (&raw const v0) as *const c_void);
+    let n1 = cf::cf_number_create(core::ptr::null(), 6, (&raw const v1) as *const c_void);
+    let _ = msg_send1(anim, sel_register_name(c"setFromValue:".as_ptr()), n0);
+    let _ = msg_send1(anim, sel_register_name(c"setToValue:".as_ptr()), n1);
+    objc_ca_anim_set_duration(anim, sel_register_name(c"setDuration:".as_ptr()), 2.0);
+    let _ = msg_send2(
+        sub1,
+        sel_register_name(c"addAnimation:forKey:".as_ptr()),
+        anim,
+        cf::create_cf_string_from_str("fade"),
+    );
+    let start_t = CA_ANIMATIONS.lock().get(&(anim as usize)).unwrap().start_time;
+    assert!(step_layer_animations(start_t + 1.0) >= 1);
+    let mid_op = objc_calayer_opacity(sub1, sel_register_name(c"opacity".as_ptr()));
+    assert!((mid_op - 0.5).abs() < 0.05);
+    let _ = step_layer_animations(start_t + 2.5);
+    let end_op = objc_calayer_opacity(sub1, sel_register_name(c"opacity".as_ptr()));
+    assert!((end_op - 1.0).abs() < 0.05);
+
+    let _ = msg_send0(sub2, c"removeFromSuperlayer");
+    assert!(msg_send0(sub2, c"superlayer").is_null());
+}
+
+#[test]
+fn phase3_cglayer_radial_gradient_and_ctframesetter_multiline() {
+    use darwin_gui::coregraphics::*;
+    use darwin_gui::coretext::*;
+    let _ = crate::LibSystemResolver::new();
+
+    // Radial gradient + CGLayer offscreen caching
+    let mut pixels = vec![0u8; 64 * 64 * 4];
+    let ctx = cg_bitmap_context_create(
+        pixels.as_mut_ptr() as *mut c_void,
+        64,
+        64,
+        8,
+        64 * 4,
+        core::ptr::null(),
+        0x2006,
+    );
+    let comps: [f64; 8] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+    let locs: [f64; 2] = [0.0, 1.0];
+    let grad = cg_gradient_create_with_color_components(core::ptr::null(), comps.as_ptr(), locs.as_ptr(), 2);
+    cg_context_draw_radial_gradient(
+        ctx,
+        grad,
+        CGPoint { x: 32.0, y: 32.0 },
+        2.0,
+        CGPoint { x: 32.0, y: 32.0 },
+        28.0,
+        3,
+    );
+    assert!(pixels.iter().any(|&b| b != 0));
+
+    let layer = cg_layer_create_with_context(ctx, CGSize { width: 24.0, height: 24.0 }, core::ptr::null());
+    assert!(!layer.is_null());
+    let lctx = cg_layer_get_context(layer);
+    cg_context_set_rgb_fill_color(lctx, 0.2, 0.9, 0.3, 1.0);
+    cg_context_fill_rect(
+        lctx,
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 24.0, height: 24.0 },
+        },
+    );
+    cg_context_draw_layer_at_point(ctx, CGPoint { x: 4.0, y: 4.0 }, layer);
+    cg_layer_release(layer);
+    cg_context_release(ctx);
+
+    // Multi-line CTFramesetter + CTFrameDraw
+    let cf_str = cf::create_cf_string_from_str("Hello world from macrun multi-line CoreText framesetter layout");
+    let fs = ct_framesetter_create_with_attr_str(cf_str);
+    assert!(!fs.is_null());
+    let mut fit = CFRangeCt { location: 0, length: 0 };
+    let sz = ct_framesetter_suggest_frame_size(
+        fs,
+        CFRangeCt { location: 0, length: 0 },
+        core::ptr::null(),
+        CGSize { width: 120.0, height: 400.0 },
+        &raw mut fit,
+    );
+    assert!(sz.height > 20.0);
+
+    let path = cg_path_create_with_rect(
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 120.0, height: 200.0 },
+        },
+        core::ptr::null(),
+    );
+    let frame = ct_framesetter_create_frame(fs, CFRangeCt { location: 0, length: 0 }, path, core::ptr::null());
+    assert!(!frame.is_null());
+    let mut origins = [CGPoint { x: 0.0, y: 0.0 }; 4];
+    ct_frame_get_line_origins(frame, CFRangeCt { location: 0, length: 4 }, origins.as_mut_ptr());
+    assert!(origins[0].y > origins[1].y);
+
+    let mut text_buf = vec![0u8; 160 * 200 * 4];
+    let tctx = cg_bitmap_context_create(
+        text_buf.as_mut_ptr() as *mut c_void,
+        160,
+        200,
+        8,
+        160 * 4,
+        core::ptr::null(),
+        0x2006,
+    );
+    cg_context_set_rgb_fill_color(tctx, 1.0, 1.0, 1.0, 1.0);
+    ct_frame_draw(frame, tctx);
+    cg_context_release(tctx);
+    assert!(text_buf.iter().any(|&b| b != 0));
+}

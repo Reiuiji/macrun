@@ -253,6 +253,207 @@ pub extern "C" fn cg_context_draw_linear_gradient(
     }
 }
 
+pub extern "C" fn cg_context_draw_radial_gradient(
+    ctx: *mut c_void,
+    gradient: *const c_void,
+    start_center: CGPoint,
+    start_radius: f64,
+    end_center: CGPoint,
+    end_radius: f64,
+    options: u32,
+) {
+    let (Some(c), Some(grad)) = (unsafe { as_bitmap_ctx(ctx) }, unsafe { as_cg_gradient(gradient) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() || grad.stops.is_empty() {
+        return;
+    }
+    let h = c.height as f64;
+    let sx = start_center.x * c.ctm.a + start_center.y * c.ctm.c + c.ctm.tx;
+    let sy = h - (start_center.x * c.ctm.b + start_center.y * c.ctm.d + c.ctm.ty);
+    let ex = end_center.x * c.ctm.a + end_center.y * c.ctm.c + c.ctm.tx;
+    let ey = h - (end_center.x * c.ctm.b + end_center.y * c.ctm.d + c.ctm.ty);
+    let scale = (c.ctm.a.hypot(c.ctm.b) + c.ctm.c.hypot(c.ctm.d)) * 0.5;
+    let sr = (start_radius * scale).max(0.0);
+    let er = (end_radius * scale).max(0.0);
+    let draw_before = (options & 1) != 0;
+    let draw_after = (options & 2) != 0;
+    let [x0, y0, x1, y1] = c.clip_mem_rect.unwrap_or([0, 0, c.width, c.height]);
+    let cdx = ex - sx;
+    let cdy = ey - sy;
+    let dr = er - sr;
+    let a_coeff = cdx * cdx + cdy * cdy - dr * dr;
+
+    for py in y0..y1.min(c.height) {
+        let pyf = py as f64 + 0.5;
+        for px in x0..x1.min(c.width) {
+            let pxf = px as f64 + 0.5;
+            let t_opt: Option<f64> = if cdx.abs() < 1e-6 && cdy.abs() < 1e-6 {
+                let d = (pxf - sx).hypot(pyf - sy);
+                if dr.abs() < 1e-6 {
+                    None
+                } else {
+                    Some((d - sr) / dr)
+                }
+            } else {
+                let pdx = pxf - sx;
+                let pdy = pyf - sy;
+                let b_coeff = -2.0 * (pdx * cdx + pdy * cdy + sr * dr);
+                let c_coeff = pdx * pdx + pdy * pdy - sr * sr;
+                if a_coeff.abs() < 1e-9 {
+                    if b_coeff.abs() < 1e-9 {
+                        None
+                    } else {
+                        Some(-c_coeff / b_coeff)
+                    }
+                } else {
+                    let disc = b_coeff * b_coeff - 4.0 * a_coeff * c_coeff;
+                    if disc < 0.0 {
+                        None
+                    } else {
+                        let sdisc = disc.sqrt();
+                        let t1 = (-b_coeff + sdisc) / (2.0 * a_coeff);
+                        let t2 = (-b_coeff - sdisc) / (2.0 * a_coeff);
+                        let valid = |t: f64| sr + t * dr >= 0.0;
+                        if valid(t1) && valid(t2) {
+                            Some(t1.max(t2))
+                        } else if valid(t1) {
+                            Some(t1)
+                        } else if valid(t2) {
+                            Some(t2)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            let Some(t) = t_opt else {
+                continue;
+            };
+            if (t < 0.0 && !draw_before) || (t > 1.0 && !draw_after) {
+                continue;
+            }
+            let rgba = sample_gradient(&grad.stops, t.clamp(0.0, 1.0));
+            blend_ctx_pixel_rgba(c, px, py, rgba, 255);
+        }
+    }
+}
+
+const CG_LAYER_MAGIC: u64 = 0x4347_4c41_5952_3031;
+
+struct CgLayerObj {
+    magic: u64,
+    refs: std::sync::atomic::AtomicUsize,
+    size: CGSize,
+    ctx: *mut c_void,
+}
+
+unsafe fn as_cg_layer<'a>(p: *const c_void) -> Option<&'a CgLayerObj> {
+    if p.is_null() || (p as usize) < 0x10000 {
+        return None;
+    }
+    let l = unsafe { &*(p as *const CgLayerObj) };
+    if l.magic == CG_LAYER_MAGIC {
+        Some(l)
+    } else {
+        None
+    }
+}
+
+pub extern "C" fn cg_layer_create_with_context(
+    _ctx: *mut c_void,
+    size: CGSize,
+    _aux: *const c_void,
+) -> *mut c_void {
+    let w = (size.width.round() as usize).clamp(1, 4096);
+    let h = (size.height.round() as usize).clamp(1, 4096);
+    let offscreen = cg_bitmap_context_create(
+        core::ptr::null_mut(),
+        w,
+        h,
+        8,
+        w * 4,
+        core::ptr::null(),
+        0x2006,
+    );
+    if offscreen.is_null() {
+        return core::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(CgLayerObj {
+        magic: CG_LAYER_MAGIC,
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        size: CGSize {
+            width: w as f64,
+            height: h as f64,
+        },
+        ctx: offscreen,
+    })) as *mut c_void
+}
+
+pub extern "C" fn cg_layer_get_size(layer: *const c_void) -> CGSize {
+    unsafe { as_cg_layer(layer) }
+        .map(|l| l.size)
+        .unwrap_or_default()
+}
+
+pub extern "C" fn cg_layer_get_context(layer: *const c_void) -> *mut c_void {
+    unsafe { as_cg_layer(layer) }
+        .map(|l| l.ctx)
+        .unwrap_or(core::ptr::null_mut())
+}
+
+pub extern "C" fn cg_layer_retain(layer: *mut c_void) -> *mut c_void {
+    if let Some(l) = unsafe { as_cg_layer(layer) } {
+        l.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    layer
+}
+
+pub extern "C" fn cg_layer_release(layer: *mut c_void) {
+    if let Some(l) = unsafe { as_cg_layer(layer) } {
+        if l.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            let ctx = l.ctx;
+            unsafe {
+                let _ = Box::from_raw(layer as *mut CgLayerObj);
+            }
+            cg_context_release(ctx);
+        }
+    }
+}
+
+pub extern "C" fn cg_context_draw_layer_in_rect(
+    ctx: *mut c_void,
+    rect: CGRect,
+    layer: *const c_void,
+) {
+    let Some(l) = (unsafe { as_cg_layer(layer) }) else {
+        return;
+    };
+    let img = cg_bitmap_context_create_image(l.ctx);
+    if !img.is_null() {
+        cg_context_draw_image(ctx, rect, img);
+        cg_image_release(img);
+    }
+}
+
+pub extern "C" fn cg_context_draw_layer_at_point(
+    ctx: *mut c_void,
+    point: CGPoint,
+    layer: *const c_void,
+) {
+    let Some(l) = (unsafe { as_cg_layer(layer) }) else {
+        return;
+    };
+    cg_context_draw_layer_in_rect(
+        ctx,
+        CGRect {
+            origin: point,
+            size: l.size,
+        },
+        layer,
+    );
+}
+
 pub extern "C" fn cg_context_clear_rect(ctx: *mut c_void, rect: CGRect) {
     let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
         return;

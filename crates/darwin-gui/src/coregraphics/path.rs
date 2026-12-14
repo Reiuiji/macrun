@@ -504,3 +504,31 @@ pub extern "C" fn cg_path_contains_point(
     let subpaths = flatten_path_elems(&p.elems, ctm, None);
     u8::from(point_in_subpaths(&subpaths, point.x, point.y, eo_fill != 0))
 }
+
+pub fn cg_path_bounding_rect(path: *const c_void) -> Option<CGRect> {
+    let p = unsafe { as_cg_path(path) }?;
+    let subpaths = flatten_path_elems(&p.elems, None, None);
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (pts, _) in &subpaths {
+        for &(x, y) in pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x >= min_x && max_y >= min_y {
+        Some(CGRect {
+            origin: CGPoint { x: min_x, y: min_y },
+            size: CGSize {
+                width: max_x - min_x,
+                height: max_y - min_y,
+            },
+        })
+    } else {
+        None
+    }
+}

@@ -317,6 +317,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CTFramesetterSuggestFrameSizeWithConstraints", ct_framesetter_suggest_frame_size);
     reg!("_CTFrameGetLines", ct_frame_get_lines);
     reg!("_CTFrameGetLineOrigins", ct_frame_get_line_origins);
+    reg!("_CTFrameDraw", ct_frame_draw);
     reg!("_CTRunDraw", ct_run_draw);
     reg!("_CTRunGetAttributes", ct_return_null);
     reg!("_CTRunGetStringRange", ct_run_get_string_range);
@@ -328,64 +329,6 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 pub struct CFRangeCt {
     pub location: isize,
     pub length: isize,
-}
-
-pub extern "C" fn ct_framesetter_create_with_attr_str(attr_str: *const c_void) -> *mut c_void {
-    ct_line_create_with_attributed_string(attr_str)
-}
-
-pub extern "C" fn ct_framesetter_create_frame(
-    framesetter: *const c_void,
-    _range: CFRangeCt,
-    _path: *const c_void,
-    _frame_attrs: *const c_void,
-) -> *mut c_void {
-    framesetter as *mut c_void
-}
-
-pub extern "C" fn ct_framesetter_suggest_frame_size(
-    framesetter: *const c_void,
-    _range: CFRangeCt,
-    _frame_attrs: *const c_void,
-    constraints: CGSize,
-    fit_range: *mut CFRangeCt,
-) -> CGSize {
-    let mut ascent = 0.0f64;
-    let mut descent = 0.0f64;
-    let mut leading = 0.0f64;
-    let w = ct_line_get_typographic_bounds(
-        framesetter,
-        &raw mut ascent,
-        &raw mut descent,
-        &raw mut leading,
-    );
-    if !fit_range.is_null() {
-        unsafe { *fit_range = CFRangeCt { location: 0, length: 0 } };
-    }
-    CGSize {
-        width: w.min(if constraints.width > 0.0 { constraints.width } else { w }),
-        height: (ascent + descent + leading).max(16.0),
-    }
-}
-
-pub extern "C" fn ct_frame_get_lines(_frame: *const c_void) -> *mut c_void {
-    // Return null/empty safely (callers check count == 0)
-    core::ptr::null_mut()
-}
-
-pub extern "C" fn ct_frame_get_line_origins(
-    _frame: *const c_void,
-    range: CFRangeCt,
-    origins: *mut crate::coregraphics::CGPoint,
-) {
-    if origins.is_null() || range.length <= 0 {
-        return;
-    }
-    for i in 0..range.length as usize {
-        unsafe {
-            *origins.add(i) = crate::coregraphics::CGPoint { x: 0.0, y: 0.0 };
-        }
-    }
 }
 
 pub extern "C" fn ct_line_get_image_bounds(
