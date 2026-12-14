@@ -14585,11 +14585,13 @@ pub extern "C" fn objc_msg_send_builtin(
             item
         }
         "removeItem:" => {
-            menubar::menu_remove_item(self_obj as usize, a1 as usize);
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
+            menubar::menu_remove_item(m, a1 as usize);
             core::ptr::null_mut()
         }
         "removeItemAtIndex:" => {
-            menubar::menu_remove_item_at_index(self_obj as usize, a1 as usize);
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
+            menubar::menu_remove_item_at_index(m, a1 as usize);
             core::ptr::null_mut()
         }
         "removeAllItems" => {
@@ -14599,22 +14601,39 @@ pub extern "C" fn objc_msg_send_builtin(
             if let Some(m) = POPUP_SELECTED.lock().unwrap().as_mut() {
                 m.remove(&(self_obj as usize));
             }
+            let m = if is_ns_menu(self_obj) {
+                self_obj as usize
+            } else {
+                VIEW_MENUS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|mp| mp.get(&(self_obj as usize)).copied())
+                    .unwrap_or(self_obj as usize)
+            };
             if std::env::var_os("MACRUN_TRACE_MENUS").is_some() {
-                let mt = menubar::menu_title(self_obj as usize);
+                let mt = menubar::menu_title(m);
                 if mt == "Cues" {
-                    eprintln!("[macrun-menus] removeAllItems on Cues(0x{:x})", self_obj as usize);
+                    eprintln!("[macrun-menus] removeAllItems on Cues(0x{:x})", m);
                 }
             }
-            menubar::menu_remove_all_items(self_obj as usize);
+            menubar::menu_remove_all_items(m);
             core::ptr::null_mut()
         }
         "itemArray" => {
-            let items = menubar::menu_items(self_obj as usize);
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
+            let items = menubar::menu_items(m);
             let ptrs: Vec<*const c_void> = items.into_iter().map(|p| p as *const c_void).collect();
             cf::cf_array_create(core::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, core::ptr::null())
         }
-        "numberOfItems" => menubar::menu_number_of_items(self_obj as usize) as *mut c_void,
-        "itemAtIndex:" => menubar::menu_item_at_index(self_obj as usize, a1 as usize) as *mut c_void,
+        "numberOfItems" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
+            menubar::menu_number_of_items(m) as *mut c_void
+        }
+        "itemAtIndex:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
+            menubar::menu_item_at_index(m, a1 as usize) as *mut c_void
+        }
         "itemWithTag:" => {
             let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().unwrap().as_ref().and_then(|mp| mp.get(&(self_obj as usize)).copied()).unwrap_or(self_obj as usize) };
             menubar::menu_item_with_tag(m, a1 as isize) as *mut c_void
@@ -16672,12 +16691,12 @@ pub extern "C" fn objc_msg_send_builtin(
                                                     .unwrap()
                                                     .get_or_insert_with(HashMap::new)
                                                     .insert((tv, row, col_i), sub);
-                                                if let Some(w) = VIEW_TO_WINDOW
+                                                let tv_win = VIEW_TO_WINDOW
                                                     .lock()
                                                     .unwrap()
                                                     .as_ref()
-                                                    .and_then(|m| m.get(&tv).copied())
-                                                {
+                                                    .and_then(|m| m.get(&tv).copied());
+                                                if let Some(w) = tv_win {
                                                     VIEW_TO_WINDOW
                                                         .lock()
                                                         .unwrap()
