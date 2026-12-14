@@ -1,0 +1,964 @@
+//! CoreGraphics & IOSurface implementation backed by real host display metrics and pixel buffers.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use crate::x11_backend;
+
+/// Host CoreFoundation bridge callbacks supplied by `darwin-libs` so `darwin-gui`
+/// can construct/inspect real CFString, CFData, CFArray, CFDictionary, CFNumber, and CFURL
+/// without circular crate dependencies.
+pub struct CfBridge {
+    pub read_cf_string: fn(*const c_void) -> Option<String>,
+    pub create_cf_string: fn(&str) -> *mut c_void,
+    pub read_cf_data: fn(*const c_void) -> Option<Vec<u8>>,
+    pub create_cf_data: fn(&[u8]) -> *mut c_void,
+    pub create_cf_array: fn(&[*const c_void]) -> *mut c_void,
+    pub create_cf_dict: fn(&[(*const c_void, *const c_void)]) -> *mut c_void,
+    pub read_cf_dict_value: fn(*const c_void, *const c_void) -> *const c_void,
+    pub create_cf_number_i64: fn(i64) -> *mut c_void,
+    pub create_cf_number_f64: fn(f64) -> *mut c_void,
+    pub read_cf_url_path: fn(*const c_void) -> Option<String>,
+}
+
+static CF_BRIDGE: OnceLock<CfBridge> = OnceLock::new();
+
+pub fn set_cf_bridge(bridge: CfBridge) {
+    let _ = CF_BRIDGE.set(bridge);
+}
+
+#[inline]
+pub(crate) fn cf_bridge() -> Option<&'static CfBridge> {
+    CF_BRIDGE.get()
+}
+
+/// Host CoreFoundation attributed-string bridge callback supplied by `darwin-libs`
+/// so `coretext` can inspect `CFAttributedStringRef` text, font, and foreground color
+/// without circular crate dependencies.
+pub struct CfAttrBridge {
+    pub read_attr_string:
+        fn(*const c_void) -> Option<(Option<String>, Option<*const c_void>, Option<[f64; 4]>)>,
+}
+
+static CF_ATTR_BRIDGE: OnceLock<CfAttrBridge> = OnceLock::new();
+
+pub fn set_cf_attr_bridge(bridge: CfAttrBridge) {
+    let _ = CF_ATTR_BRIDGE.set(bridge);
+}
+
+#[inline]
+pub(crate) fn cf_attr_bridge() -> Option<&'static CfAttrBridge> {
+    CF_ATTR_BRIDGE.get()
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CGPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CGSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CGRect {
+    pub origin: CGPoint,
+    pub size: CGSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CGAffineTransform {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub tx: f64,
+    pub ty: f64,
+}
+
+#[unsafe(no_mangle)]
+pub static CG_AFFINE_TRANSFORM_IDENTITY: CGAffineTransform = CGAffineTransform {
+    a: 1.0,
+    b: 0.0,
+    c: 0.0,
+    d: 1.0,
+    tx: 0.0,
+    ty: 0.0,
+};
+
+#[unsafe(no_mangle)]
+pub static CG_RECT_ZERO: CGRect = CGRect {
+    origin: CGPoint { x: 0.0, y: 0.0 },
+    size: CGSize {
+        width: 0.0,
+        height: 0.0,
+    },
+};
+
+#[unsafe(no_mangle)]
+pub static CG_POINT_ZERO: CGPoint = CGPoint { x: 0.0, y: 0.0 };
+#[unsafe(no_mangle)]
+pub static CG_SIZE_ZERO: CGSize = CGSize {
+    width: 0.0,
+    height: 0.0,
+};
+
+mod geometry_display;
+mod path;
+mod context_state;
+mod drawing_image;
+mod iosurface;
+
+#[cfg(test)]
+mod tests;
+
+pub use geometry_display::*;
+pub use path::*;
+pub use context_state::*;
+pub use drawing_image::*;
+pub use iosurface::*;
+
+pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
+    macro_rules! reg {
+        ($name:expr, $ptr:expr) => {
+            s.insert($name, $ptr as *const () as usize);
+        };
+    }
+
+    reg!("_CGAffineTransformIdentity", &raw const CG_AFFINE_TRANSFORM_IDENTITY);
+    reg!("_CGRectZero", &raw const CG_RECT_ZERO);
+    reg!("_CGPointZero", &raw const CG_POINT_ZERO);
+    reg!("_CGSizeZero", &raw const CG_SIZE_ZERO);
+
+    reg!("_CGAffineTransformMakeScale", cg_affine_make_scale);
+    reg!("_CGAffineTransformMakeTranslation", cg_affine_make_translation);
+    reg!("_CGAffineTransformMakeRotation", cg_affine_make_rotation);
+    reg!("_CGAffineTransformConcat", cg_affine_concat);
+    reg!("_CGAffineTransformScale", cg_affine_scale);
+    reg!("_CGAffineTransformTranslate", cg_affine_translate);
+    reg!("_CGAffineTransformRotate", cg_affine_rotate);
+    reg!("_CGAffineTransformInvert", cg_affine_invert);
+    reg!("_CGAffineTransformIsIdentity", cg_affine_is_identity);
+
+    reg!("_CGMainDisplayID", cg_main_display_id);
+    reg!("_CGGetOnlineDisplayList", cg_get_online_display_list);
+    reg!("_CGGetActiveDisplayList", cg_get_online_display_list);
+    reg!("_CGDisplayBounds", cg_display_bounds);
+    reg!("_CGDisplayScreenSize", cg_display_screen_size);
+    reg!("_CGDisplayCopyDisplayMode", cg_display_copy_display_mode);
+    reg!("_CGDisplayModeGetWidth", cg_display_mode_get_width);
+    reg!("_CGDisplayModeGetHeight", cg_display_mode_get_height);
+    reg!("_CGDisplayModeGetPixelWidth", cg_display_mode_get_width);
+    reg!("_CGDisplayModeGetPixelHeight", cg_display_mode_get_height);
+    reg!("_CGDisplayModeGetRefreshRate", cg_display_mode_get_refresh_rate);
+    reg!("_CGDisplayModeRelease", cg_display_mode_release);
+    reg!("_CGDisplayCopyColorSpace", cg_color_space_create_rgb);
+    reg!("_CGDisplayRegisterReconfigurationCallback", cg_display_reconfig_noop);
+    reg!("_CGDisplayRemoveReconfigurationCallback", cg_display_reconfig_noop);
+    reg!("_CGDisplayMirrorsDisplay", cg_display_mirrors_display);
+    reg!("_CGDisplayIsMain", cg_display_is_main);
+    reg!("_CGDisplayIsOnline", cg_display_is_online);
+    reg!("_CGDisplayIsAsleep", cg_display_is_asleep);
+    reg!("_CGDisplayIDToOpenGLDisplayMask", cg_display_id_to_opengl_mask);
+    reg!("_CGDisplayCreateUUIDFromDisplayID", cg_return_null);
+    reg!("_CGDisplayCreateImage", cg_return_null);
+    reg!("_CGDisplayCreateImageForRect", cg_return_null);
+    reg!("_CGDisplayIsBuiltin", cg_return_one_i32);
+    reg!("_CGDisplayIsActive", cg_display_is_online);
+    reg!("_CGDisplayIsInMirrorSet", cg_return_zero_i32);
+    reg!("_CGDisplayIsAlwaysInMirrorSet", cg_return_zero_i32);
+    reg!("_CGDisplayIsInHWMirrorSet", cg_return_zero_i32);
+    reg!("_CGDisplayIsStereo", cg_return_zero_i32);
+    reg!("_CGDisplayIsCaptured", cg_return_zero_i32);
+    reg!("_CGDisplayCapture", cg_return_zero_i32);
+    reg!("_CGDisplayRelease", cg_return_zero_i32);
+    reg!("_CGDisplayHideCursor", cg_return_zero_i32);
+    reg!("_CGDisplayShowCursor", cg_return_zero_i32);
+    reg!("_CGDisplayMoveCursorToPoint", cg_return_zero_i32);
+    reg!("_CGAssociateMouseAndMouseCursorPosition", cg_return_zero_i32);
+    reg!("_CGDisplaySerialNumber", cg_display_serial_number);
+    reg!("_CGDisplayVendorNumber", cg_display_vendor_number);
+    reg!("_CGDisplayModelNumber", cg_display_model_number);
+    reg!("_CGDisplayUnitNumber", cg_display_unit_number);
+    reg!("_CGDisplayPrimaryDisplay", cg_display_primary_display);
+    reg!("_CGDisplayPixelsWide", cg_display_pixels_wide);
+    reg!("_CGDisplayPixelsHigh", cg_display_pixels_high);
+    reg!("_CGDisplayIOServicePort", cg_return_zero_u32);
+    reg!("_CGDisplayUsesOpenGLAcceleration", cg_return_one_i32);
+    reg!("_CGDisplayCopyAllDisplayModes", cg_return_null);
+    reg!("_CGDisplaySetDisplayMode", cg_return_zero_i32);
+    reg!("_CGDisplayRotation", cg_display_rotation);
+    reg!("_CGDisplayUsesForceToGray", cg_return_zero_u8);
+    reg!("_CGDisplayStreamCreate", cg_return_null);
+    reg!("_CGDisplayStreamGetRunLoopSource", cg_return_null);
+    reg!("_CGDisplayStreamStart", cg_return_neg_one_i32);
+    reg!("_CGDisplayStreamStop", cg_return_zero_i32);
+    reg!("_CGDisplayStreamUpdateGetRects", cg_return_null);
+    reg!("_CGColorSpaceCopyPropertyList", cg_return_null);
+    reg!("_CGColorSpaceCopyICCData", cg_return_null);
+    reg!("_CGEventCreate", cg_return_null);
+    reg!("_CGEventCreateData", cg_return_null);
+    reg!("_CGEventCreateFromData", cg_return_null);
+    reg!("_CGEventCreateMouseEvent", cg_return_null);
+    reg!("_CGEventGetIntegerValueField", cg_return_zero_i64);
+    reg!("_CGEventGetLocation", cg_event_get_location);
+    reg!("_CGEventSourceCounterForEventType", cg_return_zero_u32);
+    reg!("_CGEventSourceSecondsSinceLastEventType", cg_event_source_seconds_since_last);
+    reg!("_CGEventPost", cg_noop_void);
+    reg!("_CGEventTapCreate", cg_return_null);
+    reg!("_CGEventTapCreateForPid", cg_return_null);
+    reg!("_CGEventTapEnable", cg_noop_void);
+    reg!("_CGPreflightScreenCaptureAccess", cg_return_one_u8);
+    reg!("_CGRequestScreenCaptureAccess", cg_return_one_u8);
+    reg!("_CGSMainConnectionID", cg_return_one_i32);
+    reg!("__CGSDefaultConnection", cg_return_one_i32);
+    reg!("_CGSSetDenyWindowServerConnections", cg_return_zero_i32);
+    reg!("_CGSSetWindowAlpha", cg_return_zero_i32);
+    reg!("_CGSSetWindowTransform", cg_return_zero_i32);
+    reg!("_CGSSetWindowWarp", cg_return_zero_i32);
+    reg!("_CGWindowListCopyWindowInfo", cg_window_list_empty_array);
+    reg!("_CGWindowListCreateDescriptionFromArray", cg_window_list_empty_array);
+    reg!("_CGWindowListCreateImage", cg_return_null);
+    reg!("_CGWindowListCreateImageFromArray", cg_return_null);
+
+    reg!("_CGColorSpaceCreateDeviceRGB", cg_color_space_create_rgb);
+    reg!("_CGColorSpaceCreateWithName", cg_color_space_create_rgb);
+    reg!("_CGColorSpaceCreateDeviceGray", cg_color_space_create_gray);
+    reg!("_CGColorSpaceRetain", cg_color_space_retain);
+    reg!("_CGColorSpaceRelease", cg_color_space_release);
+
+    reg!("_CGBitmapContextCreate", cg_bitmap_context_create);
+    reg!("_CGBitmapContextGetData", cg_bitmap_context_get_data);
+    reg!("_CGBitmapContextGetWidth", cg_bitmap_context_get_width);
+    reg!("_CGBitmapContextGetHeight", cg_bitmap_context_get_height);
+    reg!("_CGBitmapContextGetBytesPerRow", cg_bitmap_context_get_bpr);
+    reg!("_CGBitmapContextGetColorSpace", cg_color_space_create_rgb);
+    reg!("_CGContextRetain", cg_color_space_retain);
+    reg!("_CGContextRelease", cg_context_release);
+    reg!("_CGContextGetCTM", cg_context_get_ctm);
+    reg!("_CGContextScaleCTM", cg_context_scale_ctm);
+    reg!("_CGContextTranslateCTM", cg_context_translate_ctm);
+    reg!("_CGContextRotateCTM", cg_context_rotate_ctm);
+    reg!("_CGContextConcatCTM", cg_context_concat_ctm);
+    reg!("_CGContextSaveGState", cg_context_save_gstate);
+    reg!("_CGContextRestoreGState", cg_context_restore_gstate);
+    reg!("_CGContextFlush", cg_noop_void);
+    reg!("_CGContextSynchronize", cg_noop_void);
+    reg!("_CGContextFillRect", cg_context_fill_rect);
+    reg!("_CGContextClearRect", cg_context_clear_rect);
+    reg!("_CGContextDrawImage", cg_context_draw_image);
+    reg!("_CGBitmapContextCreateImage", cg_bitmap_context_create_image);
+    reg!("_CGContextAddRect", cg_context_add_rect);
+    reg!("_CGContextAddPath", cg_context_add_path);
+    reg!("_CGContextBeginPath", cg_context_begin_path);
+    reg!("_CGContextFillPath", cg_context_fill_path);
+    reg!("_CGContextClip", cg_context_clip);
+    reg!("_CGContextClipToRect", cg_context_clip_to_rect);
+    reg!("_CGContextClipToRects", cg_context_clip_to_rects);
+    reg!("_CGContextBeginTransparencyLayerWithRect", cg_context_begin_transparency_layer_with_rect);
+    reg!("_CGContextEndTransparencyLayer", cg_noop_void);
+    reg!("_CGContextSetAlpha", cg_context_set_alpha);
+    reg!("_CGContextSetAllowsFontSubpixelPositioning", cg_context_set_bool_opt);
+    reg!("_CGContextSetAllowsFontSubpixelQuantization", cg_context_set_bool_opt);
+    reg!("_CGContextSetShouldSubpixelPositionFonts", cg_context_set_bool_opt);
+    reg!("_CGContextSetShouldSubpixelQuantizeFonts", cg_context_set_bool_opt);
+    reg!("_CGContextGetTextMatrix", cg_context_get_text_matrix);
+    reg!("_CGContextSetTextMatrix", cg_context_set_text_matrix);
+    reg!("_CGContextSetTextPosition", cg_context_set_text_position);
+    reg!("_CGContextSetTextDrawingMode", cg_noop_void);
+    reg!("_CGContextSetFontSize", cg_noop_void);
+    reg!("_CGContextSetFillColorWithColor", cg_context_set_fill_color_with_color);
+    reg!("_CGContextSetGrayFillColor", cg_context_set_gray_fill_color);
+    reg!("_CGContextSetRGBFillColor", cg_context_set_rgb_fill_color);
+    reg!("_CGContextSetShouldAntialias", cg_noop_void);
+    reg!("_CGContextSetShouldSmoothFonts", cg_noop_void);
+    reg!("_CGContextSetBlendMode", cg_context_set_blend_mode);
+    reg!("_CGContextSetInterpolationQuality", cg_noop_void);
+    reg!("_CGColorCreate", cg_color_create);
+    reg!("_CGColorCreateGenericRGB", cg_color_create_generic_rgb);
+    reg!("_CGColorCreateSRGB", cg_color_create_generic_rgb);
+    reg!("_CGColorRelease", cg_noop_void);
+    reg!("_CGColorGetTypeID", cg_color_get_type_id);
+    reg!("_CGColorGetNumberOfComponents", cg_color_get_number_of_components);
+    reg!("_CGColorCreateCopyByMatchingToColorSpace", cg_color_create_copy_by_matching);
+    reg!("_CGColorGetColorSpace", cg_color_space_create_rgb);
+    reg!("_CGColorGetComponents", cg_color_get_components);
+    reg!("_CGColorGetConstantColor", cg_color_get_constant_color);
+    reg!("_CGColorSpaceGetModel", cg_color_space_get_model);
+    reg!("_CGDataProviderCreateWithCFData", cg_data_provider_create_with_cfdata);
+    reg!("_CGDataProviderCreateWithData", cg_data_provider_create_with_data);
+    reg!("_CGDataProviderCopyData", cg_data_provider_copy_data);
+    reg!("_CGDataProviderRelease", cg_data_provider_release);
+    reg!("_CGImageCreate", cg_image_create);
+    reg!("_CGImageMaskCreate", cg_return_null);
+    reg!("_CGImageCreateCopyWithColorSpace", cg_image_create_copy_with_color_space);
+    reg!("_CGImageRetain", cg_image_retain);
+    reg!("_CGImageRelease", cg_image_release);
+    reg!("_CGRectGetMaxY", cg_rect_get_max_y);
+    reg!("_CGRectGetMaxX", cg_rect_get_max_x);
+    reg!("_CGRectGetMidX", cg_rect_get_mid_x);
+    reg!("_CGRectGetMidY", cg_rect_get_mid_y);
+    reg!("_CGRectGetWidth", cg_rect_get_width);
+    reg!("_CGRectGetHeight", cg_rect_get_height);
+    reg!("_CGRectEqualToRect", cg_rect_equal_to_rect);
+    reg!("_CGRectInset", cg_rect_inset);
+    reg!("_CGRectMakeWithDictionaryRepresentation", cg_rect_make_with_dictionary_rep);
+    reg!("_CGRectNull", &raw const CG_RECT_NULL);
+    reg!("_CGRectApplyAffineTransform", cg_rect_apply_affine_transform);
+    reg!("_CGGetDisplaysWithRect", cg_get_displays_with_rect);
+    reg!("_CGRectInfinite", &raw const CG_RECT_INFINITE);
+    reg!("_kCGColorBlack", &raw const K_IOSURFACE_KEY_PTRS[8]);
+    reg!("_kCGColorWhite", &raw const K_IOSURFACE_KEY_PTRS[9]);
+    reg!("_CGImageGetColorSpace", cg_color_space_create_rgb);
+    reg!("_CGImageGetDataProvider", cg_image_get_data_provider);
+    reg!("_CGFontCopyTableForTag", cg_return_null);
+    reg!("_CGFontGetUnitsPerEm", cg_font_get_units_per_em);
+    reg!("_CGFontRenderingGetFontSmoothingDisabled", cg_return_zero_u8);
+    reg!("_CGImageGetWidth", cg_image_get_width);
+    reg!("_CGImageGetHeight", cg_image_get_height);
+    reg!("_CGImageGetBitsPerComponent", cg_image_get_bits_per_component);
+    reg!("_CGImageGetBitsPerPixel", cg_image_get_bits_per_pixel);
+    reg!("_CGImageGetBytesPerRow", cg_image_get_bytes_per_row);
+    reg!("_CGImageGetBitmapInfo", cg_image_get_bitmap_info);
+    reg!("_CGImageGetAlphaInfo", cg_image_get_alpha_info);
+    reg!("_CGImageDestinationAddImage", cg_noop_void);
+    reg!("_CGImageDestinationAddImageFromSource", cg_noop_void);
+    reg!("_CGImageDestinationCreateWithData", cg_return_null);
+    reg!("_CGImageDestinationCreateWithURL", cg_return_null);
+    reg!("_CGImageDestinationFinalize", cg_return_one_u8);
+    // Keep real ImageIO decoders registered earlier by `host_bridges::register_symbols`.
+    s.entry("_CGImageSourceCreateImageAtIndex").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceCreateWithData").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceCreateWithURL").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceCopyPropertiesAtIndex").or_insert(cg_return_null as *const () as usize);
+    s.entry("_CGImageSourceGetCount").or_insert(cg_return_zero_usize as *const () as usize);
+    // Additional CoreGraphics geometry, context drawing, paths & gradients
+    reg!("_CGRectContainsPoint", cg_rect_contains_point);
+    reg!("_CGRectIntegral", cg_rect_integral);
+    reg!("_CGRectIntersection", cg_rect_intersection);
+    reg!("_CGRectIntersectsRect", cg_rect_intersects_rect);
+    reg!("_CGRectIsEmpty", cg_rect_is_empty);
+    reg!("_CGRectUnion", cg_rect_union);
+    reg!("_CGWarpMouseCursorPosition", cg_warp_mouse_cursor_position);
+    reg!("_CGDirectDisplayCopyCurrentMetalDevice", cg_return_null);
+    reg!("_CGGradientCreateWithColorComponents", cg_gradient_create_with_color_components);
+    reg!("_CGGradientRelease", cg_gradient_release);
+    reg!("_CGContextAddArc", cg_context_add_arc);
+    reg!("_CGContextAddArcToPoint", cg_context_add_arc_to_point);
+    reg!("_CGContextAddCurveToPoint", cg_context_add_curve_to_point);
+    reg!("_CGContextAddLineToPoint", cg_context_add_line_to_point);
+    reg!("_CGContextAddLines", cg_context_add_lines);
+    reg!("_CGContextClosePath", cg_context_close_path);
+    reg!("_CGContextDrawLinearGradient", cg_context_draw_linear_gradient);
+    reg!("_CGContextDrawPath", cg_context_draw_path);
+    reg!("_CGContextEOFillPath", cg_context_eo_fill_path);
+    reg!("_CGContextFillEllipseInRect", cg_context_fill_ellipse_in_rect);
+    reg!("_CGContextGetClipBoundingBox", cg_context_get_clip_bounding_box);
+    reg!("_CGContextMoveToPoint", cg_context_move_to_point);
+    reg!("_CGContextSetGrayStrokeColor", cg_context_set_gray_stroke_color);
+    reg!("_CGContextSetLineCap", cg_context_set_line_cap);
+    reg!("_CGContextSetLineDash", cg_context_set_line_dash);
+    reg!("_CGContextSetLineJoin", cg_context_set_line_join);
+    reg!("_CGContextSetLineWidth", cg_context_set_line_width);
+    reg!("_CGContextSetRGBStrokeColor", cg_context_set_rgb_stroke_color);
+    reg!("_CGContextSetShadowWithColor", cg_context_set_shadow_with_color);
+    reg!("_CGContextSetStrokeColorWithColor", cg_context_set_stroke_color_with_color);
+    reg!("_CGContextStrokeEllipseInRect", cg_context_stroke_ellipse_in_rect);
+    reg!("_CGContextStrokeLineSegments", cg_context_stroke_line_segments);
+    reg!("_CGContextStrokePath", cg_context_stroke_path);
+    reg!("_CGContextStrokeRect", cg_context_stroke_rect);
+    reg!("_CGPathCreateMutable", cg_path_create_mutable);
+    reg!("_CGPathCreateCopy", cg_path_create_copy);
+    reg!("_CGPathCreateWithEllipseInRect", cg_path_create_with_ellipse_in_rect);
+    reg!("_CGPathCreateWithRect", cg_path_create_with_rect);
+    reg!("_CGPathCreateWithRoundedRect", cg_path_create_with_rounded_rect);
+    reg!("_CGPathIsEmpty", cg_path_is_empty);
+    reg!("_CGPathContainsPoint", cg_path_contains_point);
+    reg!("_CGPathMoveToPoint", cg_path_move_to_point);
+    reg!("_CGPathAddLineToPoint", cg_path_add_line_to_point);
+    reg!("_CGPathAddCurveToPoint", cg_path_add_curve_to_point);
+    reg!("_CGPathAddEllipseInRect", cg_path_add_ellipse_in_rect);
+    reg!("_CGPathAddRoundedRect", cg_path_add_rounded_rect);
+    reg!("_CGPathAddRect", cg_path_add_rect);
+    reg!("_CGPathCloseSubpath", cg_path_close_subpath);
+    reg!("_CGPathApply", cg_path_apply);
+    reg!("_CGPathRetain", cg_path_retain);
+    reg!("_CGPathRelease", cg_path_release);
+    // QuartzCore 3D transform math
+    reg!("_CATransform3DConcat", ca_transform3d_concat);
+    reg!("_CATransform3DRotate", ca_transform3d_rotate);
+    reg!("_CATransform3DScale", ca_transform3d_scale);
+    reg!("_CATransform3DTranslate", ca_transform3d_translate);
+    // GLKit identity globals & quaternion slerp
+    reg!("_GLKMatrix4Identity", &raw const GLK_MATRIX4_IDENTITY);
+    reg!("_GLKQuaternionIdentity", &raw const GLK_QUATERNION_IDENTITY);
+    reg!("_GLKQuaternionSlerp", glk_quaternion_slerp);
+
+    // IOSurface
+    reg!("_IOSurfaceCreate", io_surface_create);
+    reg!("_IOSurfaceGetID", io_surface_get_id);
+    reg!("_IOSurfaceGetSeed", cg_return_one_i32);
+    reg!("_IOSurfaceLookup", cg_return_null);
+    reg!("_IOSurfaceGetWidth", io_surface_get_width);
+    reg!("_IOSurfaceGetHeight", io_surface_get_height);
+    reg!("_IOSurfaceGetBytesPerRow", io_surface_get_bpr);
+    reg!("_IOSurfaceGetBaseAddress", io_surface_get_base_addr);
+    reg!("_IOSurfaceGetAllocSize", io_surface_get_alloc_size);
+    reg!("_IOSurfaceGetPixelFormat", io_surface_get_pixel_format);
+    reg!("_IOSurfaceGetBytesPerElement", io_surface_get_bytes_per_element);
+    reg!("_IOSurfaceGetPlaneCount", io_surface_get_plane_count);
+    reg!("_IOSurfaceGetWidthOfPlane", io_surface_get_width_of_plane);
+    reg!("_IOSurfaceGetHeightOfPlane", io_surface_get_height_of_plane);
+    reg!("_IOSurfaceGetBytesPerRowOfPlane", io_surface_get_bpr_of_plane);
+    reg!("_IOSurfaceGetBytesPerElementOfPlane", io_surface_get_bpe_of_plane);
+    reg!("_IOSurfaceGetBaseAddressOfPlane", io_surface_get_base_addr_of_plane);
+    reg!("_IOSurfaceSetPurgeable", io_surface_set_purgeable);
+    reg!("_IOSurfaceCreateMachPort", io_surface_create_mach_port);
+    reg!("_IOSurfaceLookupFromMachPort", io_surface_lookup_from_mach_port);
+    reg!("_IOSurfaceAlignProperty", io_surface_align_property);
+    reg!("_IOSurfaceLock", io_surface_ok);
+    reg!("_IOSurfaceUnlock", io_surface_ok);
+    reg!("_IOSurfaceIncrementUseCount", cg_noop_void);
+    reg!("_IOSurfaceDecrementUseCount", cg_noop_void);
+    reg!("_IOSurfaceIsInUse", io_surface_is_in_use);
+    reg!("_IOSurfaceSetValue", cg_noop_void);
+    reg!("_IOSurfaceRemoveValue", cg_noop_void);
+    reg!("_kIOSurfaceAllocSize", &raw const K_IOSURFACE_KEY_PTRS[0]);
+    reg!("_kIOSurfaceBytesPerElement", &raw const K_IOSURFACE_KEY_PTRS[1]);
+    reg!("_kIOSurfaceBytesPerRow", &raw const K_IOSURFACE_KEY_PTRS[2]);
+    reg!("_kIOSurfaceHeight", &raw const K_IOSURFACE_KEY_PTRS[3]);
+    reg!("_kIOSurfacePixelFormat", &raw const K_IOSURFACE_KEY_PTRS[4]);
+    reg!("_kIOSurfaceWidth", &raw const K_IOSURFACE_KEY_PTRS[5]);
+    reg!("_kIOSurfaceColorSpace", &raw const K_IOSURFACE_KEY_PTRS[6]);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CATransform3D {
+    pub m11: f64, pub m12: f64, pub m13: f64, pub m14: f64,
+    pub m21: f64, pub m22: f64, pub m23: f64, pub m24: f64,
+    pub m31: f64, pub m32: f64, pub m33: f64, pub m34: f64,
+    pub m41: f64, pub m42: f64, pub m43: f64, pub m44: f64,
+}
+
+impl CATransform3D {
+    const IDENTITY: Self = Self {
+        m11: 1.0, m12: 0.0, m13: 0.0, m14: 0.0,
+        m21: 0.0, m22: 1.0, m23: 0.0, m24: 0.0,
+        m31: 0.0, m32: 0.0, m33: 1.0, m34: 0.0,
+        m41: 0.0, m42: 0.0, m43: 0.0, m44: 1.0,
+    };
+    fn to_arr(self) -> [[f64; 4]; 4] {
+        [
+            [self.m11, self.m12, self.m13, self.m14],
+            [self.m21, self.m22, self.m23, self.m24],
+            [self.m31, self.m32, self.m33, self.m34],
+            [self.m41, self.m42, self.m43, self.m44],
+        ]
+    }
+    fn from_arr(a: [[f64; 4]; 4]) -> Self {
+        Self {
+            m11: a[0][0], m12: a[0][1], m13: a[0][2], m14: a[0][3],
+            m21: a[1][0], m22: a[1][1], m23: a[1][2], m24: a[1][3],
+            m31: a[2][0], m32: a[2][1], m33: a[2][2], m34: a[2][3],
+            m41: a[3][0], m42: a[3][1], m43: a[3][2], m44: a[3][3],
+        }
+    }
+}
+
+pub extern "C" fn ca_transform3d_concat(a: CATransform3D, b: CATransform3D) -> CATransform3D {
+    let ma = a.to_arr();
+    let mb = b.to_arr();
+    let mut out = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = ma[i][0] * mb[0][j]
+                + ma[i][1] * mb[1][j]
+                + ma[i][2] * mb[2][j]
+                + ma[i][3] * mb[3][j];
+        }
+    }
+    CATransform3D::from_arr(out)
+}
+
+pub extern "C" fn ca_transform3d_translate(
+    t: CATransform3D,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> CATransform3D {
+    let mut tr = CATransform3D::IDENTITY;
+    tr.m41 = tx;
+    tr.m42 = ty;
+    tr.m43 = tz;
+    ca_transform3d_concat(tr, t)
+}
+
+pub extern "C" fn ca_transform3d_scale(
+    t: CATransform3D,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+) -> CATransform3D {
+    let mut sc = CATransform3D::IDENTITY;
+    sc.m11 = sx;
+    sc.m22 = sy;
+    sc.m33 = sz;
+    ca_transform3d_concat(sc, t)
+}
+
+pub extern "C" fn ca_transform3d_rotate(
+    t: CATransform3D,
+    angle: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> CATransform3D {
+    let len = (x * x + y * y + z * z).sqrt();
+    if len < 1e-12 {
+        return t;
+    }
+    let (ux, uy, uz) = (x / len, y / len, z / len);
+    let c = angle.cos();
+    let s = angle.sin();
+    let omc = 1.0 - c;
+    let rot = CATransform3D {
+        m11: c + ux * ux * omc,
+        m12: ux * uy * omc + uz * s,
+        m13: ux * uz * omc - uy * s,
+        m14: 0.0,
+        m21: uy * ux * omc - uz * s,
+        m22: c + uy * uy * omc,
+        m23: uy * uz * omc + ux * s,
+        m24: 0.0,
+        m31: uz * ux * omc + uy * s,
+        m32: uz * uy * omc - ux * s,
+        m33: c + uz * uz * omc,
+        m34: 0.0,
+        m41: 0.0,
+        m42: 0.0,
+        m43: 0.0,
+        m44: 1.0,
+    };
+    ca_transform3d_concat(rot, t)
+}
+
+#[repr(C, align(16))]
+struct AlignedMatrix4([f32; 16]);
+
+#[repr(C, align(16))]
+struct AlignedQuat([f32; 4]);
+
+static GLK_MATRIX4_IDENTITY: AlignedMatrix4 = AlignedMatrix4([
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]);
+static GLK_QUATERNION_IDENTITY: AlignedQuat = AlignedQuat([0.0, 0.0, 0.0, 1.0]);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GLKQuaternion {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+pub extern "C" fn glk_quaternion_slerp(
+    q0: GLKQuaternion,
+    mut q1: GLKQuaternion,
+    t: f32,
+) -> GLKQuaternion {
+    let mut dot = q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w;
+    if dot < 0.0 {
+        dot = -dot;
+        q1.x = -q1.x;
+        q1.y = -q1.y;
+        q1.z = -q1.z;
+        q1.w = -q1.w;
+    }
+    if dot > 0.9995 {
+        let x = q0.x + t * (q1.x - q0.x);
+        let y = q0.y + t * (q1.y - q0.y);
+        let z = q0.z + t * (q1.z - q0.z);
+        let w = q0.w + t * (q1.w - q0.w);
+        let inv = 1.0 / (x * x + y * y + z * z + w * w).sqrt().max(1e-12);
+        return GLKQuaternion { x: x * inv, y: y * inv, z: z * inv, w: w * inv };
+    }
+    let theta0 = dot.clamp(-1.0, 1.0).acos();
+    let theta = theta0 * t;
+    let sin_t0 = theta0.sin();
+    let s0 = (theta0 - theta).sin() / sin_t0;
+    let s1 = theta.sin() / sin_t0;
+    GLKQuaternion {
+        x: s0 * q0.x + s1 * q1.x,
+        y: s0 * q0.y + s1 * q1.y,
+        z: s0 * q0.z + s1 * q1.z,
+        w: s0 * q0.w + s1 * q1.w,
+    }
+}
+
+pub extern "C" fn cg_rect_is_empty(rect: CGRect) -> u8 {
+    u8::from(rect.size.width <= 0.0 || rect.size.height <= 0.0)
+}
+
+pub extern "C" fn cg_rect_contains_point(rect: CGRect, pt: CGPoint) -> u8 {
+    if cg_rect_is_empty(rect) != 0 {
+        return 0;
+    }
+    u8::from(
+        pt.x >= rect.origin.x
+            && pt.x < rect.origin.x + rect.size.width
+            && pt.y >= rect.origin.y
+            && pt.y < rect.origin.y + rect.size.height,
+    )
+}
+
+pub extern "C" fn cg_rect_integral(rect: CGRect) -> CGRect {
+    if cg_rect_is_empty(rect) != 0 {
+        return CG_RECT_NULL;
+    }
+    let min_x = rect.origin.x.floor();
+    let min_y = rect.origin.y.floor();
+    let max_x = (rect.origin.x + rect.size.width).ceil();
+    let max_y = (rect.origin.y + rect.size.height).ceil();
+    CGRect {
+        origin: CGPoint { x: min_x, y: min_y },
+        size: CGSize { width: max_x - min_x, height: max_y - min_y },
+    }
+}
+
+pub extern "C" fn cg_rect_intersection(a: CGRect, b: CGRect) -> CGRect {
+    if cg_rect_is_empty(a) != 0 || cg_rect_is_empty(b) != 0 {
+        return CG_RECT_NULL;
+    }
+    let min_x = a.origin.x.max(b.origin.x);
+    let min_y = a.origin.y.max(b.origin.y);
+    let max_x = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let max_y = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    if max_x <= min_x || max_y <= min_y {
+        CG_RECT_NULL
+    } else {
+        CGRect {
+            origin: CGPoint { x: min_x, y: min_y },
+            size: CGSize { width: max_x - min_x, height: max_y - min_y },
+        }
+    }
+}
+
+pub extern "C" fn cg_rect_intersects_rect(a: CGRect, b: CGRect) -> u8 {
+    u8::from(cg_rect_is_empty(cg_rect_intersection(a, b)) == 0)
+}
+
+pub extern "C" fn cg_rect_union(a: CGRect, b: CGRect) -> CGRect {
+    if cg_rect_is_empty(a) != 0 {
+        return b;
+    }
+    if cg_rect_is_empty(b) != 0 {
+        return a;
+    }
+    let min_x = a.origin.x.min(b.origin.x);
+    let min_y = a.origin.y.min(b.origin.y);
+    let max_x = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let max_y = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    CGRect {
+        origin: CGPoint { x: min_x, y: min_y },
+        size: CGSize { width: max_x - min_x, height: max_y - min_y },
+    }
+}
+
+pub extern "C" fn cg_context_get_clip_bounding_box(ctx: *const c_void) -> CGRect {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx as *mut c_void) }) else {
+        return CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 1024.0, height: 768.0 },
+        };
+    };
+    if let Some([x0, y0, x1, y1]) = c.clip_mem_rect {
+        let w = x1.saturating_sub(x0) as f64;
+        let h = y1.saturating_sub(y0) as f64;
+        let y_cg = (c.height.saturating_sub(y1)) as f64;
+        return CGRect {
+            origin: CGPoint { x: x0 as f64, y: y_cg },
+            size: CGSize { width: w, height: h },
+        };
+    }
+    CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize {
+            width: if c.width > 0 { c.width as f64 } else { 1024.0 },
+            height: if c.height > 0 { c.height as f64 } else { 768.0 },
+        },
+    }
+}
+
+pub extern "C" fn cg_return_zero_usize() -> usize {
+    0
+}
+
+pub extern "C" fn cg_warp_mouse_cursor_position(_pt: CGPoint) -> c_int {
+    0
+}
+
+/// Draw UTF-8 text into a `CGBitmapContext` at user-space `(x, y)` using its active CTM.
+pub fn cg_context_draw_text(
+    ctx: *mut c_void,
+    x: f64,
+    y: f64,
+    font_size: f64,
+    rgba: [f64; 4],
+    text: &str,
+) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if c.data_ptr.is_null() || text.is_empty() || c.width == 0 || c.height == 0 {
+        return;
+    }
+    let pt = CGPoint {
+        x: c.ctm.a * x + c.ctm.c * y + c.ctm.tx,
+        y: c.ctm.b * x + c.ctm.d * y + c.ctm.ty,
+    };
+    let px = pt.x.round() as i32;
+    let baseline_y = (c.height as f64 - pt.y).round() as i32;
+    let bgra = [
+        (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+    let buf = unsafe { core::slice::from_raw_parts_mut(c.data_ptr, c.bytes_per_row * c.height) };
+    crate::coretext::draw_text_bgra(
+        buf,
+        c.width,
+        c.height,
+        px,
+        baseline_y,
+        font_size.clamp(8.0, 72.0),
+        bgra,
+        text,
+    );
+}
+
+#[repr(C)]
+struct PngImage {
+    opaque: *mut c_void,
+    version: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    colormap_entries: u32,
+    warning_or_error: u32,
+    message: [u8; 64],
+}
+
+type PngBeginReadMemFn = unsafe extern "C" fn(*mut PngImage, *const c_void, usize) -> c_int;
+type PngFinishReadFn = unsafe extern "C" fn(*mut PngImage, *const c_void, *mut c_void, i32, *mut c_void) -> c_int;
+type PngFreeFn = unsafe extern "C" fn(*mut PngImage);
+
+struct LibPngFns {
+    begin_read_mem: PngBeginReadMemFn,
+    finish_read: PngFinishReadFn,
+    free: PngFreeFn,
+}
+
+fn load_libpng() -> Option<&'static LibPngFns> {
+    static LIBPNG: std::sync::OnceLock<Option<LibPngFns>> = std::sync::OnceLock::new();
+    LIBPNG
+        .get_or_init(|| unsafe {
+            unsafe extern "C" {
+                fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            }
+            let h = dlopen(c"libpng16.so.16".as_ptr(), 1);
+            let h = if h.is_null() {
+                dlopen(c"libpng16.so".as_ptr(), 1)
+            } else {
+                h
+            };
+            if h.is_null() {
+                return None;
+            }
+            let s1 = dlsym(h, c"png_image_begin_read_from_memory".as_ptr());
+            let s2 = dlsym(h, c"png_image_finish_read".as_ptr());
+            let s3 = dlsym(h, c"png_image_free".as_ptr());
+            if s1.is_null() || s2.is_null() || s3.is_null() {
+                return None;
+            }
+            Some(LibPngFns {
+                begin_read_mem: core::mem::transmute(s1),
+                finish_read: core::mem::transmute(s2),
+                free: core::mem::transmute(s3),
+            })
+        })
+        .as_ref()
+}
+
+/// Create a `CGImageRef` directly from decoded BGRA8888 pixel bytes.
+pub fn cg_image_create_from_bgra(width: u32, height: u32, bgra: &[u8]) -> *mut c_void {
+    if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+        return core::ptr::null_mut();
+    }
+    let prov = cg_data_provider_create_with_data(
+        core::ptr::null_mut(),
+        bgra.as_ptr(),
+        bgra.len(),
+        core::ptr::null(),
+    );
+    let img = cg_image_create(
+        width as usize,
+        height as usize,
+        8,
+        32,
+        (width as usize) * 4,
+        core::ptr::null(),
+        0x2002, // kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst (BGRA)
+        prov,
+        core::ptr::null(),
+        true,
+        0,
+    );
+    cg_data_provider_release(prov);
+    img
+}
+
+/// Decode a PNG image from memory into `(width, height, bgra_pixels)` using host `libpng16`.
+pub fn decode_png_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let fns = load_libpng()?;
+    let mut img = PngImage {
+        opaque: core::ptr::null_mut(),
+        version: 1, // PNG_IMAGE_VERSION
+        width: 0,
+        height: 0,
+        format: 0,
+        flags: 0,
+        colormap_entries: 0,
+        warning_or_error: 0,
+        message: [0u8; 64],
+    };
+    let ok = unsafe { (fns.begin_read_mem)(&raw mut img, bytes.as_ptr() as *const c_void, bytes.len()) };
+    if ok == 0 || img.width == 0 || img.height == 0 || img.width > 4096 || img.height > 4096 {
+        unsafe { (fns.free)(&raw mut img) };
+        return None;
+    }
+    img.format = 19; // PNG_FORMAT_BGRA
+    let mut out = vec![0u8; (img.width as usize) * (img.height as usize) * 4];
+    let ok2 = unsafe {
+        (fns.finish_read)(
+            &raw mut img,
+            core::ptr::null(),
+            out.as_mut_ptr() as *mut c_void,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok2 == 0 {
+        unsafe { (fns.free)(&raw mut img) };
+        return None;
+    }
+    Some((img.width, img.height, out))
+}
+
+/// Extract and decode the largest embedded PNG chunk from a macOS `.icns` file into BGRA pixels.
+pub fn decode_icns_bgra(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if data.len() < 16 || &data[0..4] != b"icns" {
+        return None;
+    }
+    let mut off = 8usize;
+    let mut best_png: Option<&[u8]> = None;
+    while off + 8 <= data.len() {
+        let sz = u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
+            as usize;
+        if sz < 8 || off + sz > data.len() {
+            break;
+        }
+        let payload = &data[off + 8..off + sz];
+        if payload.len() >= 8 && &payload[0..8] == b"\x89PNG\r\n\x1a\n" {
+            if best_png.map_or(true, |b| payload.len() > b.len()) {
+                best_png = Some(payload);
+            }
+        }
+        off += sz;
+    }
+    decode_png_bgra(best_png?)
+}
+
+/// Bilinear-scaled alpha-blended BGRA blit into a destination BGRA framebuffer.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_bgra_scaled_alpha(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+) {
+    if dw <= 0 || dh <= 0 || src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return;
+    }
+    let x0 = dx.max(0);
+    let y0 = dy.max(0);
+    let x1 = (dx + dw).min(dst_w as i32);
+    let y1 = (dy + dh).min(dst_h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    for y in y0..y1 {
+        let sy = (((y - dy) as f64 + 0.5) * sh / (dh as f64) - 0.5).clamp(0.0, sh - 1.0);
+        let sy0 = sy.floor() as usize;
+        let sy1 = (sy0 + 1).min(src_h as usize - 1);
+        let fy = sy - (sy0 as f64);
+        for x in x0..x1 {
+            let sx = (((x - dx) as f64 + 0.5) * sw / (dw as f64) - 0.5).clamp(0.0, sw - 1.0);
+            let sx0 = sx.floor() as usize;
+            let sx1 = (sx0 + 1).min(src_w as usize - 1);
+            let fx = sx - (sx0 as f64);
+            let sample = |ix: usize, iy: usize| -> [f64; 4] {
+                let i = (iy * (src_w as usize) + ix) * 4;
+                [src[i] as f64, src[i + 1] as f64, src[i + 2] as f64, src[i + 3] as f64]
+            };
+            let c00 = sample(sx0, sy0);
+            let c10 = sample(sx1, sy0);
+            let c01 = sample(sx0, sy1);
+            let c11 = sample(sx1, sy1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let sb = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+            let sg = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+            let sr = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+            let sa = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) / 255.0;
+            if sa <= 0.002 {
+                continue;
+            }
+            let di = ((y as usize) * dst_w + (x as usize)) * 4;
+            let inv = 1.0 - sa;
+            dst[di] = (sb * sa + (dst[di] as f64) * inv).clamp(0.0, 255.0) as u8;
+            dst[di + 1] = (sg * sa + (dst[di + 1] as f64) * inv).clamp(0.0, 255.0) as u8;
+            dst[di + 2] = (sr * sa + (dst[di + 2] as f64) * inv).clamp(0.0, 255.0) as u8;
+            dst[di + 3] = 255;
+        }
+    }
+}

@@ -1,0 +1,947 @@
+use crate::objc::*;
+use super::MsgArgs;
+
+#[allow(unused_variables)]
+pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
+    let MsgArgs {
+        self_obj,
+        sel,
+        sname,
+        a1,
+        a2,
+        a3,
+        a4,
+        xmm0,
+        xmm1,
+        xmm2,
+        xmm3,
+        stack_rect,
+    } = *args;
+    match sname {
+        "initWithTitle:" => {
+            let t = cf::read_cf_string(a1).unwrap_or_default();
+            if is_ns_menu(self_obj) {
+                menubar::register_menu(self_obj as usize, &t);
+            } else if is_ns_menu_item(self_obj) {
+                menubar::init_menu_item(self_obj as usize, &t, 0, "");
+            }
+            self_obj
+        }
+        "initWithTitle:action:keyEquivalent:" => {
+            let t = cf::read_cf_string(a1).unwrap_or_default();
+            let k = cf::read_cf_string(a3 as *const c_void).unwrap_or_default();
+            menubar::init_menu_item(self_obj as usize, &t, a2, &k);
+            self_obj
+        }
+        "separatorItem" => {
+            let cls = if !self_obj.is_null() {
+                self_obj
+            } else {
+                (&raw const OBJC_CLASS_NSMENUITEM) as *mut c_void
+            };
+            let item = objc_alloc(cls);
+            if !item.is_null() {
+                menubar::register_menu_item(item as usize, true);
+            }
+            item
+        }
+        "popUpContextMenu:withEvent:forView:" | "popUpContextMenu:withEvent:forView:withFont:" => {
+            let menu_ptr = a1 as usize;
+            let ev_ptr = a2 as *const NsEventObj;
+            let view_ptr = a3 as usize;
+            let nswin = if !ev_ptr.is_null() {
+                unsafe { (*ev_ptr).window as usize }
+            } else {
+                0
+            };
+            let nswin = if nswin != 0 {
+                nswin
+            } else {
+                VIEW_TO_WINDOW.lock().get(&view_ptr).copied()
+                    .unwrap_or_else(|| KEY_WINDOW.load(Ordering::Acquire))
+            };
+            if menu_ptr != 0 && nswin != 0 {
+                if let Some(wid) = win_id_for_window(nswin) {
+                    let frame = window_frame_or_default(nswin);
+                    let (wx, wy) = if !ev_ptr.is_null() {
+                        let loc = unsafe { (*ev_ptr).location_in_window };
+                        (loc.x.round() as i32, (frame.size.height - loc.y).round() as i32)
+                    } else {
+                        (120, 180)
+                    };
+                    menubar::open_context_menu(
+                        nswin,
+                        wid,
+                        menu_ptr,
+                        wx,
+                        wy,
+                        notify_menu_will_open,
+                        notify_menu_did_close,
+                    );
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "popUpMenuPositioningItem:atLocation:inView:" => {
+            let menu_ptr = self_obj as usize;
+            let view_ptr = a2 as usize;
+            let nswin = VIEW_TO_WINDOW.lock().get(&view_ptr).copied()
+                .unwrap_or_else(|| KEY_WINDOW.load(Ordering::Acquire));
+            if menu_ptr != 0 && nswin != 0 {
+                if let Some(wid) = win_id_for_window(nswin) {
+                    let frame = window_frame_or_default(nswin);
+                    let screen_pt = *LAST_SCREEN_MOUSE.lock().unwrap();
+                    let wx = (screen_pt.x - frame.origin.x).round() as i32;
+                    let wy = (frame.size.height - (screen_pt.y - frame.origin.y)).round() as i32;
+                    menubar::open_context_menu(
+                        nswin,
+                        wid,
+                        menu_ptr,
+                        wx.max(0),
+                        wy.max(0),
+                        notify_menu_will_open,
+                        notify_menu_did_close,
+                    );
+                }
+            }
+            1usize as *mut c_void
+        }
+        "isSeparatorItem" => (if menubar::item_is_separator(self_obj as usize) {
+            1usize
+        } else {
+            0usize
+        }) as *mut c_void,
+        "addItem:" => {
+            if std::env::var_os("MACRUN_TRACE_MENUS").is_some() {
+                let mt = menubar::menu_title(self_obj as usize);
+                if mt == "Cues" {
+                    eprintln!("[macrun-menus] addItem on Cues(0x{:x}): item={:?}", self_obj as usize, menubar::item_title(a1 as usize));
+                }
+            }
+            menubar::menu_insert_item(self_obj as usize, a1 as usize, None);
+            if menubar::main_menu() == self_obj as usize {
+                attach_menubar_to_eligible_windows();
+            }
+            core::ptr::null_mut()
+        }
+        "addItemWithTitle:action:keyEquivalent:" => {
+            let item = objc_alloc((&raw const OBJC_CLASS_NSMENUITEM) as *mut c_void);
+            if !item.is_null() {
+                let t = cf::read_cf_string(a1).unwrap_or_default();
+                let k = cf::read_cf_string(a3 as *const c_void).unwrap_or_default();
+                if std::env::var_os("MACRUN_TRACE_MENUS").is_some() {
+                    let mt = menubar::menu_title(self_obj as usize);
+                    if mt == "Cues" || t == "Group" || t == "Audio" {
+                        eprintln!("[macrun-menus] addItemWithTitle on {mt:?}(0x{:x}): title={t:?} key={k:?}", self_obj as usize);
+                    }
+                }
+                menubar::init_menu_item(item as usize, &t, a2, &k);
+                menubar::menu_insert_item(self_obj as usize, item as usize, None);
+                if menubar::main_menu() == self_obj as usize {
+                    attach_menubar_to_eligible_windows();
+                }
+            }
+            item
+        }
+        "insertItem:atIndex:" => {
+            menubar::menu_insert_item(self_obj as usize, a1 as usize, Some(a2));
+            if menubar::main_menu() == self_obj as usize {
+                attach_menubar_to_eligible_windows();
+            }
+            core::ptr::null_mut()
+        }
+        "insertItemWithTitle:action:keyEquivalent:atIndex:" => {
+            let item = objc_alloc((&raw const OBJC_CLASS_NSMENUITEM) as *mut c_void);
+            if !item.is_null() {
+                let t = cf::read_cf_string(a1).unwrap_or_default();
+                let k = cf::read_cf_string(a3 as *const c_void).unwrap_or_default();
+                menubar::init_menu_item(item as usize, &t, a2, &k);
+                menubar::menu_insert_item(self_obj as usize, item as usize, Some(a4));
+                if menubar::main_menu() == self_obj as usize {
+                    attach_menubar_to_eligible_windows();
+                }
+            }
+            item
+        }
+        "removeItem:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            menubar::menu_remove_item(m, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "removeItemAtIndex:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            menubar::menu_remove_item_at_index(m, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "removeAllItems" => {
+            { let mut m = POPUP_ITEMS.lock();
+                m.remove(&(self_obj as usize));
+            }
+            { let mut m = POPUP_SELECTED.lock();
+                m.remove(&(self_obj as usize));
+            }
+            let m = if is_ns_menu(self_obj) {
+                self_obj as usize
+            } else {
+                VIEW_MENUS.lock().get(&(self_obj as usize)).copied()
+                    .unwrap_or(self_obj as usize)
+            };
+            if std::env::var_os("MACRUN_TRACE_MENUS").is_some() {
+                let mt = menubar::menu_title(m);
+                if mt == "Cues" {
+                    eprintln!("[macrun-menus] removeAllItems on Cues(0x{:x})", m);
+                }
+            }
+            menubar::menu_remove_all_items(m);
+            core::ptr::null_mut()
+        }
+        "itemArray" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            let items = menubar::menu_items(m);
+            let ptrs: Vec<*const c_void> = items.into_iter().map(|p| p as *const c_void).collect();
+            cf::cf_array_create(core::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, core::ptr::null())
+        }
+        "numberOfItems" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            menubar::menu_number_of_items(m) as *mut c_void
+        }
+        "itemAtIndex:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            menubar::menu_item_at_index(m, a1 as usize) as *mut c_void
+        }
+        "itemWithTag:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            menubar::menu_item_with_tag(m, a1 as isize) as *mut c_void
+        }
+        "itemWithTitle:" => {
+            let t = cf::read_cf_string(a1).unwrap_or_default();
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            menubar::menu_item_with_title(m, &t) as *mut c_void
+        }
+        "indexOfItem:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            (menubar::menu_index_of_item(m, a1 as usize) as usize) as *mut c_void
+        }
+        "indexOfItemWithTitle:" => {
+            let t = cf::read_cf_string(a1).unwrap_or_default();
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            (menubar::menu_index_of_item_with_title(m, &t) as usize) as *mut c_void
+        }
+        "indexOfItemWithRepresentedObject:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            let exact = menubar::menu_index_of_item_with_represented_object(m, a1 as usize);
+            if exact >= 0 || a1.is_null() {
+                return (exact as usize) as *mut c_void;
+            }
+            let eq_sel = sel_register_name(c"isEqual:".as_ptr());
+            for (idx, item_ptr) in menubar::menu_items(m).into_iter().enumerate() {
+                let rep = menubar::item_represented_object(item_ptr);
+                if rep == 0 {
+                    continue;
+                }
+                if cf::cf_equal(rep as *const c_void, a1 as *const c_void) != 0 {
+                    return idx as *mut c_void;
+                }
+                if (msg_send1(rep as *mut c_void, eq_sel, a1) as usize & 0xff) != 0 {
+                    return idx as *mut c_void;
+                }
+            }
+            (-1isize as usize) as *mut c_void
+        }
+        "indexOfItemWithTag:" => {
+            let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
+            (menubar::menu_index_of_item_with_tag(m, a1 as isize) as usize)
+                as *mut c_void
+        }
+        "indexOfItemWithSubmenu:" => {
+            (menubar::menu_index_of_item_with_submenu(self_obj as usize, a1 as usize) as usize)
+                as *mut c_void
+        }
+        "indexOfItemWithTarget:andAction:" => {
+            (menubar::menu_index_of_item_with_target_and_action(
+                self_obj as usize,
+                a1 as usize,
+                a2,
+            ) as usize) as *mut c_void
+        }
+        "setSubmenu:" => {
+            menubar::set_item_submenu(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "setSubmenu:forItem:" => {
+            menubar::set_item_submenu(a2, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "submenu" => menubar::item_submenu(self_obj as usize) as *mut c_void,
+        "hasSubmenu" => (if menubar::item_submenu(self_obj as usize) != 0 {
+            1usize
+        } else {
+            0usize
+        }) as *mut c_void,
+        "supermenu" => menubar::menu_supermenu(self_obj as usize) as *mut c_void,
+        "menu" => {
+            if is_ns_menu(self_obj) {
+                self_obj
+            } else if let Some(m) = VIEW_MENUS.lock().get(&(self_obj as usize)).copied()
+                .filter(|&m| m != 0)
+            {
+                m as *mut c_void
+            } else {
+                let is_popup = NIB_VIEW_META.lock().get(&(self_obj as usize))
+                    .is_some_and(|md| md.class_name.contains("PopUpButton"))
+                    || objc_opt_is_kind_of_class(self_obj as *const c_void, (&raw const OBJC_CLASS_NSPOPUPBUTTON) as *const c_void) != 0;
+                if is_popup && !self_obj.is_null() {
+                    let menu = objc_alloc((&raw const OBJC_CLASS_NSMENU) as *mut c_void);
+                    if !menu.is_null() {
+                        menubar::register_menu(menu as usize, "");
+                        VIEW_MENUS.lock()
+                            .insert(self_obj as usize, menu as usize);
+                        return menu;
+                    }
+                }
+                menubar::item_parent_menu(self_obj as usize) as *mut c_void
+            }
+        }
+        "setTarget:" => {
+            if is_ns_menu_item(self_obj) {
+                menubar::set_item_target(self_obj as usize, a1 as usize);
+            } else if !self_obj.is_null() {
+                if let Some(meta) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize))
+                {
+                    meta.target = a1 as usize;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "target" => menubar::item_target(self_obj as usize) as *mut c_void,
+        "setAction:" => {
+            if is_ns_menu_item(self_obj) {
+                menubar::set_item_action(self_obj as usize, a1 as usize);
+            } else if !self_obj.is_null() {
+                if let Some(meta) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize))
+                {
+                    meta.action = a1 as usize;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "action" => menubar::item_action(self_obj as usize) as *mut c_void,
+        "setTag:" => {
+            if is_ns_menu_item(self_obj) {
+                menubar::set_item_tag(self_obj as usize, a1 as isize);
+            } else {
+                VIEW_TAGS.lock()
+                    .insert(self_obj as usize, a1 as isize);
+            }
+            core::ptr::null_mut()
+        }
+        "tag" => {
+            let t = if is_ns_menu_item(self_obj) {
+                menubar::item_tag(self_obj as usize)
+            } else {
+                VIEW_TAGS.lock().get(&(self_obj as usize)).copied()
+                    .unwrap_or_else(|| menubar::item_tag(self_obj as usize))
+            };
+            (t as usize) as *mut c_void
+        }
+        "setEnabled:" => {
+            let en = (a1 as usize & 0xff) != 0;
+            if is_ns_menu_item(self_obj) {
+                menubar::set_item_enabled(self_obj as usize, en);
+            } else if !self_obj.is_null() {
+                let mut g = VIEW_DISABLED.lock();
+                let set = &mut *g;
+                if en {
+                    set.remove(&(self_obj as usize));
+                } else {
+                    set.insert(self_obj as usize);
+                }
+                drop(g);
+                if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied()
+                {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "isEnabled" => {
+            if is_ns_menu_item(self_obj) {
+                (if menubar::item_enabled(self_obj as usize) {
+                    1usize
+                } else {
+                    0usize
+                }) as *mut c_void
+            } else {
+                let disabled = VIEW_DISABLED.with(|s| s.contains(&(self_obj as usize)));
+                (if disabled { 0usize } else { 1usize }) as *mut c_void
+            }
+        }
+        "setState:" => {
+            if is_ns_menu_item(self_obj) {
+                menubar::set_item_state(self_obj as usize, a1 as isize);
+            } else {
+                BUTTON_STATES.lock()
+                    .insert(self_obj as usize, a1 as isize);
+                if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied() {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "state" => {
+            if is_ns_menu_item(self_obj) {
+                (menubar::item_state(self_obj as usize) as usize) as *mut c_void
+            } else {
+                BUTTON_STATES.lock().get(&(self_obj as usize)).copied()
+                    .unwrap_or(0) as usize as *mut c_void
+            }
+        }
+        "selectedSegment" => SEGMENTED_SELECTED.lock().get(&(self_obj as usize)).copied()
+            .unwrap_or(0) as usize as *mut c_void,
+        "setSelectedSegment:" => {
+            SEGMENTED_SELECTED.lock()
+                .insert(self_obj as usize, a1 as isize);
+            core::ptr::null_mut()
+        }
+        "setKeyEquivalent:" => {
+            let k = cf::read_cf_string(a1).unwrap_or_default();
+            menubar::set_item_key_equivalent(self_obj as usize, &k);
+            core::ptr::null_mut()
+        }
+        "keyEquivalent" => {
+            let k = menubar::item_key_equivalent(self_obj as usize);
+            cf::create_cf_string_from_str(&k)
+        }
+        "setKeyEquivalentModifierMask:" => {
+            menubar::set_item_key_modifier_mask(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "keyEquivalentModifierMask" => {
+            menubar::item_key_modifier_mask(self_obj as usize) as *mut c_void
+        }
+        "setRepresentedObject:" => {
+            menubar::set_item_represented_object(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "representedObject" => menubar::item_represented_object(self_obj as usize) as *mut c_void,
+        "setAutoenablesItems:" => {
+            menubar::set_menu_autoenables_items(self_obj as usize, (a1 as usize & 0xff) != 0);
+            core::ptr::null_mut()
+        }
+        "autoenablesItems" => (if menubar::menu_autoenables_items(self_obj as usize) {
+            1usize
+        } else {
+            0usize
+        }) as *mut c_void,
+        "update" => {
+            if is_ns_menu(self_obj) {
+                notify_menu_will_open(self_obj as usize);
+            } else {
+                let gl_info = OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).copied();
+                if let Some(st) = gl_info {
+                    if st.cgl_ctx != 0 && st.view_obj != 0 {
+                        if let Some((win_id, x, y, w, h)) = view_window_and_x11_rect(st.view_obj) {
+                            darwin_gui::opengl::cgl_set_view_window(
+                                st.cgl_ctx as *mut c_void,
+                                win_id,
+                                x,
+                                y,
+                                w,
+                                h,
+                            );
+                            darwin_gui::opengl::cgl_set_view_hidden(
+                                st.cgl_ctx as *mut c_void,
+                                is_view_or_ancestor_hidden(st.view_obj),
+                            );
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setMainMenu:" | "setMenu:" => {
+            if sname == "setMainMenu:" || is_nsapp(self_obj) {
+                menubar::set_main_menu(a1 as usize);
+                attach_menubar_to_eligible_windows();
+            } else if !self_obj.is_null() {
+                VIEW_MENUS.lock()
+                    .insert(self_obj as usize, a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "mainMenu" => menubar::main_menu() as *mut c_void,
+        "initWithCoder:" => self_obj,
+        "initWithFrame:" => {
+            let r = sanitize_view_rect(stack_rect);
+            WINDOW_FRAMES.lock()
+                .insert(self_obj as usize, r);
+            self_obj
+        }
+        "initWithContentRect:styleMask:backing:defer:"
+        | "initWithContentRect:styleMask:backing:defer:screen:" => {
+            let r = sanitize_rect(stack_rect);
+            let style_mask = a1 as usize;
+            WINDOW_STYLE_MASKS.lock()
+                .insert(self_obj as usize, style_mask);
+            WINDOW_FRAMES.lock()
+                .insert(self_obj as usize, r);
+            let is_popup = (style_mask & menubar::NS_WINDOW_STYLE_MASK_TITLED) == 0;
+            let top_inset = 0u32;
+            let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, top_inset);
+            let win_id = darwin_gui::x11_backend::create_window_ex(
+                x11_x,
+                x11_y,
+                r.size.width as u32,
+                r.size.height as u32,
+                "macrun",
+                is_popup,
+                top_inset,
+            );
+            if win_id != 0 {
+                WINDOW_IDS.lock()
+                    .insert(self_obj as usize, win_id);
+            }
+            self_obj
+        }
+        "styleMask" => window_style_mask(self_obj as usize) as *mut c_void,
+        "setStyleMask:" => {
+            WINDOW_STYLE_MASKS.lock()
+                .insert(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "level" => {
+            let lvl = WINDOW_LEVELS.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0);
+            (lvl as usize) as *mut c_void
+        }
+        "setLevel:" => {
+            WINDOW_LEVELS.lock()
+                .insert(self_obj as usize, a1 as isize);
+            core::ptr::null_mut()
+        }
+        "setFrame:" | "setFrame:display:" | "setFrame:display:animate:" => {
+            let is_win = win_id_for_window(self_obj as usize).is_some()
+                || objc_opt_is_kind_of_class(
+                    self_obj as *const c_void,
+                    (&raw const OBJC_CLASS_NSWINDOW) as *const c_void,
+                ) != 0;
+            if is_win {
+                let r = sanitize_rect(stack_rect);
+                let view = WINDOW_VIEWS.lock().get(&(self_obj as usize)).copied();
+                {
+                    let mut guard = WINDOW_FRAMES.lock();
+                    let map = &mut *guard;
+                    map.insert(self_obj as usize, r);
+                    if let Some(v) = view {
+                        map.insert(
+                            v,
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                                size: r.size,
+                            },
+                        );
+                    }
+                }
+                if let Some(wid) = win_id_for_window(self_obj as usize) {
+                    let inset = darwin_gui::x11_backend::window_top_inset(wid);
+                    let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, inset);
+                    darwin_gui::x11_backend::set_window_frame(
+                        wid,
+                        x11_x,
+                        x11_y,
+                        r.size.width as u32,
+                        r.size.height as u32,
+                    );
+                }
+                if let Some(v) = view {
+                    sync_view_subtree_gl_rects(v);
+                }
+            } else {
+                let r = sanitize_view_rect(stack_rect);
+                let old_sz = {
+                    let mut guard = WINDOW_FRAMES.lock();
+                    let map = &mut *guard;
+                    let prev = map.get(&(self_obj as usize)).map(|pr| pr.size);
+                    map.insert(self_obj as usize, r);
+                    prev
+                };
+                if let Some(osz) = old_sz {
+                    if (osz.width - r.size.width).abs() > 0.25 || (osz.height - r.size.height).abs() > 0.25 {
+                        propagate_view_resize(self_obj as usize, osz, r.size);
+                    }
+                }
+                sync_view_subtree_gl_rects(self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "layer" => {
+            if is_objc_class(self_obj) {
+                return objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
+            }
+            ensure_view_layer(self_obj)
+        }
+        "makeBackingLayer" => {
+            let layer = objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
+            if !layer.is_null() && !is_objc_class(self_obj) {
+                VIEW_LAYERS.lock()
+                    .insert(self_obj as usize, layer as usize);
+                LAYER_TO_VIEW.lock()
+                    .insert(layer as usize, self_obj as usize);
+                LAYER_DELEGATES.lock()
+                    .insert(layer as usize, self_obj as usize);
+            }
+            layer
+        }
+        "setLayer:" => {
+            if !a1.is_null() && !is_objc_class(self_obj) {
+                VIEW_LAYERS.lock()
+                    .insert(self_obj as usize, a1 as usize);
+                LAYER_TO_VIEW.lock()
+                    .insert(a1 as usize, self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "setDelegate:" => {
+            if is_ns_menu(self_obj) {
+                menubar::set_menu_delegate(self_obj as usize, a1 as usize);
+                return core::ptr::null_mut();
+            }
+            WINDOW_DELEGATES.lock()
+                .insert(self_obj as usize, a1 as usize);
+            let is_layer = LAYER_TO_VIEW.with(|m| m.contains_key(&(self_obj as usize)));
+            let is_view = VIEW_TO_WINDOW.with(|m| m.contains_key(&(a1 as usize)));
+            if is_layer || is_view {
+                LAYER_DELEGATES.lock()
+                    .insert(self_obj as usize, a1 as usize);
+                if !a1.is_null() {
+                    LAYER_TO_VIEW.lock()
+                        .insert(self_obj as usize, a1 as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "delegate" => {
+            if is_ns_menu(self_obj) {
+                return menubar::menu_delegate(self_obj as usize) as *mut c_void;
+            }
+            WINDOW_DELEGATES.lock().get(&(self_obj as usize)).copied()
+                .or_else(|| {
+                    LAYER_DELEGATES.lock().get(&(self_obj as usize)).copied()
+                })
+                .map(|p| p as *mut c_void)
+                .unwrap_or(core::ptr::null_mut())
+        }
+        "setWantsLayer:" => {
+            if (a1 as usize) != 0 {
+                let layer = ensure_view_layer(self_obj);
+                if !layer.is_null() {
+                    mark_layer_dirty(layer as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "wantsLayer" => 1usize as *mut c_void,
+        "setNeedsDisplay:" | "setNeedsDisplay" | "setNeedsDisplayInRect:" => {
+            let is_layer = LAYER_TO_VIEW.with(|m| m.contains_key(&(self_obj as usize)))
+                || LAYER_DELEGATES.with(|m| m.contains_key(&(self_obj as usize)));
+            if is_layer {
+                mark_layer_dirty(self_obj as usize);
+            } else if !is_objc_class(self_obj) {
+                let is_view = VIEW_TO_WINDOW.with(|m| m.contains_key(&(self_obj as usize)))
+                    || VIEW_LAYERS.with(|m| m.contains_key(&(self_obj as usize)));
+                if is_view {
+                    let layer = ensure_view_layer(self_obj);
+                    if !layer.is_null() {
+                        mark_layer_dirty(layer as usize);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "displayIfNeeded" | "display" => {
+            let is_win = WINDOW_IDS.with(|m| m.contains_key(&(self_obj as usize)));
+            if is_win {
+                mark_window_dirty(self_obj as usize);
+                flush_dirty_layers();
+            } else {
+                let is_layer = LAYER_TO_VIEW.with(|m| m.contains_key(&(self_obj as usize)));
+                let is_view = VIEW_TO_WINDOW.with(|m| m.contains_key(&(self_obj as usize)));
+                if is_layer {
+                    mark_layer_dirty(self_obj as usize);
+                    flush_dirty_layers();
+                } else if is_view {
+                    let layer = ensure_view_layer(self_obj);
+                    if !layer.is_null() {
+                        mark_layer_dirty(layer as usize);
+                        flush_dirty_layers();
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setContents:" => {
+            if !a1.is_null() {
+                let view_ptr = LAYER_TO_VIEW.lock().get(&(self_obj as usize)).copied()
+                    .or_else(|| {
+                        LAYER_DELEGATES.lock().get(&(self_obj as usize)).copied()
+                    });
+                let win_ptr = view_ptr.and_then(|v| {
+                    VIEW_TO_WINDOW.lock().get(&v).copied()
+                });
+                let win_id = win_ptr.and_then(|w| {
+                    WINDOW_IDS.lock().get(&w).copied()
+                });
+                if let Some(wid) = win_id {
+                    darwin_gui::coregraphics::present_iosurface_to_window(a1, wid);
+                    if menubar::has_menubar(wid) {
+                        if let Some((w, _)) = darwin_gui::x11_backend::window_content_size(wid) {
+                            menubar::draw_menubar_for_window(wid, w);
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "orderWindow:relativeTo:" => {
+            let show = (a1 as isize) != 0;
+            WINDOW_VISIBLE.lock()
+                .insert(self_obj as usize, show);
+            if show {
+                sync_primary_menubar_on_show(self_obj as usize);
+            } else {
+                sync_primary_menubar_on_hide(self_obj as usize);
+            }
+            if let Some(wid) = win_id_for_window(self_obj as usize) {
+                if show {
+                    darwin_gui::x11_backend::show_window(wid);
+                } else {
+                    darwin_gui::x11_backend::hide_window(wid);
+                }
+            }
+            if show {
+                if KEY_WINDOW.load(Ordering::Acquire) == 0 && window_can_become_key(self_obj as usize)
+                {
+                    set_key_window(self_obj as usize);
+                }
+                mark_window_dirty(self_obj as usize);
+            } else {
+                if KEY_WINDOW.load(Ordering::Acquire) == self_obj as usize {
+                    set_key_window(0);
+                } else if !window_can_become_key(self_obj as usize) {
+                    let kw = KEY_WINDOW.load(Ordering::Acquire);
+                    if kw != 0 {
+                        mark_window_dirty(kw);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "makeKeyAndOrderFront:" => {
+            attach_transient_parent_if_dialog(self_obj as usize);
+            WINDOW_VISIBLE.lock()
+                .insert(self_obj as usize, true);
+            sync_primary_menubar_on_show(self_obj as usize);
+            if let Some(wid) = win_id_for_window(self_obj as usize) {
+                darwin_gui::x11_backend::show_window(wid);
+            }
+            if window_can_become_key(self_obj as usize) {
+                set_key_window(self_obj as usize);
+            }
+            mark_window_dirty(self_obj as usize);
+            core::ptr::null_mut()
+        }
+        "orderFront:" | "orderFrontRegardless" => {
+            attach_transient_parent_if_dialog(self_obj as usize);
+            WINDOW_VISIBLE.lock()
+                .insert(self_obj as usize, true);
+            sync_primary_menubar_on_show(self_obj as usize);
+            if let Some(wid) = win_id_for_window(self_obj as usize) {
+                darwin_gui::x11_backend::show_window(wid);
+            }
+            if KEY_WINDOW.load(Ordering::Acquire) == 0 && window_can_become_key(self_obj as usize)
+            {
+                set_key_window(self_obj as usize);
+            }
+            mark_window_dirty(self_obj as usize);
+            core::ptr::null_mut()
+        }
+        "orderOut:" => {
+            WINDOW_VISIBLE.lock()
+                .insert(self_obj as usize, false);
+            sync_primary_menubar_on_hide(self_obj as usize);
+            if let Some(wid) = win_id_for_window(self_obj as usize) {
+                darwin_gui::x11_backend::hide_window(wid);
+            }
+            if KEY_WINDOW.load(Ordering::Acquire) == self_obj as usize {
+                restore_key_window_after_hide(self_obj as usize);
+            } else if !window_can_become_key(self_obj as usize) {
+                let kw = KEY_WINDOW.load(Ordering::Acquire);
+                if kw != 0 {
+                    mark_window_dirty(kw);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "performClose:" => {
+            let target_win = if win_id_for_window(self_obj as usize).is_some() {
+                self_obj as usize
+            } else {
+                KEY_WINDOW.load(Ordering::Acquire)
+            };
+            if target_win != 0 {
+                let del = WINDOW_DELEGATES.lock().get(&target_win).copied();
+                let should_close = if let Some(d) = del {
+                    let sel = sel_register_name(c"windowShouldClose:".as_ptr());
+                    let imp = resolve_macho_imp(d as *mut c_void, sel);
+                    if imp != 0 {
+                        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> u8 =
+                            unsafe { core::mem::transmute(imp) };
+                        f(d as *mut c_void, sel, target_win as *mut c_void) != 0
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if should_close {
+                    post_ns_notification("NSWindowWillCloseNotification", target_win as *mut c_void);
+                    invoke_window_delegate_sel(target_win, c"windowWillClose:");
+                    WINDOW_VISIBLE.lock()
+                        .insert(target_win, false);
+                    sync_primary_menubar_on_hide(target_win);
+                    if let Some(wid) = win_id_for_window(target_win) {
+                        darwin_gui::x11_backend::hide_window(wid);
+                    }
+                    if KEY_WINDOW.load(Ordering::Acquire) == target_win {
+                        restore_key_window_after_hide(target_win);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "close" => {
+            WINDOW_VISIBLE.lock()
+                .insert(self_obj as usize, false);
+            if KEY_WINDOW.load(Ordering::Acquire) == self_obj as usize {
+                set_key_window(0);
+            } else if !window_can_become_key(self_obj as usize) {
+                let kw = KEY_WINDOW.load(Ordering::Acquire);
+                if kw != 0 {
+                    mark_window_dirty(kw);
+                }
+            }
+            let wid = WINDOW_IDS.lock().remove(&(self_obj as usize));
+            if let Some(wid) = wid {
+                menubar::unmark_window_menubar(wid);
+                darwin_gui::x11_backend::destroy_window(wid);
+                attach_menubar_to_eligible_windows();
+            }
+            core::ptr::null_mut()
+        }
+        "isVisible" => {
+            let vis = WINDOW_VISIBLE.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(false);
+            (if vis { 1usize } else { 0usize }) as *mut c_void
+        }
+        "occlusionState" => {
+            let vis = WINDOW_VISIBLE.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(false);
+            (if vis { 2usize } else { 0usize }) as *mut c_void
+        }
+        _ => {
+            *handled = false;
+            core::ptr::null_mut()
+        }
+    }
+}
+
+pub(super) const SELECTORS: &[&str] = &[
+    "initWithTitle:",
+    "initWithTitle:action:keyEquivalent:",
+    "separatorItem",
+    "popUpContextMenu:withEvent:forView:",
+    "popUpContextMenu:withEvent:forView:withFont:",
+    "popUpMenuPositioningItem:atLocation:inView:",
+    "isSeparatorItem",
+    "addItem:",
+    "addItemWithTitle:action:keyEquivalent:",
+    "insertItem:atIndex:",
+    "insertItemWithTitle:action:keyEquivalent:atIndex:",
+    "removeItem:",
+    "removeItemAtIndex:",
+    "removeAllItems",
+    "itemArray",
+    "numberOfItems",
+    "itemAtIndex:",
+    "itemWithTag:",
+    "itemWithTitle:",
+    "indexOfItem:",
+    "indexOfItemWithTitle:",
+    "indexOfItemWithRepresentedObject:",
+    "indexOfItemWithTag:",
+    "indexOfItemWithSubmenu:",
+    "indexOfItemWithTarget:andAction:",
+    "setSubmenu:",
+    "setSubmenu:forItem:",
+    "submenu",
+    "hasSubmenu",
+    "supermenu",
+    "menu",
+    "setTarget:",
+    "target",
+    "setAction:",
+    "action",
+    "setTag:",
+    "tag",
+    "setEnabled:",
+    "isEnabled",
+    "setState:",
+    "state",
+    "selectedSegment",
+    "setSelectedSegment:",
+    "setKeyEquivalent:",
+    "keyEquivalent",
+    "setKeyEquivalentModifierMask:",
+    "keyEquivalentModifierMask",
+    "setRepresentedObject:",
+    "representedObject",
+    "setAutoenablesItems:",
+    "autoenablesItems",
+    "update",
+    "setMainMenu:",
+    "setMenu:",
+    "mainMenu",
+    "initWithCoder:",
+    "initWithFrame:",
+    "initWithContentRect:styleMask:backing:defer:",
+    "initWithContentRect:styleMask:backing:defer:screen:",
+    "styleMask",
+    "setStyleMask:",
+    "level",
+    "setLevel:",
+    "setFrame:",
+    "setFrame:display:",
+    "setFrame:display:animate:",
+    "layer",
+    "makeBackingLayer",
+    "setLayer:",
+    "setDelegate:",
+    "delegate",
+    "setWantsLayer:",
+    "wantsLayer",
+    "setNeedsDisplay:",
+    "setNeedsDisplay",
+    "setNeedsDisplayInRect:",
+    "displayIfNeeded",
+    "display",
+    "setContents:",
+    "orderWindow:relativeTo:",
+    "makeKeyAndOrderFront:",
+    "orderFront:",
+    "orderFrontRegardless",
+    "orderOut:",
+    "performClose:",
+    "close",
+    "isVisible",
+    "occlusionState",
+];

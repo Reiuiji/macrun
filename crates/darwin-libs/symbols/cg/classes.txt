@@ -1,0 +1,8 @@
+CGBitmapFormat
+CGRemotePDFDocumentProxy
+CGRemotePDFPageProxy
+CGRemotePDFServiceProxy
+CGVirtualDisplay
+CGVirtualDisplayDescriptor
+CGVirtualDisplayMode
+CGVirtualDisplaySettings

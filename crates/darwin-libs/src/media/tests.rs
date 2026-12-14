@@ -1,0 +1,200 @@
+use super::*;
+use darwin_gui::coregraphics::io_surface_create;
+
+#[test]
+fn cmtime_and_block_buffer_roundtrip() {
+    assert_eq!(core::mem::size_of::<CMTime>(), 24);
+    assert_eq!(core::mem::size_of::<CVTime>(), 16);
+    let t = cm_time_make(9000, 3000);
+    assert!((cm_time_get_seconds(t) - 3.0).abs() < 1e-9);
+    assert!(cm_time_get_seconds(K_CM_TIME_INVALID).is_nan());
+
+    let src = b"HelloCoreMedia";
+    let mut bb = core::ptr::null_mut();
+    assert_eq!(
+        cm_block_buffer_create_with_memory_block(
+            core::ptr::null(),
+            src.as_ptr() as *mut c_void,
+            src.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            src.len(),
+            0,
+            &raw mut bb
+        ),
+        0
+    );
+    assert_eq!(cm_block_buffer_get_data_length(bb), src.len());
+    assert_eq!(cm_block_buffer_is_range_contiguous(bb, 0, src.len()), 1);
+
+    let mut ptr: *mut c_char = core::ptr::null_mut();
+    let mut avail = 0usize;
+    let mut total = 0usize;
+    assert_eq!(
+        cm_block_buffer_get_data_pointer(
+            bb,
+            5,
+            &raw mut avail,
+            &raw mut total,
+            &raw mut ptr
+        ),
+        0
+    );
+    assert_eq!(total, src.len());
+    assert_eq!(avail, src.len() - 5);
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(ptr as *const u8, avail) },
+        b"CoreMedia"
+    );
+    cf::cf_release(bb);
+}
+
+#[test]
+fn cm_format_desc_h264_and_sample_buffer() {
+    // Baseline 640x480 SPS + PPS
+    let sps: &[u8] = &[0x67, 0x42, 0xe0, 0x1e, 0x9a, 0x74, 0x05, 0x01, 0xed, 0x80];
+    let pps: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+    let ptrs = [sps.as_ptr(), pps.as_ptr()];
+    let sizes = [sps.len(), pps.len()];
+
+    let mut fd = core::ptr::null_mut();
+    assert_eq!(
+        cm_video_format_description_create_from_h264_parameter_sets(
+            core::ptr::null(),
+            2,
+            ptrs.as_ptr(),
+            sizes.as_ptr(),
+            4,
+            &raw mut fd
+        ),
+        0
+    );
+    let dims = cm_video_format_description_get_dimensions(fd);
+    assert_eq!(dims.width, 640);
+    assert_eq!(dims.height, 480);
+
+    let mut out_ptr = core::ptr::null();
+    let mut out_sz = 0usize;
+    let mut out_cnt = 0usize;
+    let mut out_nal = 0i32;
+    assert_eq!(
+        cm_video_format_description_get_h264_parameter_set_at_index(
+            fd,
+            1,
+            &raw mut out_ptr,
+            &raw mut out_sz,
+            &raw mut out_cnt,
+            &raw mut out_nal
+        ),
+        0
+    );
+    assert_eq!(out_cnt, 2);
+    assert_eq!(out_nal, 4);
+    assert_eq!(out_sz, pps.len());
+    assert_eq!(unsafe { core::slice::from_raw_parts(out_ptr, out_sz) }, pps);
+
+    let mut bb = core::ptr::null_mut();
+    assert_eq!(
+        cm_block_buffer_create_with_memory_block(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            16,
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            16,
+            0,
+            &raw mut bb
+        ),
+        0
+    );
+    let timing = CMSampleTimingInfo {
+        duration: cm_time_make(1, 30),
+        presentation_time_stamp: cm_time_make(10, 30),
+        decode_time_stamp: K_CM_TIME_INVALID,
+    };
+    let mut sb = core::ptr::null_mut();
+    assert_eq!(
+        cm_sample_buffer_create_ready(
+            core::ptr::null(),
+            bb,
+            fd,
+            1,
+            1,
+            &raw const timing,
+            0,
+            core::ptr::null(),
+            &raw mut sb
+        ),
+        0
+    );
+    assert_eq!(cm_sample_buffer_get_data_buffer(sb), bb);
+    assert_eq!(cm_sample_buffer_get_format_description(sb), fd);
+    assert_eq!(
+        cm_sample_buffer_get_presentation_time_stamp(sb),
+        timing.presentation_time_stamp
+    );
+    let atts = cm_sample_buffer_get_sample_attachments_array(sb, 1);
+    assert!(!atts.is_null());
+
+    cf::cf_release(sb);
+    cf::cf_release(bb);
+    cf::cf_release(fd);
+}
+
+#[test]
+fn cv_pixel_buffer_iosurface_pool_and_videotoolbox() {
+    let mut pb = core::ptr::null_mut();
+    assert_eq!(
+        cv_pixel_buffer_create(core::ptr::null(), 320, 240, 0x4247_5241, core::ptr::null(), &raw mut pb),
+        0
+    );
+    assert_eq!(cf::cf_get_type_id(pb), cv_pixel_buffer_get_type_id());
+    assert_eq!(cv_pixel_buffer_get_width(pb), 320);
+    assert_eq!(cv_pixel_buffer_get_height(pb), 240);
+    assert!(!cv_pixel_buffer_get_base_address(pb).is_null());
+
+    let surf = io_surface_create(core::ptr::null());
+    let mut pb_surf = core::ptr::null_mut();
+    assert_eq!(
+        cv_pixel_buffer_create_with_iosurface(
+            core::ptr::null(),
+            surf,
+            core::ptr::null(),
+            &raw mut pb_surf
+        ),
+        0
+    );
+    assert_eq!(cv_pixel_buffer_get_iosurface(pb_surf), surf);
+    assert_eq!(cv_pixel_buffer_get_width(pb_surf), io_surface_get_width(surf));
+
+    let mut pool = core::ptr::null_mut();
+    assert_eq!(
+        cv_pixel_buffer_pool_create(
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &raw mut pool
+        ),
+        0
+    );
+    let mut pb_pool = core::ptr::null_mut();
+    assert_eq!(
+        cv_pixel_buffer_pool_create_pixel_buffer(core::ptr::null(), pool, &raw mut pb_pool),
+        0
+    );
+    assert!(!pb_pool.is_null());
+
+    assert_eq!(vt_is_hardware_decode_supported(u32::from_be_bytes(*b"avc1")), 0);
+    let mut xfer = core::ptr::null_mut();
+    assert_eq!(vt_pixel_transfer_session_create(core::ptr::null(), &raw mut xfer), 0);
+    assert!(!xfer.is_null());
+    assert_eq!(vt_pixel_transfer_session_transfer_image(xfer, pb, pb_pool), 0);
+
+    cf::cf_release(xfer);
+    cv_pixel_buffer_pool_release(pool);
+    cv_pixel_buffer_release(pb_pool);
+    cv_pixel_buffer_release(pb_surf);
+    cv_pixel_buffer_release(pb);
+}

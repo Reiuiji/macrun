@@ -1,0 +1,151 @@
+//! CoreAudio Clock (`CAClock*`) and AudioToolbox native ABI thunks.
+//!
+//! Provides a real monotonic-time-backed `CAClockRef` implementation supporting:
+//! - lifecycle (`CAClockNew`, `CAClockDispose`)
+//! - transport (`CAClockStart`, `CAClockStop`, `CAClockArm`, `CAClockDisarm`)
+//! - play rate & tempo (`CAClockSetPlayRate`, `CAClockGetPlayRate`, `CAClockGetCurrentTempo`, `CAClockSetCurrentTempo`)
+//! - time queries & conversion (`CAClockGetCurrentTime`, `CAClockSetCurrentTime`, `CAClockGetStartTime`, `CAClockTranslateTime`)
+//! - SMPTE & bar/beat helpers (`CAClockSecondsToSMPTETime`, `CAClockSMPTETimeToSeconds`, `CAClockBeatsToBarBeatTime`, `CAClockBarBeatTimeToBeats`)
+//! - properties (`CAClockGetPropertyInfo`, `CAClockGetProperty`, `CAClockSetProperty`)
+//! - listener callbacks (`CAClockAddListener`, `CAClockRemoveListener`)
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+
+mod clock;
+mod audiotoolbox;
+mod hal;
+
+#[cfg(test)]
+mod tests;
+
+pub use clock::*;
+pub use audiotoolbox::*;
+pub use hal::*;
+
+pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
+    macro_rules! reg {
+        ($name:expr, $fn:expr) => {
+            s.insert($name, $fn as *const () as usize);
+        };
+    }
+    reg!("_CAClockNew", ca_clock_new);
+    reg!("_CAClockDispose", ca_clock_dispose);
+    reg!("_CAClockGetPropertyInfo", ca_clock_get_property_info);
+    reg!("_CAClockGetProperty", ca_clock_get_property);
+    reg!("_CAClockSetProperty", ca_clock_set_property);
+    reg!("_CAClockAddListener", ca_clock_add_listener);
+    reg!("_CAClockRemoveListener", ca_clock_remove_listener);
+    reg!("_CAClockSetCurrentTime", ca_clock_set_current_time);
+    reg!("_CAClockGetCurrentTime", ca_clock_get_current_time);
+    reg!("_CAClockGetStartTime", ca_clock_get_start_time);
+    reg!("_CAClockTranslateTime", ca_clock_translate_time);
+    reg!("_CAClockStart", ca_clock_start);
+    reg!("_CAClockStop", ca_clock_stop);
+    reg!("_CAClockArm", ca_clock_arm);
+    reg!("_CAClockDisarm", ca_clock_disarm);
+    reg!("_CAClockSetPlayRate", ca_clock_set_play_rate);
+    reg!("_CAClockGetPlayRate", ca_clock_get_play_rate);
+    reg!("_CAClockGetCurrentTempo", ca_clock_get_current_tempo);
+    reg!("_CAClockSetCurrentTempo", ca_clock_set_current_tempo);
+    reg!("_CAClockSecondsToSMPTETime", ca_clock_seconds_to_smpte_time);
+    reg!("_CAClockSMPTETimeToSeconds", ca_clock_smpte_time_to_seconds);
+    reg!("_CAClockBeatsToBarBeatTime", ca_clock_beats_to_bar_beat_time);
+    reg!("_CAClockBarBeatTimeToBeats", ca_clock_bar_beat_time_to_beats);
+
+    // AudioToolbox: AUListener / AUEventListener / AUParameter
+    reg!("_AUListenerCreate", au_listener_create);
+    reg!("_AUListenerDispose", au_dispose_box);
+    reg!("_AUListenerAddParameter", audio_return_ok);
+    reg!("_AUListenerRemoveParameter", audio_return_ok);
+    reg!("_AUEventListenerCreate", au_event_listener_create);
+    reg!("_AUEventListenerAddEventType", audio_return_ok);
+    reg!("_AUEventListenerRemoveEventType", audio_return_ok);
+    reg!("_AUParameterListenerNotify", audio_return_ok);
+    reg!("_AUParameterSet", audio_return_ok);
+
+    // AudioToolbox: AudioFile & ExtAudioFile
+    reg!("_AudioFileOpenURL", audio_file_open_url);
+    reg!("_AudioFileClose", audio_file_close);
+    reg!("_AudioFileGetPropertyInfo", audio_file_get_property_info);
+    reg!("_AudioFileGetProperty", audio_file_get_property);
+    reg!("_ExtAudioFileOpenURL", ext_audio_file_open_url);
+    reg!("_ExtAudioFileWrapAudioFileID", ext_audio_file_wrap_audio_file_id);
+    reg!("_ExtAudioFileDispose", ext_audio_file_dispose);
+    reg!("_ExtAudioFileGetPropertyInfo", audio_file_get_property_info);
+    reg!("_ExtAudioFileGetProperty", ext_audio_file_get_property);
+    reg!("_ExtAudioFileSetProperty", ext_audio_file_set_property);
+    reg!("_ExtAudioFileSeek", ext_audio_file_seek);
+    reg!("_ExtAudioFileRead", ext_audio_file_read);
+
+    // AudioToolbox: MusicSequence / MusicPlayer / MusicTrack / MusicEventIterator
+    reg!("_NewMusicSequence", music_new_handle);
+    reg!("_DisposeMusicSequence", au_dispose_box);
+    reg!("_NewMusicPlayer", music_new_handle);
+    reg!("_DisposeMusicPlayer", au_dispose_box);
+    reg!("_NewMusicEventIterator", music_new_event_iterator);
+    reg!("_DisposeMusicEventIterator", au_dispose_box);
+    reg!("_MusicEventIteratorHasNextEvent", music_event_iterator_has_next);
+    reg!("_MusicEventIteratorNextEvent", audio_return_ok);
+    reg!("_MusicEventIteratorGetEventInfo", music_event_iterator_get_info);
+    reg!("_MusicPlayerSetSequence", audio_return_ok);
+    reg!("_MusicPlayerPreroll", audio_return_ok);
+    reg!("_MusicPlayerStart", audio_return_ok);
+    reg!("_MusicPlayerStop", audio_return_ok);
+    reg!("_MusicPlayerGetTime", music_player_get_f64);
+    reg!("_MusicPlayerSetTime", audio_return_ok);
+    reg!("_MusicPlayerGetPlayRateScalar", music_player_get_play_rate);
+    reg!("_MusicPlayerSetPlayRateScalar", audio_return_ok);
+    reg!("_MusicPlayerGetHostTimeForBeats", music_player_get_host_time_for_beats);
+    reg!("_MusicPlayerGetBeatsForHostTime", music_player_get_beats_for_host_time);
+    reg!("_MusicSequenceBarBeatTimeToBeats", music_seq_bar_beat_to_beats);
+    reg!("_MusicSequenceBeatsToBarBeatTime", music_seq_beats_to_bar_beat);
+    reg!("_MusicSequenceDisposeTrack", audio_return_ok);
+    reg!("_MusicSequenceFileCreateData", music_seq_file_create_data);
+    reg!("_MusicSequenceFileLoad", audio_return_ok);
+    reg!("_MusicSequenceFileLoadData", audio_return_ok);
+    reg!("_MusicSequenceGetBeatsForSeconds", music_seq_get_beats_for_seconds);
+    reg!("_MusicSequenceGetSecondsForBeats", music_seq_get_seconds_for_beats);
+    reg!("_MusicSequenceGetTrackCount", music_seq_get_track_count);
+    reg!("_MusicSequenceGetIndTrack", music_seq_get_ind_track);
+    reg!("_MusicSequenceGetTempoTrack", music_seq_get_tempo_track);
+    reg!("_MusicSequenceGetTrackIndex", music_seq_get_track_index);
+    reg!("_MusicSequenceSetMIDIEndpoint", audio_return_ok);
+    reg!("_MusicSequenceSetUserCallback", audio_return_ok);
+    reg!("_MusicTrackGetProperty", music_track_get_property);
+    reg!("_MusicTrackGetSequence", music_track_get_sequence);
+    reg!("_MusicTrackNewAUPresetEvent", audio_return_ok);
+    reg!("_MusicTrackNewExtendedNoteEvent", audio_return_ok);
+    reg!("_MusicTrackNewExtendedTempoEvent", audio_return_ok);
+    reg!("_MusicTrackNewMIDIChannelEvent", audio_return_ok);
+    reg!("_MusicTrackNewMIDINoteEvent", audio_return_ok);
+    reg!("_MusicTrackNewMIDIRawDataEvent", audio_return_ok);
+    reg!("_MusicTrackNewParameterEvent", audio_return_ok);
+    reg!("_MusicTrackNewUserEvent", audio_return_ok);
+
+    // AudioUnit
+    reg!("_AudioComponentCopyName", audio_component_copy_name);
+    reg!("_AudioComponentGetDescription", audio_component_get_description);
+    reg!("_AudioUnitAddRenderNotify", audio_return_ok);
+    reg!("_AudioUnitRemoveRenderNotify", audio_return_ok);
+    reg!("_AudioUnitGetParameter", audio_unit_get_parameter);
+    reg!("_AudioUnitSetParameter", audio_return_ok);
+
+    // CoreAudio HAL & device IO
+    reg!("_AudioObjectHasProperty", audio_object_has_property);
+    reg!("_AudioObjectGetPropertyDataSize", audio_object_get_property_data_size);
+    reg!("_AudioObjectGetPropertyData", audio_object_get_property_data);
+    reg!("_AudioObjectAddPropertyListener", audio_return_ok);
+    reg!("_AudioObjectRemovePropertyListener", audio_return_ok);
+    reg!("_AudioDeviceCreateIOProcID", audio_device_create_io_proc_id);
+    reg!("_AudioDeviceDestroyIOProcID", audio_device_destroy_io_proc_id);
+    reg!("_AudioDeviceGetCurrentTime", audio_device_get_current_time);
+    reg!("_AudioDeviceStart", audio_device_start);
+    reg!("_AudioDeviceStop", audio_device_stop);
+}
+

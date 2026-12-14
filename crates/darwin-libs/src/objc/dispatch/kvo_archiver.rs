@@ -1,0 +1,1219 @@
+use crate::objc::*;
+use super::MsgArgs;
+
+#[allow(unused_variables)]
+pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
+    let MsgArgs {
+        self_obj,
+        sel,
+        sname,
+        a1,
+        a2,
+        a3,
+        a4,
+        xmm0,
+        xmm1,
+        xmm2,
+        xmm3,
+        stack_rect,
+    } = *args;
+    match sname {
+        "addObserver:forKeyPath:options:context:" => {
+            if !self_obj.is_null() && !a1.is_null() {
+                if let Some(kp) = cf::read_cf_string(a2 as *mut c_void) {
+                    let entry = KvoObserver {
+                        observer: a1 as usize,
+                        key_path: kp.clone(),
+                        context: a4,
+                    };
+                    KVO_OBSERVERS.lock()
+                        .entry(self_obj as usize)
+                        .or_default()
+                        .push(entry.clone());
+                    // NSKeyValueObservingOptionInitial == 0x4
+                    if (a3 & 0x4) != 0 {
+                        dispatch_kvo_notify(self_obj, &kp, &[entry]);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "removeObserver:forKeyPath:" | "removeObserver:forKeyPath:context:" => {
+            let check_ctx = sname == "removeObserver:forKeyPath:context:";
+            let kp = cf::read_cf_string(a2 as *mut c_void).unwrap_or_default();
+            if let Some(list) = KVO_OBSERVERS.lock().get_mut(&(self_obj as usize))
+            {
+                list.retain(|o| {
+                    !(o.observer == a1 as usize
+                        && (kp.is_empty() || o.key_path == kp)
+                        && (!check_ctx || o.context == a3))
+                });
+            }
+            core::ptr::null_mut()
+        }
+        "willChangeValueForKey:" => core::ptr::null_mut(),
+        "didChangeValueForKey:" => {
+            if !self_obj.is_null() {
+                if let Some(kp) = cf::read_cf_string(a1) {
+                    let matching: Vec<KvoObserver> = KVO_OBSERVERS.lock().get(&(self_obj as usize))
+                        .map(|list| {
+                            list.iter()
+                                .filter(|o| o.key_path == kp)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !matching.is_empty() {
+                        dispatch_kvo_notify(self_obj, &kp, &matching);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "valueForKeyPath:" => {
+            let kp = cf::read_cf_string(a1).unwrap_or_default();
+            let mut cur = self_obj;
+            for part in kp.split('.') {
+                if cur.is_null() || part.is_empty() {
+                    return core::ptr::null_mut();
+                }
+                let k = cf::create_cf_string_from_str(part);
+                cur = kvc_value_for_key(cur, k);
+            }
+            cur
+        }
+        "setValue:forKey:" => {
+            if !self_obj.is_null() {
+                if let Some(k) = cf::read_cf_string(a2 as *mut c_void) {
+                    if cf::cf_get_type_id(self_obj) == cf::cf_dictionary_get_type_id() {
+                        if a1.is_null() {
+                            cf::cf_dictionary_remove_value(self_obj, a2 as *const c_void);
+                        } else {
+                            cf::cf_dictionary_set_value(self_obj, a2 as *const c_void, a1 as *const c_void);
+                        }
+                        return core::ptr::null_mut();
+                    }
+                    let mut chars = k.chars();
+                    if let Some(first) = chars.next() {
+                        let setter = format!("set{}{}:", first.to_uppercase(), chars.as_str());
+                        if let Ok(cs) = CString::new(setter) {
+                            let ssel = sel_register_name(cs.as_ptr());
+                            if resolve_macho_imp(self_obj, ssel) != 0 {
+                                let _ = msg_send1(self_obj, ssel, a1);
+                            }
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setValue:forKeyPath:" => {
+            if !self_obj.is_null() {
+                if let Some(kp) = cf::read_cf_string(a2 as *mut c_void) {
+                    if let Some((prefix, last)) = kp.rsplit_once('.') {
+                        let vkp_sel = sel_register_name(c"valueForKeyPath:".as_ptr());
+                        let target = msg_send1(self_obj, vkp_sel, cf::create_cf_string_from_str(prefix));
+                        if !target.is_null() {
+                            let svk_sel = sel_register_name(c"setValue:forKey:".as_ptr());
+                            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) =
+                                unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                            f(target, svk_sel, a1, cf::create_cf_string_from_str(last));
+                        }
+                    } else {
+                        let svk_sel = sel_register_name(c"setValue:forKey:".as_ptr());
+                        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) =
+                            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                        f(self_obj, svk_sel, a1, a2 as *mut c_void);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "predicateWithBlock:" => {
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !a1.is_null() {
+                PREDICATE_BLOCKS.lock()
+                    .insert(obj as usize, a1 as usize);
+            }
+            obj
+        }
+        "evaluateWithObject:" => {
+            let blk = PREDICATE_BLOCKS.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0);
+            if blk != 0 && is_valid_ptr(blk) {
+                let inv = unsafe { *((blk + 16) as *const usize) };
+                if inv != 0 {
+                    let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8 =
+                        unsafe { core::mem::transmute(inv) };
+                    return (f(blk as *mut c_void, a1, core::ptr::null_mut()) as usize) as *mut c_void;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "filteredArrayUsingPredicate:" => {
+            let out = cf::cf_array_create_mutable(core::ptr::null(), 0, core::ptr::null());
+            if !self_obj.is_null() && !a1.is_null() && cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                let n = cf::cf_array_get_count(self_obj).max(0);
+                let eval_sel = sel_register_name(c"evaluateWithObject:".as_ptr());
+                for i in 0..n {
+                    let v = cf::cf_array_get_value_at_index(self_obj, i) as *mut c_void;
+                    if (msg_send1(a1, eval_sel, v) as usize & 0xff) != 0 {
+                        cf::cf_array_append_value(out, v as *const c_void);
+                    }
+                }
+            }
+            out
+        }
+        "conformsToProtocol:" => {
+            // Check ObjC protocol struct { isa, const char *name, ... }
+            let ok = if is_valid_ptr(a1 as usize) {
+                let name_ptr = unsafe { *((a1 as usize + 8) as *const *const c_char) };
+                if is_valid_ptr(name_ptr as usize) {
+                    let pname = unsafe { CStr::from_ptr(name_ptr) }.to_str().unwrap_or("");
+                    matches!(pname, "NSCoding" | "NSSecureCoding" | "NSCopying" | "NSMutableCopying" | "NSObject")
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "methodForSelector:" => {
+            if !self_obj.is_null() && !a1.is_null() {
+                let imp = resolve_macho_imp(self_obj, a1 as *const c_char);
+                if imp != 0 {
+                    return imp as *mut c_void;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        // --- Tier 2: NSUndoManager, NSDateFormatter, NSBundle ---
+        "beginUndoGrouping" => {
+            let mut g = UNDO_MANAGERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            st.grouping_level += 1;
+            core::ptr::null_mut()
+        }
+        "endUndoGrouping" => {
+            if let Some(st) = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)) {
+                st.grouping_level = st.grouping_level.saturating_sub(1);
+            }
+            core::ptr::null_mut()
+        }
+        "groupingLevel" => UNDO_MANAGERS.lock().get(&(self_obj as usize)).map(|st| st.grouping_level)
+            .unwrap_or(0) as *mut c_void,
+        "setGroupsByEvent:" => {
+            let mut g = UNDO_MANAGERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            st.groups_by_event = (a1 as usize & 0xff) != 0;
+            core::ptr::null_mut()
+        }
+        "groupsByEvent" => {
+            let b = UNDO_MANAGERS.lock().get(&(self_obj as usize)).map(|st| st.groups_by_event)
+                .unwrap_or(true);
+            (if b { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setActionName:" => {
+            let name = cf::read_cf_string(a1).unwrap_or_default();
+            let mut g = UNDO_MANAGERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            st.pending_name = name.clone();
+            if let Some(last) = st.undo_stack.last_mut() {
+                last.name = name;
+            }
+            core::ptr::null_mut()
+        }
+        "undoActionName" => {
+            let name = UNDO_MANAGERS.lock().get(&(self_obj as usize)).and_then(|st| st.undo_stack.last().map(|a| a.name.clone()))
+                .unwrap_or_default();
+            cf::create_cf_string_from_str(&name)
+        }
+        "registerUndoWithTarget:selector:object:" => {
+            let mut g = UNDO_MANAGERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            let name = st.pending_name.clone();
+            st.undo_stack.push(UndoAction {
+                target: a1 as usize,
+                selector: a2,
+                arg: a3,
+                name,
+            });
+            st.redo_stack.clear();
+            core::ptr::null_mut()
+        }
+        "canUndo" => {
+            let ok = UNDO_MANAGERS.lock().get(&(self_obj as usize)).map(|st| !st.undo_stack.is_empty())
+                .unwrap_or(false);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "canRedo" => {
+            let ok = UNDO_MANAGERS.lock().get(&(self_obj as usize)).map(|st| !st.redo_stack.is_empty())
+                .unwrap_or(false);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "undo" => {
+            let act = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)).and_then(|st| st.undo_stack.pop());
+            if let Some(act) = act {
+                if act.target != 0 && act.selector != 0 {
+                    let _ = msg_send1(act.target as *mut c_void, act.selector as *const c_char, act.arg as *mut c_void);
+                }
+                if let Some(st) = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)) {
+                    st.redo_stack.push(act);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "redo" => {
+            let act = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)).and_then(|st| st.redo_stack.pop());
+            if let Some(act) = act {
+                if act.target != 0 && act.selector != 0 {
+                    let _ = msg_send1(act.target as *mut c_void, act.selector as *const c_char, act.arg as *mut c_void);
+                }
+                if let Some(st) = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)) {
+                    st.undo_stack.push(act);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "removeAllActions" | "removeAllActionsWithTarget:" => {
+            if let Some(st) = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)) {
+                if sname == "removeAllActions" {
+                    st.undo_stack.clear();
+                    st.redo_stack.clear();
+                } else {
+                    st.undo_stack.retain(|a| a.target != a1 as usize);
+                    st.redo_stack.retain(|a| a.target != a1 as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "stringFromDate:" => {
+            let ts = ns_date_abs_time(a1 as usize).unwrap_or_else(current_cf_absolute_time);
+            let unix = (ts + NSDATE_EPOCH_OFFSET) as i64;
+            cf::create_cf_string_from_str(&format!("{unix}"))
+        }
+        "bundleWithIdentifier:" => (&raw const NSBUNDLE_MAIN_SINGLETON) as *mut c_void,
+        // --- Tier 3: NSLayoutConstraint Auto Layout & CALayer / CATransaction ---
+        "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:" => {
+            let sw: [usize; 4] = unsafe { core::mem::transmute(stack_rect) };
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            let mult = if xmm0.is_finite() && xmm0 != 0.0 { xmm0 } else { 1.0 };
+            let constant = if xmm1.is_finite() { xmm1 } else { 0.0 };
+            crate::layout::insert_constraint(
+                obj as usize,
+                crate::layout::ConstraintSpec {
+                    holder: 0,
+                    first_item: a1 as usize,
+                    first_attr: a2 as isize,
+                    relation: a3 as isize,
+                    second_item: a4,
+                    second_attr: sw[0] as isize,
+                    multiplier: mult,
+                    constant,
+                    priority: 1000.0,
+                    active: false,
+                },
+            );
+            LAYOUT_CONSTRAINTS.lock()
+                .insert(
+                    obj as usize,
+                    LayoutConstraintSpec {
+                        first_item: a1 as usize,
+                        first_attr: a2 as isize,
+                        relation: a3 as isize,
+                        second_item: a4,
+                        second_attr: sw[0] as isize,
+                        multiplier: mult,
+                        constant,
+                        active: false,
+                    },
+                );
+            obj
+        }
+        "activateConstraints:" | "deactivateConstraints:" => {
+            let activate = sname == "activateConstraints:";
+            if !a1.is_null() && cf::cf_get_type_id(a1) == cf::cf_array_get_type_id() {
+                let n = cf::cf_array_get_count(a1).max(0);
+                let mut ptrs = Vec::with_capacity(n as usize);
+                {
+                    let mut g = LAYOUT_CONSTRAINTS.lock();
+                    let map = &mut *g;
+                    for i in 0..n {
+                        let p = cf::cf_array_get_value_at_index(a1, i) as usize;
+                        let _ = crate::layout::set_constraint_active(p, activate);
+                        if let Some(c) = map.get_mut(&p) {
+                            c.active = activate;
+                            ptrs.push(p);
+                        }
+                    }
+                }
+                if activate && !ptrs.is_empty() {
+                    let mut containers = HashSet::new();
+                    for &p in &ptrs {
+                        if let Some(cs) = crate::layout::get_constraint(p) {
+                            if cs.holder != 0 {
+                                containers.insert(cs.holder);
+                            } else if let Some(sup) = VIEW_TO_SUPER.lock().get(&cs.first_item).copied()
+                            {
+                                containers.insert(sup);
+                            }
+                        }
+                    }
+                    if containers.is_empty() {
+                        apply_active_layout_constraints(&ptrs);
+                    } else {
+                        for c in containers {
+                            solve_container_layout(c);
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setActive:" => {
+            let act = (a1 as usize & 0xff) != 0;
+            let mut ran = false;
+            let cspec = crate::layout::set_constraint_active(self_obj as usize, act);
+            if let Some(c) = LAYOUT_CONSTRAINTS.lock().get_mut(&(self_obj as usize)) {
+                c.active = act;
+                ran = act;
+            }
+            if ran || (act && cspec.is_some()) {
+                let container = cspec.and_then(|cs| {
+                    if cs.holder != 0 {
+                        Some(cs.holder)
+                    } else {
+                        VIEW_TO_SUPER.lock().get(&cs.first_item).copied()
+                    }
+                });
+                if let Some(c) = container {
+                    solve_container_layout(c);
+                } else {
+                    apply_active_layout_constraints(&[self_obj as usize]);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setBackgroundColor:" | "setBorderColor:" => {
+            let is_bg = sname == "setBackgroundColor:";
+            let mut g = CA_LAYERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            if is_bg {
+                st.bg_rgba = Some([0x28, 0x25, 0x25, 0xFF]);
+            } else {
+                st.border_rgba = Some([0x54, 0x50, 0x50, 0xFF]);
+            }
+            core::ptr::null_mut()
+        }
+        "setCornerRadius:" => {
+            let mut g = CA_LAYERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            st.corner_radius = if xmm0.is_finite() { xmm0 } else { 0.0 };
+            core::ptr::null_mut()
+        }
+        "setBorderWidth:" => {
+            let mut g = CA_LAYERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            st.border_width = if xmm0.is_finite() { xmm0 } else { 0.0 };
+            core::ptr::null_mut()
+        }
+        "setOpacity:" => {
+            let mut g = CA_LAYERS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            let bits = xmm0.to_bits();
+            let v = if (bits >> 32) == 0 && bits != 0 {
+                f32::from_bits(bits as u32) as f64
+            } else {
+                xmm0
+            };
+            st.opacity = if v.is_finite() { v } else { 1.0 };
+            core::ptr::null_mut()
+        }
+        "addSublayer:" => {
+            if !a1.is_null() {
+                let mut g = CA_LAYERS.lock();
+                let st = g.entry(self_obj as usize).or_default();
+                if !st.sublayers.contains(&(a1 as usize)) {
+                    st.sublayers.push(a1 as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "begin" | "commit" | "setNeedsLayout" | "setNeedsLayout:" | "setNeedsUpdateConstraints:" => {
+            core::ptr::null_mut()
+        }
+        "translatesAutoresizingMaskIntoConstraints" => {
+            let v = crate::layout::get_view_layout_props(self_obj as usize).translates_autoresizing_mask;
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setTranslatesAutoresizingMaskIntoConstraints:" => {
+            crate::layout::set_translates_autoresizing_mask(self_obj as usize, (a1 as usize & 0xff) != 0);
+            core::ptr::null_mut()
+        }
+        "autoresizingMask" => {
+            (crate::layout::get_view_layout_props(self_obj as usize).autoresizing_mask as usize) as *mut c_void
+        }
+        "setAutoresizingMask:" => {
+            crate::layout::set_autoresizing_mask(self_obj as usize, a1 as u32);
+            core::ptr::null_mut()
+        }
+        "autoresizesSubviews" => {
+            let v = crate::layout::get_view_layout_props(self_obj as usize).autoresizes_subviews;
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "setAutoresizesSubviews:" => {
+            crate::layout::set_autoresizes_subviews(self_obj as usize, (a1 as usize & 0xff) != 0);
+            core::ptr::null_mut()
+        }
+        "setConstant:" => {
+            if let Some(c) = crate::layout::set_constraint_constant(self_obj as usize, xmm0) {
+                if c.holder != 0 {
+                    solve_container_layout(c.holder);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "addConstraint:" => {
+            if !a1.is_null() {
+                crate::layout::attach_constraint_to_view(self_obj as usize, a1 as usize);
+                solve_container_layout(self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "addConstraints:" => {
+            if !a1.is_null() && cf::cf_get_type_id(a1) == cf::cf_array_get_type_id() {
+                let n = cf::cf_array_get_count(a1).max(0);
+                for i in 0..n {
+                    let p = cf::cf_array_get_value_at_index(a1, i) as usize;
+                    if p != 0 {
+                        crate::layout::attach_constraint_to_view(self_obj as usize, p);
+                    }
+                }
+                solve_container_layout(self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "removeConstraint:" => {
+            if !a1.is_null() {
+                crate::layout::detach_constraint_from_view(self_obj as usize, a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "removeConstraints:" => {
+            if !a1.is_null() && cf::cf_get_type_id(a1) == cf::cf_array_get_type_id() {
+                let n = cf::cf_array_get_count(a1).max(0);
+                for i in 0..n {
+                    let p = cf::cf_array_get_value_at_index(a1, i) as usize;
+                    if p != 0 {
+                        crate::layout::detach_constraint_from_view(self_obj as usize, p);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "constraints" => {
+            let list = crate::layout::constraints_for_view(self_obj as usize);
+            let ptrs: Vec<*const c_void> = list.into_iter().map(|p| p as *const c_void).collect();
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "leadingAnchor" | "trailingAnchor" | "leftAnchor" | "rightAnchor"
+        | "topAnchor" | "bottomAnchor" | "widthAnchor" | "heightAnchor"
+        | "centerXAnchor" | "centerYAnchor" => {
+            let attr = match sname {
+                "leftAnchor" => crate::layout::ATTR_LEFT,
+                "rightAnchor" => crate::layout::ATTR_RIGHT,
+                "topAnchor" => crate::layout::ATTR_TOP,
+                "bottomAnchor" => crate::layout::ATTR_BOTTOM,
+                "leadingAnchor" => crate::layout::ATTR_LEADING,
+                "trailingAnchor" => crate::layout::ATTR_TRAILING,
+                "widthAnchor" => crate::layout::ATTR_WIDTH,
+                "heightAnchor" => crate::layout::ATTR_HEIGHT,
+                "centerXAnchor" => crate::layout::ATTR_CENTER_X,
+                "centerYAnchor" => crate::layout::ATTR_CENTER_Y,
+                _ => crate::layout::ATTR_NOT_AN_ATTRIBUTE,
+            };
+            let anchor = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            crate::layout::register_anchor(anchor as usize, self_obj as usize, attr);
+            anchor
+        }
+        "constraintEqualToAnchor:"
+        | "constraintEqualToAnchor:constant:"
+        | "constraintEqualToAnchor:multiplier:"
+        | "constraintEqualToAnchor:multiplier:constant:"
+        | "constraintGreaterThanOrEqualToAnchor:"
+        | "constraintGreaterThanOrEqualToAnchor:constant:"
+        | "constraintLessThanOrEqualToAnchor:"
+        | "constraintLessThanOrEqualToAnchor:constant:"
+        | "constraintEqualToConstant:"
+        | "constraintGreaterThanOrEqualToConstant:"
+        | "constraintLessThanOrEqualToConstant:" => {
+            let rel = if sname.contains("GreaterThanOrEqual") {
+                crate::layout::REL_GREATER_THAN_OR_EQUAL
+            } else if sname.contains("LessThanOrEqual") {
+                crate::layout::REL_LESS_THAN_OR_EQUAL
+            } else {
+                crate::layout::REL_EQUAL
+            };
+            let a_self = crate::layout::get_anchor(self_obj as usize);
+            let is_const_only = sname.ends_with("ToConstant:");
+            let a_other = if is_const_only { None } else { crate::layout::get_anchor(a1 as usize) };
+            let (mult, constant) = if is_const_only {
+                (1.0, if xmm0.is_finite() { xmm0 } else { 0.0 })
+            } else if sname.contains("multiplier:constant:") {
+                (
+                    if xmm0.is_finite() && xmm0 != 0.0 { xmm0 } else { 1.0 },
+                    if xmm1.is_finite() { xmm1 } else { 0.0 },
+                )
+            } else if sname.contains("multiplier:") {
+                (if xmm0.is_finite() && xmm0 != 0.0 { xmm0 } else { 1.0 }, 0.0)
+            } else if sname.contains("constant:") {
+                (1.0, if xmm0.is_finite() { xmm0 } else { 0.0 })
+            } else {
+                (1.0, 0.0)
+            };
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if let Some(first) = a_self {
+                let second_item = a_other.map(|o| o.view).unwrap_or(0);
+                let second_attr = a_other.map(|o| o.attr).unwrap_or(crate::layout::ATTR_NOT_AN_ATTRIBUTE);
+                crate::layout::insert_constraint(
+                    obj as usize,
+                    crate::layout::ConstraintSpec {
+                        holder: 0,
+                        first_item: first.view,
+                        first_attr: first.attr,
+                        relation: rel,
+                        second_item,
+                        second_attr,
+                        multiplier: mult,
+                        constant,
+                        priority: 1000.0,
+                        active: false,
+                    },
+                );
+                LAYOUT_CONSTRAINTS.lock()
+                    .insert(
+                        obj as usize,
+                        LayoutConstraintSpec {
+                            first_item: first.view,
+                            first_attr: first.attr,
+                            relation: rel,
+                            second_item,
+                            second_attr,
+                            multiplier: mult,
+                            constant,
+                            active: false,
+                        },
+                    );
+            }
+            obj
+        }
+        "isVertical" => {
+            let v = NIB_VIEW_META.lock().get(&(self_obj as usize))
+                .is_some_and(|m| m.is_vertical);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "adjustSubviews" => {
+            let sz = WINDOW_FRAMES.lock().get(&(self_obj as usize)).copied()
+                .map(|r| r.size);
+            if let Some(sz) = sz {
+                let is_vert = NIB_VIEW_META.lock().get(&(self_obj as usize))
+                    .is_some_and(|m| m.is_vertical);
+                let children: Vec<usize> = VIEW_SUBVIEWS.lock().get(&(self_obj as usize)).cloned()
+                    .unwrap_or_default();
+                let visible: Vec<usize> = {
+                    let h = VIEW_HIDDEN.lock();
+                    children
+                        .into_iter()
+                        .filter(|c| !h.get(c).copied().unwrap_or(false))
+                        .collect()
+                };
+                if !visible.is_empty() && sz.width > 1.0 && sz.height > 1.0 {
+                    let mut updates = Vec::new();
+                    {
+                        let mut g = WINDOW_FRAMES.lock();
+                        let map = &mut *g;
+                        let n = visible.len();
+                        let div = 1.0_f64;
+                        if is_vert {
+                            let avail = (sz.width - div * ((n.saturating_sub(1)) as f64)).max(1.0);
+                            let total_cur: f64 = visible
+                                .iter()
+                                .map(|c| map.get(c).map(|r| r.size.width.max(1.0)).unwrap_or(avail / n as f64))
+                                .sum();
+                            let scale = if total_cur > 1.0 { avail / total_cur } else { 1.0 };
+                            let mut cx = 0.0;
+                            for (i, &ch) in visible.iter().enumerate() {
+                                let old = map.get(&ch).copied().unwrap_or_default();
+                                let cw = if i + 1 == n {
+                                    (sz.width - cx).max(1.0)
+                                } else {
+                                    (old.size.width.max(1.0) * scale).max(1.0)
+                                };
+                                let nr = darwin_gui::coregraphics::CGRect {
+                                    origin: darwin_gui::coregraphics::CGPoint { x: cx, y: 0.0 },
+                                    size: darwin_gui::coregraphics::CGSize { width: cw, height: sz.height },
+                                };
+                                map.insert(ch, nr);
+                                updates.push((ch, old.size, nr.size));
+                                cx += cw + div;
+                            }
+                        } else {
+                            let avail = (sz.height - div * ((n.saturating_sub(1)) as f64)).max(1.0);
+                            let total_cur: f64 = visible
+                                .iter()
+                                .map(|c| map.get(c).map(|r| r.size.height.max(1.0)).unwrap_or(avail / n as f64))
+                                .sum();
+                            let scale = if total_cur > 1.0 { avail / total_cur } else { 1.0 };
+                            let mut cy = 0.0;
+                            for (i, &ch) in visible.iter().enumerate() {
+                                let old = map.get(&ch).copied().unwrap_or_default();
+                                let ch_h = if i + 1 == n {
+                                    (sz.height - cy).max(1.0)
+                                } else {
+                                    (old.size.height.max(1.0) * scale).max(1.0)
+                                };
+                                let nr = darwin_gui::coregraphics::CGRect {
+                                    origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: cy },
+                                    size: darwin_gui::coregraphics::CGSize { width: sz.width, height: ch_h },
+                                };
+                                map.insert(ch, nr);
+                                updates.push((ch, old.size, nr.size));
+                                cy += ch_h + div;
+                            }
+                        }
+                    }
+                    for (ch, osz, nsz) in updates {
+                        propagate_view_resize(ch, osz, nsz);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        // --- Tier 0: NSURLSession (backed by host libcurl.so.4) ---
+        "sharedSession" | "sessionWithConfiguration:" => {
+            objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
+        }
+        "dataTaskWithURL:completionHandler:" | "dataTaskWithRequest:completionHandler:" => {
+            let url_str = if sname == "dataTaskWithRequest:completionHandler:" && !a1.is_null() {
+                let u_obj = msg_send0(a1, c"URL");
+                cf::read_cf_string(cf::cf_url_get_string(u_obj as *const c_void)).unwrap_or_default()
+            } else if !a1.is_null() {
+                cf::read_cf_string(cf::cf_url_get_string(a1 as *const c_void))
+                    .or_else(|| cf::read_cf_string(a1 as *const c_void))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let task = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            URL_SESSION_TASKS.lock()
+                .insert(
+                    task as usize,
+                    UrlSessionTaskSpec {
+                        url: url_str,
+                        completion_block: a2 as usize,
+                    },
+                );
+            task
+        }
+        "resume" => {
+            let spec = URL_SESSION_TASKS.lock().remove(&(self_obj as usize));
+            if let Some(spec) = spec {
+                if !spec.url.is_empty() && spec.completion_block != 0 {
+                    let blk = spec.completion_block;
+                    let url = spec.url;
+                    std::thread::spawn(move || {
+                        let res = crate::host_bridges::host_http_get(&url, 10);
+                        let invoke = unsafe { *((blk + 16) as *const usize) };
+                        if invoke != 0 {
+                            let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) =
+                                unsafe { core::mem::transmute(invoke) };
+                            if let Some((_status, body)) = res {
+                                let data = cf::cf_data_create(
+                                    core::ptr::null(),
+                                    body.as_ptr(),
+                                    body.len() as isize,
+                                );
+                                f(blk as *mut c_void, data, core::ptr::null_mut(), core::ptr::null_mut());
+                            } else {
+                                f(blk as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+                            }
+                        }
+                    });
+                }
+            }
+            core::ptr::null_mut()
+        }
+        // --- Tier 1: NSImage decoding via ImageIO/libpng16/ICNS ---
+        "initWithData:" => {
+            if !a1.is_null() {
+                let len = cf::cf_data_get_length(a1 as *const c_void).max(0) as usize;
+                let ptr = cf::cf_data_get_byte_ptr(a1 as *const c_void);
+                if !ptr.is_null() && len > 0 {
+                    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+                    if let Some((w, h, bgra)) = crate::host_bridges::decode_image_bytes(bytes) {
+                        let cg = darwin_gui::coregraphics::cg_image_create_from_bgra(w, h, &bgra);
+                        if !cg.is_null() {
+                            NSIMAGE_CGIMAGES.lock().insert(self_obj as usize, cg as usize);
+                            IMAGE_SIZES.lock().insert(
+                                self_obj as usize,
+                                darwin_gui::coregraphics::CGSize { width: w as f64, height: h as f64 },
+                            );
+                        }
+                    }
+                }
+            }
+            self_obj
+        }
+        "initWithContentsOfFile:" => {
+            if let Some(path) = cf::read_cf_string(a1 as *const c_void) {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Some((w, h, bgra)) = crate::host_bridges::decode_image_bytes(&bytes) {
+                        let cg = darwin_gui::coregraphics::cg_image_create_from_bgra(w, h, &bgra);
+                        if !cg.is_null() {
+                            NSIMAGE_CGIMAGES.lock().insert(self_obj as usize, cg as usize);
+                            IMAGE_SIZES.lock().insert(
+                                self_obj as usize,
+                                darwin_gui::coregraphics::CGSize { width: w as f64, height: h as f64 },
+                            );
+                        }
+                    }
+                }
+            }
+            self_obj
+        }
+        "CGImageForProposedRect:context:hints:" => {
+            NSIMAGE_CGIMAGES.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0) as *mut c_void
+        }
+        // --- Tier 3: NSTabView tab switching ---
+        "addTabViewItem:" => {
+            if !a1.is_null() {
+                let mut g = TAB_VIEW_ITEMS.lock();
+                let items = g.entry(self_obj as usize).or_default();
+                if !items.contains(&(a1 as usize)) {
+                    items.push(a1 as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "tabViewItems" => {
+            let items = TAB_VIEW_ITEMS.lock().get(&(self_obj as usize)).cloned()
+                .unwrap_or_default();
+            let ptrs: Vec<*const c_void> = items.into_iter().map(|p| p as *const c_void).collect();
+            cf::cf_array_create(core::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, core::ptr::null())
+        }
+        "numberOfTabViewItems" => {
+            let n = TAB_VIEW_ITEMS.lock().get(&(self_obj as usize)).map(|v| v.len())
+                .unwrap_or(0);
+            n as *mut c_void
+        }
+        "selectTabViewItemAtIndex:" => {
+            let idx = a1 as usize;
+            TAB_VIEW_SELECTED.lock().insert(self_obj as usize, idx);
+            core::ptr::null_mut()
+        }
+        "selectTabViewItem:" => {
+            let idx = TAB_VIEW_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.iter().position(|&p| p == a1 as usize))
+                .unwrap_or(0);
+            TAB_VIEW_SELECTED.lock().insert(self_obj as usize, idx);
+            core::ptr::null_mut()
+        }
+        "selectedTabViewItem" => {
+            let idx = TAB_VIEW_SELECTED.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0);
+            TAB_VIEW_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.get(idx).copied())
+                .unwrap_or(0) as *mut c_void
+        }
+        "indexOfTabViewItem:" => {
+            let idx = TAB_VIEW_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.iter().position(|&p| p == a1 as usize))
+                .map(|i| i as isize)
+                .unwrap_or(isize::MAX);
+            idx as *mut c_void
+        }
+        // --- Opt-in Metal -> Vulkan MTLDevice & MTLTextureDescriptor methods ---
+        "newCommandQueue"
+        | "newBufferWithLength:options:"
+        | "newTextureWithDescriptor:"
+        | "newTextureWithDescriptor:iosurface:plane:"
+        | "texture2DDescriptorWithPixelFormat:width:height:mipmapped:"
+        | "newDefaultLibrary" => {
+            objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
+        }
+        "supportsFamily:" => 1usize as *mut c_void,
+        "loadRequest:" => core::ptr::null_mut(),
+        "loadHTMLString:baseURL:" => {
+            if let Some(html) = cf::read_cf_string(a1 as *const c_void) {
+                WK_WEBVIEW_HTML.lock().insert(self_obj as usize, html);
+            }
+            core::ptr::null_mut()
+        }
+        "evaluateJavaScript:completionHandler:" => {
+            if a2 != 0 && is_valid_ptr(a2) {
+                let invoke = unsafe { *((a2 + 16) as *const usize) };
+                if invoke != 0 {
+                    let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) = unsafe { core::mem::transmute(invoke) };
+                    f(a2 as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut());
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "lock" | "unlock" => core::ptr::null_mut(),
+        "tryLock" => 1usize as *mut c_void,
+        "makeObjectsPerformSelector:" | "makeObjectsPerformSelector:withObject:" => {
+            let has_arg = sname == "makeObjectsPerformSelector:withObject:";
+            let target_sel = a1 as *const c_char;
+            if !self_obj.is_null() && !target_sel.is_null() {
+                let mut items: Vec<*mut c_void> = Vec::new();
+                let set_items = MUTABLE_SETS.lock().get(&(self_obj as usize)).cloned();
+                if let Some(s) = set_items {
+                    items = s.into_iter().map(|p| p as *mut c_void).collect();
+                } else if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                    let n = cf::cf_array_get_count(self_obj).max(0);
+                    for i in 0..n {
+                        items.push(cf::cf_array_get_value_at_index(self_obj, i) as *mut c_void);
+                    }
+                }
+                for item in items {
+                    if !item.is_null() {
+                        if has_arg {
+                            let _ = msg_send1(item, target_sel, a2 as *mut c_void);
+                        } else {
+                            let _ = msg_send0(item, unsafe { CStr::from_ptr(target_sel) });
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "archivedDataWithRootObject:" | "archivedDataWithRootObject:requiringSecureCoding:error:" => {
+            if sname == "archivedDataWithRootObject:requiringSecureCoding:error:" && a3 != 0 {
+                unsafe { *(a3 as *mut *mut c_void) = core::ptr::null_mut(); }
+            }
+            let archiver = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            ACTIVE_ARCHIVERS.lock()
+                .insert(
+                    archiver as usize,
+                    ActiveArchiver {
+                        nodes: Vec::new(),
+                        stack: Vec::new(),
+                        seen: HashMap::new(),
+                    },
+                );
+            let root = keyed_archiver_encode_node(archiver as usize, a1);
+            let st = ACTIVE_ARCHIVERS.lock().remove(&(archiver as usize));
+            if let Some(st) = st {
+                let aid = NEXT_ARCHIVE_ID.fetch_add(1, Ordering::Relaxed);
+                KEYED_ARCHIVES.lock()
+                    .insert(aid, KeyedArchive { root, nodes: st.nodes });
+                let mut payload = [0u8; 16];
+                payload[0..8].copy_from_slice(KEYED_ARCHIVE_MAGIC);
+                payload[8..16].copy_from_slice(&aid.to_le_bytes());
+                cf::cf_data_create(core::ptr::null(), payload.as_ptr(), payload.len() as isize)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "unarchivedObjectOfClass:fromData:error:"
+        | "unarchivedObjectOfClasses:fromData:error:"
+        | "unarchiveObjectWithData:" => {
+            let (data_ptr, err_out) = if sname == "unarchiveObjectWithData:" {
+                (a1, 0usize)
+            } else {
+                (a2 as *mut c_void, a3)
+            };
+            if err_out != 0 {
+                unsafe { *(err_out as *mut *mut c_void) = core::ptr::null_mut(); }
+            }
+            if data_ptr.is_null() {
+                return core::ptr::null_mut();
+            }
+            let len = cf::cf_data_get_length(data_ptr);
+            if len != 16 {
+                return core::ptr::null_mut();
+            }
+            let p = cf::cf_data_get_byte_ptr(data_ptr);
+            if p.is_null() {
+                return core::ptr::null_mut();
+            }
+            let bytes = unsafe { core::slice::from_raw_parts(p, 16) };
+            if &bytes[0..8] != KEYED_ARCHIVE_MAGIC {
+                return core::ptr::null_mut();
+            }
+            let aid = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let archive = KEYED_ARCHIVES.lock().get(&aid).cloned();
+            let Some(archive) = archive else {
+                return core::ptr::null_mut();
+            };
+            let root = archive.root;
+            let unarchiver = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            ACTIVE_UNARCHIVERS.lock()
+                .insert(
+                    unarchiver as usize,
+                    ActiveUnarchiver {
+                        archive,
+                        stack: Vec::new(),
+                        decoded: HashMap::new(),
+                    },
+                );
+            let obj = keyed_unarchiver_decode_node(unarchiver as usize, root);
+            ACTIVE_UNARCHIVERS.lock().remove(&(unarchiver as usize));
+            obj
+        }
+        "allowsKeyedCoding" | "requiresSecureCoding" => 1usize as *mut c_void,
+        "encodeObject:forKey:" | "encodeConditionalObject:forKey:" => {
+            let nid = keyed_archiver_encode_node(self_obj as usize, a1);
+            keyed_archiver_set_field(self_obj as usize, a2 as *mut c_void, ArchivedVal::Obj(nid));
+            core::ptr::null_mut()
+        }
+        "encodeBool:forKey:" => {
+            keyed_archiver_set_field(
+                self_obj as usize,
+                a2 as *mut c_void,
+                ArchivedVal::Bool((a1 as usize & 0xff) != 0),
+            );
+            core::ptr::null_mut()
+        }
+        "encodeInteger:forKey:" | "encodeInt:forKey:" | "encodeInt32:forKey:" | "encodeInt64:forKey:" => {
+            keyed_archiver_set_field(
+                self_obj as usize,
+                a2 as *mut c_void,
+                ArchivedVal::Int(a1 as isize as i64),
+            );
+            core::ptr::null_mut()
+        }
+        "encodeDouble:forKey:" => {
+            // System V AMD64: double is in xmm0, key (NSString*) is in rdx (a1).
+            keyed_archiver_set_field(self_obj as usize, a1, ArchivedVal::Double(xmm0));
+            core::ptr::null_mut()
+        }
+        "encodeFloat:forKey:" => {
+            let f = f32::from_bits(xmm0.to_bits() as u32) as f64;
+            keyed_archiver_set_field(self_obj as usize, a1, ArchivedVal::Double(f));
+            core::ptr::null_mut()
+        }
+        "encodeBytes:length:forKey:" => {
+            let bytes = if !a1.is_null() && a2 > 0 {
+                unsafe { core::slice::from_raw_parts(a1 as *const u8, a2).to_vec() }
+            } else {
+                Vec::new()
+            };
+            keyed_archiver_set_field(self_obj as usize, a3 as *mut c_void, ArchivedVal::Bytes(bytes));
+            core::ptr::null_mut()
+        }
+        "containsValueForKey:" => {
+            let has = keyed_unarchiver_get_field(self_obj as usize, a1).is_some();
+            (if has { 1usize } else { 0usize }) as *mut c_void
+        }
+        "decodeObjectForKey:" | "decodeObjectOfClass:forKey:" | "decodeObjectOfClasses:forKey:" => {
+            let key = if sname == "decodeObjectForKey:" { a1 } else { a2 as *mut c_void };
+            match keyed_unarchiver_get_field(self_obj as usize, key) {
+                Some(ArchivedVal::Obj(nid)) => keyed_unarchiver_decode_node(self_obj as usize, nid),
+                _ => core::ptr::null_mut(),
+            }
+        }
+        "decodeBoolForKey:" => {
+            let b = match keyed_unarchiver_get_field(self_obj as usize, a1) {
+                Some(ArchivedVal::Bool(b)) => b,
+                Some(ArchivedVal::Int(i)) => i != 0,
+                _ => false,
+            };
+            (if b { 1usize } else { 0usize }) as *mut c_void
+        }
+        "decodeIntegerForKey:" | "decodeIntForKey:" | "decodeInt32ForKey:" | "decodeInt64ForKey:" => {
+            let i = match keyed_unarchiver_get_field(self_obj as usize, a1) {
+                Some(ArchivedVal::Int(i)) => i,
+                Some(ArchivedVal::Bool(b)) => if b { 1 } else { 0 },
+                Some(ArchivedVal::Double(d)) => d as i64,
+                _ => 0,
+            };
+            (i as isize as usize) as *mut c_void
+        }
+        "decodeBytesForKey:returnedLength:" => {
+            if let Some(ArchivedVal::Bytes(bytes)) = keyed_unarchiver_get_field(self_obj as usize, a1) {
+                if a2 != 0 {
+                    unsafe { *(a2 as *mut usize) = bytes.len(); }
+                }
+                if bytes.is_empty() {
+                    return core::ptr::null_mut();
+                }
+                let data = cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+                cf::cf_data_get_byte_ptr(data) as *mut c_void
+            } else {
+                if a2 != 0 {
+                    unsafe { *(a2 as *mut usize) = 0; }
+                }
+                core::ptr::null_mut()
+            }
+        }
+        "initRequiringSecureCoding:" => {
+            if !self_obj.is_null() {
+                ACTIVE_ARCHIVERS.lock()
+                    .insert(
+                        self_obj as usize,
+                        ActiveArchiver {
+                            nodes: vec![ArchivedNode::Custom {
+                                class_ptr: 0,
+                                fields: HashMap::new(),
+                            }],
+                            stack: vec![0],
+                            seen: HashMap::new(),
+                        },
+                    );
+            }
+            self_obj
+        }
+        _ => {
+            *handled = false;
+            core::ptr::null_mut()
+        }
+    }
+}
+
+pub(super) const SELECTORS: &[&str] = &[
+    "addObserver:forKeyPath:options:context:",
+    "removeObserver:forKeyPath:",
+    "removeObserver:forKeyPath:context:",
+    "willChangeValueForKey:",
+    "didChangeValueForKey:",
+    "valueForKeyPath:",
+    "setValue:forKey:",
+    "setValue:forKeyPath:",
+    "predicateWithBlock:",
+    "evaluateWithObject:",
+    "filteredArrayUsingPredicate:",
+    "conformsToProtocol:",
+    "methodForSelector:",
+    "beginUndoGrouping",
+    "endUndoGrouping",
+    "groupingLevel",
+    "setGroupsByEvent:",
+    "groupsByEvent",
+    "setActionName:",
+    "undoActionName",
+    "registerUndoWithTarget:selector:object:",
+    "canUndo",
+    "canRedo",
+    "undo",
+    "redo",
+    "removeAllActions",
+    "removeAllActionsWithTarget:",
+    "stringFromDate:",
+    "bundleWithIdentifier:",
+    "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:",
+    "activateConstraints:",
+    "deactivateConstraints:",
+    "setActive:",
+    "setBackgroundColor:",
+    "setBorderColor:",
+    "setCornerRadius:",
+    "setBorderWidth:",
+    "setOpacity:",
+    "addSublayer:",
+    "begin",
+    "commit",
+    "setNeedsLayout",
+    "setNeedsLayout:",
+    "setNeedsUpdateConstraints:",
+    "translatesAutoresizingMaskIntoConstraints",
+    "setTranslatesAutoresizingMaskIntoConstraints:",
+    "autoresizingMask",
+    "setAutoresizingMask:",
+    "autoresizesSubviews",
+    "setAutoresizesSubviews:",
+    "setConstant:",
+    "addConstraint:",
+    "addConstraints:",
+    "removeConstraint:",
+    "removeConstraints:",
+    "constraints",
+    "leadingAnchor",
+    "trailingAnchor",
+    "leftAnchor",
+    "rightAnchor",
+    "topAnchor",
+    "bottomAnchor",
+    "widthAnchor",
+    "heightAnchor",
+    "centerXAnchor",
+    "centerYAnchor",
+    "constraintEqualToAnchor:",
+    "constraintEqualToAnchor:constant:",
+    "constraintEqualToAnchor:multiplier:",
+    "constraintEqualToAnchor:multiplier:constant:",
+    "constraintGreaterThanOrEqualToAnchor:",
+    "constraintGreaterThanOrEqualToAnchor:constant:",
+    "constraintLessThanOrEqualToAnchor:",
+    "constraintLessThanOrEqualToAnchor:constant:",
+    "constraintEqualToConstant:",
+    "constraintGreaterThanOrEqualToConstant:",
+    "constraintLessThanOrEqualToConstant:",
+    "isVertical",
+    "adjustSubviews",
+    "sharedSession",
+    "sessionWithConfiguration:",
+    "dataTaskWithURL:completionHandler:",
+    "dataTaskWithRequest:completionHandler:",
+    "resume",
+    "initWithData:",
+    "initWithContentsOfFile:",
+    "CGImageForProposedRect:context:hints:",
+    "addTabViewItem:",
+    "tabViewItems",
+    "numberOfTabViewItems",
+    "selectTabViewItemAtIndex:",
+    "selectTabViewItem:",
+    "selectedTabViewItem",
+    "indexOfTabViewItem:",
+    "newCommandQueue",
+    "newBufferWithLength:options:",
+    "newTextureWithDescriptor:",
+    "newTextureWithDescriptor:iosurface:plane:",
+    "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+    "newDefaultLibrary",
+    "supportsFamily:",
+    "loadRequest:",
+    "loadHTMLString:baseURL:",
+    "evaluateJavaScript:completionHandler:",
+    "lock",
+    "unlock",
+    "tryLock",
+    "makeObjectsPerformSelector:",
+    "makeObjectsPerformSelector:withObject:",
+    "archivedDataWithRootObject:",
+    "archivedDataWithRootObject:requiringSecureCoding:error:",
+    "unarchivedObjectOfClass:fromData:error:",
+    "unarchivedObjectOfClasses:fromData:error:",
+    "unarchiveObjectWithData:",
+    "allowsKeyedCoding",
+    "requiresSecureCoding",
+    "encodeObject:forKey:",
+    "encodeConditionalObject:forKey:",
+    "encodeBool:forKey:",
+    "encodeInteger:forKey:",
+    "encodeInt:forKey:",
+    "encodeInt32:forKey:",
+    "encodeInt64:forKey:",
+    "encodeDouble:forKey:",
+    "encodeFloat:forKey:",
+    "encodeBytes:length:forKey:",
+    "containsValueForKey:",
+    "decodeObjectForKey:",
+    "decodeObjectOfClass:forKey:",
+    "decodeObjectOfClasses:forKey:",
+    "decodeBoolForKey:",
+    "decodeIntegerForKey:",
+    "decodeIntForKey:",
+    "decodeInt32ForKey:",
+    "decodeInt64ForKey:",
+    "decodeBytesForKey:returnedLength:",
+    "initRequiringSecureCoding:",
+];

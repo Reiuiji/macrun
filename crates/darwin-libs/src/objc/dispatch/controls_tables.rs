@@ -1,0 +1,1089 @@
+use crate::objc::*;
+use super::MsgArgs;
+
+#[allow(unused_variables)]
+pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
+    let MsgArgs {
+        self_obj,
+        sel,
+        sname,
+        a1,
+        a2,
+        a3,
+        a4,
+        xmm0,
+        xmm1,
+        xmm2,
+        xmm3,
+        stack_rect,
+    } = *args;
+    match sname {
+        "setTitle:" => {
+            let title = cf::read_cf_string(a1).unwrap_or_default();
+            if is_ns_menu(self_obj) {
+                menubar::set_menu_title(self_obj as usize, &title);
+            } else if is_ns_menu_item(self_obj) {
+                menubar::set_item_title(self_obj as usize, &title);
+            } else if let Some(wid) = win_id_for_window(self_obj as usize) {
+                darwin_gui::x11_backend::set_window_title(wid, &title);
+            } else {
+                {
+                    let mut guard = NIB_VIEW_META.lock();
+                    let map = &mut *guard;
+                    let meta = map.entry(self_obj as usize).or_insert_with(|| NibViewMeta {
+                        kind: crate::nib::NibViewKind::Button,
+                        class_name: "NSButton".to_string(),
+                        title: String::new(),
+                        image_name: String::new(),
+                        bordered: true,
+                        is_default: false,
+                        is_vertical: false,
+                        segments: Vec::new(),
+                        columns: Vec::new(),
+                        font_size: 0.0,
+                        alignment: 4,
+                        action: 0,
+                        target: 0,
+                    });
+                    meta.title = title;
+                }
+                if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied()
+                {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setImage:" => {
+            let img_name = NSIMAGE_NAMES.lock().get(&(a1 as usize)).cloned()
+                .unwrap_or_default();
+            if !img_name.is_empty() && !self_obj.is_null() && !is_ns_menu_item(self_obj) {
+                let mut guard = NIB_VIEW_META.lock();
+                let map = &mut *guard;
+                let meta = map.entry(self_obj as usize).or_insert_with(|| NibViewMeta {
+                    kind: crate::nib::NibViewKind::Button,
+                    class_name: "NSButton".to_string(),
+                    title: String::new(),
+                    image_name: String::new(),
+                    bordered: true,
+                    is_default: false,
+                    is_vertical: false,
+                    segments: Vec::new(),
+                    columns: Vec::new(),
+                    font_size: 0.0,
+                    alignment: 4,
+                    action: 0,
+                    target: 0,
+                });
+                meta.image_name = img_name;
+                if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied()
+                {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setToolTip:" | "setAccessibilityLabel:" => {
+            if let Some(tip) = cf::read_cf_string(a1) {
+                if !tip.is_empty() && !self_obj.is_null() {
+                    VIEW_TOOLTIPS.lock()
+                        .insert(self_obj as usize, tip.clone());
+                    let mut guard = NIB_VIEW_META.lock();
+                    let map = &mut *guard;
+                    let meta = map.entry(self_obj as usize).or_insert_with(|| NibViewMeta {
+                        kind: crate::nib::NibViewKind::Button,
+                        class_name: "NSButton".to_string(),
+                        title: String::new(),
+                        image_name: String::new(),
+                        bordered: true,
+                        is_default: false,
+                        is_vertical: false,
+                        segments: Vec::new(),
+                        columns: Vec::new(),
+                        font_size: 0.0,
+                        alignment: 4,
+                        action: 0,
+                        target: 0,
+                    });
+                    if meta.title.is_empty() {
+                        meta.title = tip;
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "toolTip" | "accessibilityLabel" => {
+            if let Some(tip) = VIEW_TOOLTIPS.lock().get(&(self_obj as usize)).cloned()
+            {
+                cf::create_cf_string_from_str(&tip)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "stringValue" => {
+            if let Some(t) = NIB_VIEW_META.lock().get(&(self_obj as usize)).map(|md| md.title.clone())
+            {
+                cf::create_cf_string_from_str(&t)
+            } else if let Some(s) = ATTRIBUTED_STRINGS.lock().get(&(self_obj as usize)).cloned()
+            {
+                cf::create_cf_string_from_str(&s)
+            } else if let Some(s) = cf::read_cf_string(self_obj) {
+                cf::create_cf_string_from_str(&s)
+            } else {
+                let mut n: i64 = 0;
+                if cf::cf_number_get_value(self_obj, 4, (&raw mut n) as *mut c_void) != 0 {
+                    cf::create_cf_string_from_str(&n.to_string())
+                } else {
+                    let mut d: f64 = 0.0;
+                    if cf::cf_number_get_value(self_obj, 13, (&raw mut d) as *mut c_void) != 0 {
+                        cf::create_cf_string_from_str(&format!("{d}"))
+                    } else {
+                        cf::create_cf_string_from_str("")
+                    }
+                }
+            }
+        }
+        "cell" => {
+            let ctrl = self_obj as usize;
+            let is_ctrl = NIB_VIEW_META.with(|m| m.contains_key(&ctrl));
+            if !is_ctrl {
+                core::ptr::null_mut()
+            } else {
+                let existing = CONTROL_CELLS.lock().get(&ctrl).copied();
+                if let Some(cptr) = existing {
+                    cptr as *mut c_void
+                } else {
+                    let cptr = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void) as usize;
+                    CONTROL_CELLS.lock()
+                        .insert(ctrl, cptr);
+                    CELL_TO_CONTROL.lock()
+                        .insert(cptr, ctrl);
+                    cptr as *mut c_void
+                }
+            }
+        }
+        "controlView" => {
+            let owner = CELL_TO_CONTROL.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0);
+            owner as *mut c_void
+        }
+        "setStringValue:" | "setPlaceholderString:" | "setPlaceholderAttributedString:" | "setAttributedStringValue:" | "setObjectValue:" => {
+            let sname_cur = sel_str(sel);
+            let target_key = CELL_TO_CONTROL.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(self_obj as usize);
+            let is_placeholder_sel = sname_cur == "setPlaceholderString:" || sname_cur == "setPlaceholderAttributedString:";
+            let val = if sname_cur == "setAttributedStringValue:" || sname_cur == "setPlaceholderAttributedString:" {
+                ATTRIBUTED_STRINGS.lock().get(&(a1 as usize)).cloned()
+                    .or_else(|| cf::read_cf_string(a1))
+                    .unwrap_or_default()
+            } else {
+                cf::read_cf_string(a1).unwrap_or_else(|| {
+                    ATTRIBUTED_STRINGS.lock().get(&(a1 as usize)).cloned()
+                        .or_else(|| read_ns_number_f64(a1).map(|v| {
+                            if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
+                        }))
+                        .unwrap_or_default()
+                })
+            };
+            let val = val.trim_end_matches('\0').to_string();
+
+            if is_placeholder_sel {
+                let mut ph = TEXT_PLACEHOLDERS.lock();
+                let map = &mut *ph;
+                if val.is_empty() {
+                    map.remove(&target_key);
+                } else {
+                    map.insert(target_key, val.clone());
+                }
+            }
+            {
+                let mut guard = NIB_VIEW_META.lock();
+                let map = &mut *guard;
+                let meta = map.entry(target_key).or_insert_with(|| NibViewMeta {
+                    kind: crate::nib::NibViewKind::Label,
+                    class_name: "NSTextField".to_string(),
+                    title: String::new(),
+                    image_name: String::new(),
+                    bordered: false,
+                    is_default: false,
+                    is_vertical: false,
+                    segments: Vec::new(),
+                    columns: Vec::new(),
+                    font_size: 0.0,
+                    alignment: 4,
+                    action: 0,
+                    target: 0,
+                });
+                if is_placeholder_sel {
+                    if meta.kind != crate::nib::NibViewKind::TextField
+                        && meta.kind != crate::nib::NibViewKind::TextView
+                        && meta.title.is_empty()
+                        && !val.is_empty()
+                    {
+                        meta.title = val;
+                    }
+                } else if !val.is_empty() || sname_cur == "setStringValue:" {
+                    meta.title = val;
+                }
+            }
+            if let Some(win) = VIEW_TO_WINDOW.lock().get(&target_key).copied()
+            {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "title" => {
+            if is_ns_menu(self_obj) {
+                let t = menubar::menu_title(self_obj as usize);
+                cf::create_cf_string_from_str(&t)
+            } else if is_ns_menu_item(self_obj) {
+                let t = menubar::item_title(self_obj as usize);
+                cf::create_cf_string_from_str(&t)
+            } else {
+                empty_cf_string()
+            }
+        }
+        "setContentView:" => {
+            let old_cv = WINDOW_VIEWS.lock()
+                .insert(self_obj as usize, a1 as usize);
+            if let Some(prev) = old_cv {
+                if prev != 0 && prev != a1 as usize {
+                    detach_subtree_from_window(prev);
+                }
+            }
+            if !a1.is_null() {
+                let win_frame_opt = WINDOW_FRAMES.lock().get(&(self_obj as usize)).copied();
+                if let Some(wf) = win_frame_opt {
+                    WINDOW_FRAMES.lock()
+                        .insert(
+                            a1 as usize,
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                                size: wf.size,
+                            },
+                        );
+                }
+                attach_subtree_to_window(a1 as usize, self_obj as usize);
+            }
+            let vis = WINDOW_VISIBLE.lock().get(&(self_obj as usize)).copied()
+                == Some(true);
+            if vis {
+                mark_window_dirty(self_obj as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "setDataSource:" => {
+            TABLE_DATASOURCES.lock()
+                .insert(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "dataSource" => TABLE_DATASOURCES.lock().get(&(self_obj as usize)).copied()
+            .unwrap_or(0) as *mut c_void,
+        "setIdentifier:" => {
+            if let Some(id) = cf::read_cf_string(a1) {
+                VIEW_IDENTIFIERS.lock()
+                    .insert(self_obj as usize, id);
+            }
+            core::ptr::null_mut()
+        }
+        "identifier" => {
+            if let Some(id) = VIEW_IDENTIFIERS.lock().get(&(self_obj as usize)).cloned()
+            {
+                cf::create_cf_string_from_str(&id)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "setTextField:" => {
+            CELL_TEXT_FIELDS.lock()
+                .insert(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "textField" | "bigLabel" | "nameField" => CELL_TEXT_FIELDS.lock().get(&(self_obj as usize)).copied()
+            .unwrap_or(0) as *mut c_void,
+        "addItemWithTitle:" => {
+            let title = cf::read_cf_string(a1).unwrap_or_default();
+            let mut g = POPUP_ITEMS.lock();
+            let list = g.entry(self_obj as usize).or_default();
+            let first = list.is_empty();
+            list.push((title.clone(), list.len() as isize));
+            drop(g);
+            if first && !title.is_empty() {
+                POPUP_SELECTED.lock().insert(self_obj as usize, 0);
+                if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
+                    m.title = title;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "addItemsWithTitles:" => {
+            if !a1.is_null() {
+                let n = cf::cf_array_get_count(a1).max(0);
+                let sel_add = sel_register_name(c"addItemWithTitle:".as_ptr());
+                for i in 0..n {
+                    let v = cf::cf_array_get_value_at_index(a1, i) as *mut c_void;
+                    let _ = msg_send1(self_obj, sel_add, v);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "selectItemAtIndex:" => {
+            let idx = a1 as usize;
+            let title = POPUP_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.get(idx))
+                .map(|(t, _)| t.clone())
+                .or_else(|| {
+                    let mp = VIEW_MENUS.lock().get(&(self_obj as usize)).copied()?;
+                    let items = menubar::menu_items(mp);
+                    items.get(idx).map(|&ip| menubar::item_title(ip))
+                });
+            if let Some(t) = title {
+                POPUP_SELECTED.lock().insert(self_obj as usize, idx);
+                if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
+                    m.title = t;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "selectItem:" => {
+            if !a1.is_null() {
+                let want_ptr = a1 as usize;
+                let t = menubar::item_title(want_ptr);
+                if let Some(mp) = VIEW_MENUS.lock().get(&(self_obj as usize)).copied() {
+                    let items = menubar::menu_items(mp);
+                    if let Some(idx) = items.iter().position(|&ip| ip == want_ptr) {
+                        POPUP_SELECTED.lock().insert(self_obj as usize, idx);
+                    }
+                }
+                if !t.is_empty() {
+                    if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
+                        m.title = t;
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "selectItemWithRepresentedObject:" => {
+            let idx_sel = sel_register_name(c"indexOfItemWithRepresentedObject:".as_ptr());
+            let idx = msg_send1(self_obj, idx_sel, a1) as isize;
+            if idx >= 0 {
+                let sel_at = sel_register_name(c"selectItemAtIndex:".as_ptr());
+                let _ = msg_send1(self_obj, sel_at, idx as *mut c_void);
+            }
+            core::ptr::null_mut()
+        }
+        "selectItemWithTitle:" => {
+            let want = cf::read_cf_string(a1).unwrap_or_default();
+            let found = POPUP_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.iter().position(|(t, _)| t == &want));
+            if let Some(idx) = found {
+                POPUP_SELECTED.lock().insert(self_obj as usize, idx);
+                if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
+                    m.title = want;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "selectItemWithTag:" => {
+            let want = a1 as isize;
+            let found = POPUP_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.iter().enumerate().find(|(_, (_, tag))| *tag == want).map(|(i, (t, _))| (i, t.clone())));
+            if let Some((idx, t)) = found {
+                POPUP_SELECTED.lock().insert(self_obj as usize, idx);
+                if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
+                    m.title = t;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "indexOfSelectedItem" => {
+            POPUP_SELECTED.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0) as *mut c_void
+        }
+        "selectedItem" => {
+            let idx = POPUP_SELECTED.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0);
+            let mp = VIEW_MENUS.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0);
+            if mp != 0 {
+                let items = menubar::menu_items(mp);
+                items.get(idx).or_else(|| items.first()).copied().unwrap_or(0) as *mut c_void
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "rowForView:" => {
+            let view_ptr = a1 as usize;
+            let row = VIEW_TABLE_ROW.lock().get(&view_ptr).copied()
+                .or_else(|| {
+                    TABLE_CLICKED_ROW.lock().get(&(self_obj as usize)).copied()
+                })
+                .or_else(|| {
+                    TABLE_SELECTED_ROW.lock().get(&(self_obj as usize)).copied()
+                })
+                .unwrap_or(-1);
+            (row as usize) as *mut c_void
+        }
+        "titleOfSelectedItem" => {
+            let idx = POPUP_SELECTED.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(0);
+            let t = POPUP_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.get(idx))
+                .map(|(t, _)| t.clone())
+                .unwrap_or_default();
+            cf::create_cf_string_from_str(&t)
+        }
+        "smallLabel" => CELL_SMALL_LABELS.lock().get(&(self_obj as usize)).copied()
+            .unwrap_or(0) as *mut c_void,
+        "setImageView:" => {
+            CELL_IMAGE_VIEWS.lock()
+                .insert(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "imageView" => CELL_IMAGE_VIEWS.lock().get(&(self_obj as usize)).copied()
+            .unwrap_or(0) as *mut c_void,
+        "numberOfRows" => TABLE_ROW_COUNT.lock().get(&(self_obj as usize)).copied()
+            .unwrap_or(0) as *mut c_void,
+        "clickedRow" => {
+            let r = TABLE_CLICKED_ROW.lock().get(&(self_obj as usize)).copied()
+                .or_else(|| {
+                    TABLE_SELECTED_ROW.lock().get(&(self_obj as usize)).copied()
+                })
+                .unwrap_or(-1);
+            r as *mut c_void
+        }
+        "selectedRow" => {
+            let r = TABLE_SELECTED_ROW.lock().get(&(self_obj as usize)).copied()
+                .unwrap_or(-1);
+            (r as usize) as *mut c_void
+        }
+        "selectedRowIndexes" => {
+            let existing = TABLE_SELECTED_INDEX_SETS.lock().get(&(self_obj as usize)).copied();
+            if let Some(iset) = existing {
+                iset as *mut c_void
+            } else {
+                let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                let sel_row = TABLE_SELECTED_ROW.lock().get(&(self_obj as usize)).copied()
+                    .unwrap_or(-1);
+                let vals = if sel_row >= 0 { vec![sel_row as usize] } else { Vec::new() };
+                INDEX_SETS.lock()
+                    .insert(obj as usize, vals);
+                obj
+            }
+        }
+        "selectRowIndexes:byExtendingSelection:" => {
+            let extend = (a2 & 0xff) != 0;
+            let new_vals = INDEX_SETS.lock().get(&(a1 as usize)).cloned()
+                .unwrap_or_default();
+            let merged: Vec<usize> = if extend {
+                let prev_iset = TABLE_SELECTED_INDEX_SETS.lock().get(&(self_obj as usize)).copied();
+                let mut cur = prev_iset
+                    .and_then(|p| INDEX_SETS.lock().get(&p).cloned())
+                    .unwrap_or_default();
+                for v in new_vals {
+                    if let Err(pos) = cur.binary_search(&v) {
+                        cur.insert(pos, v);
+                    }
+                }
+                cur
+            } else {
+                new_vals
+            };
+            let first_row: isize = merged.first().map(|&r| r as isize).unwrap_or(-1);
+            TABLE_SELECTED_ROW.lock()
+                .insert(self_obj as usize, first_row);
+            let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            INDEX_SETS.lock()
+                .insert(iset as usize, merged);
+            TABLE_SELECTED_INDEX_SETS.lock()
+                .insert(self_obj as usize, iset as usize);
+            let depth = SELECT_ROW_DEPTH.with(|d| d.get());
+            if depth < 3 {
+                SELECT_ROW_DEPTH.with(|d| d.set(depth + 1));
+                let is_outline = OUTLINE_ROW_ITEMS.with(|m| m.contains_key(&(self_obj as usize)))
+                    || NIB_VIEW_META.lock().get(&(self_obj as usize))
+                        .is_some_and(|md| md.class_name.contains("OutlineView"));
+                notify_table_selection_changed(self_obj as usize, is_outline);
+                if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied()
+                {
+                    mark_window_dirty(win);
+                }
+                SELECT_ROW_DEPTH.with(|d| d.set(depth));
+            }
+            core::ptr::null_mut()
+        }
+        "itemAtRow:" => {
+            let row = a1 as usize;
+            OUTLINE_ROW_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.get(row).copied())
+                .unwrap_or(0) as *mut c_void
+        }
+        "rowForItem:" => {
+            let item = a1 as usize;
+            let idx = OUTLINE_ROW_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.iter().position(|&p| p == item))
+                .map(|i| i as isize)
+                .unwrap_or(-1);
+            idx as *mut c_void
+        }
+        // --- Xcode 27.2 AppKit NSOutlineView.h / NSTableView.h contract methods ---
+        "numberOfSelectedRows" => {
+            let tv = self_obj as usize;
+            let count = TABLE_SELECTED_INDEX_SETS.lock().get(&tv).copied()
+                .and_then(|iset| INDEX_SETS.lock().get(&iset).map(|v| v.len()))
+                .unwrap_or_else(|| {
+                    let sr = TABLE_SELECTED_ROW.lock().get(&tv).copied()
+                        .unwrap_or(-1);
+                    if sr >= 0 { 1 } else { 0 }
+                });
+            count as *mut c_void
+        }
+        "isRowSelected:" => {
+            let tv = self_obj as usize;
+            let row = a1 as usize;
+            let selected = TABLE_SELECTED_INDEX_SETS.lock().get(&tv).copied()
+                .and_then(|iset| INDEX_SETS.lock().get(&iset).map(|v| v.contains(&row)))
+                .unwrap_or_else(|| {
+                    TABLE_SELECTED_ROW.lock().get(&tv).copied()
+                        == Some(row as isize)
+                });
+            (if selected { 1usize } else { 0usize }) as *mut c_void
+        }
+        "deselectAll:" => {
+            let tv = self_obj as usize;
+            TABLE_SELECTED_ROW.lock().insert(tv, -1);
+            let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            INDEX_SETS.lock().insert(iset as usize, Vec::new());
+            TABLE_SELECTED_INDEX_SETS.lock().insert(tv, iset as usize);
+            if let Some(win) = VIEW_TO_WINDOW.lock().get(&tv).copied() {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "deselectRow:" => {
+            let tv = self_obj as usize;
+            let row = a1 as usize;
+            let prev_iset = TABLE_SELECTED_INDEX_SETS.lock().get(&tv).copied();
+            let mut cur = prev_iset
+                .and_then(|p| INDEX_SETS.lock().get(&p).cloned())
+                .unwrap_or_default();
+            cur.retain(|&r| r != row);
+            let first = cur.first().map(|&r| r as isize).unwrap_or(-1);
+            TABLE_SELECTED_ROW.lock().insert(tv, first);
+            let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            INDEX_SETS.lock().insert(iset as usize, cur);
+            TABLE_SELECTED_INDEX_SETS.lock().insert(tv, iset as usize);
+            if let Some(win) = VIEW_TO_WINDOW.lock().get(&tv).copied() {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "levelForItem:" | "levelForRow:" => 0usize as *mut c_void,
+        "parentForItem:" => core::ptr::null_mut(),
+        "childIndexForItem:" => {
+            let item = a1 as usize;
+            let idx = OUTLINE_ROW_ITEMS.lock().get(&(self_obj as usize))
+                .and_then(|v| v.iter().position(|&p| p == item))
+                .map(|i| i as isize)
+                .unwrap_or(-1);
+            idx as *mut c_void
+        }
+        "isItemExpanded:" => {
+            let tv = self_obj as usize;
+            let item = a1 as usize;
+            let exp = OUTLINE_EXPANDED_ITEMS.lock().get(&tv)
+                .is_some_and(|set| set.contains(&item));
+            (if exp { 1usize } else { 0usize }) as *mut c_void
+        }
+        "expandItem:" | "expandItem:expandChildren:" => {
+            let tv = self_obj as usize;
+            let item = a1 as usize;
+            if item != 0 {
+                OUTLINE_EXPANDED_ITEMS.lock()
+                    .entry(tv)
+                    .or_default()
+                    .insert(item);
+                post_ns_notification("NSOutlineViewItemDidExpandNotification", self_obj);
+                reload_outline_view_rows(tv);
+                if let Some(win) = VIEW_TO_WINDOW.lock().get(&tv).copied() {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "collapseItem:" | "collapseItem:collapseChildren:" => {
+            let tv = self_obj as usize;
+            let item = a1 as usize;
+            if item != 0 {
+                if let Some(set) = OUTLINE_EXPANDED_ITEMS.lock().get_mut(&tv) {
+                    set.remove(&item);
+                }
+                post_ns_notification("NSOutlineViewItemDidCollapseNotification", self_obj);
+                reload_outline_view_rows(tv);
+                if let Some(win) = VIEW_TO_WINDOW.lock().get(&tv).copied() {
+                    mark_window_dirty(win);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "numberOfColumns" => {
+            let n = NIB_VIEW_META.lock().get(&(self_obj as usize)).map(|md| md.columns.len())
+                .unwrap_or(0);
+            n.max(1) as *mut c_void
+        }
+        "tableColumns" => {
+            let existing: Option<Vec<*const c_void>> = TABLE_COLUMN_OBJS.lock().get(&(self_obj as usize))
+                .map(|v| v.iter().map(|(p, _, _, _)| *p as *const c_void).collect());
+            if let Some(cols) = existing {
+                cf::cf_array_create(core::ptr::null(), cols.as_ptr(), cols.len() as isize, core::ptr::null())
+            } else {
+                let n = NIB_VIEW_META.lock().get(&(self_obj as usize)).map(|md| md.columns.len())
+                    .unwrap_or(0);
+                let mut cols: Vec<*const c_void> = Vec::with_capacity(n);
+                for _ in 0..n {
+                    cols.push(objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void) as *const c_void);
+                }
+                cf::cf_array_create(core::ptr::null(), cols.as_ptr(), cols.len() as isize, core::ptr::null())
+            }
+        }
+        "columnWithIdentifier:" => {
+            let id = cf::read_cf_string(a1).unwrap_or_default();
+            let idx = TABLE_COLUMN_OBJS.lock().get(&(self_obj as usize))
+                .and_then(|v| {
+                    v.iter()
+                        .position(|(_, cid, title, _)| cid == &id || title.eq_ignore_ascii_case(&id))
+                })
+                .or_else(|| {
+                    NIB_VIEW_META.lock().get(&(self_obj as usize))
+                        .and_then(|md| md.columns.iter().position(|(t, _)| t.eq_ignore_ascii_case(&id)))
+                })
+                .map(|i| i as isize)
+                .unwrap_or(-1);
+            idx as *mut c_void
+        }
+        "rowViewAtRow:makeIfNecessary:" | "viewAtColumn:row:makeIfNecessary:" => {
+            objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void)
+        }
+        "beginUpdates" => core::ptr::null_mut(),
+        "endUpdates"
+        | "noteNumberOfRowsChanged"
+        | "reloadDataForRowIndexes:columnIndexes:"
+        | "insertRowsAtIndexes:withAnimation:"
+        | "removeRowsAtIndexes:withAnimation:"
+        | "moveRowAtIndex:toIndex:" => {
+            let tv = self_obj as usize;
+            if !reload_outline_view_rows(tv) {
+                let has_ds = TABLE_DATASOURCES.lock().get(&tv).copied()
+                    .unwrap_or(0) != 0;
+                if has_ds {
+                    let _ = msg_send0(self_obj, c"reloadData");
+                }
+            }
+            if let Some(win) = VIEW_TO_WINDOW.lock().get(&tv).copied() {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "reloadItem:" | "reloadItem:reloadChildren:" | "insertItemsAtIndexes:inParent:withAnimation:" | "removeItemsAtIndexes:inParent:withAnimation:" | "moveItemAtIndex:inParent:toIndex:inParent:" => {
+            let tv = self_obj as usize;
+            reload_outline_view_rows(tv);
+            if let Some(win) = VIEW_TO_WINDOW.lock().get(&tv).copied()
+            {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        "font" => (&raw const OBJC_CLASS_NSFONT) as *mut c_void,
+        "makeViewWithIdentifier:owner:" => {
+            let id = cf::read_cf_string(a1).unwrap_or_default();
+            let mapped_cls_name = if id == "AuditionOutputCellView" {
+                "AuditionCellView"
+            } else {
+                id.as_str()
+            };
+            let cell_cls = CString::new(mapped_cls_name)
+                .ok()
+                .map(|c| objc_look_up_class(c.as_ptr()) as *mut c_void)
+                .filter(|p| !p.is_null())
+                .unwrap_or_else(|| (&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+            let cell = objc_alloc(cell_cls);
+            if !cell.is_null() {
+                let tf = objc_alloc((&raw const OBJC_CLASS_NSTEXTFIELD) as *mut c_void);
+                if !tf.is_null() {
+                    NIB_VIEW_META.lock()
+                        .insert(
+                            tf as usize,
+                            NibViewMeta {
+                                kind: crate::nib::NibViewKind::Label,
+                                class_name: "NSTextField".to_string(),
+                                title: String::new(),
+                                image_name: String::new(),
+                                bordered: false,
+                                is_default: false,
+                                is_vertical: false,
+                                segments: Vec::new(),
+                                columns: Vec::new(),
+                                font_size: 0.0,
+                                alignment: 4,
+                                action: 0,
+                                target: 0,
+                            },
+                        );
+                    CELL_TEXT_FIELDS.lock()
+                        .insert(cell as usize, tf as usize);
+                }
+                let low_id = id.to_ascii_lowercase();
+                if low_id.contains("device") || low_id.contains("popup") || low_id.contains("auditionoutput") || low_id.contains("interface") || (low_id.contains("type") && low_id.contains("cell")) {
+                    let pop_cls = if low_id.contains("auditionoutput") {
+                        let c = objc_look_up_class(c"AuditionPopUpButton".as_ptr()) as *mut c_void;
+                        if !c.is_null() { c } else { (&raw const OBJC_CLASS_NSPOPUPBUTTON) as *mut c_void }
+                    } else {
+                        (&raw const OBJC_CLASS_NSPOPUPBUTTON) as *mut c_void
+                    };
+                    let pop = objc_alloc(pop_cls);
+                    if !pop.is_null() {
+                        let (pop_action, pop_target) = if low_id.contains("device") && a2 != 0 && is_valid_ptr(a2) {
+                            let spd = sel_register_name(c"setPatchDevice:".as_ptr());
+                            if resolve_macho_imp(a2 as *mut c_void, spd) != 0 {
+                                (spd as usize, a2)
+                            } else {
+                                (0, 0)
+                            }
+                        } else {
+                            (0, 0)
+                        };
+                        NIB_VIEW_META.lock()
+                            .insert(
+                                pop as usize,
+                                NibViewMeta {
+                                    kind: crate::nib::NibViewKind::Button,
+                                    class_name: if low_id.contains("auditionoutput") { "AuditionPopUpButton".to_string() } else { "NSPopUpButton".to_string() },
+                                    title: String::new(),
+                                    image_name: String::new(),
+                                    bordered: true,
+                                    is_default: false,
+                                    is_vertical: false,
+                                    segments: Vec::new(),
+                                    columns: Vec::new(),
+                                    font_size: 0.0,
+                                    alignment: 0,
+                                    action: pop_action,
+                                    target: pop_target,
+                                },
+                            );
+                        let pmenu = objc_alloc((&raw const OBJC_CLASS_NSMENU) as *mut c_void);
+                        if !pmenu.is_null() {
+                            menubar::register_menu(pmenu as usize, "");
+                            VIEW_MENUS.lock()
+                                .insert(pop as usize, pmenu as usize);
+                        }
+                        add_subview_impl(cell as usize, pop as usize, None);
+                        if low_id.contains("auditionoutput") {
+                            let _ = msg_send1(cell, sel_register_name(c"setAuditionOutputPopupButton:".as_ptr()), pop);
+                            if !tf.is_null() {
+                                let _ = msg_send1(cell, sel_register_name(c"setPopupLabel:".as_ptr()), tf);
+                            }
+                            let edit_b = objc_alloc((&raw const OBJC_CLASS_NSBUTTON) as *mut c_void);
+                            let mon_b = objc_alloc((&raw const OBJC_CLASS_NSBUTTON) as *mut c_void);
+                            if !edit_b.is_null() {
+                                let _ = msg_send1(cell, sel_register_name(c"setEditButton:".as_ptr()), edit_b);
+                            }
+                            if !mon_b.is_null() {
+                                let _ = msg_send1(cell, sel_register_name(c"setOpenMonitorsButton:".as_ptr()), mon_b);
+                            }
+                        }
+                    }
+                }
+                let sm = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+                if !sm.is_null() {
+                    CELL_SMALL_LABELS.lock()
+                        .insert(cell as usize, sm as usize);
+                }
+                if !id.is_empty() {
+                    VIEW_IDENTIFIERS.lock()
+                        .insert(cell as usize, id);
+                }
+            }
+            cell
+        }
+        "reloadData" => {
+            let tv = self_obj as usize;
+            let _ = reload_outline_view_rows(tv);
+            let ds = TABLE_DATASOURCES.lock().get(&tv).copied()
+                .unwrap_or(0);
+            let del = WINDOW_DELEGATES.lock().get(&tv).copied()
+                .filter(|&d| d != 0)
+                .unwrap_or(ds);
+            if ds != 0 {
+                let num_sel = sel_register_name(c"numberOfRowsInTableView:".as_ptr());
+                let num_imp = resolve_macho_imp(ds as *mut c_void, num_sel);
+                if num_imp != 0 {
+                    let nf: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> isize =
+                        unsafe { core::mem::transmute(num_imp) };
+                    let count = nf(ds as *mut c_void, num_sel, self_obj).clamp(0, 64) as usize;
+                    TABLE_ROW_COUNT.lock()
+                        .insert(tv, count);
+                    let mut rows_out = Vec::with_capacity(count);
+                    let mut cell_rows_out: Vec<Vec<String>> = Vec::with_capacity(count);
+                    let col_objs: Vec<usize> = TABLE_COLUMN_OBJS.lock().get(&tv)
+                        .map(|v| v.iter().map(|(p, _, _, _)| *p).collect())
+                        .unwrap_or_default();
+                    let vft_sel = sel_register_name(c"tableView:viewForTableColumn:row:".as_ptr());
+                    let vft_imp = if del != 0 {
+                        resolve_macho_imp(del as *mut c_void, vft_sel)
+                    } else {
+                        0
+                    };
+                    let ov_sel = sel_register_name(c"tableView:objectValueForTableColumn:row:".as_ptr());
+                    let ov_imp = resolve_macho_imp(ds as *mut c_void, ov_sel);
+                    let extract_cell_text = |cell: *mut c_void| -> String {
+                        if cell.is_null() {
+                            return String::new();
+                        }
+                        let c_addr = cell as usize;
+                        let subs_first: Vec<usize> = VIEW_SUBVIEWS.lock().get(&c_addr).cloned()
+                            .unwrap_or_default();
+                        for sub in &subs_first {
+                            let is_pop = NIB_VIEW_META.lock().get(sub)
+                                .is_some_and(|m| m.class_name.contains("PopUpButton"));
+                            if is_pop {
+                                if let Some(t) = NIB_VIEW_META.lock().get(sub).map(|m| m.title.clone())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    return format!("{t}  ▾");
+                                }
+                                let sel_idx = POPUP_SELECTED.lock().get(sub).copied()
+                                    .unwrap_or(0);
+                                if let Some(mp) = VIEW_MENUS.lock().get(sub).copied()
+                                    .filter(|&p| p != 0)
+                                {
+                                    let items = menubar::menu_items(mp);
+                                    if let Some(&ip) = items.get(sel_idx).or_else(|| items.first()) {
+                                        let t = menubar::item_title(ip);
+                                        if !t.is_empty() {
+                                            return format!("{t}  ▾");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let tf = CELL_TEXT_FIELDS.lock().get(&c_addr).copied()
+                            .unwrap_or(0);
+                        if tf != 0 {
+                            if let Some(t) = NIB_VIEW_META.lock().get(&tf).map(|m| m.title.clone())
+                                .filter(|s| !s.is_empty())
+                            {
+                                return t;
+                            }
+                        }
+                        if let Some(t) = NIB_VIEW_META.lock().get(&c_addr).map(|m| m.title.clone())
+                            .filter(|s| !s.is_empty())
+                        {
+                            return t;
+                        }
+                        let subs: Vec<usize> = VIEW_SUBVIEWS.lock().get(&c_addr).cloned()
+                            .unwrap_or_default();
+                        for sub in subs {
+                            if let Some(t) = NIB_VIEW_META.lock().get(&sub).map(|m| m.title.clone())
+                                .filter(|s| !s.is_empty())
+                            {
+                                return t;
+                            }
+                            let sel_idx = POPUP_SELECTED.lock().get(&sub).copied()
+                                .unwrap_or(0);
+                            if let Some(t) = POPUP_ITEMS.lock().get(&sub).and_then(|v| v.get(sel_idx)).map(|(s, _)| s.clone())
+                                .filter(|s| !s.is_empty())
+                            {
+                                return t;
+                            }
+                            if let Some(mp) = VIEW_MENUS.lock().get(&sub).copied()
+                                .filter(|&p| p != 0)
+                            {
+                                let items = menubar::menu_items(mp);
+                                if let Some(&ip) = items.get(sel_idx).or_else(|| items.first()) {
+                                    let t = menubar::item_title(ip);
+                                    if !t.is_empty() {
+                                        return t;
+                                    }
+                                }
+                            }
+                        }
+                        String::new()
+                    };
+                    for row in 0..count {
+                        let mut label = String::new();
+                        let mut row_cols: Vec<String> = Vec::new();
+                        if vft_imp != 0 {
+                            let vf: extern "C" fn(
+                                *mut c_void,
+                                *const c_char,
+                                *mut c_void,
+                                *mut c_void,
+                                isize,
+                            ) -> *mut c_void = unsafe { core::mem::transmute(vft_imp) };
+                            if col_objs.len() >= 2 {
+                                for (col_i, &col_ptr) in col_objs.iter().enumerate() {
+                                    let cell = vf(del as *mut c_void, vft_sel, self_obj, col_ptr as *mut c_void, row as isize);
+                                    if !cell.is_null() {
+                                        let c_addr = cell as usize;
+                                        VIEW_TABLE_ROW.lock()
+                                            .insert(c_addr, row as isize);
+                                        let subs_c: Vec<usize> = VIEW_SUBVIEWS.lock().get(&c_addr).cloned()
+                                            .unwrap_or_default();
+                                        for sub in subs_c {
+                                            VIEW_TABLE_ROW.lock()
+                                                .insert(sub, row as isize);
+                                            let is_pop = NIB_VIEW_META.lock().get(&sub)
+                                                .is_some_and(|m| m.class_name.contains("PopUpButton"));
+                                            if is_pop {
+                                                TABLE_CELL_POPUPS.lock()
+                                                    .insert((tv, row, col_i), sub);
+                                                let tv_win = VIEW_TO_WINDOW.lock().get(&tv).copied();
+                                                if let Some(w) = tv_win {
+                                                    VIEW_TO_WINDOW.lock()
+                                                        .insert(sub, w);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let txt = extract_cell_text(cell);
+                                    if label.is_empty() && !txt.is_empty() {
+                                        label = txt.clone();
+                                    }
+                                    row_cols.push(txt);
+                                }
+                            } else {
+                                let col_arg = col_objs.first().copied().unwrap_or(0) as *mut c_void;
+                                let cell = vf(del as *mut c_void, vft_sel, self_obj, col_arg, row as isize);
+                                label = extract_cell_text(cell);
+                                if !label.is_empty() {
+                                    row_cols.push(label.clone());
+                                }
+                            }
+                        } else if ov_imp != 0 {
+                            let of: extern "C" fn(
+                                *mut c_void,
+                                *const c_char,
+                                *mut c_void,
+                                *mut c_void,
+                                isize,
+                            ) -> *mut c_void = unsafe { core::mem::transmute(ov_imp) };
+                            if col_objs.len() >= 2 {
+                                for &col_ptr in &col_objs {
+                                    let val = of(ds as *mut c_void, ov_sel, self_obj, col_ptr as *mut c_void, row as isize);
+                                    let txt = if !val.is_null() { cf::read_cf_string(val).unwrap_or_default() } else { String::new() };
+                                    if label.is_empty() && !txt.is_empty() {
+                                        label = txt.clone();
+                                    }
+                                    row_cols.push(txt);
+                                }
+                            } else {
+                                let col_arg = col_objs.first().copied().unwrap_or(0) as *mut c_void;
+                                let val = of(ds as *mut c_void, ov_sel, self_obj, col_arg, row as isize);
+                                if !val.is_null() {
+                                    label = cf::read_cf_string(val).unwrap_or_default();
+                                }
+                            }
+                        }
+                        rows_out.push(label);
+                        cell_rows_out.push(row_cols);
+                    }
+                    TABLE_ROW_TEXTS.lock()
+                        .insert(tv, rows_out);
+                    TABLE_CELL_ROWS.lock()
+                        .insert(tv, cell_rows_out);
+                }
+            }
+            if let Some(win) = VIEW_TO_WINDOW.lock().get(&tv).copied()
+            {
+                mark_window_dirty(win);
+            }
+            core::ptr::null_mut()
+        }
+        _ => {
+            *handled = false;
+            core::ptr::null_mut()
+        }
+    }
+}
+
+pub(super) const SELECTORS: &[&str] = &[
+    "setTitle:",
+    "setImage:",
+    "setToolTip:",
+    "setAccessibilityLabel:",
+    "toolTip",
+    "accessibilityLabel",
+    "stringValue",
+    "cell",
+    "controlView",
+    "setStringValue:",
+    "setPlaceholderString:",
+    "setPlaceholderAttributedString:",
+    "setAttributedStringValue:",
+    "setObjectValue:",
+    "title",
+    "setContentView:",
+    "setDataSource:",
+    "dataSource",
+    "setIdentifier:",
+    "identifier",
+    "setTextField:",
+    "textField",
+    "bigLabel",
+    "nameField",
+    "addItemWithTitle:",
+    "addItemsWithTitles:",
+    "selectItemAtIndex:",
+    "selectItem:",
+    "selectItemWithRepresentedObject:",
+    "selectItemWithTitle:",
+    "selectItemWithTag:",
+    "indexOfSelectedItem",
+    "selectedItem",
+    "rowForView:",
+    "titleOfSelectedItem",
+    "smallLabel",
+    "setImageView:",
+    "imageView",
+    "numberOfRows",
+    "clickedRow",
+    "selectedRow",
+    "selectedRowIndexes",
+    "selectRowIndexes:byExtendingSelection:",
+    "itemAtRow:",
+    "rowForItem:",
+    "numberOfSelectedRows",
+    "isRowSelected:",
+    "deselectAll:",
+    "deselectRow:",
+    "levelForItem:",
+    "levelForRow:",
+    "parentForItem:",
+    "childIndexForItem:",
+    "isItemExpanded:",
+    "expandItem:",
+    "expandItem:expandChildren:",
+    "collapseItem:",
+    "collapseItem:collapseChildren:",
+    "numberOfColumns",
+    "tableColumns",
+    "columnWithIdentifier:",
+    "rowViewAtRow:makeIfNecessary:",
+    "viewAtColumn:row:makeIfNecessary:",
+    "beginUpdates",
+    "endUpdates",
+    "noteNumberOfRowsChanged",
+    "reloadDataForRowIndexes:columnIndexes:",
+    "insertRowsAtIndexes:withAnimation:",
+    "removeRowsAtIndexes:withAnimation:",
+    "moveRowAtIndex:toIndex:",
+    "reloadItem:",
+    "reloadItem:reloadChildren:",
+    "insertItemsAtIndexes:inParent:withAnimation:",
+    "removeItemsAtIndexes:inParent:withAnimation:",
+    "moveItemAtIndex:inParent:toIndex:inParent:",
+    "font",
+    "makeViewWithIdentifier:owner:",
+    "reloadData",
+];

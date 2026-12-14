@@ -1,0 +1,225 @@
+use super::*;
+
+#[test]
+fn affine_transform_scale_translate_invert() {
+    let t = cg_affine_translate(cg_affine_make_scale(2.0, 4.0), 10.0, -5.0);
+    let inv = cg_affine_invert(t);
+    let id = cg_affine_concat(t, inv);
+    assert!((id.a - 1.0).abs() < 1e-9);
+    assert!((id.d - 1.0).abs() < 1e-9);
+    assert!(id.b.abs() < 1e-9 && id.c.abs() < 1e-9);
+    assert!(id.tx.abs() < 1e-9 && id.ty.abs() < 1e-9);
+
+    let r = CGRect {
+        origin: CGPoint { x: 2.0, y: 3.0 },
+        size: CGSize { width: 10.0, height: 20.0 },
+    };
+    let tr = cg_rect_apply_affine_transform(r, cg_affine_make_scale(2.0, 3.0));
+    assert!((tr.origin.x - 4.0).abs() < 1e-9);
+    assert!((tr.size.width - 20.0).abs() < 1e-9);
+    assert!((tr.size.height - 60.0).abs() < 1e-9);
+}
+
+#[test]
+fn bitmap_context_and_iosurface_allocate_backing_pixels() {
+    let ctx = cg_bitmap_context_create(core::ptr::null_mut(), 64, 32, 8, 0, core::ptr::null(), 0);
+    assert!(!ctx.is_null());
+    assert_eq!(cg_bitmap_context_get_width(ctx), 64);
+    assert_eq!(cg_bitmap_context_get_height(ctx), 32);
+    assert_eq!(cg_bitmap_context_get_bpr(ctx), 256);
+    assert!(!cg_bitmap_context_get_data(ctx).is_null());
+    cg_context_release(ctx);
+
+    let surf = io_surface_create(core::ptr::null());
+    assert!(!surf.is_null());
+    assert!(io_surface_get_id(surf) >= 1);
+    assert_eq!(io_surface_get_width(surf), 1280);
+    assert_eq!(io_surface_get_height(surf), 800);
+    assert!(!io_surface_get_base_addr(surf).is_null());
+    assert!(io_surface_get_alloc_size(surf) >= 1280 * 800 * 4);
+}
+
+#[test]
+fn cg_image_create_and_draw_image_scales_bgra_pixels() {
+    // 2x2 BGRA image (bitmapInfo = 0x2006: 32Little | NoneSkipFirst => bytes [B, G, R, A]):
+    // row 0 (top):    Red,   Green
+    // row 1 (bottom): Blue,  White
+    let src: [u8; 16] = [
+        0, 0, 255, 255, 0, 255, 0, 255, // top-left Red, top-right Green
+        255, 0, 0, 255, 255, 255, 255, 255, // bottom-left Blue, bottom-right White
+    ];
+    let dp = cg_data_provider_create_with_data(
+        core::ptr::null_mut(),
+        src.as_ptr(),
+        src.len(),
+        core::ptr::null(),
+    );
+    let img = cg_image_create(
+        2,
+        2,
+        8,
+        32,
+        8,
+        core::ptr::null(),
+        0x2006,
+        dp,
+        core::ptr::null(),
+        true,
+        0,
+    );
+    assert!(!img.is_null());
+    assert_eq!(cg_image_get_width(img), 2);
+    assert_eq!(cg_image_get_height(img), 2);
+
+    let mut dst = [0u8; 4 * 4 * 4];
+    let ctx = cg_bitmap_context_create(
+        dst.as_mut_ptr() as *mut c_void,
+        4,
+        4,
+        8,
+        16,
+        core::ptr::null(),
+        0x2006,
+    );
+    assert!(!ctx.is_null());
+    cg_context_set_blend_mode(ctx, 17);
+    cg_context_draw_image(
+        ctx,
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 4.0,
+                height: 4.0,
+            },
+        },
+        img,
+    );
+
+    // Top-left (0,0) = Red [0, 0, 255, 255]
+    assert_eq!(&dst[0..4], &[0, 0, 255, 255]);
+    // Top-right (3,0) = Green [0, 255, 0, 255]
+    assert_eq!(&dst[12..16], &[0, 255, 0, 255]);
+    // Bottom-left (0,3) = Blue [255, 0, 0, 255]
+    assert_eq!(&dst[3 * 16..3 * 16 + 4], &[255, 0, 0, 255]);
+    // Bottom-right (3,3) = White [255, 255, 255, 255]
+    assert_eq!(&dst[3 * 16 + 12..3 * 16 + 16], &[255, 255, 255, 255]);
+
+    cg_context_release(ctx);
+    cg_image_release(img);
+    cg_data_provider_release(dp);
+}
+
+#[test]
+fn cg_geometry_ctm_and_iosurface_mach_port() {
+    let r = CGRect {
+        origin: CGPoint { x: 10.0, y: 20.0 },
+        size: CGSize {
+            width: 100.0,
+            height: 50.0,
+        },
+    };
+    assert_eq!(cg_rect_equal_to_rect(r, r), 1);
+    assert_eq!(cg_rect_get_max_x(r), 110.0);
+    assert_eq!(cg_rect_get_mid_x(r), 60.0);
+    assert_eq!(cg_rect_get_mid_y(r), 45.0);
+    let ins = cg_rect_inset(r, 5.0, 10.0);
+    assert_eq!(ins.origin.x, 15.0);
+    assert_eq!(ins.size.width, 90.0);
+    assert_eq!(ins.size.height, 30.0);
+
+    let ctx = cg_bitmap_context_create(core::ptr::null_mut(), 32, 32, 8, 0, core::ptr::null(), 0);
+    cg_context_rotate_ctm(ctx, core::f64::consts::FRAC_PI_2);
+    let ctm = cg_context_get_ctm(ctx);
+    assert!(ctm.a.abs() < 1e-9);
+    assert!((ctm.b - 1.0).abs() < 1e-9);
+    cg_context_release(ctx);
+
+    let surf = io_surface_create(core::ptr::null());
+    assert_eq!(io_surface_get_pixel_format(surf), 0x4247_5241);
+    assert_eq!(io_surface_get_bytes_per_element(surf), 4);
+    let port = io_surface_create_mach_port(surf);
+    assert_ne!(port, 0);
+    let looked = io_surface_lookup_from_mach_port(port);
+    assert_eq!(looked, surf);
+    assert!(release_iosurface_if_valid(looked));
+    assert!(release_iosurface_if_valid(surf));
+}
+
+#[test]
+fn cg_path_stroke_fill_and_linear_gradient() {
+    let mut buf = vec![0u8; 32 * 32 * 4];
+    let ctx = cg_bitmap_context_create(
+        buf.as_mut_ptr() as *mut c_void,
+        32,
+        32,
+        8,
+        32 * 4,
+        core::ptr::null(),
+        0x2002,
+    );
+    assert!(!ctx.is_null());
+
+    // Rounded rect path hit-test + fill
+    let rr = cg_path_create_with_rounded_rect(
+        CGRect {
+            origin: CGPoint { x: 4.0, y: 4.0 },
+            size: CGSize { width: 24.0, height: 24.0 },
+        },
+        4.0,
+        4.0,
+        core::ptr::null(),
+    );
+    assert!(!rr.is_null());
+    assert_eq!(cg_path_is_empty(rr), 0);
+    assert_eq!(cg_path_contains_point(rr, core::ptr::null(), CGPoint { x: 16.0, y: 16.0 }, 0), 1);
+    assert_eq!(cg_path_contains_point(rr, core::ptr::null(), CGPoint { x: 1.0, y: 1.0 }, 0), 0);
+
+    cg_context_set_rgb_fill_color(ctx, 1.0, 0.0, 0.0, 1.0);
+    cg_context_add_path(ctx, rr);
+    cg_context_fill_path(ctx);
+    // Center pixel (16, 16) should be red in BGRA: [0, 0, 255, 255]
+    let mid = (16 * 32 + 16) * 4;
+    assert_eq!(&buf[mid..mid + 4], &[0, 0, 255, 255]);
+    // Corner pixel (0, 0) should remain transparent
+    assert_eq!(&buf[0..4], &[0, 0, 0, 0]);
+    cg_path_release(rr);
+
+    // Stroke line segment in green
+    cg_context_set_rgb_stroke_color(ctx, 0.0, 1.0, 0.0, 1.0);
+    cg_context_set_line_width(ctx, 2.0);
+    let segs = [CGPoint { x: 2.0, y: 16.0 }, CGPoint { x: 30.0, y: 16.0 }];
+    cg_context_stroke_line_segments(ctx, segs.as_ptr(), 2);
+    assert!(buf[mid + 1] > 200);
+
+    // Linear gradient from blue (y=0) to white (y=32) clipped to top half
+    cg_context_save_gstate(ctx);
+    cg_context_clip_to_rect(
+        ctx,
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 16.0 },
+            size: CGSize { width: 32.0, height: 16.0 },
+        },
+    );
+    let comps: [f64; 8] = [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let locs: [f64; 2] = [0.0, 1.0];
+    let grad = cg_gradient_create_with_color_components(
+        core::ptr::null(),
+        comps.as_ptr(),
+        locs.as_ptr(),
+        2,
+    );
+    assert!(!grad.is_null());
+    cg_context_draw_linear_gradient(
+        ctx,
+        grad,
+        CGPoint { x: 0.0, y: 16.0 },
+        CGPoint { x: 0.0, y: 32.0 },
+        3,
+    );
+    cg_gradient_release(grad);
+    cg_context_restore_gstate(ctx);
+    // Top row (mem y=0, CG y=31.5) should be near white
+    assert!(buf[0] > 230 && buf[1] > 230 && buf[2] > 230);
+
+    cg_context_release(ctx);
+}

@@ -1,0 +1,1737 @@
+use super::*;
+
+#[test]
+fn objc_class_and_is_kind_of_class_hierarchy() {
+    let win_cls = (&raw const OBJC_CLASS_NSWINDOW) as *mut c_void;
+    let obj_cls = (&raw const OBJC_CLASS_NSOBJECT) as *const c_void;
+    // +class on a class object returns itself, not its metaclass
+    assert_eq!(
+        objc_opt_class(win_cls as *const *const ObjcClass) as *const c_void,
+        win_cls as *const c_void
+    );
+    // Allocated instance has isa == NSWindow and isKindOfClass(NSWindow) & isKindOfClass(NSObject)
+    let inst = objc_alloc(win_cls);
+    assert!(!inst.is_null());
+    assert_eq!(
+        objc_opt_class(inst as *const *const ObjcClass) as *const c_void,
+        win_cls as *const c_void
+    );
+    assert_eq!(objc_opt_is_kind_of_class(inst, win_cls), 1);
+    assert_eq!(objc_opt_is_kind_of_class(inst, obj_cls), 1);
+    assert_eq!(
+        objc_opt_is_kind_of_class(inst, (&raw const OBJC_CLASS_NSVIEW) as *const c_void),
+        0
+    );
+
+    let backing_scale: extern "C" fn(*mut c_void, *const c_char) -> f64 =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    assert_eq!(backing_scale(inst, c"backingScaleFactor".as_ptr()), 1.0);
+
+    let convert_size: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        darwin_gui::coregraphics::CGSize,
+    ) -> darwin_gui::coregraphics::CGSize =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let out_sz = convert_size(
+        inst,
+        c"convertSizeToBacking:".as_ptr(),
+        darwin_gui::coregraphics::CGSize {
+            width: 1.0,
+            height: 1.0,
+        },
+    );
+    assert_eq!(out_sz.width, 1.0);
+    assert_eq!(out_sz.height, 1.0);
+
+    let panel_cls = (&raw const OBJC_CLASS_NSPANEL) as *mut c_void;
+    let panel = objc_alloc(panel_cls);
+    assert_eq!(objc_opt_is_kind_of_class(panel, win_cls), 1);
+
+    // Verify toll-free-bridged NSDictionary + NSNumber round-trip for IOSurface properties
+    let dict_cls = (&raw const OBJC_CLASS_NSDICTIONARY) as *mut c_void;
+    let num_cls = (&raw const OBJC_CLASS_NSNUMBER) as *mut c_void;
+    let num_fn: extern "C" fn(*mut c_void, *const c_char, i32) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let w_num = num_fn(num_cls, c"numberWithInt:".as_ptr(), 1360);
+    let h_num = num_fn(num_cls, c"numberWithInt:".as_ptr(), 756);
+    let k_w = 0x1111usize as *const c_void;
+    let k_h = 0x2222usize as *const c_void;
+    let keys = [k_w, k_h];
+    let vals = [w_num as *const c_void, h_num as *const c_void];
+    let dict_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *const *const c_void,
+        *const *const c_void,
+        usize,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let dict = dict_fn(
+        dict_cls,
+        c"dictionaryWithObjects:forKeys:count:".as_ptr(),
+        vals.as_ptr(),
+        keys.as_ptr(),
+        2,
+    );
+    assert!(!dict.is_null());
+    let vw = cf::cf_dictionary_get_value(dict, k_w);
+    let vh = cf::cf_dictionary_get_value(dict, k_h);
+    let mut out_w: i64 = 0;
+    let mut out_h: i64 = 0;
+    assert_ne!(cf::cf_number_get_value(vw, 4, (&raw mut out_w) as *mut c_void), 0);
+    assert_ne!(cf::cf_number_get_value(vh, 4, (&raw mut out_h) as *mut c_void), 0);
+    assert_eq!(out_w, 1360);
+    assert_eq!(out_h, 756);
+
+    // Verify NSEvent construction, Cocoa bottom-left Y-flip, and xmm0/(xmm0,xmm1) returns
+    let mods = map_x11_modifiers((1 << 0) | (1 << 2));
+    assert_eq!(mods, (1 << 17) | (1 << 18));
+    let (kcode, ktext) = map_x11_keycode_and_chars(36, 0xff0d, "");
+    assert_eq!(kcode, 0x24);
+    assert_eq!(ktext, "\r");
+    let win_h = 756.0f64;
+    let x11_y = 100i32;
+    let ev_ptr = alloc_ns_event(NsEventObj {
+        isa: &raw const OBJC_CLASS_NSEVENT,
+        event_type: 1,
+        window: inst,
+        location_in_window: darwin_gui::coregraphics::CGPoint {
+            x: 240.0,
+            y: (win_h - x11_y as f64).max(0.0),
+        },
+        button_number: 0,
+        click_count: 1,
+        modifier_flags: mods,
+        key_code: kcode,
+        chars_cf: cf::create_cf_string_from_str(&ktext),
+        delta_y: -3.0,
+        timestamp: 12.5,
+    });
+    let loc_fn: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGPoint =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let pt = loc_fn(ev_ptr, c"locationInWindow".as_ptr());
+    assert_eq!(pt.x, 240.0);
+    assert_eq!(pt.y, 656.0);
+    let f64_fn: extern "C" fn(*mut c_void, *const c_char) -> f64 =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    assert_eq!(f64_fn(ev_ptr, c"scrollingDeltaY".as_ptr()), -3.0);
+    assert_eq!(f64_fn(ev_ptr, c"timestamp".as_ptr()), 12.5);
+    let usize_fn: extern "C" fn(*mut c_void, *const c_char) -> usize =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    assert_eq!(usize_fn(ev_ptr, c"modifierFlags".as_ptr()), mods);
+    assert_eq!(usize_fn(ev_ptr, c"window".as_ptr()), inst as usize);
+    let ptr_fn: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let ev_chars = ptr_fn(ev_ptr, c"characters".as_ptr());
+    assert_eq!(cf::read_cf_string(ev_chars).as_deref(), Some("\r"));
+
+    // Verify NSString UTF-16 stringWithCharacters:length:, isEqualToString:, & NSScreen deviceDescription
+    let str_cls = (&raw const OBJC_CLASS_NSSTRING) as *mut c_void;
+    let utf16: [u16; 4] = [b'A' as u16, b'T' as u16, b'E' as u16, b'M' as u16];
+    let str_fn: extern "C" fn(*mut c_void, *const c_char, *const u16, usize) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let s1 = str_fn(str_cls, c"stringWithCharacters:length:".as_ptr(), utf16.as_ptr(), 4);
+    assert_eq!(cf::read_cf_string(s1).as_deref(), Some("ATEM"));
+    let s2 = cf::create_cf_string_from_str("ATEM");
+    let eq_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> usize =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    assert_eq!(eq_fn(s1, c"isEqualToString:".as_ptr(), s2), 1);
+
+    let scr = (&raw const NSSCREEN_MAIN_SINGLETON) as *mut c_void;
+    let desc = ptr_fn(scr, c"deviceDescription".as_ptr());
+    let scr_key = cf::create_cf_string_from_str("NSScreenNumber");
+    let num_obj = cf::cf_dictionary_get_value(desc, scr_key);
+    let mut scr_id: i64 = 0;
+    assert_ne!(cf::cf_number_get_value(num_obj, 4, (&raw mut scr_id) as *mut c_void), 0);
+    assert_eq!(scr_id, 1);
+
+    let sub_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let sub_num = sub_fn(desc, c"objectForKeyedSubscript:".as_ptr(), scr_key);
+    assert_eq!(sub_num, num_obj as *mut c_void);
+    assert_eq!(usize_fn(sub_num, c"unsignedIntValue".as_ptr()), 1);
+    assert_eq!(ns_bits_per_pixel_from_depth(520), 32);
+    assert_eq!(ns_bits_per_sample_from_depth(520), 8);
+
+    // Verify convertRectToScreen:/convertRectFromScreen:, NSEvent mouseLocation, and height_for_view priority
+    WINDOW_FRAMES.lock()
+        .insert(
+            inst as usize,
+            darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 100.0, y: 200.0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: 390.0,
+                    height: 340.0,
+                },
+            },
+        );
+    let view = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    VIEW_TO_WINDOW.lock()
+        .insert(view as usize, inst as usize);
+    // Put stale 1280x800 frame on view; height_for_view must prefer owning NSWindow (340.0)
+    WINDOW_FRAMES.lock()
+        .insert(
+            view as usize,
+            darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: 1280.0,
+                    height: 800.0,
+                },
+            },
+        );
+    assert_eq!(height_for_view(view), Some(340.0));
+
+    let mut scr_rect = darwin_gui::coregraphics::CGRect::default();
+    let pt_rect = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 45.0, y: 65.0 },
+        size: darwin_gui::coregraphics::CGSize {
+            width: 0.0,
+            height: 0.0,
+        },
+    };
+    objc_msg_send_stret(
+        (&raw mut scr_rect) as *mut c_void,
+        inst,
+        c"convertRectToScreen:".as_ptr(),
+        0,
+        0,
+        0,
+        pt_rect,
+    );
+    assert_eq!(scr_rect.origin.x, 145.0);
+    assert_eq!(scr_rect.origin.y, 265.0);
+    assert_eq!(scr_rect.size.width, 0.0);
+
+    let mut back_rect = darwin_gui::coregraphics::CGRect::default();
+    objc_msg_send_stret(
+        (&raw mut back_rect) as *mut c_void,
+        inst,
+        c"convertRectFromScreen:".as_ptr(),
+        0,
+        0,
+        0,
+        scr_rect,
+    );
+    assert_eq!(back_rect.origin.x, 45.0);
+    assert_eq!(back_rect.origin.y, 65.0);
+
+    *LAST_SCREEN_MOUSE.lock().unwrap() =
+        darwin_gui::coregraphics::CGPoint { x: 310.0, y: 275.0 };
+    let ev_cls = (&raw const OBJC_CLASS_NSEVENT) as *mut c_void;
+    let mloc = loc_fn(ev_cls, c"mouseLocation".as_ptr());
+    assert_eq!(mloc.x, 310.0);
+    assert_eq!(mloc.y, 275.0);
+}
+
+#[test]
+fn nscontrol_cell_proxy_and_kvc_value_for_key_collections() {
+    let tf = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    NIB_VIEW_META.lock()
+        .insert(
+            tf as usize,
+            NibViewMeta {
+                kind: crate::nib::NibViewKind::TextField,
+                class_name: "QLabTextField".to_string(),
+                title: String::new(),
+                image_name: String::new(),
+                bordered: true,
+                is_default: false,
+                is_vertical: false,
+                segments: Vec::new(),
+                columns: Vec::new(),
+                font_size: 12.0,
+                alignment: 0,
+                action: 0,
+                target: 0,
+            },
+        );
+    let cell = msg_send0(tf, c"cell");
+    assert!(!cell.is_null());
+    assert_ne!(cell, tf, "cell proxy must be distinct from control to avoid recursion");
+    assert_eq!(msg_send0(cell, c"controlView"), tf);
+    let ph = cf::create_cf_string_from_str("(Untitled Video Cue)");
+    let _ = msg_send1(cell, sel_register_name(c"setPlaceholderString:".as_ptr()), ph);
+    let stored_ph = TEXT_PLACEHOLDERS.lock().get(&(tf as usize)).cloned();
+    assert_eq!(stored_ph.as_deref(), Some("(Untitled Video Cue)"));
+    let stored_title = NIB_VIEW_META.lock().get(&(tf as usize)).map(|v| v.title.clone());
+    assert_eq!(stored_title.as_deref(), Some(""));
+
+    let d1 = cf::cf_dictionary_create_mutable(core::ptr::null(), 0, core::ptr::null(), core::ptr::null());
+    let d2 = cf::cf_dictionary_create_mutable(core::ptr::null(), 0, core::ptr::null(), core::ptr::null());
+    let k_name = cf::create_cf_string_from_str("name");
+    cf::cf_dictionary_set_value(d1, k_name, cf::create_cf_string_from_str("CueA"));
+    cf::cf_dictionary_set_value(d2, k_name, cf::create_cf_string_from_str("CueB"));
+    let arr = cf::cf_array_create_mutable(core::ptr::null(), 2, core::ptr::null());
+    cf::cf_array_append_value(arr, d1);
+    cf::cf_array_append_value(arr, d2);
+    let res = msg_send1(arr, sel_register_name(c"valueForKey:".as_ptr()), k_name);
+    assert_eq!(cf::cf_array_get_count(res), 2);
+    assert_eq!(cf::read_cf_string(cf::cf_array_get_value_at_index(res, 0) as *mut c_void).as_deref(), Some("CueA"));
+    assert_eq!(cf::read_cf_string(cf::cf_array_get_value_at_index(res, 1) as *mut c_void).as_deref(), Some("CueB"));
+}
+
+#[test]
+fn view_for_window_and_mark_window_dirty_no_deadlock() {
+    let nswin = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void) as usize;
+    let view = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void) as usize;
+    let layer = objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void) as usize;
+    assert!(nswin != 0 && view != 0 && layer != 0);
+
+    WINDOW_VIEWS.lock()
+        .insert(nswin, view);
+    VIEW_LAYERS.lock()
+        .insert(view, layer);
+
+    // Mirrors pump_x11_events: temporary MutexGuard must be dropped before mark_window_dirty
+    let mut dispatched = false;
+    if let Some(found_view) = view_for_window(nswin) {
+        assert_eq!(found_view, view);
+        mark_window_dirty(nswin);
+        dispatched = true;
+    }
+    assert!(dispatched);
+    assert!(DIRTY_LAYERS.lock().unwrap().contains(&layer));
+
+    // Zero-sized rect preservation via objc_msg_send_stret
+    WINDOW_FRAMES.lock()
+        .insert(
+            nswin,
+            darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 50.0, y: 80.0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: 390.0,
+                    height: 340.0,
+                },
+            },
+        );
+    let mut out_scr = darwin_gui::coregraphics::CGRect::default();
+    objc_msg_send_stret(
+        (&raw mut out_scr) as *mut c_void,
+        nswin as *mut c_void,
+        c"convertRectToScreen:".as_ptr(),
+        0,
+        0,
+        0,
+        darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 205.0, y: 82.0 },
+            size: darwin_gui::coregraphics::CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        },
+    );
+    assert_eq!(out_scr.origin.x, 255.0);
+    assert_eq!(out_scr.origin.y, 162.0);
+    assert_eq!(out_scr.size.width, 0.0);
+    assert_eq!(out_scr.size.height, 0.0);
+}
+
+#[test]
+fn keymap_and_selector_string_work_for_text_input() {
+    assert_eq!(map_x11_keycode_and_chars(22, 0xff08, "\x08"), (0x33, "\x7f".to_string()));
+    assert_eq!(map_x11_keycode_and_chars(119, 0xffff, ""), (0x75, "\u{f728}".to_string()));
+    assert_eq!(map_x11_keycode_and_chars(36, 0xff0d, "\r"), (0x24, "\r".to_string()));
+    assert_eq!(map_x11_keycode_and_chars(10, 0x31, "1"), (0x12, "1".to_string()));
+    assert_eq!(map_x11_keycode_and_chars(60, 0x2e, "."), (0x2f, ".".to_string()));
+    assert_eq!(map_x11_keycode_and_chars(87, 0xffb1, ""), (0x53, "1".to_string()));
+    assert_eq!(map_x11_keycode_and_chars(91, 0xffae, ""), (0x41, ".".to_string()));
+    assert_eq!(map_x11_keycode_and_chars(113, 0xff51, ""), (0x7b, "\u{f702}".to_string()));
+
+    let s = ns_string_from_selector(c"deleteBackward:".as_ptr());
+    assert_eq!(cf::read_cf_string(s).as_deref(), Some("deleteBackward:"));
+}
+
+#[test]
+fn notification_center_copies_stack_block_and_delivers_notification() {
+    #[repr(C)]
+    struct TestBlockDesc {
+        reserved: usize,
+        size: usize,
+    }
+    #[repr(C)]
+    struct TestBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut c_void, *mut c_void),
+        descriptor: *const TestBlockDesc,
+        captured_name_slot: *const Mutex<Option<String>>,
+        captured_obj_slot: *const AtomicUsize,
+    }
+
+    static HIT_NAME: Mutex<Option<String>> = Mutex::new(None);
+    static HIT_OBJ: AtomicUsize = AtomicUsize::new(0);
+    static DESC: TestBlockDesc = TestBlockDesc {
+        reserved: 0,
+        size: core::mem::size_of::<TestBlock>(),
+    };
+
+    extern "C" fn on_notif(blk: *mut c_void, notif: *mut c_void) {
+        let b = unsafe { &*(blk as *const TestBlock) };
+        let name_fn: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let n = name_fn(notif, c"name".as_ptr());
+        let o = name_fn(notif, c"object".as_ptr());
+        unsafe {
+            *(*b.captured_name_slot).lock().unwrap() = cf::read_cf_string(n);
+            (*b.captured_obj_slot).store(o as usize, Ordering::Release);
+        }
+    }
+
+    let target_win = 0x1234_5678usize as *mut c_void;
+    let notif_name = cf::create_cf_string_from_str("NSWindowDidBecomeKeyNotification");
+    let token = {
+        let mut stack_blk = TestBlock {
+            isa: (&raw const NS_CONCRETE_STACK_BLOCK) as *const c_void,
+            flags: 0,
+            reserved: 0,
+            invoke: on_notif,
+            descriptor: &raw const DESC,
+            captured_name_slot: &raw const HIT_NAME,
+            captured_obj_slot: &raw const HIT_OBJ,
+        };
+        let add_fn: extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        add_fn(
+            (&raw const NSNOTIFICATIONCENTER_SINGLETON) as *mut c_void,
+            c"addObserverForName:object:queue:usingBlock:".as_ptr(),
+            notif_name,
+            target_win,
+            core::ptr::null_mut(),
+            (&raw mut stack_blk) as *mut c_void,
+        )
+    };
+    assert!(!token.is_null());
+
+    post_ns_notification("NSWindowDidBecomeKeyNotification", target_win);
+    assert_eq!(
+        HIT_NAME.lock().unwrap().as_deref(),
+        Some("NSWindowDidBecomeKeyNotification")
+    );
+    assert_eq!(HIT_OBJ.load(Ordering::Acquire), target_win as usize);
+
+    let rem_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    rem_fn(
+        (&raw const NSNOTIFICATIONCENTER_SINGLETON) as *mut c_void,
+        c"removeObserver:".as_ptr(),
+        token,
+    );
+}
+
+#[test]
+fn register_objc_categories_attaches_ptr_and_small_methods() {
+    #[repr(C)]
+    struct PtrMethodEntry {
+        name: *const c_char,
+        types: *const c_char,
+        imp: usize,
+    }
+    #[repr(C)]
+    struct PtrMethodList {
+        entsize_and_flags: u32,
+        count: u32,
+        entries: [PtrMethodEntry; 1],
+    }
+    #[repr(C)]
+    struct SmallMethodEntry {
+        name_off: i32,
+        types_off: i32,
+        imp_off: i32,
+    }
+    #[repr(C)]
+    struct SmallMethodList {
+        entsize_and_flags: u32,
+        count: u32,
+        entries: [SmallMethodEntry; 1],
+    }
+
+    #[repr(C)]
+    struct SmallTestBlob {
+        sel_ref: *const c_char,
+        list: SmallMethodList,
+    }
+    struct SyncBlob(std::cell::UnsafeCell<SmallTestBlob>);
+    unsafe impl Sync for SyncBlob {}
+
+    static SMALL_BLOB: SyncBlob = SyncBlob(std::cell::UnsafeCell::new(SmallTestBlob {
+        sel_ref: core::ptr::null(),
+        list: SmallMethodList {
+            entsize_and_flags: 0x8000_000c,
+            count: 1,
+            entries: [SmallMethodEntry {
+                name_off: 0,
+                types_off: 0,
+                imp_off: 0,
+            }],
+        },
+    }));
+
+    extern "C" fn cat_inst_display_id(_self_obj: *mut c_void, _sel: *const c_char) -> u32 {
+        42
+    }
+    extern "C" fn cat_cls_tag(_self_obj: *mut c_void, _sel: *const c_char) -> u32 {
+        99
+    }
+
+    let small_list_ptr: *const c_void = unsafe {
+        let blob = &mut *SMALL_BLOB.0.get();
+        blob.sel_ref = c"macrun_test_small_displayId".as_ptr();
+        let entry_addr = (&raw const blob.list.entries[0]) as usize;
+        let sel_ref_addr = (&raw const blob.sel_ref) as usize;
+        let imp_field_addr = entry_addr + 8;
+        let small_imp_addr = cat_inst_display_id as *const () as usize;
+        let name_delta = sel_ref_addr as isize - entry_addr as isize;
+        let imp_delta = small_imp_addr as isize - imp_field_addr as isize;
+        assert!(i32::try_from(name_delta).is_ok() && i32::try_from(imp_delta).is_ok());
+        blob.list.entries[0].name_off = name_delta as i32;
+        blob.list.entries[0].imp_off = imp_delta as i32;
+        (&raw const blob.list) as *const c_void
+    };
+
+    let ptr_list = Box::new(PtrMethodList {
+        entsize_and_flags: 24,
+        count: 1,
+        entries: [PtrMethodEntry {
+            name: c"macrun_test_class_tag".as_ptr(),
+            types: c"I@:".as_ptr(),
+            imp: cat_cls_tag as *const () as usize,
+        }],
+    });
+
+    let cat = Box::new(MachOCategory {
+        _name: c"TestCat".as_ptr(),
+        cls: (&raw const OBJC_CLASS_NSSCREEN) as *const MachOObjcClass,
+        instance_methods: small_list_ptr,
+        class_methods: (&*ptr_list as *const PtrMethodList) as *const c_void,
+        _protocols: core::ptr::null(),
+        _instance_properties: core::ptr::null(),
+    });
+
+    register_objc_categories(&[(&*cat as *const MachOCategory) as usize]);
+
+    let call_u32: extern "C" fn(*mut c_void, *const c_char) -> u32 =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    assert_eq!(
+        call_u32(
+            (&raw const NSSCREEN_MAIN_SINGLETON) as *mut c_void,
+            c"macrun_test_small_displayId".as_ptr(),
+        ),
+        42
+    );
+    assert_eq!(
+        call_u32(
+            (&raw const OBJC_CLASS_NSSCREEN) as *mut c_void,
+            c"macrun_test_class_tag".as_ptr(),
+        ),
+        99
+    );
+}
+
+#[test]
+fn popup_focus_and_nsmenu_objc_dispatch() {
+    let popup_borderless = objc_alloc((&raw const OBJC_CLASS_NSPANEL) as *mut c_void) as usize;
+    let popup_nonactivating = objc_alloc((&raw const OBJC_CLASS_NSPANEL) as *mut c_void) as usize;
+    let titled_win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void) as usize;
+    {
+        let mut g = WINDOW_STYLE_MASKS.lock();
+        let map = &mut *g;
+        map.insert(popup_borderless, 0);
+        map.insert(popup_nonactivating, menubar::NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL);
+        map.insert(titled_win, 0xf);
+    }
+    assert!(!window_can_become_key(popup_borderless));
+    assert!(!window_can_become_key(popup_nonactivating));
+    assert!(window_can_become_key(titled_win));
+
+    // Verify NSMenu + NSMenuItem + NSMutableSet ObjC dispatch
+    let set_fn_u: extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let set_fn_p: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let init_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let init_item_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let no_arg_fn: extern "C" fn(*mut c_void, *const c_char) -> usize =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+
+    let mset = set_fn_u(
+        (&raw const OBJC_CLASS_NSMUTABLESET) as *mut c_void,
+        c"setWithCapacity:".as_ptr(),
+        4,
+    );
+    let obj_a = 0x1001_0001usize as *mut c_void;
+    set_fn_p(mset, c"addObject:".as_ptr(), obj_a);
+    assert_eq!(
+        set_fn_p(mset, c"containsObject:".as_ptr(), obj_a) as usize,
+        1
+    );
+
+    let menu = init_fn(
+        objc_alloc((&raw const OBJC_CLASS_NSMENU) as *mut c_void),
+        c"initWithTitle:".as_ptr(),
+        cf::create_cf_string_from_str("File"),
+    );
+    let item = init_item_fn(
+        objc_alloc((&raw const OBJC_CLASS_NSMENUITEM) as *mut c_void),
+        c"initWithTitle:action:keyEquivalent:".as_ptr(),
+        cf::create_cf_string_from_str("Save"),
+        c"saveDoc:".as_ptr(),
+        cf::create_cf_string_from_str("s"),
+    );
+    set_fn_p(menu, c"addItem:".as_ptr(), item);
+    assert_eq!(no_arg_fn(menu, c"numberOfItems".as_ptr()), 1);
+    assert_eq!(
+        set_fn_u(menu, c"itemAtIndex:".as_ptr(), 0),
+        item
+    );
+
+    // Verify frameRectForContentRect: & contentRectForFrameRect: honor stack_rect rather than stale WINDOW_FRAMES
+    let test_win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    WINDOW_FRAMES.lock()
+        .insert(
+            test_win as usize,
+            darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: 640.0,
+                    height: 480.0,
+                },
+            },
+        );
+    let desired = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 1450.0, y: 520.0 },
+        size: darwin_gui::coregraphics::CGSize {
+            width: 640.0,
+            height: 480.0,
+        },
+    };
+    let mut out_frame = darwin_gui::coregraphics::CGRect::default();
+    objc_msg_send_stret(
+        (&raw mut out_frame) as *mut c_void,
+        test_win,
+        c"frameRectForContentRect:".as_ptr(),
+        0,
+        0,
+        0,
+        desired,
+    );
+    assert_eq!(out_frame.origin.x, 1450.0);
+    assert_eq!(out_frame.origin.y, 520.0);
+    assert_eq!(out_frame.size.width, 640.0);
+    assert_eq!(out_frame.size.height, 480.0);
+}
+
+#[test]
+fn separator_item_preserves_subclass_isa() {
+    let ro = Box::new(MachOClassRo {
+        flags: 0,
+        instance_start: 8,
+        instance_size: 64,
+        reserved: 0,
+        ivar_layout: core::ptr::null(),
+        name: c"QCocoaNSMenuItemTestSub".as_ptr(),
+        base_methods: core::ptr::null(),
+        base_protocols: core::ptr::null(),
+        ivars: core::ptr::null(),
+    });
+    let sub_cls = Box::new(MachOObjcClass {
+        isa: (&raw const OBJC_META_NSMENUITEM) as *const MachOObjcClass,
+        superclass: (&raw const OBJC_CLASS_NSMENUITEM) as *const MachOObjcClass,
+        cache: core::ptr::null_mut(),
+        vtable: core::ptr::null(),
+        data: (&*ro as *const MachOClassRo) as usize,
+    });
+    let msg_noarg: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let sep = msg_noarg(
+        (&*sub_cls as *const MachOObjcClass) as *mut c_void,
+        c"separatorItem".as_ptr(),
+    );
+    assert!(!sep.is_null());
+    let isa = unsafe { *(sep as *const *const MachOObjcClass) };
+    assert_eq!(isa, &*sub_cls as *const MachOObjcClass);
+    assert!(menubar::item_is_separator(sep as usize));
+    let is_kind = objc_opt_is_kind_of_class(sep, (&*sub_cls as *const MachOObjcClass) as *const c_void);
+    assert_eq!(is_kind, 1);
+}
+
+#[test]
+fn array_with_objects_and_reverse_passing_test() {
+    #[repr(C)]
+    struct TestBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: usize,
+        target: *const c_void,
+        visited: [usize; 4],
+        visited_len: usize,
+    }
+    extern "C" fn block_match(
+        block: *mut TestBlock,
+        obj: *const c_void,
+        _idx: usize,
+        _stop: *mut u8,
+    ) -> u8 {
+        unsafe {
+            let b = &mut *block;
+            if b.visited_len < 4 {
+                b.visited[b.visited_len] = obj as usize;
+                b.visited_len += 1;
+            }
+            if obj == b.target { 1 } else { 0 }
+        }
+    }
+
+    let arr_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let a = 0x1010_0001usize as *const c_void;
+    let b = 0x1010_0002usize as *const c_void;
+    let c = 0x1010_0003usize as *const c_void;
+    let arr = arr_fn(
+        (&raw const OBJC_CLASS_NSARRAY) as *mut c_void,
+        c"arrayWithObjects:".as_ptr(),
+        a,
+        b,
+        c,
+        core::ptr::null(),
+    );
+    assert_eq!(cf::cf_array_get_count(arr), 3);
+
+    let mut blk = TestBlock {
+        isa: (&raw const NS_CONCRETE_GLOBAL_BLOCK) as *const c_void,
+        flags: 0,
+        reserved: 0,
+        invoke: block_match as *const () as usize,
+        target: b,
+        visited: [0; 4],
+        visited_len: 0,
+    };
+    let idx_fn: extern "C" fn(*mut c_void, *const c_char, usize, *mut TestBlock) -> usize =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let found = idx_fn(
+        arr,
+        c"indexOfObjectWithOptions:passingTest:".as_ptr(),
+        2,
+        &raw mut blk,
+    );
+    assert_eq!(found, 1);
+    assert_eq!(&blk.visited[..blk.visited_len], &[c as usize, b as usize]);
+
+    blk.target = 0x1010_9999usize as *const c_void;
+    blk.visited_len = 0;
+    let not_found = idx_fn(
+        arr,
+        c"indexOfObjectWithOptions:passingTest:".as_ptr(),
+        2,
+        &raw mut blk,
+    );
+    assert_eq!(not_found, 0x7fff_ffff_ffff_ffff);
+    assert_eq!(
+        &blk.visited[..blk.visited_len],
+        &[c as usize, b as usize, a as usize]
+    );
+}
+
+#[test]
+fn responder_chain_dispatches_nil_target_to_app_delegate() {
+    #[repr(C)]
+    struct PtrMethodEntry {
+        name: *const c_char,
+        types: *const c_char,
+        imp: usize,
+    }
+    #[repr(C)]
+    struct PtrMethodList {
+        entsize_and_flags: u32,
+        count: u32,
+        entries: [PtrMethodEntry; 1],
+    }
+    extern "C" fn custom_action_imp(
+        _self_obj: *mut c_void,
+        _sel: *const c_char,
+        _sender: *mut c_void,
+    ) {
+    }
+
+    let method_list = Box::new(PtrMethodList {
+        entsize_and_flags: 24,
+        count: 1,
+        entries: [PtrMethodEntry {
+            name: c"macrun_test_delegate_action:".as_ptr(),
+            types: c"v@:@".as_ptr(),
+            imp: custom_action_imp as *const () as usize,
+        }],
+    });
+    let ro = Box::new(MachOClassRo {
+        flags: 0,
+        instance_start: 8,
+        instance_size: 64,
+        reserved: 0,
+        ivar_layout: core::ptr::null(),
+        name: c"TestMenuAppDelegate".as_ptr(),
+        base_methods: (&*method_list as *const PtrMethodList) as *const c_void,
+        base_protocols: core::ptr::null(),
+        ivars: core::ptr::null(),
+    });
+    let del_cls = Box::new(MachOObjcClass {
+        isa: (&raw const OBJC_METACLASS_NSOBJECT) as *const MachOObjcClass,
+        superclass: (&raw const OBJC_CLASS_NSOBJECT) as *const MachOObjcClass,
+        cache: core::ptr::null_mut(),
+        vtable: core::ptr::null(),
+        data: (&*ro as *const MachOClassRo) as usize,
+    });
+    let del_obj = objc_alloc((&*del_cls as *const MachOObjcClass) as *mut c_void);
+
+    let set_del_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let prev_del = app_delegate();
+    set_del_fn(
+        (&raw const NSAPP_SINGLETON) as *mut c_void,
+        c"setDelegate:".as_ptr(),
+        del_obj,
+    );
+    let resolved = resolve_action_target(0, c"macrun_test_delegate_action:".as_ptr());
+    assert_eq!(resolved, del_obj);
+    set_del_fn(
+        (&raw const NSAPP_SINGLETON) as *mut c_void,
+        c"setDelegate:".as_ptr(),
+        prev_del as *mut c_void,
+    );
+
+    let show_all_item = 0x9100_0001usize;
+    menubar::init_menu_item(
+        show_all_item,
+        "Show All",
+        c"unhideAllApplications:".as_ptr() as usize,
+        "",
+    );
+    let val_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> usize =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    assert_eq!(
+        val_fn(
+            (&raw const NSAPP_SINGLETON) as *mut c_void,
+            c"validateMenuItem:".as_ptr(),
+            show_all_item as *mut c_void,
+        ),
+        0
+    );
+}
+
+#[test]
+fn drag_session_lifecycle_and_dragging_location_abi() {
+    static DRAG_TEST_GUARD: Mutex<()> = Mutex::new(());
+    let _guard = DRAG_TEST_GUARD.lock().unwrap();
+
+    #[repr(C)]
+    struct PtrMethodEntry {
+        name: *const c_char,
+        types: *const c_char,
+        imp: usize,
+    }
+    #[repr(C)]
+    struct PtrMethodList {
+        entsize_and_flags: u32,
+        count: u32,
+        entries: [PtrMethodEntry; 6],
+    }
+
+    static CALL_LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static LAST_LOC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+    static LAST_END_PT: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+    static LAST_END_OP: AtomicUsize = AtomicUsize::new(99);
+    static LAST_PERFORM_MASK: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn mock_source_mask(
+        _self_obj: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _ctx: usize,
+    ) -> usize {
+        CALL_LOG.lock().unwrap().push("sourceMask");
+        1 // NSDragOperationCopy
+    }
+    extern "C" fn mock_dragging_entered(
+        _self_obj: *mut c_void,
+        _sel: *const c_char,
+        sender: *mut c_void,
+    ) -> usize {
+        CALL_LOG.lock().unwrap().push("entered");
+        let get_pt: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGPoint =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let pt = get_pt(sender, c"draggingLocation".as_ptr());
+        *LAST_LOC.lock().unwrap() = (pt.x, pt.y);
+        1
+    }
+    extern "C" fn mock_dragging_updated(
+        _self_obj: *mut c_void,
+        _sel: *const c_char,
+        _sender: *mut c_void,
+    ) -> usize {
+        CALL_LOG.lock().unwrap().push("updated");
+        1
+    }
+    extern "C" fn mock_dragging_exited(
+        _self_obj: *mut c_void,
+        _sel: *const c_char,
+        _sender: *mut c_void,
+    ) -> usize {
+        CALL_LOG.lock().unwrap().push("exited");
+        0
+    }
+    extern "C" fn mock_perform_drag(
+        _self_obj: *mut c_void,
+        _sel: *const c_char,
+        sender: *mut c_void,
+    ) -> u8 {
+        CALL_LOG.lock().unwrap().push("perform");
+        let get_pt: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGPoint =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let pt = get_pt(sender, c"draggingLocation".as_ptr());
+        *LAST_LOC.lock().unwrap() = (pt.x, pt.y);
+        let get_u: extern "C" fn(*mut c_void, *const c_char) -> usize =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        LAST_PERFORM_MASK.store(
+            get_u(sender, c"draggingSourceOperationMask".as_ptr()),
+            Ordering::SeqCst,
+        );
+        1
+    }
+    extern "C" fn mock_drag_ended(
+        _self_obj: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        pt: darwin_gui::coregraphics::CGPoint,
+        op: usize,
+    ) {
+        CALL_LOG.lock().unwrap().push("ended");
+        *LAST_END_PT.lock().unwrap() = (pt.x, pt.y);
+        LAST_END_OP.store(op, Ordering::SeqCst);
+    }
+
+    let method_list = Box::new(PtrMethodList {
+        entsize_and_flags: 24,
+        count: 6,
+        entries: [
+            PtrMethodEntry {
+                name: c"draggingSession:sourceOperationMaskForDraggingContext:".as_ptr(),
+                types: c"Q@:@q".as_ptr(),
+                imp: mock_source_mask as *const () as usize,
+            },
+            PtrMethodEntry {
+                name: c"draggingEntered:".as_ptr(),
+                types: c"Q@:@".as_ptr(),
+                imp: mock_dragging_entered as *const () as usize,
+            },
+            PtrMethodEntry {
+                name: c"draggingUpdated:".as_ptr(),
+                types: c"Q@:@".as_ptr(),
+                imp: mock_dragging_updated as *const () as usize,
+            },
+            PtrMethodEntry {
+                name: c"draggingExited:".as_ptr(),
+                types: c"v@:@".as_ptr(),
+                imp: mock_dragging_exited as *const () as usize,
+            },
+            PtrMethodEntry {
+                name: c"performDragOperation:".as_ptr(),
+                types: c"B@:@".as_ptr(),
+                imp: mock_perform_drag as *const () as usize,
+            },
+            PtrMethodEntry {
+                name: c"draggingSession:endedAtPoint:operation:".as_ptr(),
+                types: c"v@:@{CGPoint=dd}Q".as_ptr(),
+                imp: mock_drag_ended as *const () as usize,
+            },
+        ],
+    });
+    let ro = Box::new(MachOClassRo {
+        flags: 0,
+        instance_start: 8,
+        instance_size: 64,
+        reserved: 0,
+        ivar_layout: core::ptr::null(),
+        name: c"TestDragView".as_ptr(),
+        base_methods: (&*method_list as *const PtrMethodList) as *const c_void,
+        base_protocols: core::ptr::null(),
+        ivars: core::ptr::null(),
+    });
+    let view_cls = Box::new(MachOObjcClass {
+        isa: (&raw const OBJC_METACLASS_NSOBJECT) as *const MachOObjcClass,
+        superclass: (&raw const OBJC_CLASS_NSVIEW) as *const MachOObjcClass,
+        cache: core::ptr::null_mut(),
+        vtable: core::ptr::null(),
+        data: (&*ro as *const MachOClassRo) as usize,
+    });
+    let view_obj = objc_alloc((&*view_cls as *const MachOObjcClass) as *mut c_void);
+    let win_obj = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+
+    WINDOW_FRAMES.lock().insert(
+        win_obj as usize,
+        darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 100.0, y: 200.0 },
+            size: darwin_gui::coregraphics::CGSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        },
+    );
+    WINDOW_VIEWS.lock()
+        .insert(win_obj as usize, view_obj as usize);
+    VIEW_TO_WINDOW.lock()
+        .insert(view_obj as usize, win_obj as usize);
+
+    // Also check pasteboardWithName: and NSImage initWithCGImage:size:
+    let pb_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let drag_pb = pb_fn(
+        (&raw const OBJC_CLASS_NSPASTEBOARD) as *mut c_void,
+        c"pasteboardWithName:".as_ptr(),
+        cf::create_cf_string_from_str("Apple CFPasteboard drag"),
+    );
+    assert_eq!(drag_pb as usize, (&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize);
+
+    let img_init: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let cg_img = darwin_gui::coregraphics::cg_image_create(
+        48,
+        24,
+        8,
+        32,
+        48 * 4,
+        core::ptr::null(),
+        0,
+        core::ptr::null(),
+        core::ptr::null(),
+        false,
+        0,
+    );
+    let ns_img = img_init(
+        objc_alloc((&raw const OBJC_CLASS_NSIMAGE) as *mut c_void),
+        c"initWithCGImage:size:".as_ptr(),
+        cg_img,
+    );
+    let get_sz: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGSize =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let img_sz = get_sz(ns_img, c"size".as_ptr());
+    assert_eq!((img_sz.width, img_sz.height), (48.0, 24.0));
+
+    // 1) Normal drag lifecycle: begin -> move -> update -> drop
+    CALL_LOG.lock().unwrap().clear();
+    let begin_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let session = begin_fn(
+        view_obj,
+        c"beginDraggingSessionWithItems:event:source:".as_ptr(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        view_obj,
+    );
+    assert!(!session.is_null());
+
+    handle_drag_mouse_move(win_obj as usize, 150, 100, 0);
+    assert_eq!(*LAST_LOC.lock().unwrap(), (150.0, 500.0));
+    handle_drag_mouse_move(win_obj as usize, 320, 250, 0);
+    finish_active_drag(Some((win_obj as usize, 320, 250, 0)), false);
+
+    assert!(ACTIVE_DRAG.lock().unwrap().is_none());
+    assert_eq!(LAST_PERFORM_MASK.load(Ordering::SeqCst), 1);
+    assert_eq!(*LAST_LOC.lock().unwrap(), (320.0, 350.0));
+    assert_eq!(*LAST_END_PT.lock().unwrap(), (420.0, 550.0));
+    assert_eq!(LAST_END_OP.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CALL_LOG.lock().unwrap().as_slice(),
+        &["sourceMask", "entered", "updated", "updated", "perform", "ended"]
+    );
+
+    // 2) Cancel path: begin -> move -> cancel -> exited + ended with op=0
+    CALL_LOG.lock().unwrap().clear();
+    LAST_END_OP.store(99, Ordering::SeqCst);
+    let _session2 = begin_fn(
+        view_obj,
+        c"beginDraggingSessionWithItems:event:source:".as_ptr(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        view_obj,
+    );
+    handle_drag_mouse_move(win_obj as usize, 200, 120, 0);
+    finish_active_drag(None, true);
+    assert!(ACTIVE_DRAG.lock().unwrap().is_none());
+    assert_eq!(LAST_END_OP.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        CALL_LOG.lock().unwrap().as_slice(),
+        &["sourceMask", "entered", "exited", "ended"]
+    );
+}
+
+#[test]
+fn mouse_click_count_tracks_double_and_triple_clicks() {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = TEST_LOCK.lock().unwrap();
+    *LAST_CLICK.lock().unwrap() = None;
+
+    assert_eq!(next_click_count(1, 1, 100, 200, 10.0), 1);
+    assert_eq!(current_click_count(1, 1), 1);
+    assert_eq!(next_click_count(1, 1, 103, 197, 10.2), 2);
+    assert_eq!(current_click_count(1, 1), 2);
+    assert_eq!(next_click_count(1, 1, 104, 198, 10.4), 3);
+    assert_eq!(next_click_count(1, 1, 104, 198, 10.5), 3);
+    // Exceeding 0.5s resets to 1
+    assert_eq!(next_click_count(1, 1, 104, 198, 11.1), 1);
+    // Exceeding 6px distance resets to 1
+    assert_eq!(next_click_count(1, 1, 120, 198, 11.2), 1);
+    // Changing window or button resets to 1
+    assert_eq!(next_click_count(2, 1, 120, 198, 11.3), 1);
+    assert_eq!(next_click_count(2, 3, 120, 198, 11.4), 1);
+}
+
+#[test]
+fn next_event_matching_mask_until_date_idle_and_wake() {
+    let _main_rl_guard = cf::MAIN_RL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let app = (&raw const NSAPP_SINGLETON) as *mut c_void;
+    let sel = c"nextEventMatchingMask:untilDate:inMode:dequeue:".as_ptr();
+    let zero_rect = darwin_gui::coregraphics::CGRect::default();
+
+    // 1. a2 == 0 (untilDate == nil) must return promptly without blocking.
+    let t0 = std::time::Instant::now();
+    let ev0 = objc_msg_send_builtin(app, sel, usize::MAX as *mut c_void, 0, 0, 1, 0.0, 0.0, 0.0, 0.0, zero_rect);
+    assert!(ev0.is_null());
+    assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+
+    // 2. Non-zero future NSDate sleeps in wait_main_runloop and wakes promptly on cf_run_loop_wake_up.
+    struct WaitState {
+        before_waiting: AtomicBool,
+        after_waiting: AtomicBool,
+        done: AtomicBool,
+    }
+    let st = Box::into_raw(Box::new(WaitState {
+        before_waiting: AtomicBool::new(false),
+        after_waiting: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+    }));
+    extern "C" fn on_wait_obs(_obs: *mut c_void, activity: usize, info: *mut c_void) {
+        let s = unsafe { &*(info as *const WaitState) };
+        if activity == (1 << 5) {
+            s.before_waiting.store(true, Ordering::Release);
+        } else if activity == (1 << 6) {
+            s.after_waiting.store(true, Ordering::Release);
+        }
+    }
+    let obs_ctx = cf::CfRunLoopObserverContext {
+        version: 0,
+        info: st as *mut c_void,
+        retain: core::ptr::null(),
+        release: core::ptr::null(),
+        copy_description: core::ptr::null(),
+    };
+    let main_rl = cf::cf_run_loop_get_main();
+    let obs = cf::cf_run_loop_observer_create(
+        core::ptr::null(),
+        (1 << 5) | (1 << 6),
+        1,
+        0,
+        on_wait_obs as *const () as usize,
+        &raw const obs_ctx,
+    );
+    cf::cf_run_loop_add_observer(main_rl, obs, core::ptr::null());
+
+    let st_addr = st as usize;
+    let rl_addr = main_rl as usize;
+    let waker = std::thread::spawn(move || {
+        let s = unsafe { &*(st_addr as *const WaitState) };
+        while !s.done.load(Ordering::Acquire) {
+            if s.before_waiting.load(Ordering::Acquire) {
+                cf::cf_run_loop_wake_up(rl_addr as *mut c_void);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
+    let distant_future = (&raw const NSDATE_DISTANT_FUTURE_SINGLETON) as usize;
+    let t1 = std::time::Instant::now();
+    for _ in 0..4 {
+        let ev = objc_msg_send_builtin(
+            app,
+            sel,
+            usize::MAX as *mut c_void,
+            distant_future,
+            0,
+            1,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            zero_rect,
+        );
+        assert!(ev.is_null());
+        let s = unsafe { &*st };
+        if s.before_waiting.load(Ordering::Acquire) && s.after_waiting.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    let elapsed = t1.elapsed();
+    unsafe { (*st).done.store(true, Ordering::Release) };
+    waker.join().unwrap();
+
+    let s = unsafe { &*st };
+    assert!(s.before_waiting.load(Ordering::Acquire));
+    assert!(s.after_waiting.load(Ordering::Acquire));
+    assert!(elapsed < std::time::Duration::from_millis(200));
+
+    cf::cf_run_loop_remove_observer(main_rl, obs, core::ptr::null());
+    cf::cf_run_loop_observer_invalidate(obs);
+    cf::cf_release(obs);
+    unsafe { drop(Box::from_raw(st)) };
+}
+
+#[test]
+fn runtime_class_pair_inheritance_and_nsfont_work() {
+    assert_eq!(
+        OBJC_CLASS_NSBUTTON.superclass,
+        &raw const crate::objc_extra::OBJC_CLASS_NSCONTROL
+    );
+    assert_eq!(
+        OBJC_CLASS_NSPOPUPBUTTON.superclass,
+        &raw const crate::objc_extra::OBJC_CLASS_NSCONTROL
+    );
+    assert_eq!(
+        OBJC_CLASS_NSTEXTFIELD.superclass,
+        &raw const crate::objc_extra::OBJC_CLASS_NSCONTROL
+    );
+
+    let sub = objc_allocate_class_pair(
+        &raw const crate::objc_extra::OBJC_CLASS_NSBOX,
+        c"M3TestBoxSubclass".as_ptr(),
+        0,
+    );
+    assert!(!sub.is_null());
+    let sub_meta = object_get_class(sub as *const *const ObjcClass);
+    assert_ne!(
+        sub_meta as *const ObjcClass,
+        &raw const OBJC_METACLASS_NSOBJECT
+    );
+    assert_eq!(
+        class_get_superclass(sub_meta),
+        &raw const crate::objc_extra::OBJC_META_NSBOX
+    );
+    objc_register_class_pair(sub);
+    assert_eq!(
+        objc_look_up_class(c"M3TestBoxSubclass".as_ptr()),
+        sub as *const c_void
+    );
+
+    let inst = objc_alloc(sub);
+    assert_ne!(
+        objc_opt_is_kind_of_class(inst, (&raw const OBJC_CLASS_NSVIEW) as *const c_void),
+        0
+    );
+
+    // Verify lookup_imp_from_class walks through OBJC_CLASS_MAGIC built-in classes
+    extern "C" fn dummy_view_imp() {}
+    objc_class_add_method(
+        (&raw const OBJC_CLASS_NSVIEW) as *mut c_void,
+        c"m3TestCategoryMethod".as_ptr(),
+        dummy_view_imp as *const c_void,
+        c"v@:".as_ptr(),
+    );
+    assert_eq!(
+        lookup_imp_from_class(sub as *const MachOObjcClass, "m3TestCategoryMethod"),
+        dummy_view_imp as *const () as usize
+    );
+
+    // Verify NSFont systemFontOfSize:weight: and pointSize
+    let font = objc_nsfont_system_weight(
+        (&raw const OBJC_CLASS_NSFONT) as *mut c_void,
+        c"systemFontOfSize:weight:".as_ptr(),
+        15.0,
+        0.4,
+    );
+    assert!(!font.is_null());
+    assert_eq!(
+        objc_opt_is_kind_of_class(font, (&raw const OBJC_CLASS_NSFONT) as *const c_void),
+        1
+    );
+    assert!((objc_nsfont_point_size(font, c"pointSize".as_ptr()) - 15.0).abs() < 1e-6);
+}
+
+#[test]
+fn info_plist_string_is_strict_about_value_type() {
+    let xml = r#"<plist><dict>
+        <key>NSMainNibFile</key>
+        <string>QLab</string>
+        <key>NSAppleScriptEnabled</key><true/>
+        <key>NSPrincipalClass</key>  <string>Q&amp;Lab</string>
+    </dict></plist>"#;
+    assert_eq!(info_plist_string(xml, "NSMainNibFile").as_deref(), Some("QLab"));
+    assert_eq!(info_plist_string(xml, "NSPrincipalClass").as_deref(), Some("Q&Lab"));
+    // A boolean must not be mistaken for the next <string> in the document.
+    assert_eq!(info_plist_string(xml, "NSAppleScriptEnabled"), None);
+    assert_eq!(info_plist_string(xml, "Missing"), None);
+}
+
+#[test]
+fn nib_outlets_wire_guest_setters_and_ivars() {
+    #[repr(C)]
+    struct PtrMethodEntry {
+        name: *const c_char,
+        types: *const c_char,
+        imp: usize,
+    }
+    #[repr(C)]
+    struct PtrMethodList {
+        entsize_and_flags: u32,
+        count: u32,
+        entries: [PtrMethodEntry; 1],
+    }
+    #[repr(C)]
+    struct IvarEntry {
+        offset: *const u32,
+        name: *const c_char,
+        types: *const c_char,
+        alignment: u32,
+        size: u32,
+    }
+    #[repr(C)]
+    struct IvarList {
+        entsize: u32,
+        count: u32,
+        entries: [IvarEntry; 2],
+    }
+    static SETTER_ARG: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn set_helper_imp(_s: *mut c_void, _sel: *const c_char, v: *mut c_void) {
+        SETTER_ARG.store(v as usize, Ordering::SeqCst);
+    }
+    static OFF_WINDOW: u32 = 16;
+    static OFF_CTRL: u32 = 24;
+
+    let methods = Box::new(PtrMethodList {
+        entsize_and_flags: 24,
+        count: 1,
+        entries: [PtrMethodEntry {
+            name: c"setHelper:".as_ptr(),
+            types: c"v@:@".as_ptr(),
+            imp: set_helper_imp as *const () as usize,
+        }],
+    });
+    let ivars = Box::new(IvarList {
+        entsize: 32,
+        count: 2,
+        entries: [
+            IvarEntry {
+                offset: &raw const OFF_WINDOW,
+                name: c"_eulaWindow".as_ptr(),
+                types: c"@".as_ptr(),
+                alignment: 3,
+                size: 8,
+            },
+            IvarEntry {
+                offset: &raw const OFF_CTRL,
+                name: c"aboutController".as_ptr(),
+                types: c"@".as_ptr(),
+                alignment: 3,
+                size: 8,
+            },
+        ],
+    });
+    let ro = Box::new(MachOClassRo {
+        flags: 0,
+        instance_start: 8,
+        instance_size: 64,
+        reserved: 0,
+        ivar_layout: core::ptr::null(),
+        name: c"MacrunNibOwnerTest".as_ptr(),
+        base_methods: (&*methods as *const PtrMethodList) as *const c_void,
+        base_protocols: core::ptr::null(),
+        ivars: (&*ivars as *const IvarList) as *const c_void,
+    });
+    let cls = Box::new(MachOObjcClass {
+        isa: (&raw const OBJC_META_NSAPPLICATION) as *const MachOObjcClass,
+        superclass: (&raw const OBJC_CLASS_NSAPPLICATION) as *const MachOObjcClass,
+        cache: core::ptr::null_mut(),
+        vtable: core::ptr::null(),
+        data: (&*ro as *const MachOClassRo) as usize,
+    });
+    let cls_ptr = (&*cls as *const MachOObjcClass) as *mut c_void;
+    assert!(class_inherits_from(
+        cls_ptr,
+        (&raw const OBJC_CLASS_NSAPPLICATION) as *const c_void
+    ));
+    assert!(!class_inherits_from(
+        cls_ptr,
+        (&raw const OBJC_CLASS_NSWINDOW) as *const c_void
+    ));
+    assert_eq!(macho_class_name(cls_ptr as usize), Some("MacrunNibOwnerTest"));
+    assert_eq!(find_ivar_offset(cls_ptr, &["eulaWindow", "_eulaWindow"]), Some(16));
+
+    let owner = objc_alloc(cls_ptr);
+    let dst_a = 0x7100_0010usize as *mut c_void;
+    let dst_b = 0x7100_0020usize as *mut c_void;
+    let dst_c = 0x7100_0030usize as *mut c_void;
+    assert!(connect_nib_outlet(owner, "helper", dst_a));
+    assert_eq!(SETTER_ARG.load(Ordering::SeqCst), dst_a as usize);
+    assert!(connect_nib_outlet(owner, "eulaWindow", dst_b));
+    assert!(connect_nib_outlet(owner, "aboutController", dst_c));
+    unsafe {
+        assert_eq!(*((owner as usize + 16) as *const usize), dst_b as usize);
+        assert_eq!(*((owner as usize + 24) as *const usize), dst_c as usize);
+    }
+    assert!(!connect_nib_outlet(owner, "noSuchOutlet", dst_a));
+}
+
+#[test]
+fn tier1_2_3_undo_autolayout_tabview_and_nsimage() {
+    // Tier 1: NSImage initWithData: decodes a 1x1 PNG into a valid CGImageRef
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+        0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+        0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let data = cf::cf_data_create(core::ptr::null(), PNG_1X1.as_ptr(), PNG_1X1.len() as isize);
+    let img = objc_alloc((&raw const OBJC_CLASS_NSIMAGE) as *mut c_void);
+    let _ = msg_send1(img, sel_register_name(c"initWithData:".as_ptr()), data);
+    let cg = msg_send0(img, c"CGImageForProposedRect:context:hints:");
+    assert!(!cg.is_null(), "NSImage initWithData: should produce CGImageRef");
+    assert_eq!(darwin_gui::coregraphics::cg_image_get_width(cg), 1);
+
+    // Tier 2: NSUndoManager registerUndo -> undo -> redo
+    let um = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    assert_eq!(msg_send0(um, c"canUndo") as usize, 0);
+    let dummy = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let sel_reg = sel_register_name(c"registerUndoWithTarget:selector:object:".as_ptr());
+    let f_reg: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let _ = f_reg(um, sel_reg, dummy, sel_register_name(c"description".as_ptr()), core::ptr::null_mut());
+    assert_eq!(msg_send0(um, c"canUndo") as usize, 1);
+    let _ = msg_send0(um, c"undo");
+    assert_eq!(msg_send0(um, c"canUndo") as usize, 0);
+    assert_eq!(msg_send0(um, c"canRedo") as usize, 1);
+    let _ = msg_send0(um, c"redo");
+    assert_eq!(msg_send0(um, c"canUndo") as usize, 1);
+
+    // Tier 3: NSTabView switching
+    let tv = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let t0 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let t1 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let _ = msg_send1(tv, sel_register_name(c"addTabViewItem:".as_ptr()), t0);
+    let _ = msg_send1(tv, sel_register_name(c"addTabViewItem:".as_ptr()), t1);
+    assert_eq!(msg_send0(tv, c"numberOfTabViewItems") as usize, 2);
+    let _ = msg_send1(tv, sel_register_name(c"selectTabViewItemAtIndex:".as_ptr()), 1usize as *mut c_void);
+    assert_eq!(msg_send0(tv, c"selectedTabViewItem"), t1);
+
+    // Tier 3: NSLayoutConstraint solver
+    let v1 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    LAYOUT_CONSTRAINTS.lock().insert(
+        0x7999_0001,
+        LayoutConstraintSpec {
+            first_item: v1 as usize,
+            first_attr: 7, // Width
+            relation: 0,
+            second_item: 0,
+            second_attr: 0,
+            multiplier: 1.0,
+            constant: 240.0,
+            active: true,
+        },
+    );
+    apply_active_layout_constraints(&[0x7999_0001]);
+    let r = WINDOW_FRAMES.lock().get(&(v1 as usize)).copied().unwrap();
+    assert!((r.size.width - 240.0).abs() < 1e-6);
+
+    // Next-Wave: Opt-in Metal->Vulkan MTLDevice exposes real GPU name + command queue
+    let dev = create_vulkan_mtl_device("AMD Radeon Vulkan");
+    let name_cf = msg_send0(dev, c"name");
+    assert_eq!(cf::read_cf_string(name_cf).as_deref(), Some("AMD Radeon Vulkan"));
+    let cq = msg_send0(dev, c"newCommandQueue");
+    assert!(!cq.is_null());
+
+    // Next-Wave: AVPlayer lifecycle
+    let dummy_item = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let player = msg_send1(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        sel_register_name(c"playerWithPlayerItem:".as_ptr()),
+        dummy_item,
+    );
+    assert_eq!(msg_send0(player, c"currentItem"), dummy_item);
+    let _ = msg_send0(player, c"play");
+    assert_eq!(crate::avfoundation::is_player_playing(player as usize), Some(true));
+    let _ = msg_send0(player, c"pause");
+    assert_eq!(crate::avfoundation::is_player_playing(player as usize), Some(false));
+
+    // Xcode 27.2 AppKit NSOutlineView / NSTableView contract tests
+    let ov = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let item0 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let item1 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    OUTLINE_ROW_ITEMS.lock()
+        .insert(ov as usize, vec![item0 as usize, item1 as usize]);
+    assert_eq!(msg_send1(ov, sel_register_name(c"itemAtRow:".as_ptr()), 1usize as *mut c_void), item1);
+    assert_eq!(msg_send1(ov, sel_register_name(c"rowForItem:".as_ptr()), item1) as isize, 1);
+    assert_eq!(msg_send1(ov, sel_register_name(c"childIndexForItem:".as_ptr()), item0) as isize, 0);
+    assert_eq!(msg_send0(ov, c"numberOfSelectedRows") as usize, 0);
+    let iset = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    INDEX_SETS.lock().insert(iset as usize, vec![1]);
+    let f_sel: extern "C" fn(*mut c_void, *const c_char, *mut c_void, u8) =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    f_sel(ov, sel_register_name(c"selectRowIndexes:byExtendingSelection:".as_ptr()), iset, 0);
+    assert_eq!(msg_send0(ov, c"numberOfSelectedRows") as usize, 1);
+    assert_eq!(msg_send1(ov, sel_register_name(c"isRowSelected:".as_ptr()), 1usize as *mut c_void) as usize, 1);
+    assert_eq!(msg_send1(ov, sel_register_name(c"isRowSelected:".as_ptr()), 0usize as *mut c_void) as usize, 0);
+    let _ = msg_send1(ov, sel_register_name(c"expandItem:".as_ptr()), item0);
+    assert_eq!(msg_send1(ov, sel_register_name(c"isItemExpanded:".as_ptr()), item0) as usize, 1);
+    let _ = msg_send1(ov, sel_register_name(c"collapseItem:".as_ptr()), item0);
+    assert_eq!(msg_send1(ov, sel_register_name(c"isItemExpanded:".as_ptr()), item0) as usize, 0);
+    let _ = msg_send1(ov, sel_register_name(c"deselectRow:".as_ptr()), 1usize as *mut c_void);
+    assert_eq!(msg_send0(ov, c"numberOfSelectedRows") as usize, 0);
+}
+
+#[test]
+fn xcode27_nsobject_protocol_class_and_instance_methods() {
+    let ns_obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    assert!(!ns_obj.is_null());
+    assert_ne!(msg_send0(ns_obj, c"hash") as usize, 0);
+    assert_eq!(msg_send0(ns_obj, c"isProxy") as usize, 0);
+    assert_eq!(msg_send0(ns_obj, c"retainCount") as usize, 1);
+    assert_eq!(msg_send0(ns_obj, c"allowsWeakReference") as usize, 1);
+    assert_eq!(msg_send0(ns_obj, c"retainWeakReference") as usize, 1);
+    assert_eq!(msg_send0(ns_obj, c"isNSObject__") as usize, 1);
+    assert!(!msg_send0(ns_obj, c"zone").is_null());
+    assert!(!msg_send0(ns_obj, c"classForCoder").is_null());
+
+    let s = cf::create_cf_string_from_str("hello");
+    assert_eq!(msg_send0(s, c"isNSString__") as usize, 1);
+    assert_ne!(msg_send0(s, c"hash") as usize, 0);
+
+    let desc_sel = sel_register_name(c"description".as_ptr());
+    let performed = msg_send1(ns_obj, sel_register_name(c"performSelector:".as_ptr()), desc_sel as *mut c_void);
+    assert!(!performed.is_null());
+
+    let sig = msg_send1(ns_obj, sel_register_name(c"methodSignatureForSelector:".as_ptr()), desc_sel as *mut c_void);
+    assert!(!sig.is_null());
+
+    let cls = (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void;
+    assert_eq!(msg_send1(cls, sel_register_name(c"isSubclassOfClass:".as_ptr()), cls) as usize, 1);
+    let _ = msg_send1(cls, sel_register_name(c"setVersion:".as_ptr()), 7usize as *mut c_void);
+    assert_eq!(msg_send0(cls, c"version") as usize, 7);
+}
+
+#[test]
+fn nsurl_bookmark_roundtrip_and_nsthread_main_queue() {
+    let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
+    let p = cf::create_cf_string_from_str("/tmp/test_audio.wav");
+    let url = msg_send1(nsurl_cls, sel_register_name(c"fileURLWithPath:".as_ptr()), p);
+    assert!(!url.is_null());
+
+    let bm_sel = sel_register_name(
+        c"bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:".as_ptr(),
+    );
+    let bm_fn: extern "C" fn(*mut c_void, *const c_char, usize, *mut c_void, *mut c_void, *mut *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let mut err: *mut c_void = core::ptr::null_mut();
+    let bm = bm_fn(url, bm_sel, 0, core::ptr::null_mut(), core::ptr::null_mut(), &raw mut err);
+    assert!(!bm.is_null());
+    assert!(err.is_null());
+    assert!(msg_send0(bm, c"length") as usize > 10);
+
+    let res_sel = sel_register_name(
+        c"URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:".as_ptr(),
+    );
+    let res_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize, *mut c_void, *mut u8, *mut *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let mut stale: u8 = 1;
+    let resolved = res_fn(nsurl_cls, res_sel, bm, 0, core::ptr::null_mut(), &raw mut stale, &raw mut err);
+    assert!(!resolved.is_null());
+    assert_eq!(stale, 0);
+    let resolved_path = cf::read_cf_string(msg_send0(resolved, c"path")).unwrap_or_default();
+    assert_eq!(resolved_path, "/tmp/test_audio.wav");
+
+    // Test background thread queueing onto main thread selector queue
+    let target = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let desc_sel = sel_register_name(c"description".as_ptr());
+    let p_sel = sel_register_name(c"performSelectorOnMainThread:withObject:waitUntilDone:".as_ptr());
+    let pf: extern "C" fn(*mut c_void, *const c_char, *const c_char, *mut c_void, u8) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let t_u = target as usize;
+    let p_u = p_sel as usize;
+    let d_u = desc_sel as usize;
+    let h = std::thread::spawn(move || {
+        let _ = pf(t_u as *mut c_void, p_u as *const c_char, d_u as *const c_char, core::ptr::null_mut(), 1);
+    });
+    for _ in 0..40 {
+        if drain_main_thread_selectors() > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.join().unwrap();
+}
+
+#[test]
+fn array0_mutable_copy_cfboolean_and_indexes_passing_test() {
+    // 1. NS_ARRAY0_STRUCT mutableCopy produces a real mutable CFArray that survives insert + copy
+    let a0 = (&raw const crate::objc_extra::NS_ARRAY0_STRUCT) as *mut c_void;
+    let m = msg_send0(a0, c"mutableCopy");
+    assert_ne!(m, a0);
+    let item = cf::create_cf_string_from_str("Patch 1");
+    let ins_sel = sel_register_name(c"insertObject:atIndex:".as_ptr());
+    let ins_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    ins_fn(m, ins_sel, item, 0);
+    let snap = msg_send0(m, c"copy");
+    assert_ne!(snap, m);
+    assert_eq!(msg_send0(snap, c"count") as usize, 1);
+
+    // Mutating m further does not mutate snap
+    let item2 = cf::create_cf_string_from_str("Patch 2");
+    ins_fn(m, ins_sel, item2, 1);
+    assert_eq!(msg_send0(m, c"count") as usize, 2);
+    assert_eq!(msg_send0(snap, c"count") as usize, 1);
+
+    // 2. CFBoolean direct struct (___kCFBooleanTrue / ___kCFBooleanFalse) boolValue
+    let b_true = cf::K_CF_BOOLEAN_TRUE.0 as *mut c_void;
+    let b_false = cf::K_CF_BOOLEAN_FALSE.0 as *mut c_void;
+    assert_eq!(msg_send0(b_true, c"boolValue") as usize, 1);
+    assert_eq!(msg_send0(b_false, c"boolValue") as usize, 0);
+    assert_eq!(msg_send0(b_true, c"integerValue") as usize, 1);
+
+    // 3. indexesOfObjectsPassingTest: invokes predicate block
+    #[repr(C)]
+    struct TestBlock {
+        isa: usize,
+        flags: i32,
+        reserved: i32,
+        invoke: usize,
+    }
+    extern "C" fn match_patch2(_blk: *mut c_void, obj: *mut c_void, _idx: usize, _stop: *mut u8) -> u8 {
+        if cf::read_cf_string(obj).as_deref() == Some("Patch 2") { 1 } else { 0 }
+    }
+    let blk = TestBlock {
+        isa: 0,
+        flags: 0,
+        reserved: 0,
+        invoke: match_patch2 as *const () as usize,
+    };
+    let idx_sel = sel_register_name(c"indexesOfObjectsPassingTest:".as_ptr());
+    let idx_set = msg_send1(m, idx_sel, (&raw const blk) as *mut c_void);
+    assert_eq!(msg_send0(idx_set, c"count") as usize, 1);
+    let contains_sel = sel_register_name(c"containsIndex:".as_ptr());
+    assert_eq!(msg_send1(idx_set, contains_sel, 1usize as *mut c_void) as usize, 1);
+    assert_eq!(msg_send1(idx_set, contains_sel, 0usize as *mut c_void) as usize, 0);
+}
+
+#[test]
+fn number_with_float_preserves_f32_abi_and_audio_sink_matching() {
+    let nsnum_cls = (&raw const OBJC_CLASS_NSNUMBER) as *mut c_void;
+    let sel_f = sel_register_name(c"numberWithFloat:".as_ptr());
+    let send_f32: extern "C" fn(*mut c_void, *const c_char, f32) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let num = send_f32(nsnum_cls, sel_f, 1.0_f32);
+    let val = read_ns_number_f64(num).expect("numberWithFloat:1.0 should decode");
+    assert!((val - 1.0).abs() < 1e-6, "expected 1.0, got {val}");
+
+    let num_half = send_f32(nsnum_cls, sel_f, 0.5_f32);
+    let val_half = read_ns_number_f64(num_half).expect("numberWithFloat:0.5 should decode");
+    assert!((val_half - 0.5).abs() < 1e-6, "expected 0.5, got {val_half}");
+
+    let devs = vec![
+        crate::host_bridges::HostAudioDevice {
+            device_id: 100,
+            node_name: "alsa_output.pci-0000_0c_00.1.hdmi-stereo-extra3".into(),
+            description: "Navi 48 HDMI/DP Audio Controller Digital Stereo (HDMI 4) [TD1655]".into(),
+            manufacturer: "HDMI / DisplayPort".into(),
+            sample_rate: 48000.0,
+            output_channels: 2,
+            input_channels: 0,
+            is_default_output: false,
+            is_default_input: false,
+        },
+        crate::host_bridges::HostAudioDevice {
+            device_id: 101,
+            node_name: "alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line2__sink".into(),
+            description: "SSL 2+ Line Outputs 3 + 4".into(),
+            manufacturer: "Solid State Logic".into(),
+            sample_rate: 48000.0,
+            output_channels: 2,
+            input_channels: 0,
+            is_default_output: false,
+            is_default_input: false,
+        },
+        crate::host_bridges::HostAudioDevice {
+            device_id: 102,
+            node_name: "alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line1__sink".into(),
+            description: "SSL 2+ Line Outputs 1/L + 2/R".into(),
+            manufacturer: "Solid State Logic".into(),
+            sample_rate: 48000.0,
+            output_channels: 2,
+            input_channels: 0,
+            is_default_output: true,
+            is_default_input: false,
+        },
+    ];
+    assert_eq!(
+        match_host_audio_sink_in(
+            "Navi 48 HDMI/DP Audio Controller Digital Stereo (HDMI 4) [TD1655] - (2 Out)",
+            &devs
+        )
+        .as_deref(),
+        Some("alsa_output.pci-0000_0c_00.1.hdmi-stereo-extra3")
+    );
+    assert_eq!(
+        match_host_audio_sink_in("SSL 2+ Line Outputs 3 + 4 - (2 Out)", &devs).as_deref(),
+        Some("alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line2__sink")
+    );
+    assert_eq!(
+        match_host_audio_sink_in("SSL 2+ Line Outputs 1/L + 2/R - (2 Out) - (disconnected)", &devs)
+            .as_deref(),
+        Some("alsa_output.usb-Solid_State_Logic_SSL_2_-00.HiFi__Line1__sink")
+    );
+}
+
+#[test]
+fn dealloc_purges_per_instance_side_tables() {
+    let view = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let ptr = view as usize;
+    VIEW_TAGS.lock().insert(ptr, 42);
+    VIEW_DISABLED.lock().insert(ptr);
+    BUTTON_STATES.lock().insert(ptr, 1);
+    ASSOC_OBJECTS.lock().insert((ptr, 0x9999), 0x1234);
+
+    let _ = msg_send0(view, c"dealloc");
+
+    assert!(!VIEW_TAGS.lock().contains_key(&ptr));
+    assert!(!VIEW_DISABLED.lock().contains(&ptr));
+    assert!(!BUTTON_STATES.lock().contains_key(&ptr));
+    assert!(!ASSOC_OBJECTS.lock().contains_key(&(ptr, 0x9999)));
+}

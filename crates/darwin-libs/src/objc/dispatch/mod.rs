@@ -1,0 +1,245 @@
+mod collections;
+mod controls_tables;
+mod documents_panels;
+mod graphics_views;
+mod kvo_archiver;
+mod menus_windows;
+mod nsobject_events;
+mod strings_values;
+
+use std::sync::LazyLock;
+
+use crate::objc::*;
+
+#[derive(Copy, Clone)]
+pub(super) struct MsgArgs {
+    pub self_obj: *mut c_void,
+    pub sel: *const c_char,
+    pub sname: &'static str,
+    pub a1: *mut c_void,
+    pub a2: usize,
+    pub a3: usize,
+    pub a4: usize,
+    pub xmm0: f64,
+    pub xmm1: f64,
+    pub xmm2: f64,
+    pub xmm3: f64,
+    pub stack_rect: darwin_gui::coregraphics::CGRect,
+}
+
+type DomainDispatcher = fn(&MsgArgs, &mut bool) -> *mut c_void;
+
+const DOMAIN_MODULES: &[(&str, &[&str], DomainDispatcher)] = &[
+    ("collections", collections::SELECTORS, collections::dispatch),
+    ("kvo_archiver", kvo_archiver::SELECTORS, kvo_archiver::dispatch),
+    ("strings_values", strings_values::SELECTORS, strings_values::dispatch),
+    ("menus_windows", menus_windows::SELECTORS, menus_windows::dispatch),
+    ("controls_tables", controls_tables::SELECTORS, controls_tables::dispatch),
+    ("documents_panels", documents_panels::SELECTORS, documents_panels::dispatch),
+    ("nsobject_events", nsobject_events::SELECTORS, nsobject_events::dispatch),
+    ("graphics_views", graphics_views::SELECTORS, graphics_views::dispatch),
+];
+
+/// O(1) selector -> domain-dispatcher routing table across all 891 built-in selectors.
+static SELECTOR_TABLE: LazyLock<HashMap<&'static str, DomainDispatcher>> = LazyLock::new(|| {
+    let total: usize = DOMAIN_MODULES.iter().map(|(_, s, _)| s.len()).sum();
+    let mut map = HashMap::with_capacity(total);
+    for &(mod_name, selectors, handler) in DOMAIN_MODULES {
+        for &sel in selectors {
+            let prev = map.insert(sel, handler);
+            assert!(
+                prev.is_none(),
+                "duplicate built-in ObjC selector '{sel}' registered in {mod_name}"
+            );
+        }
+    }
+    map
+});
+
+pub extern "C" fn objc_msg_send_builtin(
+    self_obj: *mut c_void,
+    sel: *const c_char,
+    a1: *mut c_void,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    xmm0: f64,
+    xmm1: f64,
+    xmm2: f64,
+    xmm3: f64,
+    stack_rect: darwin_gui::coregraphics::CGRect,
+) -> *mut c_void {
+    if self_obj.is_null() || sel.is_null() {
+        return core::ptr::null_mut();
+    }
+    let sname = sel_str(sel);
+    if trace_objc() {
+        let cname = unsafe {
+            CStr::from_ptr(object_get_class_name(self_obj as *const *const ObjcClass))
+        }
+        .to_str()
+        .unwrap_or("?");
+        eprintln!(
+            "[macrun-objc] [{cname} {sname}] (self=0x{:x} a1=0x{:x})",
+            self_obj as usize, a1 as usize
+        );
+    }
+    if let Some(res) = crate::avfoundation::try_dispatch_selector(self_obj, sname, a1, a2, a3) {
+        return res;
+    }
+    if let Some(&handler) = SELECTOR_TABLE.get(sname) {
+        let args = MsgArgs {
+            self_obj,
+            sel,
+            sname,
+            a1,
+            a2,
+            a3,
+            a4,
+            xmm0,
+            xmm1,
+            xmm2,
+            xmm3,
+            stack_rect,
+        };
+        let mut handled = true;
+        let res = handler(&args, &mut handled);
+        if handled {
+            return res;
+        }
+    }
+    if trace_unknown_sel() {
+        eprintln!(
+            "[macrun-unknown-sel] -[{} {sname}] (self=0x{:x})",
+            obj_class_label(self_obj),
+            self_obj as usize
+        );
+    }
+    core::ptr::null_mut()
+}
+
+#[cfg(test)]
+mod dispatch_audit {
+    use super::*;
+
+    const DISPATCH_SOURCES: &[(&str, &[&str], &str)] = &[
+        ("collections", collections::SELECTORS, include_str!("collections.rs")),
+        ("kvo_archiver", kvo_archiver::SELECTORS, include_str!("kvo_archiver.rs")),
+        ("strings_values", strings_values::SELECTORS, include_str!("strings_values.rs")),
+        ("menus_windows", menus_windows::SELECTORS, include_str!("menus_windows.rs")),
+        ("controls_tables", controls_tables::SELECTORS, include_str!("controls_tables.rs")),
+        ("documents_panels", documents_panels::SELECTORS, include_str!("documents_panels.rs")),
+        ("nsobject_events", nsobject_events::SELECTORS, include_str!("nsobject_events.rs")),
+        ("graphics_views", graphics_views::SELECTORS, include_str!("graphics_views.rs")),
+    ];
+
+    fn strip_strings_and_comments(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i] == b'"' {
+                in_str = !in_str;
+                i += 1;
+                continue;
+            }
+            if in_str && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if !in_str {
+                out.push(bytes[i] as char);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn parse_arm_selectors(src: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut in_match = false;
+        let mut depth: i32 = 0;
+        let mut collecting_lhs = true;
+        let mut lhs_buf = String::new();
+
+        for line in src.lines() {
+            if line.trim() == "match sname {" {
+                in_match = true;
+                depth = 1;
+                continue;
+            }
+            if !in_match {
+                continue;
+            }
+            let trimmed = line.trim();
+            let cleaned = strip_strings_and_comments(line);
+            if depth == 1 && collecting_lhs {
+                if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                    lhs_buf.push(' ');
+                    lhs_buf.push_str(trimmed);
+                    if let Some((lhs, rhs)) = lhs_buf.split_once("=>") {
+                        let mut rest = lhs;
+                        while let Some(q1) = rest.find('"') {
+                            let after = &rest[q1 + 1..];
+                            if let Some(q2) = after.find('"') {
+                                out.insert(after[..q2].to_string());
+                                rest = &after[q2 + 1..];
+                            } else {
+                                break;
+                            }
+                        }
+                        let rhs_clean = strip_strings_and_comments(rhs);
+                        let delta = rhs_clean.matches('{').count() as i32
+                            - rhs_clean.matches('}').count() as i32;
+                        collecting_lhs = delta == 0 && rhs_clean.trim_end().ends_with(',');
+                        lhs_buf.clear();
+                    }
+                }
+                depth += cleaned.matches('{').count() as i32 - cleaned.matches('}').count() as i32;
+            } else {
+                let prev = depth;
+                depth += cleaned.matches('{').count() as i32 - cleaned.matches('}').count() as i32;
+                if depth == 1 && (prev > 1 || cleaned.trim_end().ends_with(',')) {
+                    collecting_lhs = true;
+                }
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Force initialization of `SELECTOR_TABLE` (which asserts zero cross-module duplicates)
+    /// and verify via brace-aware parsing that every `match sname` arm in every dispatch file
+    /// is listed in its module's `SELECTORS` slice (regardless of rustfmt indentation).
+    #[test]
+    fn no_cross_module_selector_shadowing() {
+        assert!(SELECTOR_TABLE.len() >= 890);
+        for &(mod_name, declared, src) in DISPATCH_SOURCES {
+            let declared_set: HashSet<&str> = declared.iter().copied().collect();
+            assert_eq!(
+                declared_set.len(),
+                declared.len(),
+                "duplicate entry inside {mod_name}::SELECTORS"
+            );
+            let parsed = parse_arm_selectors(src);
+            for sel in &parsed {
+                assert!(
+                    declared_set.contains(sel.as_str()),
+                    "{mod_name}.rs handles selector '{sel}' in `match sname`, but it is missing from `{mod_name}::SELECTORS`"
+                );
+            }
+            for &sel in &declared_set {
+                assert!(
+                    parsed.contains(sel),
+                    "`{mod_name}::SELECTORS` lists '{sel}', which is not handled in `{mod_name}::dispatch`"
+                );
+            }
+        }
+    }
+}

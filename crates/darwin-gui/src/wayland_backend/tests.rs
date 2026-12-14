@@ -1,0 +1,107 @@
+use super::*;
+use crate::x11_backend::{BackendPreference, parse_backend_preference};
+
+#[test]
+fn backend_preference_parsing() {
+    assert_eq!(parse_backend_preference(None), BackendPreference::Auto);
+    assert_eq!(parse_backend_preference(Some("")), BackendPreference::Auto);
+    assert_eq!(parse_backend_preference(Some("auto")), BackendPreference::Auto);
+    assert_eq!(parse_backend_preference(Some("wayland")), BackendPreference::Wayland);
+    assert_eq!(parse_backend_preference(Some("  WL  ")), BackendPreference::Wayland);
+    assert_eq!(parse_backend_preference(Some("x11")), BackendPreference::X11);
+    assert_eq!(parse_backend_preference(Some("XWayland")), BackendPreference::X11);
+    assert_eq!(parse_backend_preference(Some("headless")), BackendPreference::Headless);
+    assert_eq!(parse_backend_preference(Some("none")), BackendPreference::Headless);
+}
+
+#[test]
+fn blit_fit_into_canvas_pillarboxes_16_9_on_21_9_display() {
+    let mut win = WlWindow {
+        wl_surface: core::ptr::null_mut(),
+        xdg_surface: core::ptr::null_mut(),
+        xdg_toplevel: core::ptr::null_mut(),
+        xdg_popup: core::ptr::null_mut(),
+        decoration: core::ptr::null_mut(),
+        override_redirect: false,
+        visible: true,
+        configured: true,
+        dirty: false,
+        pos: (0, 0),
+        content_size: (21, 9),
+        pending_config_size: None,
+        top_inset: 0,
+        title: String::new(),
+        fullscreen_display_id: Some(2),
+        canvas: Vec::new(),
+        canvas_w: 0,
+        canvas_h: 0,
+        buffers: Vec::new(),
+    };
+    // 16x9 bright red frame (BGRA: B=0, G=0, R=255, A=255)
+    let mut src = vec![0u8; 16 * 9 * 4];
+    for px in src.chunks_exact_mut(4) {
+        px[2] = 0xFF;
+        px[3] = 0xFF;
+    }
+    blit_fit_into_canvas(&mut win, 16, 9, 16 * 4, src.as_ptr());
+    assert_eq!((win.canvas_w, win.canvas_h), (21, 9));
+    // Leftmost pillarbox column (x=0, y=4) must be opaque black, not grey 0x20
+    let left = (4 * 21 + 0) * 4;
+    assert_eq!(&win.canvas[left..left + 4], &[0, 0, 0, 0xFF]);
+    // Center pixel (x=10, y=4) must be red from the source frame
+    let center = (4 * 21 + 10) * 4;
+    assert_eq!(&win.canvas[center..center + 4], &[0, 0, 0xFF, 0xFF]);
+    // Rightmost pillarbox column (x=20, y=4) must be opaque black
+    let right = (4 * 21 + 20) * 4;
+    assert_eq!(&win.canvas[right..right + 4], &[0, 0, 0, 0xFF]);
+}
+
+#[test]
+fn evdev_fallback_keysym_maps_common_keys() {
+    assert_eq!(evdev_fallback_keysym(1, false), (0xff1b, "\x1b".to_string()));
+    assert_eq!(evdev_fallback_keysym(28, false), (0xff0d, "\r".to_string()));
+    assert_eq!(evdev_fallback_keysym(14, false), (0xff08, "\x7f".to_string()));
+    assert_eq!(evdev_fallback_keysym(30, false), ('a' as u64, "a".to_string()));
+    assert_eq!(evdev_fallback_keysym(30, true), ('A' as u64, "A".to_string()));
+    assert_eq!(evdev_fallback_keysym(2, false), ('1' as u64, "1".to_string()));
+    assert_eq!(evdev_fallback_keysym(2, true), ('!' as u64, "!".to_string()));
+}
+
+#[test]
+fn canvas_blit_handles_inset_and_clipping() {
+    let mut win = WlWindow {
+        wl_surface: core::ptr::null_mut(),
+        xdg_surface: core::ptr::null_mut(),
+        xdg_toplevel: core::ptr::null_mut(),
+        xdg_popup: core::ptr::null_mut(),
+        decoration: core::ptr::null_mut(),
+        override_redirect: false,
+        visible: true,
+        configured: true,
+        dirty: false,
+        pos: (0, 0),
+        content_size: (4, 4),
+        pending_config_size: None,
+        top_inset: 2,
+        title: String::new(),
+        fullscreen_display_id: None,
+        canvas: Vec::new(),
+        canvas_w: 0,
+        canvas_h: 0,
+        buffers: Vec::new(),
+    };
+    WaylandState::ensure_canvas(&mut win);
+    assert_eq!((win.canvas_w, win.canvas_h), (4, 6));
+
+    // Blit a 2x2 red block (BGRA: 0, 0, 255, 255) at (1, 2)
+    let red_2x2: [u8; 16] = [
+        0, 0, 255, 255, 0, 0, 255, 255,
+        0, 0, 255, 255, 0, 0, 255, 255,
+    ];
+    blit_into_canvas(&mut win, 1, 2, 2, 2, 8, red_2x2.as_ptr());
+    let stride = 4 * 4;
+    // Row 2, col 1 should be red
+    assert_eq!(&win.canvas[2 * stride + 4..2 * stride + 8], &[0, 0, 255, 255]);
+    // Row 0, col 0 (menu bar inset) should still be default background
+    assert_eq!(&win.canvas[0..4], &[0x20, 0x20, 0x20, 0xff]);
+}
