@@ -183,11 +183,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_os_log_create", os_log_create);
     reg!("__os_log_create", os_log_create);
     reg!("_os_log_type_enabled", os_log_type_enabled);
-    reg!("__os_log_impl", os_log_noop);
-    reg!("__os_log_internal", os_log_noop);
-    reg!("__os_log_error_impl", os_log_noop);
-    reg!("__os_log_fault_impl", os_log_noop);
-    reg!("__os_log_debug_impl", os_log_noop);
+    reg!("__os_log_impl", os_log_impl);
+    reg!("__os_log_internal", os_log_impl);
+    reg!("__os_log_error_impl", os_log_impl);
+    reg!("__os_log_fault_impl", os_log_impl);
+    reg!("__os_log_debug_impl", os_log_impl);
     reg!("_os_release", dispatch_release);
     reg!("__os_activity_current", &raw const OS_ACTIVITY_CURRENT);
     reg!("__os_activity_create", os_activity_create);

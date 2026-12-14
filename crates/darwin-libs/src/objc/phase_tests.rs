@@ -602,3 +602,131 @@ fn phase4_audiounit_pull_callback_and_metal_drawable_pipeline() {
         0
     );
 }
+
+#[test]
+fn phase5_fsevents_inotify_kqueue_vnode_and_desktop_integration() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. inotify-backed FSEvents live directory watcher
+    let tmp_dir = std::env::temp_dir().join(format!("macrun_phase5_fsev_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    static FSEV_HITS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn test_fsev_cb(
+        _stream: *mut c_void,
+        _info: *mut c_void,
+        num_events: usize,
+        _paths: *mut c_void,
+        _flags: *const u32,
+        _ids: *const u64,
+    ) {
+        FSEV_HITS.fetch_add(num_events, Ordering::AcqRel);
+    }
+    FSEV_HITS.store(0, Ordering::Release);
+    let path_cf = cf::create_cf_string_from_str(tmp_dir.to_str().unwrap()) as *const c_void;
+    let paths_arr = cf::cf_array_create(core::ptr::null(), &raw const path_cf, 1, core::ptr::null());
+    let stream = cf::fsevents::fs_event_stream_create(
+        core::ptr::null(),
+        test_fsev_cb as *const c_void,
+        core::ptr::null(),
+        paths_arr,
+        u64::MAX,
+        0.05,
+        0,
+    );
+    assert!(!stream.is_null());
+    assert_eq!(cf::fsevents::fs_event_stream_start(stream), 1);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let touched = tmp_dir.join("hello.txt");
+    std::fs::write(&touched, b"changed").unwrap();
+    for _ in 0..20 {
+        if FSEV_HITS.load(Ordering::Acquire) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(FSEV_HITS.load(Ordering::Acquire) >= 1);
+    cf::fsevents::fs_event_stream_stop(stream);
+    cf::fsevents::fs_event_stream_release(stream);
+
+    // 2. kqueue EVFILT_VNODE live file write notification
+    use std::os::fd::AsRawFd;
+    let kq = crate::sys::kqueue::darwin_kqueue();
+    assert!(kq >= 0);
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(&touched).unwrap();
+    let ch = crate::sys::kqueue::DarwinKevent64 {
+        ident: f.as_raw_fd() as u64,
+        filter: crate::sys::kqueue::EVFILT_VNODE,
+        flags: 0x0001 | 0x0004, // EV_ADD | EV_ENABLE
+        fflags: 0x0002,         // NOTE_WRITE
+        data: 0,
+        udata: 0xBEEF,
+        ext: [0; 2],
+    };
+    let rc = crate::sys::kqueue::darwin_kevent64(
+        kq,
+        &raw const ch,
+        1,
+        core::ptr::null_mut(),
+        0,
+        0,
+        core::ptr::null(),
+    );
+    assert_eq!(rc, 0);
+    std::fs::write(&touched, b"updated-vnode").unwrap();
+    let mut out = crate::sys::kqueue::DarwinKevent64::default();
+    let ts = darwin_abi::stat::Timespec { tv_sec: 0, tv_nsec: 200_000_000 };
+    let got = crate::sys::kqueue::darwin_kevent64(
+        kq,
+        core::ptr::null(),
+        0,
+        &raw mut out,
+        1,
+        0,
+        &raw const ts,
+    );
+    assert_eq!(got, 1);
+    assert_eq!(out.filter, crate::sys::kqueue::EVFILT_VNODE);
+    assert_ne!(out.fflags & 0x0002, 0);
+    assert_eq!(out.udata, 0xBEEF);
+    crate::sys::kqueue::on_fd_closed(kq);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. UserNotifications + NSWorkspace
+    let ws = msg_send0((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void, c"sharedWorkspace");
+    let apps = msg_send0(ws, c"runningApplications");
+    assert_eq!(cf::cf_array_get_count(apps), 1);
+    assert!(!msg_send0(ws, c"frontmostApplication").is_null());
+    let icon = msg_send1(
+        ws,
+        sel_register_name(c"iconForFile:".as_ptr()),
+        cf::create_cf_string_from_str("/tmp/test.txt"),
+    );
+    assert!(!icon.is_null());
+
+    let center = msg_send0((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void, c"currentNotificationCenter");
+    assert!(!center.is_null());
+    let content = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let _ = msg_send1(
+        content,
+        sel_register_name(c"setBody:".as_ptr()),
+        cf::create_cf_string_from_str("Cue finished"),
+    );
+    assert_eq!(
+        cf::read_cf_string(msg_send0(content, c"body")).as_deref(),
+        Some("Cue finished")
+    );
+    let req = msg_send3(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        sel_register_name(c"requestWithIdentifier:content:trigger:".as_ptr()),
+        cf::create_cf_string_from_str("req-1"),
+        content as usize,
+        0,
+    );
+    assert!(!req.is_null());
+    let _ = msg_send2(
+        center,
+        sel_register_name(c"addNotificationRequest:withCompletionHandler:".as_ptr()),
+        req,
+        core::ptr::null_mut(),
+    );
+}

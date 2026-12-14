@@ -170,6 +170,41 @@ struct MachPortEntry {
     enabled: bool,
 }
 
+#[derive(Clone, Debug)]
+struct VnodeEntry {
+    kev: DarwinKevent64,
+    inotify_fd: c_int,
+    enabled: bool,
+}
+
+const VNODE_EPOLL_TAG: u64 = 1u64 << 62;
+const NOTE_DELETE: u32 = 0x0000_0001;
+const NOTE_WRITE: u32 = 0x0000_0002;
+const NOTE_ATTRIB: u32 = 0x0000_0008;
+const NOTE_RENAME: u32 = 0x0000_0020;
+
+const IN_NONBLOCK: c_int = 0x800;
+const IN_CLOEXEC: c_int = 0x80000;
+const IN_MODIFY: u32 = 0x0000_0002;
+const IN_ATTRIB: u32 = 0x0000_0004;
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+const IN_DELETE_SELF: u32 = 0x0000_0400;
+const IN_MOVE_SELF: u32 = 0x0000_0800;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InotifyEvent {
+    wd: c_int,
+    mask: u32,
+    cookie: u32,
+    len: u32,
+}
+
+unsafe extern "C" {
+    fn inotify_init1(flags: c_int) -> c_int;
+    fn inotify_add_watch(fd: c_int, pathname: *const std::ffi::c_char, mask: u32) -> c_int;
+}
+
 struct KqueueInner {
     epfd: c_int,
     wake_fd: c_int,
@@ -177,6 +212,7 @@ struct KqueueInner {
     timers: HashMap<u64, TimerEntry>,
     users: HashMap<u64, UserEntry>,
     mach_ports: HashMap<u32, MachPortEntry>,
+    vnodes: HashMap<u64, VnodeEntry>,
 }
 
 impl KqueueInner {
@@ -420,7 +456,79 @@ impl KqueueInner {
                     Err(DARWIN_ENOENT)
                 }
             }
-            EVFILT_VNODE | EVFILT_PROC | EVFILT_SIGNAL => {
+            EVFILT_VNODE => {
+                if (ch.flags & EV_DELETE) != 0 {
+                    if let Some(v) = self.vnodes.remove(&ch.ident) {
+                        if v.inotify_fd >= 0 {
+                            let _ = unsafe {
+                                epoll_ctl(self.epfd, EPOLL_CTL_DEL, v.inotify_fd, core::ptr::null_mut())
+                            };
+                            unsafe { crate::close(v.inotify_fd) };
+                        }
+                        Ok(())
+                    } else {
+                        Err(DARWIN_ENOENT)
+                    }
+                } else if add {
+                    if let Some(old) = self.vnodes.remove(&ch.ident) {
+                        if old.inotify_fd >= 0 {
+                            let _ = unsafe {
+                                epoll_ctl(self.epfd, EPOLL_CTL_DEL, old.inotify_fd, core::ptr::null_mut())
+                            };
+                            unsafe { crate::close(old.inotify_fd) };
+                        }
+                    }
+                    let link_path = format!("/proc/self/fd/{}", ch.ident);
+                    let mut ino_fd: c_int = -1;
+                    if let Ok(target) = std::fs::read_link(&link_path) {
+                        if let Some(s) = target.to_str() {
+                            if let Ok(cpath) = std::ffi::CString::new(s) {
+                                let fd = unsafe {
+                                    inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+                                };
+                                if fd >= 0 {
+                                    let mask = IN_MODIFY
+                                        | IN_ATTRIB
+                                        | IN_DELETE_SELF
+                                        | IN_MOVE_SELF
+                                        | IN_CLOSE_WRITE;
+                                    let wd = unsafe { inotify_add_watch(fd, cpath.as_ptr(), mask) };
+                                    if wd >= 0 {
+                                        let mut ev = EpollEvent {
+                                            events: EPOLLIN,
+                                            data: VNODE_EPOLL_TAG | (ch.ident & 0x3FFF_FFFF_FFFF_FFFF),
+                                        };
+                                        let _ = unsafe { epoll_ctl(self.epfd, EPOLL_CTL_ADD, fd, &raw mut ev) };
+                                        ino_fd = fd;
+                                    } else {
+                                        unsafe { crate::close(fd) };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.vnodes.insert(
+                        ch.ident,
+                        VnodeEntry {
+                            kev: ch,
+                            inotify_fd: ino_fd,
+                            enabled: !disable,
+                        },
+                    );
+                    Ok(())
+                } else if let Some(v) = self.vnodes.get_mut(&ch.ident) {
+                    if enable {
+                        v.enabled = true;
+                    }
+                    if disable {
+                        v.enabled = false;
+                    }
+                    Ok(())
+                } else {
+                    Err(DARWIN_ENOENT)
+                }
+            }
+            EVFILT_PROC | EVFILT_SIGNAL => {
                 // Accept registration gracefully as no-op
                 Ok(())
             }
@@ -457,6 +565,11 @@ pub(crate) fn on_fd_closed(fd: c_int) {
             mach::unregister_port_wake_fd(p, inner.wake_fd);
         }
         inner.mach_ports.clear();
+        for (_, v) in inner.vnodes.drain() {
+            if v.inotify_fd >= 0 {
+                unsafe { crate::close(v.inotify_fd) };
+            }
+        }
         unsafe {
             crate::close(inner.wake_fd);
         }
@@ -500,6 +613,7 @@ pub extern "C" fn darwin_kqueue() -> c_int {
         timers: HashMap::new(),
         users: HashMap::new(),
         mach_ports: HashMap::new(),
+        vnodes: HashMap::new(),
     }));
     kqueues().lock().unwrap().insert(epfd, state);
     epfd
@@ -609,6 +723,74 @@ fn kevent64_internal(
             }
             for id in user_remove {
                 inner.users.remove(&id);
+            }
+
+            let mut vnode_remove = Vec::new();
+            let mut ino_buf = [0u8; 1024];
+            for (&ident, v) in &mut inner.vnodes {
+                if emitted >= max_out {
+                    break;
+                }
+                if !v.enabled || v.inotify_fd < 0 {
+                    continue;
+                }
+                let n = unsafe {
+                    crate::read(
+                        v.inotify_fd,
+                        ino_buf.as_mut_ptr() as *mut c_void,
+                        ino_buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    continue;
+                }
+                let n = n as usize;
+                let mut notes = 0u32;
+                let mut off = 0usize;
+                let hdr_sz = core::mem::size_of::<InotifyEvent>();
+                while off + hdr_sz <= n {
+                    let ev = unsafe { *(ino_buf.as_ptr().add(off) as *const InotifyEvent) };
+                    if (ev.mask & (IN_MODIFY | IN_CLOSE_WRITE)) != 0 {
+                        notes |= NOTE_WRITE;
+                    }
+                    if (ev.mask & IN_DELETE_SELF) != 0 {
+                        notes |= NOTE_DELETE;
+                    }
+                    if (ev.mask & IN_MOVE_SELF) != 0 {
+                        notes |= NOTE_RENAME;
+                    }
+                    if (ev.mask & IN_ATTRIB) != 0 {
+                        notes |= NOTE_ATTRIB;
+                    }
+                    off = (off + hdr_sz + ev.len as usize).min(n);
+                }
+                let matched = if v.kev.fflags != 0 {
+                    notes & v.kev.fflags
+                } else {
+                    notes
+                };
+                if matched != 0 {
+                    let mut out = v.kev;
+                    out.flags &= !(EV_ADD | EV_ENABLE | EV_DISABLE);
+                    out.fflags = matched;
+                    unsafe { *eventlist.add(emitted) = out };
+                    emitted += 1;
+                    if (v.kev.flags & EV_ONESHOT) != 0 {
+                        vnode_remove.push(ident);
+                    } else if (v.kev.flags & EV_DISPATCH) != 0 {
+                        v.enabled = false;
+                    }
+                }
+            }
+            for id in vnode_remove {
+                if let Some(v) = inner.vnodes.remove(&id) {
+                    if v.inotify_fd >= 0 {
+                        let _ = unsafe {
+                            epoll_ctl(inner.epfd, EPOLL_CTL_DEL, v.inotify_fd, core::ptr::null_mut())
+                        };
+                        unsafe { crate::close(v.inotify_fd) };
+                    }
+                }
             }
 
             let now = Instant::now();
@@ -784,6 +966,9 @@ fn process_epoll_events(
     for ev in ep_events {
         if ev.data == u64::MAX {
             inner.drain_wake();
+            continue;
+        }
+        if (ev.data & VNODE_EPOLL_TAG) != 0 {
             continue;
         }
         let fd = ev.data as c_int;

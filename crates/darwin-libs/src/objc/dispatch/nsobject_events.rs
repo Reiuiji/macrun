@@ -880,6 +880,118 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "sharedWorkspace" => (&raw const NSWORKSPACE_SINGLETON) as *mut c_void,
+        "activateFileViewerSelectingURLs:" => {
+            if !cfg!(test) && !a1.is_null() {
+                let n = cf::cf_array_get_count(a1);
+                if n > 0 {
+                    let first = cf::cf_array_get_value_at_index(a1, 0);
+                    if let Some(p) = url_to_host_path(first) {
+                        let parent = std::path::Path::new(&p)
+                            .parent()
+                            .and_then(|d| d.to_str())
+                            .unwrap_or(&p);
+                        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "selectFile:inFileViewerRootedAtPath:" => {
+            if !cfg!(test) {
+                if let Some(p) = cf::read_cf_string(a1).filter(|s| !s.is_empty()) {
+                    let host = darwin_sys::vfs::translate_path_str(&p);
+                    let parent = std::path::Path::new(&host)
+                        .parent()
+                        .and_then(|d| d.to_str())
+                        .unwrap_or(&host);
+                    let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+                }
+            }
+            1usize as *mut c_void
+        }
+        "runningApplications" => {
+            let cur = (&raw const NSAPP_SINGLETON) as *const c_void;
+            cf::cf_array_create(core::ptr::null(), &raw const cur, 1, core::ptr::null())
+        }
+        "frontmostApplication" => (&raw const NSAPP_SINGLETON) as *mut c_void,
+        "iconForFile:" | "iconForContentType:" => {
+            ns_image_system_symbol(cf::create_cf_string_from_str("doc"))
+        }
+        "currentNotificationCenter" => {
+            static UN_CENTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let cur = UN_CENTER.load(Ordering::Acquire);
+            if cur != 0 {
+                cur as *mut c_void
+            } else {
+                let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                UN_CENTER.store(obj as usize, Ordering::Release);
+                obj
+            }
+        }
+        "requestAuthorizationWithOptions:completionHandler:" => {
+            if a2 != 0 && is_valid_ptr(a2) {
+                let inv = unsafe { *((a2 + 16) as *const usize) };
+                if inv != 0 {
+                    let f: extern "C" fn(*mut c_void, u8, *mut c_void) =
+                        unsafe { core::mem::transmute(inv) };
+                    f(a2 as *mut c_void, 1, core::ptr::null_mut());
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setBody:" => {
+            let body = cf::read_cf_string(a1).unwrap_or_default();
+            USER_NOTIFICATION_BODIES.lock().insert(self_obj as usize, body);
+            core::ptr::null_mut()
+        }
+        "body" => {
+            let body = USER_NOTIFICATION_BODIES
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_default();
+            cf::create_cf_string_from_str(&body)
+        }
+        "requestWithIdentifier:content:trigger:" => {
+            let req = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !req.is_null() {
+                let id = cf::read_cf_string(a1).unwrap_or_default();
+                USER_NOTIFICATION_REQUESTS
+                    .lock()
+                    .insert(req as usize, (id, a2));
+            }
+            req
+        }
+        "addNotificationRequest:withCompletionHandler:" => {
+            if let Some((_id, content_ptr)) = USER_NOTIFICATION_REQUESTS.lock().get(&(a1 as usize)).cloned() {
+                let title = NIB_VIEW_META
+                    .lock()
+                    .get(&content_ptr)
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "macrun".to_string());
+                let body = USER_NOTIFICATION_BODIES
+                    .lock()
+                    .get(&content_ptr)
+                    .cloned()
+                    .unwrap_or_default();
+                if !cfg!(test) && std::env::var_os("MACRUN_NO_NOTIFY").is_none() {
+                    let _ = std::process::Command::new("notify-send")
+                        .arg(&title)
+                        .arg(&body)
+                        .spawn();
+                }
+            }
+            if a2 != 0 && is_valid_ptr(a2) {
+                let inv = unsafe { *((a2 + 16) as *const usize) };
+                if inv != 0 {
+                    let f: extern "C" fn(*mut c_void, *mut c_void) =
+                        unsafe { core::mem::transmute(inv) };
+                    f(a2 as *mut c_void, core::ptr::null_mut());
+                }
+            }
+            core::ptr::null_mut()
+        }
         "fileURLWithPath:" | "initFileURLWithPath:" => {
             cf::cf_url_create_with_file_system_path(core::ptr::null(), a1, 0, 0)
         }
@@ -1096,6 +1208,18 @@ pub(super) const SELECTORS: &[&str] = &[
     "isEqualToURL:",
     "interpretKeyEvents:",
     "sharedWorkspace",
+    "activateFileViewerSelectingURLs:",
+    "selectFile:inFileViewerRootedAtPath:",
+    "runningApplications",
+    "frontmostApplication",
+    "iconForFile:",
+    "iconForContentType:",
+    "currentNotificationCenter",
+    "requestAuthorizationWithOptions:completionHandler:",
+    "setBody:",
+    "body",
+    "requestWithIdentifier:content:trigger:",
+    "addNotificationRequest:withCompletionHandler:",
     "fileURLWithPath:",
     "initFileURLWithPath:",
     "bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:",

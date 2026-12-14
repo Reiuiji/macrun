@@ -770,6 +770,8 @@ pub(super) static ROW_VIEW_SELECTED: crate::StateMap<usize, bool> = crate::State
 pub(super) static ROW_VIEW_EMPHASIZED: crate::StateMap<usize, bool> = crate::StateMap::new();
 pub(super) static ROW_VIEW_GROUP_STYLE: crate::StateMap<usize, bool> = crate::StateMap::new();
 pub(super) static CONTROL_NUMERIC_VALUES: crate::StateMap<usize, f64> = crate::StateMap::new();
+pub(super) static USER_NOTIFICATION_BODIES: crate::StateMap<usize, String> = crate::StateMap::new();
+pub(super) static USER_NOTIFICATION_REQUESTS: crate::StateMap<usize, (String, usize)> = crate::StateMap::new();
 
 thread_local! {
     pub(super) static IN_SPLIT_DELEGATE: Cell<bool> = const { Cell::new(false) };

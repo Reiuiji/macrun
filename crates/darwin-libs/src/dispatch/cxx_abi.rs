@@ -71,6 +71,31 @@ pub extern "C" fn os_log_type_enabled(_oslog: *const c_void, _log_type: u8) -> u
 
 pub extern "C" fn os_log_noop() {}
 
+pub extern "C" fn os_log_impl(
+    _dso: *const c_void,
+    _log: *const c_void,
+    log_type: u8,
+    format: *const c_char,
+    _buf: *const u8,
+    size: u32,
+) {
+    static TRACE_OSLOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *TRACE_OSLOG.get_or_init(|| std::env::var_os("MACRUN_TRACE_OSLOG").is_some());
+    if !enabled || format.is_null() {
+        return;
+    }
+    let fmt = unsafe { CStr::from_ptr(format) }.to_string_lossy();
+    let level = match log_type {
+        0x00 => "DEFAULT",
+        0x01 => "INFO",
+        0x02 => "DEBUG",
+        0x10 => "ERROR",
+        0x11 => "FAULT",
+        _ => "LOG",
+    };
+    eprintln!("[macrun-oslog][{level}][bytes={size}] {fmt}");
+}
+
 pub extern "C" fn os_activity_create(
     _description: *const c_char,
     _parent: *mut c_void,

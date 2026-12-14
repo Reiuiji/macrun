@@ -836,6 +836,8 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     ROW_VIEW_EMPHASIZED.lock().remove(&ptr);
     ROW_VIEW_GROUP_STYLE.lock().remove(&ptr);
     CONTROL_NUMERIC_VALUES.lock().remove(&ptr);
+    USER_NOTIFICATION_BODIES.lock().remove(&ptr);
+    USER_NOTIFICATION_REQUESTS.lock().remove(&ptr);
 
     ASSOC_OBJECTS.lock().retain(|&(obj, _), _| obj != ptr);
     KVO_OBSERVERS.lock().remove(&ptr);
