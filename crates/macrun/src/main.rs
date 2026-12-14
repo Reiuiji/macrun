@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 mod monitor;
 
+use macrun::goldia;
+
 use darwin_dyld::{
     SymbolResolver, audit_transitive_symbols, init_runtime, is_system_dylib,
     load_macho_process_with_prefix, resolve_app_bundle,
@@ -61,6 +63,7 @@ fn usage() {
          \tmacrun version <presets|list|create|info|delete> [args...]\n\
          \tmacrun integrate [--target <dir>] [--version <ver> | --all-versions]\n\
          \tmacrun lutris-yaml <app-name> <slug> [installer-hint]\n\
+         \tmacrun goldia verify [--bundle <dir-or-tar.gz>] [--suite <name>] [--out <report.md>] [--json]\n\
          \tmacrun doctor [--prefix <dir>] [--target <app>] [--monitor] [--latest] [--timeout <secs>] [--out <file>] [--json]\n"
     );
 }
@@ -2346,6 +2349,7 @@ fn main() -> ExitCode {
     let sub = args.remove(0);
     match sub.as_str() {
         "doctor" => cmd_doctor(args),
+        "goldia" | "golden" => goldia::cmd_goldia(args),
         "tiers" => cmd_tiers(args),
         "iso" => cmd_iso(args),
         "analyze" => cmd_analyze(args),
