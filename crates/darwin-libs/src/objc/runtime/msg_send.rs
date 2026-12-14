@@ -64,6 +64,8 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "setAnchorPoint:" => objc_calayer_set_anchor_point as *const () as usize,
         "setDuration:" => objc_ca_anim_set_duration as *const () as usize,
         "opacity" => objc_calayer_opacity as *const () as usize,
+        "drawableSize" => objc_metal_drawable_size as *const () as usize,
+        "setDrawableSize:" => objc_metal_set_drawable_size as *const () as usize,
         "setFrameSize:" => objc_set_frame_size as *const () as usize,
         "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
         "resizeSubviewsWithOldSize:" => objc_resize_subviews_with_old_size as *const () as usize,

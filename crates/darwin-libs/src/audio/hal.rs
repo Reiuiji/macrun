@@ -372,6 +372,7 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
         return NO_ERR;
     }
     let _ = std::thread::Builder::new().name("coreaudio-hal".into()).spawn(move || {
+        crate::init_thread_tsd();
         const FRAMES: usize = 512;
         const CH: usize = 2;
         const SR: u32 = 48000;

@@ -166,6 +166,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "CGLContextObj" => OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).map(|st| st.cgl_ctx)
             .unwrap_or(0) as *mut c_void,
         "pixelFormat" => {
+            if let Some(pf) = METAL_LAYERS.lock().get(&(self_obj as usize)).map(|s| s.pixel_format) {
+                return pf as *mut c_void;
+            }
             let st_opt = OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).copied();
             let Some(st) = st_opt else {
                 return core::ptr::null_mut();

@@ -584,6 +584,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if is_objc_class(self_obj) {
                 return objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
             }
+            if let Some(d) = METAL_DRAWABLES.lock().get(&(self_obj as usize)) {
+                return d.layer as *mut c_void;
+            }
             ensure_view_layer(self_obj)
         }
         "makeBackingLayer" => {

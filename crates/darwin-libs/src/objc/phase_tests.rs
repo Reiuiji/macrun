@@ -510,3 +510,95 @@ fn phase3_cglayer_radial_gradient_and_ctframesetter_multiline() {
     cg_context_release(tctx);
     assert!(text_buf.iter().any(|&b| b != 0));
 }
+
+#[test]
+fn phase4_audiounit_pull_callback_and_metal_drawable_pipeline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. AudioUnit real-time pull callback thread
+    static RENDER_TICKS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn test_au_render_cb(
+        _ref_con: *mut c_void,
+        _flags: *mut u32,
+        _ts: *const c_void,
+        _bus: u32,
+        _frames: u32,
+        _abl: *mut c_void,
+    ) -> i32 {
+        RENDER_TICKS.fetch_add(1, Ordering::AcqRel);
+        0
+    }
+    let dummy_desc = [0u32; 5];
+    let comp = darwin_gui::audio_hw::audio_component_find_next(
+        core::ptr::null_mut(),
+        dummy_desc.as_ptr() as *const c_void,
+    );
+    assert!(!comp.is_null());
+    let mut unit: *mut c_void = core::ptr::null_mut();
+    assert_eq!(darwin_gui::audio_hw::audio_component_instance_new(comp, &raw mut unit), 0);
+    assert!(!unit.is_null());
+
+    #[repr(C)]
+    struct Cb {
+        proc: usize,
+        ref_con: usize,
+    }
+    let cb = Cb {
+        proc: test_au_render_cb as *const () as usize,
+        ref_con: 0,
+    };
+    assert_eq!(
+        darwin_gui::audio_hw::audio_unit_set_property(
+            unit,
+            23, // kAudioUnitProperty_SetRenderCallback
+            0,
+            0,
+            (&raw const cb) as *const c_void,
+            core::mem::size_of::<Cb>() as u32,
+        ),
+        0
+    );
+    RENDER_TICKS.store(0, Ordering::Release);
+    assert_eq!(darwin_gui::audio_hw::audio_output_unit_start(unit), 0);
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    assert_eq!(darwin_gui::audio_hw::audio_output_unit_stop(unit), 0);
+    assert!(RENDER_TICKS.load(Ordering::Acquire) >= 1);
+    assert_eq!(darwin_gui::audio_hw::audio_component_instance_dispose(unit), 0);
+
+    // 2. Metal -> Vulkan CAMetalLayer + MTLCommandBuffer drawable presentation
+    let dev = create_vulkan_mtl_device("Test Vulkan GPU");
+    let queue = msg_send0(dev, c"newCommandQueue");
+    let layer = objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
+    let _ = msg_send1(layer, sel_register_name(c"setDevice:".as_ptr()), dev);
+    assert_eq!(msg_send0(layer, c"device"), dev);
+    let _ = msg_send1(layer, sel_register_name(c"setPixelFormat:".as_ptr()), 80usize as *mut c_void);
+    assert_eq!(msg_send0(layer, c"pixelFormat") as usize, 80);
+    objc_metal_set_drawable_size(
+        layer,
+        sel_register_name(c"setDrawableSize:".as_ptr()),
+        darwin_gui::coregraphics::CGSize { width: 64.0, height: 64.0 },
+    );
+
+    let drawable = msg_send0(layer, c"nextDrawable");
+    assert!(!drawable.is_null());
+    assert_eq!(msg_send0(drawable, c"layer"), layer);
+    assert!(!msg_send0(drawable, c"texture").is_null());
+
+    let cmd_buf = msg_send0(queue, c"commandBuffer");
+    assert!(!cmd_buf.is_null());
+    let enc = msg_send1(
+        cmd_buf,
+        sel_register_name(c"renderCommandEncoderWithDescriptor:".as_ptr()),
+        core::ptr::null_mut(),
+    );
+    assert!(!enc.is_null());
+    let _ = msg_send0(enc, c"endEncoding");
+    let _ = msg_send1(cmd_buf, sel_register_name(c"presentDrawable:".as_ptr()), drawable);
+    let _ = msg_send0(cmd_buf, c"commit");
+    let _ = msg_send0(cmd_buf, c"waitUntilCompleted");
+    assert_eq!(msg_send0(cmd_buf, c"status") as usize, 4);
+    assert_ne!(
+        CA_LAYERS.lock().get(&(layer as usize)).map(|s| s.contents_cgimage).unwrap_or(0),
+        0
+    );
+}

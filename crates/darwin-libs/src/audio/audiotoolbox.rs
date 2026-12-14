@@ -702,6 +702,75 @@ pub extern "C" fn ext_audio_file_read(
     NO_ERR
 }
 
+pub extern "C" fn audio_file_read_packet_data(
+    af: *const c_void,
+    _use_cache: u8,
+    io_num_bytes: *mut u32,
+    _out_packet_descs: *mut c_void,
+    in_starting_packet: i64,
+    io_num_packets: *mut u32,
+    out_buffer: *mut c_void,
+) -> i32 {
+    if io_num_bytes.is_null() || io_num_packets.is_null() || out_buffer.is_null() {
+        return PARAM_ERR;
+    }
+    let req_packets = unsafe { *io_num_packets } as usize;
+    let max_bytes = unsafe { *io_num_bytes } as usize;
+    let (path, sr, ch, need_decode) = {
+        let guard = AUDIO_FILES.lock();
+        let Some(rec) = guard.get(&(af as usize)) else {
+            unsafe {
+                *io_num_bytes = 0;
+                *io_num_packets = 0;
+            }
+            return PARAM_ERR;
+        };
+        (
+            rec.path.clone(),
+            rec.sample_rate.round().max(8000.0) as u32,
+            rec.channels.max(1),
+            rec.pcm_f32.is_none(),
+        )
+    };
+    if need_decode {
+        let decoded =
+            crate::host_bridges::decode_audio_pcm_f32(&path, sr, ch, 0.0, None).unwrap_or_default();
+        if let Some(rec) = AUDIO_FILES.lock().get_mut(&(af as usize)) {
+            rec.pcm_f32 = Some(decoded);
+        }
+    }
+    let guard = AUDIO_FILES.lock();
+    let Some(rec) = guard.get(&(af as usize)) else {
+        return PARAM_ERR;
+    };
+    let ch_u = ch as usize;
+    let frame_bytes = ch_u * 4;
+    let pcm = rec.pcm_f32.as_deref().unwrap_or(&[]);
+    let total_frames = pcm.len() / ch_u.max(1);
+    let start = in_starting_packet.max(0) as usize;
+    if start >= total_frames || req_packets == 0 || max_bytes < frame_bytes {
+        unsafe {
+            *io_num_bytes = 0;
+            *io_num_packets = 0;
+        }
+        return NO_ERR;
+    }
+    let avail = (total_frames - start)
+        .min(req_packets)
+        .min(max_bytes / frame_bytes);
+    let byte_count = avail * frame_bytes;
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            pcm[start * ch_u..].as_ptr() as *const u8,
+            out_buffer as *mut u8,
+            byte_count,
+        );
+        *io_num_bytes = byte_count as u32;
+        *io_num_packets = avail as u32;
+    }
+    NO_ERR
+}
+
 pub extern "C" fn audio_component_copy_name(
     _comp: *const c_void,
     out_name: *mut *mut c_void,

@@ -74,6 +74,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_AudioFileClose", audio_file_close);
     reg!("_AudioFileGetPropertyInfo", audio_file_get_property_info);
     reg!("_AudioFileGetProperty", audio_file_get_property);
+    reg!("_AudioFileReadPacketData", audio_file_read_packet_data);
     reg!("_ExtAudioFileOpenURL", ext_audio_file_open_url);
     reg!("_ExtAudioFileWrapAudioFileID", ext_audio_file_wrap_audio_file_id);
     reg!("_ExtAudioFileDispose", ext_audio_file_dispose);

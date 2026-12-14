@@ -19,6 +19,12 @@ pub fn set_guest_thread_init_hook(hook: fn()) {
     let _ = GUEST_THREAD_INIT.set(hook);
 }
 
+pub(crate) fn run_guest_thread_init_hook() {
+    if let Some(hook) = GUEST_THREAD_INIT.get() {
+        hook();
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CVTime {

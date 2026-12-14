@@ -565,7 +565,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             LAYER_ANIMATIONS.lock().remove(&(self_obj as usize));
             core::ptr::null_mut()
         }
-        "begin" | "commit" | "setNeedsLayout" | "setNeedsLayout:" | "setNeedsUpdateConstraints:" => {
+        "begin" | "setNeedsLayout" | "setNeedsLayout:" | "setNeedsUpdateConstraints:" => {
+            core::ptr::null_mut()
+        }
+        "commit" => {
+            if METAL_CMD_BUFFERS.with(|m| m.contains_key(&(self_obj as usize))) {
+                metal_command_buffer_commit(self_obj);
+            }
             core::ptr::null_mut()
         }
         "translatesAutoresizingMaskIntoConstraints" => {
@@ -974,6 +980,83 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
         }
         "supportsFamily:" => 1usize as *mut c_void,
+        "device" => METAL_LAYERS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|s| s.device as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "setDevice:" => {
+            METAL_LAYERS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .device = a1 as usize;
+            core::ptr::null_mut()
+        }
+        "setPixelFormat:" => {
+            METAL_LAYERS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .pixel_format = a1 as usize;
+            core::ptr::null_mut()
+        }
+        "nextDrawable" => metal_layer_next_drawable(self_obj),
+        "texture" => METAL_DRAWABLES
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|d| d.texture as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "present" => {
+            metal_present_drawable(self_obj as usize);
+            core::ptr::null_mut()
+        }
+        "commandBuffer" => {
+            let cb = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !cb.is_null() {
+                METAL_CMD_BUFFERS.lock().insert(
+                    cb as usize,
+                    MetalCommandBufferState {
+                        _queue: self_obj as usize,
+                        status: 0,
+                        drawables: Vec::new(),
+                        completed_handlers: Vec::new(),
+                    },
+                );
+            }
+            cb
+        }
+        "renderCommandEncoderWithDescriptor:" | "blitCommandEncoder" => {
+            objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
+        }
+        "endEncoding" | "waitUntilCompleted" => core::ptr::null_mut(),
+        "presentDrawable:" => {
+            if !a1.is_null() {
+                METAL_CMD_BUFFERS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .drawables
+                    .push(a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "addCompletedHandler:" => {
+            if !a1.is_null() {
+                METAL_CMD_BUFFERS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .completed_handlers
+                    .push(a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "status" => METAL_CMD_BUFFERS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|s| s.status as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
         "loadRequest:" => core::ptr::null_mut(),
         "loadHTMLString:baseURL:" => {
             if let Some(html) = cf::read_cf_string(a1 as *const c_void) {
@@ -1322,6 +1405,20 @@ pub(super) const SELECTORS: &[&str] = &[
     "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
     "newDefaultLibrary",
     "supportsFamily:",
+    "device",
+    "setDevice:",
+    "setPixelFormat:",
+    "nextDrawable",
+    "texture",
+    "present",
+    "commandBuffer",
+    "renderCommandEncoderWithDescriptor:",
+    "blitCommandEncoder",
+    "endEncoding",
+    "waitUntilCompleted",
+    "presentDrawable:",
+    "addCompletedHandler:",
+    "status",
     "loadRequest:",
     "loadHTMLString:baseURL:",
     "evaluateJavaScript:completionHandler:",

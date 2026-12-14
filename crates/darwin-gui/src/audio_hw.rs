@@ -141,25 +141,155 @@ pub extern "C" fn audio_queue_stop(_aq: *mut c_void, _immediate: u8) -> i32 {
 }
 
 // ============================================================================
-// AudioUnit
+// AudioUnit (Real-Time PipeWire/ALSA PCM Pull-Callback Engine)
 // ============================================================================
 
+const K_AUDIO_UNIT_PROP_STREAM_FORMAT: u32 = 8;
+const K_AUDIO_UNIT_PROP_SET_RENDER_CALLBACK: u32 = 23;
+const K_AUDIO_UNIT_COMP_DEFAULT_OUTPUT: usize = 0x4155_434F_0001;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AuStreamBasicDesc {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+
+impl Default for AuStreamBasicDesc {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48000.0,
+            format_id: u32::from_be_bytes(*b"lpcm"),
+            format_flags: (1 << 0) | (1 << 3), // float32 packed interleaved
+            bytes_per_packet: 8,
+            frames_per_packet: 1,
+            bytes_per_frame: 8,
+            channels_per_frame: 2,
+            bits_per_channel: 32,
+            reserved: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AuRenderCallbackStruct {
+    input_proc: usize,
+    ref_con: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AuTimeStamp {
+    sample_time: f64,
+    host_time: u64,
+    rate_scalar: f64,
+    word_clock_time: u64,
+    smpte: [u8; 24],
+    flags: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AuBuffer {
+    number_channels: u32,
+    data_byte_size: u32,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct AuBufferList2 {
+    number_buffers: u32,
+    buffers: [AuBuffer; 2],
+}
+
+#[derive(Clone)]
+struct AudioUnitState {
+    asbd: AuStreamBasicDesc,
+    render_proc: usize,
+    render_ref_con: usize,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+static AUDIO_UNITS: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, AudioUnitState>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static NEXT_AUDIO_UNIT_ID: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0x4155_4E49_0001);
+
+fn spawn_au_pcm_sink(sample_rate: u32, channels: u32) -> Option<std::process::Child> {
+    if cfg!(test) || std::env::var_os("MACRUN_NO_AUDIO_SINK").is_some() {
+        return None;
+    }
+    use std::process::{Command, Stdio};
+    let sr = sample_rate.to_string();
+    let ch = channels.to_string();
+    Command::new("pw-cat")
+        .args(["--playback", "--raw", "--format", "f32", "--rate", &sr, "--channels", &ch, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .or_else(|| {
+            Command::new("aplay")
+                .args(["-t", "raw", "-f", "FLOAT_LE", "-r", &sr, "-c", &ch, "-q", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        })
+}
+
 pub extern "C" fn audio_component_find_next(
-    _comp: *mut c_void,
-    _desc: *const c_void,
+    comp: *mut c_void,
+    desc: *const c_void,
 ) -> *mut c_void {
-    core::ptr::null_mut()
+    if comp.is_null() && !desc.is_null() {
+        K_AUDIO_UNIT_COMP_DEFAULT_OUTPUT as *mut c_void
+    } else {
+        core::ptr::null_mut()
+    }
 }
 
 pub extern "C" fn audio_component_instance_new(
-    _comp: *mut c_void,
+    comp: *mut c_void,
     out_instance: *mut *mut c_void,
 ) -> i32 {
-    write_out(out_instance, core::ptr::null_mut());
-    INVALID_COMPONENT_ID
+    if comp.is_null() {
+        write_out(out_instance, core::ptr::null_mut());
+        return INVALID_COMPONENT_ID;
+    }
+    let id = NEXT_AUDIO_UNIT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    AUDIO_UNITS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        id,
+        AudioUnitState {
+            asbd: AuStreamBasicDesc::default(),
+            render_proc: 0,
+            render_ref_con: 0,
+            running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        },
+    );
+    write_out(out_instance, id as *mut c_void);
+    0
 }
 
-pub extern "C" fn audio_component_instance_dispose(_instance: *mut c_void) -> i32 {
+pub extern "C" fn audio_component_instance_dispose(instance: *mut c_void) -> i32 {
+    if let Some(st) = AUDIO_UNITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(instance as usize))
+    {
+        st.running.store(false, std::sync::atomic::Ordering::Release);
+    }
     0
 }
 
@@ -167,7 +297,8 @@ pub extern "C" fn audio_unit_initialize(_unit: *mut c_void) -> i32 {
     0
 }
 
-pub extern "C" fn audio_unit_uninitialize(_unit: *mut c_void) -> i32 {
+pub extern "C" fn audio_unit_uninitialize(unit: *mut c_void) -> i32 {
+    let _ = audio_output_unit_stop(unit);
     0
 }
 
@@ -175,46 +306,234 @@ pub extern "C" fn audio_unit_reset(_unit: *mut c_void, _scope: u32, _element: u3
     0
 }
 
-pub extern "C" fn audio_output_unit_start(_unit: *mut c_void) -> i32 {
+pub extern "C" fn audio_output_unit_start(unit: *mut c_void) -> i32 {
+    let st_opt = AUDIO_UNITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(unit as usize))
+        .cloned();
+    let Some(st) = st_opt else {
+        return 0;
+    };
+    if st.render_proc == 0 || st.running.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return 0;
+    }
+    let _ = std::thread::Builder::new()
+        .name("audiounit-pcm".into())
+        .spawn(move || {
+            use std::io::Write;
+            use std::sync::atomic::Ordering;
+            crate::iokit::run_guest_thread_init_hook();
+            const FRAMES: usize = 512;
+            let sr = (st.asbd.sample_rate.round() as u32).clamp(8000, 192000);
+            let ch = st.asbd.channels_per_frame.clamp(1, 2) as usize;
+            let non_interleaved = (st.asbd.format_flags & (1 << 5)) != 0;
+            let mut sink = spawn_au_pcm_sink(sr, ch as u32);
+            let mut interleaved = vec![0.0_f32; FRAMES * ch];
+            let mut ch0 = vec![0.0_f32; FRAMES];
+            let mut ch1 = vec![0.0_f32; FRAMES];
+            let mut sample_pos: f64 = 0.0;
+            let period = std::time::Duration::from_nanos((FRAMES as u64 * 1_000_000_000) / (sr as u64));
+            let mut next_tick = std::time::Instant::now();
+            let render_fn: extern "C" fn(
+                *mut c_void,
+                *mut u32,
+                *const AuTimeStamp,
+                u32,
+                u32,
+                *mut AuBufferList2,
+            ) -> i32 = unsafe { core::mem::transmute(st.render_proc) };
+
+            while st.running.load(Ordering::Acquire) {
+                let mut flags: u32 = 0;
+                let ts = AuTimeStamp {
+                    sample_time: sample_pos,
+                    host_time: 0,
+                    rate_scalar: 1.0,
+                    word_clock_time: 0,
+                    smpte: [0u8; 24],
+                    flags: 1, // kAudioTimeStampSampleTimeValid
+                    reserved: 0,
+                };
+                if non_interleaved && ch == 2 {
+                    ch0.fill(0.0);
+                    ch1.fill(0.0);
+                    let mut abl = AuBufferList2 {
+                        number_buffers: 2,
+                        buffers: [
+                            AuBuffer {
+                                number_channels: 1,
+                                data_byte_size: (FRAMES * 4) as u32,
+                                data: ch0.as_mut_ptr() as *mut c_void,
+                            },
+                            AuBuffer {
+                                number_channels: 1,
+                                data_byte_size: (FRAMES * 4) as u32,
+                                data: ch1.as_mut_ptr() as *mut c_void,
+                            },
+                        ],
+                    };
+                    let _ = render_fn(
+                        st.render_ref_con as *mut c_void,
+                        &raw mut flags,
+                        &raw const ts,
+                        0,
+                        FRAMES as u32,
+                        &raw mut abl,
+                    );
+                    for i in 0..FRAMES {
+                        interleaved[i * 2] = ch0[i];
+                        interleaved[i * 2 + 1] = ch1[i];
+                    }
+                } else {
+                    interleaved.fill(0.0);
+                    let mut abl = AuBufferList2 {
+                        number_buffers: 1,
+                        buffers: [
+                            AuBuffer {
+                                number_channels: ch as u32,
+                                data_byte_size: (FRAMES * ch * 4) as u32,
+                                data: interleaved.as_mut_ptr() as *mut c_void,
+                            },
+                            AuBuffer {
+                                number_channels: 0,
+                                data_byte_size: 0,
+                                data: core::ptr::null_mut(),
+                            },
+                        ],
+                    };
+                    let _ = render_fn(
+                        st.render_ref_con as *mut c_void,
+                        &raw mut flags,
+                        &raw const ts,
+                        0,
+                        FRAMES as u32,
+                        &raw mut abl,
+                    );
+                }
+                if let Some(ref mut child) = sink {
+                    if let Some(ref mut stdin) = child.stdin {
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                interleaved.as_ptr() as *const u8,
+                                interleaved.len() * 4,
+                            )
+                        };
+                        if stdin.write_all(bytes).is_err() {
+                            sink = None;
+                        }
+                    }
+                }
+                sample_pos += FRAMES as f64;
+                next_tick += period;
+                let now = std::time::Instant::now();
+                if next_tick > now {
+                    std::thread::sleep(next_tick - now);
+                } else {
+                    next_tick = now;
+                }
+            }
+            if let Some(mut child) = sink {
+                drop(child.stdin.take());
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        });
     0
 }
 
-pub extern "C" fn audio_output_unit_stop(_unit: *mut c_void) -> i32 {
+pub extern "C" fn audio_output_unit_stop(unit: *mut c_void) -> i32 {
+    if let Some(st) = AUDIO_UNITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(unit as usize))
+    {
+        st.running.store(false, std::sync::atomic::Ordering::Release);
+    }
     0
 }
 
 pub extern "C" fn audio_unit_get_property(
-    _unit: *mut c_void,
-    _id: u32,
+    unit: *mut c_void,
+    id: u32,
     _scope: u32,
     _element: u32,
-    _out_data: *mut c_void,
-    _io_data_size: *mut u32,
+    out_data: *mut c_void,
+    io_data_size: *mut u32,
 ) -> i32 {
+    if unit.is_null() || out_data.is_null() || io_data_size.is_null() {
+        return K_AUDIO_UNIT_ERR_INVALID_PROPERTY;
+    }
+    let g = AUDIO_UNITS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = g.get(&(unit as usize)) else {
+        return K_AUDIO_UNIT_ERR_INVALID_PROPERTY;
+    };
+    if id == K_AUDIO_UNIT_PROP_STREAM_FORMAT {
+        let need = core::mem::size_of::<AuStreamBasicDesc>() as u32;
+        if unsafe { *io_data_size } >= need {
+            unsafe {
+                *(out_data as *mut AuStreamBasicDesc) = st.asbd;
+                *io_data_size = need;
+            }
+            return 0;
+        }
+    }
     K_AUDIO_UNIT_ERR_INVALID_PROPERTY
 }
 
 pub extern "C" fn audio_unit_get_property_info(
-    _unit: *mut c_void,
-    _id: u32,
+    unit: *mut c_void,
+    id: u32,
     _scope: u32,
     _element: u32,
     out_data_size: *mut u32,
     out_writable: *mut u8,
 ) -> i32 {
+    if !unit.is_null()
+        && AUDIO_UNITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(unit as usize))
+        && id == K_AUDIO_UNIT_PROP_STREAM_FORMAT
+    {
+        write_out(out_data_size, core::mem::size_of::<AuStreamBasicDesc>() as u32);
+        write_out(out_writable, 1);
+        return 0;
+    }
     write_out(out_data_size, 0);
     write_out(out_writable, 0);
     K_AUDIO_UNIT_ERR_INVALID_PROPERTY
 }
 
 pub extern "C" fn audio_unit_set_property(
-    _unit: *mut c_void,
-    _id: u32,
+    unit: *mut c_void,
+    id: u32,
     _scope: u32,
     _element: u32,
-    _in_data: *const c_void,
-    _in_data_size: u32,
+    in_data: *const c_void,
+    in_data_size: u32,
 ) -> i32 {
+    if unit.is_null() || in_data.is_null() {
+        return K_AUDIO_UNIT_ERR_INVALID_PROPERTY;
+    }
+    let mut g = AUDIO_UNITS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = g.get_mut(&(unit as usize)) else {
+        return K_AUDIO_UNIT_ERR_INVALID_PROPERTY;
+    };
+    if id == K_AUDIO_UNIT_PROP_SET_RENDER_CALLBACK
+        && (in_data_size as usize) >= core::mem::size_of::<AuRenderCallbackStruct>()
+    {
+        let cb = unsafe { *(in_data as *const AuRenderCallbackStruct) };
+        st.render_proc = cb.input_proc;
+        st.render_ref_con = cb.ref_con;
+        return 0;
+    }
+    if id == K_AUDIO_UNIT_PROP_STREAM_FORMAT
+        && (in_data_size as usize) >= core::mem::size_of::<AuStreamBasicDesc>()
+    {
+        st.asbd = unsafe { *(in_data as *const AuStreamBasicDesc) };
+        return 0;
+    }
     K_AUDIO_UNIT_ERR_INVALID_PROPERTY
 }
 
