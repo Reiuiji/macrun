@@ -665,6 +665,51 @@ pub fn screen_dimensions() -> (f64, f64) {
     with_x11(|x| (x.width as f64, x.height as f64)).unwrap_or((1920.0, 1080.0))
 }
 
+pub use crate::wayland_backend::HostDisplayInfo;
+
+/// Enumerate all connected host displays (Wayland `wl_output` or single fallback display).
+pub fn list_displays() -> Vec<HostDisplayInfo> {
+    if use_wayland() {
+        let d = wayland_backend::list_displays();
+        if !d.is_empty() {
+            return d;
+        }
+    }
+    let (w, h) = screen_dimensions();
+    vec![HostDisplayInfo {
+        display_id: 1,
+        name: "Built-in Display".to_string(),
+        make: String::new(),
+        model: String::new(),
+        x: 0,
+        y: 0,
+        width: w.round().max(640.0) as u32,
+        height: h.round().max(480.0) as u32,
+        refresh_hz: 60.0,
+        phys_w_mm: (w * 25.4 / 96.0).round() as u32,
+        phys_h_mm: (h * 25.4 / 96.0).round() as u32,
+        scale: 1.0,
+        is_main: true,
+    }]
+}
+
+/// Place a window fullscreen on the specified 1-based `display_id`.
+pub fn set_window_fullscreen_on_display(win_id: u64, display_id: u32) {
+    if use_wayland() {
+        wayland_backend::set_window_fullscreen_on_display(win_id, display_id);
+        return;
+    }
+    if let Some(d) = list_displays().into_iter().find(|d| d.display_id == display_id) {
+        set_window_frame(win_id, d.x, d.y, d.width, d.height);
+    }
+}
+
+pub fn unset_window_fullscreen(win_id: u64) {
+    if use_wayland() {
+        wayland_backend::unset_window_fullscreen(win_id);
+    }
+}
+
 pub fn create_window(x: i32, y: i32, w: u32, h: u32, title: &str) -> u64 {
     create_window_ex(x, y, w, h, title, false, 0)
 }

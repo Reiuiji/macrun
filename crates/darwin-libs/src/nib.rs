@@ -299,6 +299,8 @@ pub struct NibViewSpec {
     pub is_vertical: bool,
     pub segments: Vec<String>,
     pub columns: Vec<(String, f64)>,
+    pub column_ids: Vec<String>,
+    pub popup_menu: Option<usize>,
     pub hidden: bool,
     pub autoresizing_mask: u32,
     pub autoresizes_subviews: bool,
@@ -604,20 +606,24 @@ impl NibArchive {
                     let is_vertical = nib.bool_field(idx, "NSIsVertical").unwrap_or(false);
                     let mut segments: Vec<String> = Vec::new();
                     let mut columns: Vec<(String, f64)> = Vec::new();
+                    let mut column_ids: Vec<String> = Vec::new();
+                    let mut popup_menu: Option<usize> = None;
                     if let Some(cols_arr) = nib.obj_field(idx, "NSTableColumns") {
                         for col_idx in nib.array_elements(cols_arr) {
                             let col_w = nib
                                 .float_field(col_idx, "NSWidth")
                                 .or_else(|| nib.int_field(col_idx, "NSWidth").map(|v| v as f64))
                                 .unwrap_or(80.0);
+                            let col_id = nib.string_field(col_idx, "NSIdentifier").unwrap_or_default();
                             let col_title = nib
                                 .obj_field(col_idx, "NSHeaderCell")
                                 .and_then(|hc| {
                                     nib.string_field(hc, "NSContents")
                                         .or_else(|| nib.string_field(hc, "NSTitle"))
                                 })
-                                .or_else(|| nib.string_field(col_idx, "NSIdentifier"))
+                                .or_else(|| if !col_id.is_empty() { Some(col_id.clone()) } else { None })
                                 .unwrap_or_default();
+                            column_ids.push(if !col_id.is_empty() { col_id } else { col_title.clone() });
                             columns.push((col_title, col_w));
                         }
                     }
@@ -695,6 +701,9 @@ impl NibArchive {
                         // NSCellFlags bit 0x20000000 = editable, bit 0x40000000 = bordered
                         let flags = nib.int_field(cell_idx, "NSCellFlags").unwrap_or(0) as u64;
                         editable = (flags & 0x2000_0000) != 0;
+                        if raw_cls == "NSTextField" {
+                            bordered = (flags & 0x4000_0000) != 0;
+                        }
                         if let Some(a) = nib.int_field(cell_idx, "NSAlignment") {
                             alignment = (a & 0x7) as u8;
                         } else if let Some(flags2) = nib.int_field(cell_idx, "NSCellFlags2") {
@@ -736,6 +745,12 @@ impl NibArchive {
                             }
                             if let Some(ke) = nib.string_field(cell_idx, "NSKeyEquivalent") {
                                 is_default = ke == "\r";
+                            }
+                        }
+                        if raw_cls == "NSPopUpButton" || class_name.contains("PopUpButton") {
+                            if let Some(m_idx) = nib.obj_field(cell_idx, "NSMenu") {
+                                popup_menu = Some(m_idx);
+                                classify_rec(nib, plan, visible_windows, m_idx, depth + 1);
                             }
                         }
                         if raw_cls == "NSSegmentedControl" || class_name.contains("Segmented") {
@@ -839,6 +854,8 @@ impl NibArchive {
                             is_vertical,
                             segments,
                             columns,
+                            column_ids,
+                            popup_menu,
                             hidden,
                             autoresizing_mask,
                             autoresizes_subviews,

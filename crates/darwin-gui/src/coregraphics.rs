@@ -214,8 +214,35 @@ pub extern "C" fn cg_affine_is_identity(t: CGAffineTransform) -> u8 {
 
 const MAIN_DISPLAY_ID: u32 = 1;
 
+fn lookup_display(display: u32) -> x11_backend::HostDisplayInfo {
+    let list = x11_backend::list_displays();
+    let target = if display == 0 { MAIN_DISPLAY_ID } else { display };
+    list.iter()
+        .find(|d| d.display_id == target)
+        .or_else(|| list.first())
+        .cloned()
+        .unwrap_or_else(|| x11_backend::HostDisplayInfo {
+            display_id: 1,
+            name: "Built-in Display".to_string(),
+            make: String::new(),
+            model: String::new(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60.0,
+            phys_w_mm: 508,
+            phys_h_mm: 286,
+            scale: 1.0,
+            is_main: true,
+        })
+}
+
 pub extern "C" fn cg_main_display_id() -> u32 {
-    MAIN_DISPLAY_ID
+    x11_backend::list_displays()
+        .first()
+        .map(|d| d.display_id)
+        .unwrap_or(MAIN_DISPLAY_ID)
 }
 
 pub extern "C" fn cg_get_online_display_list(
@@ -223,63 +250,72 @@ pub extern "C" fn cg_get_online_display_list(
     online_displays: *mut u32,
     display_count: *mut u32,
 ) -> c_int {
-    if !online_displays.is_null() && max_displays >= 1 {
-        unsafe { *online_displays = MAIN_DISPLAY_ID };
-    }
-    if !display_count.is_null() {
-        unsafe { *display_count = 1 };
+    let list = x11_backend::list_displays();
+    let total = list.len() as u32;
+    if !online_displays.is_null() {
+        let take = total.min(max_displays) as usize;
+        for (i, d) in list.iter().take(take).enumerate() {
+            unsafe { *online_displays.add(i) = d.display_id };
+        }
+        if !display_count.is_null() {
+            unsafe { *display_count = take as u32 };
+        }
+    } else if !display_count.is_null() {
+        unsafe { *display_count = total };
     }
     0 // kCGErrorSuccess
 }
 
-pub extern "C" fn cg_display_bounds(_display: u32) -> CGRect {
-    let (w, h) = x11_backend::screen_dimensions();
+pub extern "C" fn cg_display_bounds(display: u32) -> CGRect {
+    let d = lookup_display(display);
     CGRect {
-        origin: CGPoint { x: 0.0, y: 0.0 },
+        origin: CGPoint {
+            x: d.x as f64,
+            y: d.y as f64,
+        },
         size: CGSize {
-            width: w,
-            height: h,
+            width: d.width as f64,
+            height: d.height as f64,
         },
     }
 }
 
-pub extern "C" fn cg_display_screen_size(_display: u32) -> CGSize {
-    // Physical size in millimeters (~96 DPI)
-    let (w, h) = x11_backend::screen_dimensions();
+pub extern "C" fn cg_display_screen_size(display: u32) -> CGSize {
+    let d = lookup_display(display);
+    let pw = if d.phys_w_mm > 0 { d.phys_w_mm as f64 } else { (d.width as f64) * 25.4 / 96.0 };
+    let ph = if d.phys_h_mm > 0 { d.phys_h_mm as f64 } else { (d.height as f64) * 25.4 / 96.0 };
     CGSize {
-        width: w * 25.4 / 96.0,
-        height: h * 25.4 / 96.0,
+        width: pw,
+        height: ph,
     }
 }
 
-pub extern "C" fn cg_display_pixels_wide(_display: u32) -> usize {
-    let (w, _) = x11_backend::screen_dimensions();
-    w as usize
+pub extern "C" fn cg_display_pixels_wide(display: u32) -> usize {
+    lookup_display(display).width as usize
 }
 
-pub extern "C" fn cg_display_pixels_high(_display: u32) -> usize {
-    let (_, h) = x11_backend::screen_dimensions();
-    h as usize
+pub extern "C" fn cg_display_pixels_high(display: u32) -> usize {
+    lookup_display(display).height as usize
 }
 
 pub extern "C" fn cg_display_serial_number(display: u32) -> u32 {
-    if display == 0 { 1 } else { display }
+    lookup_display(display).display_id
 }
 
-pub extern "C" fn cg_display_vendor_number(_display: u32) -> u32 {
-    0x0610 // Apple display vendor ID
+pub extern "C" fn cg_display_vendor_number(display: u32) -> u32 {
+    0x0610 + lookup_display(display).display_id
 }
 
-pub extern "C" fn cg_display_model_number(_display: u32) -> u32 {
-    0xA001
+pub extern "C" fn cg_display_model_number(display: u32) -> u32 {
+    0xA000 + lookup_display(display).display_id
 }
 
-pub extern "C" fn cg_display_unit_number(_display: u32) -> u32 {
-    0
+pub extern "C" fn cg_display_unit_number(display: u32) -> u32 {
+    lookup_display(display).display_id.saturating_sub(1)
 }
 
 pub extern "C" fn cg_display_primary_display(display: u32) -> u32 {
-    if display == 0 { MAIN_DISPLAY_ID } else { display }
+    if display == 0 { cg_main_display_id() } else { display }
 }
 
 struct CGDisplayModeObj {
@@ -288,12 +324,12 @@ struct CGDisplayModeObj {
     refresh_rate: f64,
 }
 
-pub extern "C" fn cg_display_copy_display_mode(_display: u32) -> *mut c_void {
-    let (w, h) = x11_backend::screen_dimensions();
+pub extern "C" fn cg_display_copy_display_mode(display: u32) -> *mut c_void {
+    let d = lookup_display(display);
     Box::into_raw(Box::new(CGDisplayModeObj {
-        width: w as usize,
-        height: h as usize,
-        refresh_rate: 60.0,
+        width: d.width as usize,
+        height: d.height as usize,
+        refresh_rate: if d.refresh_hz > 0.0 { d.refresh_hz } else { 60.0 },
     })) as *mut c_void
 }
 

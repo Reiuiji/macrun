@@ -673,7 +673,7 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
             "-show_entries",
             "format=duration:stream=index,codec_type,codec_name,sample_rate,channels,width,height,r_frame_rate,duration",
             "-of",
-            "default=noprint_wrappers=1",
+            "default=noprint_wrappers=0",
             path,
         ])
         .output()
@@ -689,6 +689,15 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
     for line in txt.lines() {
         let line = line.trim();
         if line.is_empty() {
+            continue;
+        }
+        if line == "[/STREAM]" || line == "[FORMAT]" {
+            if let Some(prev) = cur.take() {
+                streams.push(prev);
+            }
+            continue;
+        }
+        if line == "[STREAM]" || line == "[/FORMAT]" {
             continue;
         }
         if let Some(v) = line.strip_prefix("index=") {

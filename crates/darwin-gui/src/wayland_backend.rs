@@ -168,6 +168,8 @@ const XDG_TOPLEVEL_DESTROY: u32 = 0;
 const XDG_TOPLEVEL_SET_PARENT: u32 = 1;
 const XDG_TOPLEVEL_SET_TITLE: u32 = 2;
 const XDG_TOPLEVEL_SET_APP_ID: u32 = 3;
+const XDG_TOPLEVEL_SET_FULLSCREEN: u32 = 11;
+const XDG_TOPLEVEL_UNSET_FULLSCREEN: u32 = 12;
 
 const XDG_POPUP_DESTROY: u32 = 0;
 
@@ -538,6 +540,29 @@ struct WlWindow {
 
 /// Core Wayland runtime state. Stored in a `Box` whose stable address is passed
 /// as `user_data` to Wayland dispatchers while the outer `WAYLAND` mutex is held.
+#[derive(Clone, Debug)]
+pub struct HostDisplayInfo {
+    pub display_id: u32,
+    pub name: String,
+    pub make: String,
+    pub model: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: f64,
+    pub phys_w_mm: u32,
+    pub phys_h_mm: u32,
+    pub scale: f64,
+    pub is_main: bool,
+}
+
+struct WlOutputRecord {
+    proxy: *mut c_void,
+    info: HostDisplayInfo,
+    description: String,
+}
+
 struct WaylandState {
     display: *mut c_void,
     fd: c_int,
@@ -583,6 +608,7 @@ struct WaylandState {
     pointer: *mut c_void,
     keyboard: *mut c_void,
     outputs: Vec<*mut c_void>,
+    output_infos: Vec<WlOutputRecord>,
 
     screen_width: i32,
     screen_height: i32,
@@ -819,10 +845,30 @@ impl WaylandState {
                 }
             }
             "wl_output" => {
-                let v = version.min(3);
+                let v = version.min(4);
                 let p = unsafe { self.bind_global(name, self.if_output, v) };
                 if !p.is_null() {
+                    let did = (self.output_infos.len() as u32) + 1;
                     self.outputs.push(p);
+                    self.output_infos.push(WlOutputRecord {
+                        proxy: p,
+                        info: HostDisplayInfo {
+                            display_id: did,
+                            name: format!("Display {did}"),
+                            make: String::new(),
+                            model: String::new(),
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                            refresh_hz: 60.0,
+                            phys_w_mm: 508,
+                            phys_h_mm: 286,
+                            scale: 1.0,
+                            is_main: did == 1,
+                        },
+                        description: String::new(),
+                    });
                     unsafe { self.add_dispatcher(p, dispatch_output) };
                 }
             }
@@ -830,16 +876,77 @@ impl WaylandState {
         }
     }
 
-    unsafe fn on_output_event(&mut self, _target: *mut c_void, opcode: u32, args: *mut WlArgument) {
-        if opcode == 1 {
-            // wl_output::mode(flags, width, height, refresh)
-            let flags = unsafe { (*args.add(0)).u };
-            let w = unsafe { (*args.add(1)).i };
-            let h = unsafe { (*args.add(2)).i };
-            if (flags & WL_OUTPUT_MODE_CURRENT) != 0 && w >= 640 && h >= 480 {
-                self.screen_width = w;
-                self.screen_height = h;
+    unsafe fn on_output_event(&mut self, target: *mut c_void, opcode: u32, args: *mut WlArgument) {
+        let Some(rec) = self.output_infos.iter_mut().find(|r| r.proxy == target) else {
+            return;
+        };
+        match opcode {
+            0 => {
+                // wl_output::geometry(x, y, physical_width, physical_height, subpixel, make, model, transform)
+                let x = unsafe { (*args.add(0)).i };
+                let y = unsafe { (*args.add(1)).i };
+                let pw = unsafe { (*args.add(2)).i };
+                let ph = unsafe { (*args.add(3)).i };
+                let make_p = unsafe { (*args.add(5)).s };
+                let model_p = unsafe { (*args.add(6)).s };
+                rec.info.x = x;
+                rec.info.y = y;
+                if pw > 0 {
+                    rec.info.phys_w_mm = pw as u32;
+                }
+                if ph > 0 {
+                    rec.info.phys_h_mm = ph as u32;
+                }
+                if !make_p.is_null() {
+                    rec.info.make = unsafe { CStr::from_ptr(make_p) }.to_string_lossy().trim().to_string();
+                }
+                if !model_p.is_null() {
+                    rec.info.model = unsafe { CStr::from_ptr(model_p) }.to_string_lossy().trim().to_string();
+                }
             }
+            1 => {
+                // wl_output::mode(flags, width, height, refresh_mhz)
+                let flags = unsafe { (*args.add(0)).u };
+                let w = unsafe { (*args.add(1)).i };
+                let h = unsafe { (*args.add(2)).i };
+                let refresh_mhz = unsafe { (*args.add(3)).i };
+                if (flags & WL_OUTPUT_MODE_CURRENT) != 0 && w >= 640 && h >= 480 {
+                    rec.info.width = w as u32;
+                    rec.info.height = h as u32;
+                    if refresh_mhz > 0 {
+                        rec.info.refresh_hz = (refresh_mhz as f64) / 1000.0;
+                    }
+                    if rec.info.is_main || self.screen_width == 1920 && self.screen_height == 1080 {
+                        self.screen_width = w;
+                        self.screen_height = h;
+                    }
+                }
+            }
+            3 => {
+                // wl_output::scale(factor)
+                let fac = unsafe { (*args.add(0)).i };
+                if fac >= 1 && fac <= 4 {
+                    rec.info.scale = fac as f64;
+                }
+            }
+            4 => {
+                // wl_output::name(name) (v4)
+                let np = unsafe { (*args.add(0)).s };
+                if !np.is_null() {
+                    let s = unsafe { CStr::from_ptr(np) }.to_string_lossy().trim().to_string();
+                    if !s.is_empty() {
+                        rec.info.name = s;
+                    }
+                }
+            }
+            5 => {
+                // wl_output::description(description) (v4)
+                let dp = unsafe { (*args.add(0)).s };
+                if !dp.is_null() {
+                    rec.description = unsafe { CStr::from_ptr(dp) }.to_string_lossy().trim().to_string();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1957,6 +2064,7 @@ fn init_wayland() -> Option<Box<WaylandState>> {
             pointer: core::ptr::null_mut(),
             keyboard: core::ptr::null_mut(),
             outputs: Vec::new(),
+            output_infos: Vec::new(),
             screen_width: 1920,
             screen_height: 1080,
             next_win_id: 1,
@@ -2027,6 +2135,91 @@ pub fn wayland_display_ptr() -> Option<*mut c_void> {
 /// Query host primary screen dimensions (falls back to 1920x1080 when headless).
 pub fn screen_dimensions() -> (f64, f64) {
     with_wayland(|st| (st.screen_width as f64, st.screen_height as f64)).unwrap_or((1920.0, 1080.0))
+}
+
+/// Enumerate all connected Wayland `wl_output` displays with geometry, refresh rate, and names.
+pub fn list_displays() -> Vec<HostDisplayInfo> {
+    with_wayland(|st| {
+        if st.output_infos.is_empty() {
+            return vec![HostDisplayInfo {
+                display_id: 1,
+                name: "Built-in Display".to_string(),
+                make: String::new(),
+                model: String::new(),
+                x: 0,
+                y: 0,
+                width: st.screen_width.max(640) as u32,
+                height: st.screen_height.max(480) as u32,
+                refresh_hz: 60.0,
+                phys_w_mm: 508,
+                phys_h_mm: 286,
+                scale: 1.0,
+                is_main: true,
+            }];
+        }
+        st.output_infos
+            .iter()
+            .enumerate()
+            .map(|(i, rec)| {
+                let mut info = rec.info.clone();
+                info.display_id = (i as u32) + 1;
+                info.is_main = i == 0;
+                if !info.model.is_empty() && !info.name.contains(&info.model) {
+                    info.name = format!("{} ({})", info.name, info.model);
+                }
+                info
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Request `xdg_toplevel::set_fullscreen` onto a specific Wayland display (`display_id` 1-based).
+pub fn set_window_fullscreen_on_display(win_id: u64, display_id: u32) {
+    let _ = with_wayland(|st| unsafe {
+        let out_ptr = st
+            .output_infos
+            .get(display_id.saturating_sub(1) as usize)
+            .map(|r| r.proxy)
+            .unwrap_or(core::ptr::null_mut());
+        if let Some(win) = st.windows.get(&win_id) {
+            if !win.xdg_toplevel.is_null() {
+                let mut args = [WlArgument::obj(out_ptr)];
+                let _ = st.marshal(
+                    win.xdg_toplevel,
+                    XDG_TOPLEVEL_SET_FULLSCREEN,
+                    core::ptr::null(),
+                    0,
+                    &mut args,
+                );
+                if !win.wl_surface.is_null() {
+                    let _ = st.marshal(win.wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
+                }
+                (st.wl_display_flush)(st.display);
+            }
+        }
+    });
+}
+
+/// Exit fullscreen for a Wayland toplevel window.
+pub fn unset_window_fullscreen(win_id: u64) {
+    let _ = with_wayland(|st| unsafe {
+        if let Some(win) = st.windows.get(&win_id) {
+            if !win.xdg_toplevel.is_null() {
+                let _ = st.marshal(
+                    win.xdg_toplevel,
+                    XDG_TOPLEVEL_UNSET_FULLSCREEN,
+                    core::ptr::null(),
+                    0,
+                    &mut [],
+                );
+                if !win.wl_surface.is_null() {
+                    let _ = st.marshal(win.wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
+                }
+                (st.wl_display_flush)(st.display);
+            }
+        }
+    });
 }
 
 pub fn create_window(x: i32, y: i32, w: u32, h: u32, title: &str) -> u64 {

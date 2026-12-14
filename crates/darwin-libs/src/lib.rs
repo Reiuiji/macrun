@@ -35,6 +35,7 @@ pub mod objc_extra;
 pub mod objc_runtime_ext;
 pub mod swift;
 pub mod vdsp;
+pub mod video_player;
 
 use std::cell::Cell;
 use std::collections::HashMap;

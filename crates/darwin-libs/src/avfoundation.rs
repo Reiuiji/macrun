@@ -149,6 +149,10 @@ fn populate_asset_from_url(obj: *mut c_void, url: *const c_void) {
                 let fourcc = match s.codec_name.as_str() {
                     "h264" => u32::from_be_bytes(*b"avc1"),
                     "hevc" | "h265" => u32::from_be_bytes(*b"hvc1"),
+                    "av1" => u32::from_be_bytes(*b"av01"),
+                    "vp9" => u32::from_be_bytes(*b"vp09"),
+                    "vp8" => u32::from_be_bytes(*b"vp08"),
+                    "mpeg4" => u32::from_be_bytes(*b"mp4v"),
                     "prores" => u32::from_be_bytes(*b"apch"),
                     "hap" => u32::from_be_bytes(*b"Hap1"),
                     _ => u32::from_be_bytes(*b"BGRA"),
