@@ -926,8 +926,190 @@ pub fn decode_video_frame_to_cgimage(path: &str, time_secs: f64, width: u32, hei
     darwin_gui::coregraphics::cg_image_create_from_bgra(width, height, &bgra)
 }
 
-/// Enumerate Linux host audio output devices from `/proc/asound/cards` + PipeWire.
+#[derive(Clone, Debug)]
+pub struct HostAudioDevice {
+    pub device_id: u32,
+    pub node_name: String,
+    pub description: String,
+    pub manufacturer: String,
+    pub sample_rate: f64,
+    pub output_channels: u32,
+    pub input_channels: u32,
+    pub is_default_output: bool,
+    pub is_default_input: bool,
+}
+
+fn parse_pactl_sample_spec(spec: &str) -> (u32, f64) {
+    let mut channels = 2u32;
+    let mut rate = 48000.0f64;
+    for tok in spec.split_whitespace() {
+        if let Some(c) = tok.strip_suffix("ch") {
+            if let Ok(v) = c.parse::<u32>() {
+                if v > 0 && v <= 64 {
+                    channels = v;
+                }
+            }
+        } else if let Some(r) = tok.strip_suffix("Hz") {
+            if let Ok(v) = r.parse::<f64>() {
+                if v >= 8000.0 && v <= 384000.0 {
+                    rate = v;
+                }
+            }
+        }
+    }
+    (channels, rate)
+}
+
+fn parse_pactl_blocks(txt: &str, is_source: bool, default_name: &str, next_id: &mut u32) -> Vec<HostAudioDevice> {
+    let mut out = Vec::new();
+    let mut cur_name = String::new();
+    let mut cur_desc = String::new();
+    let mut cur_ch = 2u32;
+    let mut cur_rate = 48000.0f64;
+    let mut in_block = false;
+
+    let flush = |out: &mut Vec<HostAudioDevice>,
+                 name: &mut String,
+                 desc: &mut String,
+                 ch: u32,
+                 rate: f64,
+                 next_id: &mut u32| {
+        if name.is_empty() {
+            return;
+        }
+        if is_source && name.ends_with(".monitor") {
+            name.clear();
+            desc.clear();
+            return;
+        }
+        let id = *next_id;
+        *next_id += 1;
+        let label = if desc.is_empty() { name.clone() } else { desc.clone() };
+        let mfg = if name.contains("Solid_State_Logic") || label.contains("SSL") {
+            "Solid State Logic"
+        } else if name.contains("Sony") || label.contains("DualSense") {
+            "Sony"
+        } else if name.contains("hdmi") || label.contains("HDMI") {
+            "HDMI / DisplayPort"
+        } else {
+            "PipeWire"
+        };
+        let is_def = !default_name.is_empty() && name == default_name;
+        out.push(HostAudioDevice {
+            device_id: id,
+            node_name: name.clone(),
+            description: label,
+            manufacturer: mfg.to_string(),
+            sample_rate: rate,
+            output_channels: if is_source { 0 } else { ch },
+            input_channels: if is_source { ch } else { 0 },
+            is_default_output: !is_source && is_def,
+            is_default_input: is_source && is_def,
+        });
+        name.clear();
+        desc.clear();
+    };
+
+    for line in txt.lines() {
+        if (!is_source && line.starts_with("Sink #")) || (is_source && line.starts_with("Source #")) {
+            if in_block {
+                flush(&mut out, &mut cur_name, &mut cur_desc, cur_ch, cur_rate, next_id);
+            }
+            in_block = true;
+            cur_ch = 2;
+            cur_rate = 48000.0;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("Name:") {
+            cur_name = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("Description:") {
+            cur_desc = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("Sample Specification:") {
+            let (ch, sr) = parse_pactl_sample_spec(v.trim());
+            cur_ch = ch;
+            cur_rate = sr;
+        }
+    }
+    if in_block {
+        flush(&mut out, &mut cur_name, &mut cur_desc, cur_ch, cur_rate, next_id);
+    }
+    out
+}
+
+/// Enumerate all real PipeWire/PulseAudio output sinks and input sources on Linux.
+pub fn enumerate_host_audio_devices() -> Vec<HostAudioDevice> {
+    static CACHE: OnceLock<Vec<HostAudioDevice>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let def_sink = std::process::Command::new("pactl")
+                .args(["get-default-sink"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            let def_source = std::process::Command::new("pactl")
+                .args(["get-default-source"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+
+            let mut next_id = 100u32;
+            let mut devs = Vec::new();
+            if let Ok(out) = std::process::Command::new("pactl").args(["list", "sinks"]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    devs.extend(parse_pactl_blocks(&txt, false, &def_sink, &mut next_id));
+                }
+            }
+            if let Ok(out) = std::process::Command::new("pactl").args(["list", "sources"]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    devs.extend(parse_pactl_blocks(&txt, true, &def_source, &mut next_id));
+                }
+            }
+            if devs.is_empty() {
+                devs.push(HostAudioDevice {
+                    device_id: 100,
+                    node_name: "macrun-default-audio-device".to_string(),
+                    description: "PipeWire Default Audio Output".to_string(),
+                    manufacturer: "macrun".to_string(),
+                    sample_rate: 48000.0,
+                    output_channels: 2,
+                    input_channels: 0,
+                    is_default_output: true,
+                    is_default_input: false,
+                });
+            } else {
+                // Ensure at least one default output & one default input if present
+                if !devs.iter().any(|d| d.is_default_output) {
+                    if let Some(d) = devs.iter_mut().find(|d| d.output_channels > 0) {
+                        d.is_default_output = true;
+                    }
+                }
+                if !devs.iter().any(|d| d.is_default_input) {
+                    if let Some(d) = devs.iter_mut().find(|d| d.input_channels > 0) {
+                        d.is_default_input = true;
+                    }
+                }
+            }
+            devs
+        })
+        .clone()
+}
+
+/// Enumerate Linux host audio output devices from PipeWire / `/proc/asound/cards`.
 pub fn list_host_audio_devices() -> Vec<String> {
+    let rich = enumerate_host_audio_devices();
+    if !rich.is_empty() {
+        return rich.into_iter().map(|d| d.description).collect();
+    }
     let mut devs = Vec::new();
     if pipewire_available() {
         devs.push("PipeWire Default Audio Output".to_string());

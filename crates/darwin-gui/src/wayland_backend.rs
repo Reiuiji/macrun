@@ -2165,7 +2165,11 @@ pub fn list_displays() -> Vec<HostDisplayInfo> {
                 info.display_id = (i as u32) + 1;
                 info.is_main = i == 0;
                 if !info.model.is_empty() && !info.name.contains(&info.model) {
-                    info.name = format!("{} ({})", info.name, info.model);
+                    let clean_model = info
+                        .model
+                        .strip_prefix(&format!("{}-", info.name))
+                        .unwrap_or(&info.model);
+                    info.name = format!("{} ({})", info.name, clean_model);
                 }
                 info
             })

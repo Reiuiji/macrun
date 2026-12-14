@@ -1556,6 +1556,26 @@ struct IoProcEntry {
 static IO_PROCS: Mutex<Option<HashMap<usize, IoProcEntry>>> = Mutex::new(None);
 static NEXT_IO_PROC_ID: AtomicUsize = AtomicUsize::new(0x494F_0001);
 
+fn lookup_hal_device(object_id: u32) -> crate::host_bridges::HostAudioDevice {
+    let devs = crate::host_bridges::enumerate_host_audio_devices();
+    devs.iter()
+        .find(|d| d.device_id == object_id)
+        .or_else(|| devs.iter().find(|d| d.is_default_output))
+        .or_else(|| devs.first())
+        .cloned()
+        .unwrap_or_else(|| crate::host_bridges::HostAudioDevice {
+            device_id: 100,
+            node_name: "macrun-default-audio-device".to_string(),
+            description: "macrun Audio Output".to_string(),
+            manufacturer: "macrun".to_string(),
+            sample_rate: 48000.0,
+            output_channels: 2,
+            input_channels: 0,
+            is_default_output: true,
+            is_default_input: false,
+        })
+}
+
 pub extern "C" fn audio_object_has_property(
     object_id: u32,
     address: *const AudioObjectPropertyAddress,
@@ -1566,8 +1586,13 @@ pub extern "C" fn audio_object_has_property(
     let addr = unsafe { *address };
     let sel = addr.m_selector.to_be_bytes();
     let ok = match (object_id, &sel) {
-        (1, b"dev#" | b"dOut" | b"sOut") => true,
-        (1.., b"lnam" | b"uid " | b"muid" | b"lmak" | b"nsrt" | b"nsr#" | b"slay" | b"sfmt" | b"fsiz" | b"saft" | b"ltnc" | b"stms" | b"livn" | b"hogm" | b"jack") => true,
+        (1, b"dev#" | b"dOut" | b"sOut" | b"dIn ") => true,
+        (
+            1..,
+            b"lnam" | b"uid " | b"muid" | b"lmak" | b"nsrt" | b"nsr#" | b"slay" | b"sfmt"
+            | b"fsiz" | b"fsz#" | b"saft" | b"ltnc" | b"stms" | b"stm#" | b"livn" | b"hogm"
+            | b"jack" | b"tran",
+        ) => true,
         _ => false,
     };
     u8::from(ok)
@@ -1584,15 +1609,25 @@ pub extern "C" fn audio_object_get_property_data_size(
         return PARAM_ERR;
     }
     let addr = unsafe { *address };
+    let is_input = &addr.m_scope.to_be_bytes() == b"inpt";
     let sz: u32 = match (object_id, &addr.m_selector.to_be_bytes()) {
-        (1, b"dev#" | b"dOut" | b"sOut") => 4,
+        (1, b"dev#") => (crate::host_bridges::enumerate_host_audio_devices().len().max(1) * 4) as u32,
+        (1, b"dOut" | b"sOut" | b"dIn ") => 4,
         (_, b"lnam" | b"uid " | b"muid" | b"lmak") => 8, // CFStringRef
         (_, b"nsrt") => 8,                               // Float64
-        (_, b"nsr#") => 16,                              // AudioValueRange { min: f64, max: f64 }
-        (_, b"slay") => 24,                              // AudioBufferList { mNumberBuffers: 1, mBuffers[1] }
+        (_, b"nsr#" | b"fsz#") => 16,                    // AudioValueRange { min: f64, max: f64 }
+        (_, b"slay") => {
+            let dev = lookup_hal_device(object_id);
+            let ch = if is_input { dev.input_channels } else { dev.output_channels };
+            if ch > 0 { 24 } else { 8 }
+        }
         (_, b"sfmt") => core::mem::size_of::<crate::media::AudioStreamBasicDesc>() as u32,
-        (_, b"fsiz" | b"saft" | b"ltnc" | b"livn") => 4,
-        (_, b"stms") => 4,
+        (_, b"fsiz" | b"saft" | b"ltnc" | b"livn" | b"tran") => 4,
+        (_, b"stms" | b"stm#") => {
+            let dev = lookup_hal_device(object_id);
+            let ch = if is_input { dev.input_channels } else { dev.output_channels };
+            if ch > 0 { 4 } else { 0 }
+        }
         _ => {
             unsafe { *out_data_size = 0 };
             return 0x7768_6f3f_u32 as i32; // kAudioHardwareUnknownPropertyError ('who?')
@@ -1617,21 +1652,51 @@ pub extern "C" fn audio_object_get_property_data(
     let avail = unsafe { *io_data_size } as usize;
     let is_input = &addr.m_scope.to_be_bytes() == b"inpt";
     match (object_id, &addr.m_selector.to_be_bytes()) {
-        (1, b"dev#" | b"dOut" | b"sOut") => {
+        (1, b"dev#") => {
+            let devs = crate::host_bridges::enumerate_host_audio_devices();
+            let max_n = avail / 4;
+            let take = devs.len().min(max_n);
+            for (i, d) in devs.iter().take(take).enumerate() {
+                unsafe { *(out_data as *mut u32).add(i) = d.device_id };
+            }
+            unsafe { *io_data_size = (take * 4) as u32 };
+            NO_ERR
+        }
+        (1, b"dOut" | b"sOut") => {
             if avail < 4 { return PARAM_ERR; }
+            let devs = crate::host_bridges::enumerate_host_audio_devices();
+            let did = devs
+                .iter()
+                .find(|d| d.is_default_output)
+                .or_else(|| devs.iter().find(|d| d.output_channels > 0))
+                .or_else(|| devs.first())
+                .map(|d| d.device_id)
+                .unwrap_or(100);
             unsafe {
-                *(out_data as *mut u32) = 1; // Default device ID 1
+                *(out_data as *mut u32) = did;
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        (1, b"dIn ") => {
+            if avail < 4 { return PARAM_ERR; }
+            let devs = crate::host_bridges::enumerate_host_audio_devices();
+            let did = devs
+                .iter()
+                .find(|d| d.is_default_input)
+                .or_else(|| devs.iter().find(|d| d.input_channels > 0))
+                .map(|d| d.device_id)
+                .unwrap_or(0);
+            unsafe {
+                *(out_data as *mut u32) = did;
                 *io_data_size = 4;
             }
             NO_ERR
         }
         (_, b"lnam") => {
             if avail < 8 { return PARAM_ERR; }
-            let name = crate::host_bridges::list_host_audio_devices()
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "macrun Audio Output".to_string());
-            let s = crate::cf::create_cf_string_from_str(&name);
+            let dev = lookup_hal_device(object_id);
+            let s = crate::cf::create_cf_string_from_str(&dev.description);
             unsafe {
                 *(out_data as *mut *mut c_void) = s;
                 *io_data_size = 8;
@@ -1640,7 +1705,8 @@ pub extern "C" fn audio_object_get_property_data(
         }
         (_, b"uid ") => {
             if avail < 8 { return PARAM_ERR; }
-            let s = crate::cf::create_cf_string_from_str("macrun-default-audio-device");
+            let dev = lookup_hal_device(object_id);
+            let s = crate::cf::create_cf_string_from_str(&dev.node_name);
             unsafe {
                 *(out_data as *mut *mut c_void) = s;
                 *io_data_size = 8;
@@ -1649,7 +1715,8 @@ pub extern "C" fn audio_object_get_property_data(
         }
         (_, b"muid") => {
             if avail < 8 { return PARAM_ERR; }
-            let s = crate::cf::create_cf_string_from_str("macrun-pipewire-alsa");
+            let dev = lookup_hal_device(object_id);
+            let s = crate::cf::create_cf_string_from_str(&format!("pipewire:{}", dev.node_name));
             unsafe {
                 *(out_data as *mut *mut c_void) = s;
                 *io_data_size = 8;
@@ -1658,7 +1725,8 @@ pub extern "C" fn audio_object_get_property_data(
         }
         (_, b"lmak") => {
             if avail < 8 { return PARAM_ERR; }
-            let s = crate::cf::create_cf_string_from_str("macrun");
+            let dev = lookup_hal_device(object_id);
+            let s = crate::cf::create_cf_string_from_str(&dev.manufacturer);
             unsafe {
                 *(out_data as *mut *mut c_void) = s;
                 *io_data_size = 8;
@@ -1667,8 +1735,9 @@ pub extern "C" fn audio_object_get_property_data(
         }
         (_, b"nsrt") => {
             if avail < 8 { return PARAM_ERR; }
+            let dev = lookup_hal_device(object_id);
             unsafe {
-                *(out_data as *mut f64) = 48000.0;
+                *(out_data as *mut f64) = dev.sample_rate;
                 *io_data_size = 8;
             }
             NO_ERR
@@ -1683,17 +1752,45 @@ pub extern "C" fn audio_object_get_property_data(
             }
             NO_ERR
         }
+        (_, b"fsz#") => {
+            if avail < 16 { return PARAM_ERR; }
+            unsafe {
+                let p = out_data as *mut f64;
+                *p = 64.0;
+                *p.add(1) = 2048.0;
+                *io_data_size = 16;
+            }
+            NO_ERR
+        }
+        (_, b"tran") => {
+            if avail < 4 { return PARAM_ERR; }
+            let dev = lookup_hal_device(object_id);
+            let tr = if dev.node_name.contains("usb") {
+                u32::from_be_bytes(*b"usb ")
+            } else if dev.node_name.contains("hdmi") {
+                u32::from_be_bytes(*b"hdmi")
+            } else {
+                u32::from_be_bytes(*b"bltn")
+            };
+            unsafe {
+                *(out_data as *mut u32) = tr;
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
         (_, b"slay") => {
-            if avail < 24 { return PARAM_ERR; }
+            if avail < 8 { return PARAM_ERR; }
+            let dev = lookup_hal_device(object_id);
+            let ch = if is_input { dev.input_channels } else { dev.output_channels };
             unsafe {
                 let abl = out_data as *mut AudioBufListC;
-                if is_input {
+                if ch == 0 || avail < 24 {
                     (*abl).m_number_buffers = 0;
                     *io_data_size = 8;
                 } else {
                     (*abl).m_number_buffers = 1;
                     (*abl).m_buffers[0] = AudioBufC {
-                        m_number_channels: 2,
+                        m_number_channels: ch,
                         m_data_byte_size: 0,
                         m_data: core::ptr::null_mut(),
                     };
@@ -1705,14 +1802,16 @@ pub extern "C" fn audio_object_get_property_data(
         (_, b"sfmt") => {
             let need = core::mem::size_of::<crate::media::AudioStreamBasicDesc>();
             if avail < need { return PARAM_ERR; }
+            let dev = lookup_hal_device(object_id);
+            let ch = if is_input { dev.input_channels.max(1) } else { dev.output_channels.max(1) };
             let asbd = crate::media::AudioStreamBasicDesc {
-                sample_rate: 48000.0,
+                sample_rate: dev.sample_rate,
                 format_id: u32::from_be_bytes(*b"lpcm"),
                 format_flags: (1 << 0) | (1 << 3), // float32 packed
-                bytes_per_packet: 8,
+                bytes_per_packet: ch * 4,
                 frames_per_packet: 1,
-                bytes_per_frame: 8,
-                channels_per_frame: 2,
+                bytes_per_frame: ch * 4,
+                channels_per_frame: ch,
                 bits_per_channel: 32,
                 reserved: 0,
             };
@@ -2109,7 +2208,7 @@ mod tests {
             ),
             NO_ERR
         );
-        assert_eq!(dev_id, 1);
+        assert!(dev_id >= 100, "expected real CoreAudio HAL device ID >= 100, got {dev_id}");
 
         let addr_nsrt = AudioObjectPropertyAddress {
             m_selector: u32::from_be_bytes(*b"nsrt"),
@@ -2120,7 +2219,7 @@ mod tests {
         sz = 8;
         assert_eq!(
             audio_object_get_property_data(
-                1,
+                dev_id,
                 &raw const addr_nsrt,
                 0,
                 core::ptr::null(),
@@ -2129,7 +2228,7 @@ mod tests {
             ),
             NO_ERR
         );
-        assert!((sr - 48000.0).abs() < 1e-6);
+        assert!(sr >= 44100.0 && sr <= 192000.0);
 
         let wav_path = std::env::temp_dir().join("macrun_audio_test.wav");
         let _ = std::fs::remove_file(&wav_path);

@@ -2,11 +2,12 @@
 //!
 //! Uses host `ffmpeg` to decode any container/codec (AV1/VP9 `.webm`, H.264/HEVC `.mp4`/`.mov`,
 //! ProRes, MKV, still images, and audio-only files) into raw BGRA video frames presented directly
-//! to a dedicated Wayland/X11 stage window via `darwin_gui::x11_backend`, alongside synchronized
-//! PipeWire (`pw-play`) / ALSA (`aplay`) audio output.
+//! to a dedicated Wayland/X11 stage window (with real multi-monitor fullscreen targeting via
+//! `xdg_toplevel::set_fullscreen`), alongside synchronized PipeWire (`pw-play --target <sink>`) /
+//! ALSA (`aplay`) audio output with live per-sample gain ramping for smooth Fade / Panic fade-outs.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::host_bridges;
 
 static SELECTED_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
+static SELECTED_AUDIO_SINK: Mutex<Option<String>> = Mutex::new(None);
 
 /// Record the display ID selected in QLab Video Settings (`setSimpleStage:` / `"display:N"`).
 pub fn set_selected_display_id(display_id: u32) {
@@ -24,6 +26,50 @@ pub fn set_selected_display_id(display_id: u32) {
 
 pub fn selected_display_id() -> u32 {
     SELECTED_DISPLAY_ID.load(Ordering::Acquire)
+}
+
+/// Record the PipeWire sink node selected in QLab Audio Settings (`setPatchDevice:`).
+pub fn set_selected_audio_sink(node_name: String) {
+    if !node_name.is_empty() {
+        eprintln!("[macrun-video] selected audio output sink={node_name:?}");
+        *SELECTED_AUDIO_SINK.lock().unwrap() = Some(node_name);
+    }
+}
+
+pub fn selected_audio_sink() -> Option<String> {
+    SELECTED_AUDIO_SINK.lock().unwrap().clone()
+}
+
+struct PlaybackParams {
+    opacity: f32,
+    volume_gain: f32,
+    panic_start: Option<Instant>,
+    panic_dur_secs: f32,
+}
+
+impl PlaybackParams {
+    fn effective_factor(&self) -> f32 {
+        if let Some(ps) = self.panic_start {
+            let d = self.panic_dur_secs.max(0.05);
+            let frac = (ps.elapsed().as_secs_f32() / d).clamp(0.0, 1.0);
+            1.0 - frac
+        } else {
+            1.0
+        }
+    }
+
+    fn effective_opacity(&self) -> f32 {
+        (self.opacity * self.effective_factor()).clamp(0.0, 1.0)
+    }
+
+    fn effective_gain(&self) -> f32 {
+        (self.volume_gain * self.effective_factor()).clamp(0.0, 2.0)
+    }
+
+    fn panic_finished(&self) -> bool {
+        self.panic_start
+            .is_some_and(|ps| ps.elapsed().as_secs_f32() >= self.panic_dur_secs.max(0.05))
+    }
 }
 
 struct ActivePlayback {
@@ -36,6 +82,7 @@ struct ActivePlayback {
     pause_started: Option<Instant>,
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
+    params: Arc<Mutex<PlaybackParams>>,
     video_child: Arc<Mutex<Option<Child>>>,
     audio_ffmpeg: Arc<Mutex<Option<Child>>>,
     audio_sink: Arc<Mutex<Option<Child>>>,
@@ -100,13 +147,13 @@ fn ensure_stage_window(w: u32, h: u32, title: &str, fullscreen_display_id: Optio
 }
 
 fn hide_stage_window_if_idle() {
-    let still_video = ACTIVE_PLAYBACKS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|m| m.values().any(|p| p.stage_win_id.is_some() && !p.stop_flag.load(Ordering::Acquire)));
+    let still_video = ACTIVE_PLAYBACKS.lock().unwrap().as_ref().is_some_and(|m| {
+        m.values()
+            .any(|p| p.stage_win_id.is_some() && !p.stop_flag.load(Ordering::Acquire))
+    });
     if !still_video {
         if let Some(wid) = *STAGE_WIN_ID.lock().unwrap() {
+            darwin_gui::x11_backend::unset_window_fullscreen(wid);
             darwin_gui::x11_backend::hide_window(wid);
         }
     }
@@ -118,7 +165,10 @@ fn is_still_image_path(path: &str) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff" | "heic")
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff" | "heic"
+    )
 }
 
 /// Compute target output stage dimensions preserving aspect ratio, capped to `1280x720`
@@ -135,81 +185,168 @@ pub fn compute_stage_size(src_w: u32, src_h: u32) -> (u32, u32) {
     (w, h)
 }
 
+/// Apply scalar opacity in-place on a BGRA buffer (fast integer multiply for smooth fades).
+pub fn apply_bgra_opacity(buf: &mut [u8], opacity: f32) {
+    if opacity >= 0.996 {
+        return;
+    }
+    if opacity <= 0.004 {
+        for px in buf.chunks_exact_mut(4) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 0xFF;
+        }
+        return;
+    }
+    let alpha = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
+    for px in buf.chunks_exact_mut(4) {
+        px[0] = (((px[0] as u32) * alpha) >> 8) as u8;
+        px[1] = (((px[1] as u32) * alpha) >> 8) as u8;
+        px[2] = (((px[2] as u32) * alpha) >> 8) as u8;
+    }
+}
+
 fn spawn_audio_pipeline(
-    path: &str,
+    path: String,
     start_secs: f64,
+    sink_node: Option<String>,
+    stop_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    params: Arc<Mutex<PlaybackParams>>,
     audio_ffmpeg: Arc<Mutex<Option<Child>>>,
     audio_sink: Arc<Mutex<Option<Child>>>,
 ) {
-    let mut ff_args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-    ];
-    if start_secs > 0.01 {
-        ff_args.push("-ss".into());
-        ff_args.push(format!("{start_secs:.3}"));
-    }
-    ff_args.extend([
-        "-i".into(),
-        path.to_string(),
-        "-vn".into(),
-        "-f".into(),
-        "f32le".into(),
-        "-ac".into(),
-        "2".into(),
-        "-ar".into(),
-        "48000".into(),
-        "-".into(),
-    ]);
-    let Ok(mut dec) = Command::new("ffmpeg")
-        .args(&ff_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let Some(dec_stdout) = dec.stdout.take() else {
-        let _ = dec.kill();
-        return;
-    };
-    let sink = Command::new("pw-play")
-        .args(["--format", "f32", "--rate", "48000", "--channels", "2", "-"])
-        .stdin(Stdio::from(dec_stdout))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .or_else(|_| {
-            // Re-spawn decoder for aplay fallback since dec_stdout was moved.
+    std::thread::spawn(move || {
+        let mut ff_args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+        ];
+        if start_secs > 0.01 {
+            ff_args.push("-ss".into());
+            ff_args.push(format!("{start_secs:.3}"));
+        }
+        ff_args.extend([
+            "-i".into(),
+            path,
+            "-vn".into(),
+            "-f".into(),
+            "f32le".into(),
+            "-ac".into(),
+            "2".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-".into(),
+        ]);
+        let Ok(mut dec) = Command::new("ffmpeg")
+            .args(&ff_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let Some(mut dec_out) = dec.stdout.take() else {
             let _ = dec.kill();
             let _ = dec.wait();
-            let mut dec2 = Command::new("ffmpeg")
-                .args(&ff_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?;
-            let s2 = dec2.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
-            dec = dec2;
-            Command::new("aplay")
-                .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", "48000", "-c", "2", "-"])
-                .stdin(Stdio::from(s2))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-        });
-    match sink {
-        Ok(sink_child) => {
-            *audio_ffmpeg.lock().unwrap() = Some(dec);
-            *audio_sink.lock().unwrap() = Some(sink_child);
+            return;
+        };
+
+        let mut pw_args: Vec<String> = Vec::new();
+        if let Some(ref node) = sink_node {
+            if !node.is_empty() && node != "macrun-default-audio-device" {
+                pw_args.push("--target".into());
+                pw_args.push(node.clone());
+            }
         }
-        Err(_) => {
+        pw_args.extend([
+            "--format".into(),
+            "f32".into(),
+            "--rate".into(),
+            "48000".into(),
+            "--channels".into(),
+            "2".into(),
+            "-".into(),
+        ]);
+
+        let sink_res = Command::new("pw-play")
+            .args(&pw_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("aplay")
+                    .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", "48000", "-c", "2", "-"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            });
+
+        let Ok(mut sink_child) = sink_res else {
             let _ = dec.kill();
             let _ = dec.wait();
+            return;
+        };
+        let Some(mut sink_in) = sink_child.stdin.take() else {
+            let _ = dec.kill();
+            let _ = dec.wait();
+            let _ = sink_child.kill();
+            let _ = sink_child.wait();
+            return;
+        };
+
+        *audio_ffmpeg.lock().unwrap() = Some(dec);
+        *audio_sink.lock().unwrap() = Some(sink_child);
+
+        let mut raw = vec![0u8; 1024 * 2 * 4];
+        let mut cur_gain = params.lock().unwrap().effective_gain();
+        while !stop_flag.load(Ordering::Acquire) {
+            while pause_flag.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(n) = dec_out.read(&mut raw) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let valid = n & !3;
+            let (target_gain, panic_done) = {
+                let p = params.lock().unwrap();
+                (p.effective_gain(), p.panic_finished())
+            };
+            if panic_done {
+                stop_flag.store(true, Ordering::Release);
+                break;
+            }
+            let n_samples = valid / 4;
+            if n_samples > 0 && ((cur_gain - 1.0).abs() > 0.001 || (target_gain - 1.0).abs() > 0.001) {
+                let step = (target_gain - cur_gain) / (n_samples as f32);
+                for ch in raw[..valid].chunks_exact_mut(4) {
+                    let s = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    let scaled = (s * cur_gain).clamp(-1.0, 1.0);
+                    ch.copy_from_slice(&scaled.to_le_bytes());
+                    cur_gain += step;
+                }
+                cur_gain = target_gain;
+            } else {
+                cur_gain = target_gain;
+            }
+            if sink_in.write_all(&raw[..valid]).is_err() {
+                break;
+            }
         }
-    }
+        drop(sink_in);
+        kill_child(&audio_ffmpeg);
+        kill_child(&audio_sink);
+    });
 }
 
 /// Start real-time playback of a QLab Video or Audio cue on Linux.
@@ -219,7 +356,6 @@ pub fn start_media_cue(cue_ptr: usize, path: &str, cue_title: &str, start_secs: 
         eprintln!("[macrun-video] file not found: {path:?}");
         return false;
     }
-    // Stop any previous playback for this same cue so re-triggering GO restarts cleanly.
     stop_cue(cue_ptr);
 
     let detail = host_bridges::probe_media_streams(path);
@@ -245,6 +381,12 @@ pub fn start_media_cue(cue_ptr: usize, path: &str, cue_title: &str, start_secs: 
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
+    let params = Arc::new(Mutex::new(PlaybackParams {
+        opacity: 1.0,
+        volume_gain: 1.0,
+        panic_start: None,
+        panic_dur_secs: 1.0,
+    }));
     let video_child = Arc::new(Mutex::new(None));
     let audio_ffmpeg = Arc::new(Mutex::new(None));
     let audio_sink = Arc::new(Mutex::new(None));
@@ -263,7 +405,6 @@ pub fn start_media_cue(cue_ptr: usize, path: &str, cue_title: &str, start_secs: 
             .filter(|d| !d.is_main || force_fs)
             .map(|d| d.display_id);
         let (sw, sh) = if let (Some(_), Some(d)) = (fullscreen_did, target_disp.as_ref()) {
-            // Fit target display aspect ratio capped at 1920x1080 for smooth real-time decode
             let cap_w = d.width.min(1920) & !1;
             let cap_h = d.height.min(1080) & !1;
             (cap_w.max(640), cap_h.max(360))
@@ -293,18 +434,37 @@ pub fn start_media_cue(cue_ptr: usize, path: &str, cue_title: &str, start_secs: 
         let path_owned = path.to_string();
         let sf = Arc::clone(&stop_flag);
         let pf = Arc::clone(&pause_flag);
+        let pm = Arc::clone(&params);
         let vc = Arc::clone(&video_child);
         let af = Arc::clone(&audio_ffmpeg);
         let asink = Arc::clone(&audio_sink);
 
         std::thread::spawn(move || {
             if is_still {
-                if let Some(mut bgra) = host_bridges::decode_video_frame_bgra(&path_owned, 0.0, sw, sh) {
-                    darwin_gui::x11_backend::present_bgra(wid, sw, sh, sw * 4, bgra.as_mut_ptr());
+                if let Some(base_bgra) = host_bridges::decode_video_frame_bgra(&path_owned, 0.0, sw, sh) {
+                    let mut frame = base_bgra.clone();
+                    darwin_gui::x11_backend::present_bgra(wid, sw, sh, sw * 4, frame.as_mut_ptr());
+                    while !sf.load(Ordering::Acquire) {
+                        let (op, done) = {
+                            let p = pm.lock().unwrap();
+                            (p.effective_opacity(), p.panic_finished())
+                        };
+                        if done {
+                            break;
+                        }
+                        if op < 0.996 {
+                            frame.copy_from_slice(&base_bgra);
+                            apply_bgra_opacity(&mut frame, op);
+                            darwin_gui::x11_backend::present_bgra(wid, sw, sh, sw * 4, frame.as_mut_ptr());
+                        }
+                        std::thread::sleep(Duration::from_millis(33));
+                    }
                 }
-                while !sf.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(50));
+                sf.store(true, Ordering::Release);
+                if let Some(m) = ACTIVE_PLAYBACKS.lock().unwrap().as_mut() {
+                    m.remove(&cue_ptr);
                 }
+                hide_stage_window_if_idle();
                 return;
             }
 
@@ -367,11 +527,18 @@ pub fn start_media_cue(cue_ptr: usize, path: &str, cue_title: &str, start_secs: 
                 if stdout.read_exact(&mut buf).is_err() {
                     break;
                 }
+                let (op, panic_done) = {
+                    let p = pm.lock().unwrap();
+                    (p.effective_opacity(), p.panic_finished())
+                };
+                if panic_done {
+                    break;
+                }
+                apply_bgra_opacity(&mut buf, op);
                 let now = Instant::now();
                 if next_frame_at > now {
                     std::thread::sleep(next_frame_at - now);
                 } else if now.duration_since(next_frame_at) > frame_dur * 3 {
-                    // Resync if decoder lagged slightly on a 4K keyframe
                     next_frame_at = now;
                 }
                 if sf.load(Ordering::Acquire) {
@@ -395,16 +562,22 @@ pub fn start_media_cue(cue_ptr: usize, path: &str, cue_title: &str, start_secs: 
         Some(wid)
     } else {
         eprintln!(
-            "[macrun-video] playing audio-only {:?} (dur={:.2}s)",
-            path, duration_secs
+            "[macrun-video] playing audio-only {:?} (dur={:.2}s, sink={:?})",
+            path,
+            duration_secs,
+            selected_audio_sink()
         );
         None
     };
 
     if has_audio {
         spawn_audio_pipeline(
-            path,
+            path.to_string(),
             start_secs,
+            selected_audio_sink(),
+            Arc::clone(&stop_flag),
+            Arc::clone(&pause_flag),
+            Arc::clone(&params),
             Arc::clone(&audio_ffmpeg),
             Arc::clone(&audio_sink),
         );
@@ -426,12 +599,45 @@ pub fn start_media_cue(cue_ptr: usize, path: &str, cue_title: &str, start_secs: 
                 pause_started: None,
                 stop_flag,
                 pause_flag,
+                params,
                 video_child,
                 audio_ffmpeg,
                 audio_sink,
             },
         );
     true
+}
+
+/// QLab Escape behavior: first Escape starts a smooth Panic fade-out (video opacity + audio volume)
+/// over `panic_dur_secs`; a second Escape while panicking immediately hard-stops everything.
+pub fn panic_or_hard_stop(panic_dur_secs: f32) {
+    let mut already_panicking = false;
+    let mut has_any = false;
+    if let Some(m) = ACTIVE_PLAYBACKS.lock().unwrap().as_ref() {
+        for p in m.values() {
+            if !p.stop_flag.load(Ordering::Acquire) {
+                has_any = true;
+                if p.params.lock().unwrap().panic_start.is_some() {
+                    already_panicking = true;
+                }
+            }
+        }
+    }
+    if !has_any {
+        return;
+    }
+    if already_panicking || panic_dur_secs <= 0.05 {
+        stop_all();
+        return;
+    }
+    eprintln!("[macrun-video] Panic All: fading out over {panic_dur_secs:.2}s (press Escape again to Hard Stop)");
+    if let Some(m) = ACTIVE_PLAYBACKS.lock().unwrap().as_ref() {
+        for p in m.values() {
+            let mut pm = p.params.lock().unwrap();
+            pm.panic_start = Some(Instant::now());
+            pm.panic_dur_secs = panic_dur_secs;
+        }
+    }
 }
 
 pub fn stop_cue(cue_ptr: usize) {
@@ -522,5 +728,14 @@ mod tests {
         assert_eq!(compute_stage_size(1920, 1080), (1280, 720));
         assert_eq!(compute_stage_size(640, 480), (640, 480));
         assert_eq!(compute_stage_size(0, 0), (1280, 720));
+    }
+
+    #[test]
+    fn apply_bgra_opacity_scales_rgb_smoothly() {
+        let mut px = [200u8, 100, 50, 255];
+        apply_bgra_opacity(&mut px, 0.5);
+        assert_eq!(px, [100, 50, 25, 255]);
+        apply_bgra_opacity(&mut px, 0.0);
+        assert_eq!(px, [0, 0, 0, 255]);
     }
 }

@@ -3786,9 +3786,50 @@ extern "C" fn objc_set_time_range_imp(
     crate::avfoundation::av_set_time_range(self_obj as usize, range);
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NsRangeAbi {
+    location: usize,
+    length: usize,
+}
+
+extern "C" fn objc_string_range_of_string(
+    self_obj: *mut c_void,
+    sel: *const c_char,
+    needle: *mut c_void,
+    options: usize,
+) -> NsRangeAbi {
+    const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff;
+    let Some(hay) = cf::read_cf_string(self_obj) else {
+        return NsRangeAbi { location: NS_NOT_FOUND, length: 0 };
+    };
+    let Some(sub) = cf::read_cf_string(needle) else {
+        return NsRangeAbi { location: NS_NOT_FOUND, length: 0 };
+    };
+    if sub.is_empty() {
+        return NsRangeAbi { location: NS_NOT_FOUND, length: 0 };
+    }
+    let case_insensitive = sel_str(sel) == "rangeOfString:options:" && (options & 1) != 0;
+    let found_byte = if case_insensitive {
+        hay.to_lowercase().find(&sub.to_lowercase())
+    } else {
+        hay.find(&sub)
+    };
+    if let Some(byte_idx) = found_byte {
+        let utf16_loc = hay[..byte_idx].encode_utf16().count();
+        let utf16_len = sub.encode_utf16().count();
+        NsRangeAbi { location: utf16_loc, length: utf16_len }
+    } else {
+        NsRangeAbi { location: NS_NOT_FOUND, length: 0 }
+    }
+}
+
 #[inline]
 fn builtin_float_imp(sname: &str) -> usize {
     match sname {
+        "rangeOfString:" | "rangeOfString:options:" => {
+            objc_string_range_of_string as *const () as usize
+        }
         "backingScaleFactor" | "contentsScale" | "userSpaceScaleFactor" | "alphaValue" | "dividerThickness" => {
             objc_return_one_f64 as *const () as usize
         }
@@ -10759,7 +10800,7 @@ pub fn pump_x11_events() -> usize {
                     found.or_else(|| view_for_window(nswin))
                 };
                 if keysym == 0xff1b {
-                    crate::video_player::stop_all();
+                    crate::video_player::panic_or_hard_stop(1.0);
                 } else if keysym == 0x20 && active_cue_list_outline().is_some() {
                     trigger_selected_cue_media_playback();
                 } else if (keysym == 0x70 || keysym == 0x50) && (mods & (1 << 20)) == 0 && active_cue_list_outline().is_some() {
@@ -11397,6 +11438,21 @@ pub extern "C" fn objc_msg_send_builtin(
                 _ => false,
             };
             (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "componentsJoinedByString:" => {
+            let sep = cf::read_cf_string(a1).unwrap_or_default();
+            let n = cf::cf_array_get_count(self_obj).max(0) as isize;
+            let mut joined = String::new();
+            for i in 0..n {
+                let item = cf::cf_array_get_value_at_index(self_obj, i);
+                if let Some(s) = cf::read_cf_string(item) {
+                    if !joined.is_empty() {
+                        joined.push_str(&sep);
+                    }
+                    joined.push_str(&s);
+                }
+            }
+            cf::create_cf_string_from_str(&joined)
         }
         "componentsSeparatedByString:" => {
             let s = cf::read_cf_string(self_obj).unwrap_or_default();
@@ -17483,6 +17539,15 @@ pub extern "C" fn objc_msg_send_builtin(
             let action = a1 as *const c_char;
             if action.is_null() {
                 return core::ptr::null_mut();
+            }
+            if sel_str(action) == "setPatchDevice:" && a3 != 0 {
+                let title = menubar::item_title(a3);
+                if let Some(dev) = crate::host_bridges::enumerate_host_audio_devices()
+                    .into_iter()
+                    .find(|d| d.description == title || d.node_name == title || title.contains(&d.description))
+                {
+                    crate::video_player::set_selected_audio_sink(dev.node_name);
+                }
             }
             if sel_str(action) == "setSimpleStage:" && a3 != 0 {
                 let rep = menubar::item_represented_object(a3);
