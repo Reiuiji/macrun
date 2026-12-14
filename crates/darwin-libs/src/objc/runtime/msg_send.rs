@@ -66,6 +66,21 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "opacity" => objc_calayer_opacity as *const () as usize,
         "drawableSize" => objc_metal_drawable_size as *const () as usize,
         "setDrawableSize:" => objc_metal_set_drawable_size as *const () as usize,
+        "redComponent" => objc_color_red_component as *const () as usize,
+        "greenComponent" => objc_color_green_component as *const () as usize,
+        "blueComponent" => objc_color_blue_component as *const () as usize,
+        "alphaComponent" => objc_color_alpha_component as *const () as usize,
+        "blendedColorWithFraction:ofColor:" => objc_color_blended_with_fraction as *const () as usize,
+        "minSize" => objc_window_min_size as *const () as usize,
+        "setMinSize:" => objc_window_set_min_size as *const () as usize,
+        "maxSize" => objc_window_max_size as *const () as usize,
+        "setMaxSize:" => objc_window_set_max_size as *const () as usize,
+        "multiplier" => objc_constraint_multiplier as *const () as usize,
+        "priority" => objc_constraint_priority as *const () as usize,
+        "setPriority:" => objc_constraint_set_priority as *const () as usize,
+        "rowAtPoint:" => objc_table_row_at_point as *const () as usize,
+        "columnAtPoint:" => objc_table_column_at_point as *const () as usize,
+        "indentationPerLevel" => objc_outline_indentation_per_level as *const () as usize,
         "setFrameSize:" => objc_set_frame_size as *const () as usize,
         "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
         "resizeSubviewsWithOldSize:" => objc_resize_subviews_with_old_size as *const () as usize,
@@ -466,6 +481,14 @@ pub extern "C" fn objc_msg_send_stret(
             "convertRect:fromView:" => unsafe {
                 *(sret as *mut darwin_gui::coregraphics::CGRect) =
                     convert_rect_impl(self_obj as usize, stack_rect, _a1, false);
+            },
+            "rectOfRow:" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) =
+                    table_rect_of_row(self_obj as usize, _a1 as isize);
+            },
+            "rectOfColumn:" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) =
+                    table_rect_of_column(self_obj as usize, _a1 as isize);
             },
             "convertRectToScreen:" => {
                 sync_window_origin_from_x11(self_obj as usize);

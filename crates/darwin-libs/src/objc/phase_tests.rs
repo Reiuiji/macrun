@@ -730,3 +730,111 @@ fn phase5_fsevents_inotify_kqueue_vnode_and_desktop_integration() {
         core::ptr::null_mut(),
     );
 }
+
+#[test]
+fn appkit_core_ext_color_window_table_popup_tab_responder_and_vc() {
+    // NSColor components & blending
+    let c1 = alloc_ns_color([1.0, 0.0, 0.0, 1.0]);
+    let c2 = alloc_ns_color([0.0, 0.0, 1.0, 0.5]);
+    assert!((objc_color_red_component(c1, sel_register_name(c"redComponent".as_ptr())) - 1.0).abs() < 1e-6);
+    let mid = objc_color_blended_with_fraction(
+        c1,
+        sel_register_name(c"blendedColorWithFraction:ofColor:".as_ptr()),
+        0.5,
+        c2,
+    );
+    assert!((objc_color_red_component(mid, sel_register_name(c"redComponent".as_ptr())) - 0.5).abs() < 1e-6);
+    assert!((objc_color_blue_component(mid, sel_register_name(c"blueComponent".as_ptr())) - 0.5).abs() < 1e-6);
+    assert!((objc_color_alpha_component(mid, sel_register_name(c"alphaComponent".as_ptr())) - 0.75).abs() < 1e-6);
+
+    // NSWindow child windows & min/max size
+    let parent = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let child = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let _ = msg_send2(
+        parent,
+        sel_register_name(c"addChildWindow:ordered:".as_ptr()),
+        child,
+        1usize as *mut c_void,
+    );
+    assert_eq!(msg_send0(child, c"parentWindow"), parent);
+    assert_eq!(cf::cf_array_get_count(msg_send0(parent, c"childWindows")), 1);
+    objc_window_set_min_size(
+        parent,
+        sel_register_name(c"setMinSize:".as_ptr()),
+        darwin_gui::coregraphics::CGSize { width: 320.0, height: 240.0 },
+    );
+    let mins = objc_window_min_size(parent, sel_register_name(c"minSize".as_ptr()));
+    assert!((mins.width - 320.0).abs() < 1e-6);
+
+    // NSTableView addTableColumn: / tableColumnWithIdentifier: / rectOfRow: / rowAtPoint:
+    let tv = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSTABLEVIEW) as *mut c_void);
+    let col = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let cid = cf::create_cf_string_from_str("nameCol");
+    let _ = msg_send1(col, sel_register_name(c"setIdentifier:".as_ptr()), cid);
+    let _ = msg_send1(tv, sel_register_name(c"addTableColumn:".as_ptr()), col);
+    assert_eq!(msg_send1(tv, sel_register_name(c"tableColumnWithIdentifier:".as_ptr()), cid), col);
+    assert_eq!(msg_send0(tv, c"outlineTableColumn"), col);
+    TABLE_ROW_COUNT.lock().insert(tv as usize, 5);
+    assert_eq!(
+        objc_table_row_at_point(
+            tv,
+            sel_register_name(c"rowAtPoint:".as_ptr()),
+            darwin_gui::coregraphics::CGPoint { x: 10.0, y: 50.0 }
+        ),
+        2
+    );
+    let mut row_rect = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+        size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+    };
+    objc_msg_send_stret(
+        (&raw mut row_rect) as *mut c_void,
+        tv,
+        sel_register_name(c"rectOfRow:".as_ptr()),
+        2,
+        0,
+        0,
+        row_rect,
+    );
+    assert!((row_rect.origin.y - 48.0).abs() < 1e-6);
+
+    // NSPopUpButton insert/remove/itemTitles
+    let pop = objc_alloc((&raw const OBJC_CLASS_NSPOPUPBUTTON) as *mut c_void);
+    let _ = msg_send2(
+        pop,
+        sel_register_name(c"insertItemWithTitle:atIndex:".as_ptr()),
+        cf::create_cf_string_from_str("Second"),
+        core::ptr::null_mut(),
+    );
+    let _ = msg_send2(
+        pop,
+        sel_register_name(c"insertItemWithTitle:atIndex:".as_ptr()),
+        cf::create_cf_string_from_str("First"),
+        core::ptr::null_mut(),
+    );
+    assert_eq!(cf::cf_array_get_count(msg_send0(pop, c"itemTitles")), 2);
+    assert_eq!(
+        cf::read_cf_string(msg_send1(
+            pop,
+            sel_register_name(c"itemTitleAtIndex:".as_ptr()),
+            core::ptr::null_mut()
+        ))
+        .as_deref(),
+        Some("First")
+    );
+
+    // NSResponder & NSViewController & NSSplitView
+    let r1 = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let r2 = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let _ = msg_send1(r1, sel_register_name(c"setNextResponder:".as_ptr()), r2);
+    assert_eq!(msg_send0(r1, c"nextResponder"), r2);
+    let vc1 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let vc2 = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let _ = msg_send1(vc1, sel_register_name(c"addChildViewController:".as_ptr()), vc2);
+    assert_eq!(cf::cf_array_get_count(msg_send0(vc1, c"childViewControllers")), 1);
+    let _ = msg_send1(r2, sel_register_name(c"setHidden:".as_ptr()), 1usize as *mut c_void);
+    assert_eq!(
+        msg_send1(r1, sel_register_name(c"isSubviewCollapsed:".as_ptr()), r2) as usize,
+        1
+    );
+}

@@ -918,9 +918,135 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "numberOfColumns" => {
-            let n = NIB_VIEW_META.lock().get(&(self_obj as usize)).map(|md| md.columns.len())
+            let col_len = TABLE_COLUMN_OBJS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|v| v.len())
                 .unwrap_or(0);
+            let n = if col_len > 0 {
+                col_len
+            } else {
+                NIB_VIEW_META
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .map(|md| md.columns.len())
+                    .unwrap_or(0)
+            };
             n.max(1) as *mut c_void
+        }
+        "addTableColumn:" => {
+            if !a1.is_null() {
+                let col_ptr = a1 as usize;
+                let id = VIEW_IDENTIFIERS
+                    .lock()
+                    .get(&col_ptr)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut g = TABLE_COLUMN_OBJS.lock();
+                let cols = g.entry(self_obj as usize).or_default();
+                if !cols.iter().any(|(p, _, _, _)| *p == col_ptr) {
+                    cols.push((col_ptr, id.clone(), id, 120.0));
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "removeTableColumn:" => {
+            if let Some(cols) = TABLE_COLUMN_OBJS.lock().get_mut(&(self_obj as usize)) {
+                cols.retain(|(p, _, _, _)| *p != a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "tableColumnWithIdentifier:" => {
+            let want = cf::read_cf_string(a1).unwrap_or_default();
+            TABLE_COLUMN_OBJS
+                .lock()
+                .get(&(self_obj as usize))
+                .and_then(|cols| cols.iter().find(|(_, id, _, _)| id == &want).map(|(p, _, _, _)| *p))
+                .unwrap_or(0) as *mut c_void
+        }
+        "scrollRowToVisible:" => {
+            let y = ((a1 as isize).max(0) as f64) * 24.0;
+            SCROLL_ORIGINS.lock().insert(self_obj as usize, (0.0, y));
+            core::ptr::null_mut()
+        }
+        "outlineTableColumn" => TABLE_COLUMN_OBJS
+            .lock()
+            .get(&(self_obj as usize))
+            .and_then(|cols| cols.first().map(|(p, _, _, _)| *p))
+            .unwrap_or(0) as *mut c_void,
+        "numberOfChildrenOfItem:" => {
+            let ds = TABLE_DATASOURCES
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(0);
+            if ds != 0 {
+                let sel = sel_register_name(c"outlineView:numberOfChildrenOfItem:".as_ptr());
+                let imp = resolve_macho_imp(ds as *mut c_void, sel);
+                if imp != 0 {
+                    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> isize =
+                        unsafe { core::mem::transmute(imp) };
+                    return (f(ds as *mut c_void, sel, self_obj, a1) as usize) as *mut c_void;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "child:ofItem:" => {
+            let ds = TABLE_DATASOURCES
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(0);
+            if ds != 0 {
+                let sel = sel_register_name(c"outlineView:child:ofItem:".as_ptr());
+                let imp = resolve_macho_imp(ds as *mut c_void, sel);
+                if imp != 0 {
+                    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, isize, *mut c_void) -> *mut c_void =
+                        unsafe { core::mem::transmute(imp) };
+                    return f(ds as *mut c_void, sel, self_obj, a1 as isize, a2 as *mut c_void);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "insertItemWithTitle:atIndex:" => {
+            let t = cf::read_cf_string(a1).unwrap_or_default();
+            let mut g = POPUP_ITEMS.lock();
+            let items = g.entry(self_obj as usize).or_default();
+            let idx = a2.min(items.len());
+            items.insert(idx, (t, 0));
+            core::ptr::null_mut()
+        }
+        "removeItemWithTitle:" => {
+            let t = cf::read_cf_string(a1).unwrap_or_default();
+            if let Some(items) = POPUP_ITEMS.lock().get_mut(&(self_obj as usize)) {
+                items.retain(|(s, _)| s != &t);
+            }
+            core::ptr::null_mut()
+        }
+        "itemTitles" => {
+            let titles: Vec<*const c_void> = POPUP_ITEMS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|v| {
+                    v.iter()
+                        .map(|(s, _)| cf::create_cf_string_from_str(s) as *const c_void)
+                        .collect()
+                })
+                .unwrap_or_default();
+            cf::cf_array_create(
+                core::ptr::null(),
+                titles.as_ptr(),
+                titles.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "itemTitleAtIndex:" => {
+            let t = POPUP_ITEMS
+                .lock()
+                .get(&(self_obj as usize))
+                .and_then(|v| v.get(a1 as usize).map(|(s, _)| s.clone()))
+                .unwrap_or_default();
+            cf::create_cf_string_from_str(&t)
         }
         "tableColumns" => {
             let existing: Option<Vec<*const c_void>> = TABLE_COLUMN_OBJS.lock().get(&(self_obj as usize))
@@ -1555,6 +1681,17 @@ pub(super) const SELECTORS: &[&str] = &[
     "collapseItem:",
     "collapseItem:collapseChildren:",
     "numberOfColumns",
+    "addTableColumn:",
+    "removeTableColumn:",
+    "tableColumnWithIdentifier:",
+    "scrollRowToVisible:",
+    "outlineTableColumn",
+    "numberOfChildrenOfItem:",
+    "child:ofItem:",
+    "insertItemWithTitle:atIndex:",
+    "removeItemWithTitle:",
+    "itemTitles",
+    "itemTitleAtIndex:",
     "tableColumns",
     "columnWithIdentifier:",
     "rowViewAtRow:makeIfNecessary:",

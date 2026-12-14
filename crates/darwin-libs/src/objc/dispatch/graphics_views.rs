@@ -465,6 +465,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             alloc_ns_color(rgba)
         }
+        "colorUsingColorSpace:" => self_obj,
         "colorWithPatternImage:" => {
             alloc_ns_color([0.16, 0.16, 0.18, 1.0])
         }
@@ -1236,6 +1237,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "drawWithRect:options:",
     "drawWithRect:options:context:",
     "colorWithAlphaComponent:",
+    "colorUsingColorSpace:",
     "colorWithPatternImage:",
     "setFill",
     "setStroke",

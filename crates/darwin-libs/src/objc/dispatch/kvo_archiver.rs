@@ -970,6 +970,80 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .unwrap_or(isize::MAX);
             idx as *mut c_void
         }
+        "tabViewItemAtIndex:" => {
+            TAB_VIEW_ITEMS
+                .lock()
+                .get(&(self_obj as usize))
+                .and_then(|v| v.get(a1 as usize).copied())
+                .unwrap_or(0) as *mut c_void
+        }
+        "removeTabViewItem:" => {
+            if let Some(v) = TAB_VIEW_ITEMS.lock().get_mut(&(self_obj as usize)) {
+                v.retain(|&p| p != a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "indexOfTabViewItemWithIdentifier:" => {
+            let want = cf::read_cf_string(a1).unwrap_or_default();
+            let items = TAB_VIEW_ITEMS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_default();
+            let idx = items
+                .iter()
+                .position(|&p| {
+                    VIEW_IDENTIFIERS
+                        .lock()
+                        .get(&p)
+                        .is_some_and(|id| id == &want)
+                })
+                .map(|i| i as isize)
+                .unwrap_or(isize::MAX);
+            idx as *mut c_void
+        }
+        "selectTabViewItemWithIdentifier:" => {
+            let want = cf::read_cf_string(a1).unwrap_or_default();
+            let items = TAB_VIEW_ITEMS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(idx) = items.iter().position(|&p| {
+                VIEW_IDENTIFIERS
+                    .lock()
+                    .get(&p)
+                    .is_some_and(|id| id == &want)
+            }) {
+                TAB_VIEW_SELECTED.lock().insert(self_obj as usize, idx);
+            }
+            core::ptr::null_mut()
+        }
+        "firstItem" => LAYOUT_CONSTRAINTS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|c| c.first_item as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "secondItem" => LAYOUT_CONSTRAINTS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|c| c.second_item as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "firstAttribute" => LAYOUT_CONSTRAINTS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|c| c.first_attr as usize as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "secondAttribute" => LAYOUT_CONSTRAINTS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|c| c.second_attr as usize as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "relation" => LAYOUT_CONSTRAINTS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|c| c.relation as usize as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
         // --- Opt-in Metal -> Vulkan MTLDevice & MTLTextureDescriptor methods ---
         "newCommandQueue"
         | "newBufferWithLength:options:"
@@ -1398,6 +1472,15 @@ pub(super) const SELECTORS: &[&str] = &[
     "selectTabViewItem:",
     "selectedTabViewItem",
     "indexOfTabViewItem:",
+    "tabViewItemAtIndex:",
+    "removeTabViewItem:",
+    "indexOfTabViewItemWithIdentifier:",
+    "selectTabViewItemWithIdentifier:",
+    "firstItem",
+    "secondItem",
+    "firstAttribute",
+    "secondAttribute",
+    "relation",
     "newCommandQueue",
     "newBufferWithLength:options:",
     "newTextureWithDescriptor:",

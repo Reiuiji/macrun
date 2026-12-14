@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 use crate::{cf, menubar};
 
+mod appkit_core_ext;
 mod archiver;
 mod bindings;
 mod calayer;
@@ -36,6 +37,7 @@ mod tests;
 #[cfg(test)]
 mod phase_tests;
 
+use appkit_core_ext::*;
 use archiver::*;
 use bindings::*;
 use calayer::*;

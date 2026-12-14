@@ -857,6 +857,104 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .unwrap_or(false);
             (if vis { 2usize } else { 0usize }) as *mut c_void
         }
+        "addChildWindow:ordered:" => {
+            if !a1.is_null() {
+                let p = self_obj as usize;
+                let c = a1 as usize;
+                {
+                    let mut g = WINDOW_CHILD_WINDOWS.lock();
+                    let list = g.entry(p).or_default();
+                    if !list.contains(&c) {
+                        list.push(c);
+                    }
+                }
+                WINDOW_PARENT_WINDOW.lock().insert(c, p);
+                if let (Some(cwid), Some(pwid)) = (win_id_for_window(c), win_id_for_window(p)) {
+                    darwin_gui::x11_backend::set_transient_for(cwid, pwid);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "removeChildWindow:" => {
+            if !a1.is_null() {
+                let p = self_obj as usize;
+                let c = a1 as usize;
+                if let Some(list) = WINDOW_CHILD_WINDOWS.lock().get_mut(&p) {
+                    list.retain(|&x| x != c);
+                }
+                if WINDOW_PARENT_WINDOW.lock().get(&c).copied() == Some(p) {
+                    WINDOW_PARENT_WINDOW.lock().remove(&c);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "childWindows" => {
+            let kids = WINDOW_CHILD_WINDOWS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_default();
+            let ptrs: Vec<*const c_void> = kids.iter().map(|&k| k as *const c_void).collect();
+            cf::cf_array_create(core::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, core::ptr::null())
+        }
+        "parentWindow" => WINDOW_PARENT_WINDOW
+            .lock()
+            .get(&(self_obj as usize))
+            .copied()
+            .unwrap_or(0) as *mut c_void,
+        "center" => {
+            window_center_impl(self_obj as usize);
+            core::ptr::null_mut()
+        }
+        "setReleasedWhenClosed:" => core::ptr::null_mut(),
+        "nextResponder" => {
+            if let Some(nr) = RESPONDER_NEXT.lock().get(&(self_obj as usize)).copied().filter(|&p| p != 0) {
+                return nr as *mut c_void;
+            }
+            VIEW_TO_SUPER
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .or_else(|| VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied())
+                .unwrap_or(0) as *mut c_void
+        }
+        "setNextResponder:" => {
+            if a1.is_null() {
+                RESPONDER_NEXT.lock().remove(&(self_obj as usize));
+            } else {
+                RESPONDER_NEXT.lock().insert(self_obj as usize, a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "becomeFirstResponder" | "resignFirstResponder" => 1usize as *mut c_void,
+        "addChildViewController:" => {
+            if !a1.is_null() {
+                let mut g = VC_CHILDREN.lock();
+                let list = g.entry(self_obj as usize).or_default();
+                if !list.contains(&(a1 as usize)) {
+                    list.push(a1 as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "childViewControllers" => {
+            let kids = VC_CHILDREN
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_default();
+            let ptrs: Vec<*const c_void> = kids.iter().map(|&k| k as *const c_void).collect();
+            cf::cf_array_create(core::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, core::ptr::null())
+        }
+        "isSubviewCollapsed:" => {
+            let sub = a1 as usize;
+            let collapsed = VIEW_HIDDEN.lock().get(&sub).copied().unwrap_or(false)
+                || WINDOW_FRAMES
+                    .lock()
+                    .get(&sub)
+                    .is_some_and(|r| r.size.width <= 0.5 || r.size.height <= 0.5);
+            (if collapsed { 1usize } else { 0usize }) as *mut c_void
+        }
         _ => {
             *handled = false;
             core::ptr::null_mut()
@@ -953,4 +1051,17 @@ pub(super) const SELECTORS: &[&str] = &[
     "close",
     "isVisible",
     "occlusionState",
+    "addChildWindow:ordered:",
+    "removeChildWindow:",
+    "childWindows",
+    "parentWindow",
+    "center",
+    "setReleasedWhenClosed:",
+    "nextResponder",
+    "setNextResponder:",
+    "becomeFirstResponder",
+    "resignFirstResponder",
+    "addChildViewController:",
+    "childViewControllers",
+    "isSubviewCollapsed:",
 ];

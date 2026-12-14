@@ -866,4 +866,5 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     cleanup_drawing_ext(ptr);
     cleanup_calayer_state(ptr);
     cleanup_metal_state(ptr);
+    cleanup_appkit_core_ext(ptr);
 }
