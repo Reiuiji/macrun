@@ -2043,6 +2043,208 @@ fn lookup_method_in_list(list_ptr: *const c_void, target_sel: &str) -> usize {
     found
 }
 
+fn lookup_method_with_ret_type_in_list(list_ptr: *const c_void, target_sel: &str) -> Option<(usize, u8)> {
+    let addr = list_ptr as usize;
+    if !is_valid_ptr(addr) {
+        return None;
+    }
+    let entsize_and_flags = unsafe { *(list_ptr as *const u32) };
+    let count = unsafe { *((list_ptr as *const u32).add(1)) } as usize;
+    if count == 0 || count > 65536 {
+        return None;
+    }
+    let is_small = (entsize_and_flags & 0x8000_0000) != 0;
+    let is_direct_sel = (entsize_and_flags & 0x4000_0000) != 0;
+    let entsize = (entsize_and_flags & 0x0000_ffff) as usize;
+    let entries_base = addr + 8;
+
+    if is_small {
+        if entsize < 12 {
+            return None;
+        }
+        for i in 0..count {
+            let entry = entries_base + i * entsize;
+            let name_off = unsafe { *(entry as *const i32) };
+            let types_off = unsafe { *((entry + 4) as *const i32) };
+            let imp_off = unsafe { *((entry + 8) as *const i32) };
+            let name_target = entry.wrapping_add(name_off as isize as usize);
+            let sel_ptr: *const c_char = if is_direct_sel {
+                name_target as *const c_char
+            } else {
+                if !is_valid_ptr(name_target) {
+                    continue;
+                }
+                unsafe { *(name_target as *const *const c_char) }
+            };
+            if (sel_ptr as usize) < 0x10000 || (sel_ptr as usize) >= 0x0000_7fff_ffff_ffff {
+                continue;
+            }
+            if unsafe { CStr::from_ptr(sel_ptr) }.to_str().ok() != Some(target_sel) {
+                continue;
+            }
+            let imp = (entry + 8).wrapping_add(imp_off as isize as usize);
+            if !(0x10000..0x0000_7fff_ffff_ffff).contains(&imp) {
+                continue;
+            }
+            let types_ptr = (entry + 4).wrapping_add(types_off as isize as usize) as *const u8;
+            let ret_ch = if is_valid_ptr(types_ptr as usize) {
+                unsafe { *types_ptr }
+            } else {
+                b'@'
+            };
+            return Some((imp, ret_ch));
+        }
+    } else if entsize >= 24 {
+        for i in 0..count {
+            let entry = entries_base + i * entsize;
+            let sel_ptr = unsafe { *(entry as *const *const c_char) };
+            if (sel_ptr as usize) < 0x10000 || (sel_ptr as usize) >= 0x0000_7fff_ffff_ffff {
+                continue;
+            }
+            if unsafe { CStr::from_ptr(sel_ptr) }.to_str().ok() != Some(target_sel) {
+                continue;
+            }
+            let types_ptr = unsafe { *((entry + 8) as *const *const u8) };
+            let imp = unsafe { *((entry + 16) as *const usize) };
+            if !(0x10000..0x0000_7fff_ffff_ffff).contains(&imp) {
+                continue;
+            }
+            let ret_ch = if is_valid_ptr(types_ptr as usize) {
+                unsafe { *types_ptr }
+            } else {
+                b'@'
+            };
+            return Some((imp, ret_ch));
+        }
+    }
+    None
+}
+
+fn lookup_imp_and_ret_type(self_obj: *mut c_void, target_sel: &str) -> Option<(usize, u8)> {
+    if !is_valid_ptr(self_obj as usize) {
+        return None;
+    }
+    let mut cur = unsafe { *(self_obj as *const *const MachOObjcClass) };
+    for _ in 0..16 {
+        let caddr = cur as usize;
+        if !is_valid_ptr(caddr) {
+            break;
+        }
+        let mc = unsafe { &*cur };
+        if mc.vtable as usize != OBJC_CLASS_MAGIC {
+            let ro_addr = mc.data & !7usize;
+            if is_valid_ptr(ro_addr) {
+                let ro = unsafe { &*(ro_addr as *const MachOClassRo) };
+                if let Some(res) = lookup_method_with_ret_type_in_list(ro.base_methods, target_sel) {
+                    return Some(res);
+                }
+            }
+        }
+        if let Ok(guard) = DYNAMIC_METHODS.lock() {
+            if let Some(map) = guard.as_ref() {
+                if let Some(&imp) = map.get(&(caddr, target_sel.to_string())) {
+                    return Some((imp, b'@'));
+                }
+            }
+        }
+        if mc.superclass == cur {
+            break;
+        }
+        cur = mc.superclass;
+    }
+    None
+}
+
+fn kvc_value_for_key(self_obj: *mut c_void, key_obj: *mut c_void) -> *mut c_void {
+    if self_obj.is_null() {
+        return core::ptr::null_mut();
+    }
+    if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
+        return cf::cf_preferences_copy_app_value(key_obj, core::ptr::null());
+    }
+    let tid = cf::cf_get_type_id(self_obj);
+    if tid == cf::cf_dictionary_get_type_id() {
+        return cf::cf_dictionary_get_value(self_obj, key_obj) as *mut c_void;
+    }
+    if tid == cf::cf_array_get_type_id() {
+        let count = cf::cf_array_get_count(self_obj);
+        let out = cf::cf_array_create_mutable(core::ptr::null(), count.max(0), core::ptr::null());
+        for i in 0..count {
+            let elem = cf::cf_array_get_value_at_index(self_obj, i) as *mut c_void;
+            let val = kvc_value_for_key(elem, key_obj);
+            if !val.is_null() {
+                cf::cf_array_append_value(out, val);
+            }
+        }
+        return out;
+    }
+    if tid == cf::cf_set_get_type_id() {
+        let count = cf::cf_set_get_count(self_obj).max(0) as usize;
+        let out = cf::cf_set_create_mutable(core::ptr::null(), count as isize, core::ptr::null());
+        if count > 0 {
+            let mut vals: Vec<*const c_void> = vec![core::ptr::null(); count];
+            cf::cf_set_get_values(self_obj, vals.as_mut_ptr());
+            for elem in vals {
+                let val = kvc_value_for_key(elem as *mut c_void, key_obj);
+                if !val.is_null() {
+                    cf::cf_set_add_value(out, val);
+                }
+            }
+        }
+        return out;
+    }
+    let Some(key) = cf::read_cf_string(key_obj) else {
+        return core::ptr::null_mut();
+    };
+    if key.is_empty() {
+        return core::ptr::null_mut();
+    }
+    let mut candidates = vec![key.clone()];
+    let mut chars = key.chars();
+    if let Some(first) = chars.next() {
+        candidates.push(format!("is{}{}", first.to_uppercase(), chars.as_str()));
+    }
+    for cand in candidates {
+        let Ok(cs) = CString::new(cand.as_str()) else { continue };
+        if let Some((imp, ret_ch)) = lookup_imp_and_ret_type(self_obj, &cand) {
+            let gsel = sel_register_name(cs.as_ptr());
+            match ret_ch {
+                b'c' | b'B' => {
+                    let f: extern "C" fn(*mut c_void, *const c_char) -> u8 =
+                        unsafe { core::mem::transmute(imp) };
+                    let b = f(self_obj, gsel) != 0;
+                    return (if b { cf::K_CF_BOOLEAN_TRUE.0 } else { cf::K_CF_BOOLEAN_FALSE.0 }) as *mut c_void;
+                }
+                b's' | b'i' | b'l' | b'q' | b'S' | b'I' | b'L' | b'Q' => {
+                    let f: extern "C" fn(*mut c_void, *const c_char) -> i64 =
+                        unsafe { core::mem::transmute(imp) };
+                    let v = f(self_obj, gsel);
+                    return cf::cf_number_create(core::ptr::null(), 4, (&raw const v) as *const c_void);
+                }
+                b'f' => {
+                    let f: extern "C" fn(*mut c_void, *const c_char) -> f32 =
+                        unsafe { core::mem::transmute(imp) };
+                    let v = f(self_obj, gsel) as f64;
+                    return cf::cf_number_create(core::ptr::null(), 6, (&raw const v) as *const c_void);
+                }
+                b'd' => {
+                    let f: extern "C" fn(*mut c_void, *const c_char) -> f64 =
+                        unsafe { core::mem::transmute(imp) };
+                    let v = f(self_obj, gsel);
+                    return cf::cf_number_create(core::ptr::null(), 6, (&raw const v) as *const c_void);
+                }
+                b'v' => return core::ptr::null_mut(),
+                _ => {
+                    let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+                        unsafe { core::mem::transmute(imp) };
+                    return f(self_obj, gsel);
+                }
+            }
+        }
+    }
+    core::ptr::null_mut()
+}
+
 /// Attach methods from Mach-O `__objc_catlist` categories (for both startup and `dlopen` images)
 /// into `DYNAMIC_METHODS` so categories on built-in or guest classes resolve via `objc_msgSend`.
 pub fn register_objc_categories(cat_ptrs: &[usize]) {
@@ -4441,6 +4643,9 @@ static BLOCK_OP_BLOCKS: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(N
 static OP_QUEUE_MAIN_SINGLETON: AtomicUsize = AtomicUsize::new(0);
 static TABLE_CLICKED_ROW: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 static WORKSPACE_SPLIT_Y: Mutex<Option<HashMap<usize, i32>>> = Mutex::new(None);
+static WORKSPACE_SPLIT_USER_DRAGGED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static CONTROL_CELLS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static CELL_TO_CONTROL: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static ACTIVE_SPLIT_DRAG: Mutex<Option<usize>> = Mutex::new(None);
 #[derive(Clone, Default)]
 struct OutlineRowDisplay {
@@ -6443,7 +6648,20 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
         let is_table_doc = meta_map.get(&view).is_some_and(|m| {
             m.class_name.contains("OutlineView") || m.class_name.contains("TableView")
         });
+        let is_full_width_chrome = meta_map.get(&view).is_some_and(|m| {
+            m.class_name == "QLabBackgroundView"
+                || m.class_name == "InspectorContainerView"
+                || m.class_name.contains("TabBarView")
+                || m.class_name.contains("SplitView")
+        });
         let raw_w = if is_table_doc && parent_w > 20.0 {
+            parent_w / sx.max(0.01)
+        } else if is_full_width_chrome
+            && rect.origin.x.abs() < 1.0
+            && rect.size.width > 200.0
+            && parent_w > rect.size.width
+            && (parent_w - rect.size.width) <= 24.0
+        {
             parent_w / sx.max(0.01)
         } else if rect.size.width > 0.0 {
             rect.size.width
@@ -6550,13 +6768,53 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
             let div1 = divider_map.get(&(view, 1)).copied();
             if is_tab_bar && !visible_children.is_empty() {
                 // Lay out TabBarView tabs horizontally, vertically centered inside TabBarView.
-                let n = visible_children.len();
-                let tab_w = if n == 1 { aw } else { (aw / (n as f64)).max(80.0) };
-                for (ti, &ch) in visible_children.iter().enumerate() {
+                // If the first child is a small action button (e.g. QLab's "Pop Out Inspector Window"),
+                // reserve a compact left slot for it and distribute the remaining width evenly across the tabs.
+                let has_leading_btn = visible_children.len() >= 2
+                    && meta_map
+                        .get(&visible_children[0])
+                        .is_some_and(|m| m.kind == crate::nib::NibViewKind::Button);
+                let pop_w = if has_leading_btn { 34.0 } else { 0.0 };
+                let tabs_slice = if has_leading_btn {
+                    let ch0 = visible_children[0];
                     let prev_len = out.len();
                     walk(
+                        ch0,
+                        ax,
+                        ay,
+                        local_sx,
+                        local_sy,
+                        pop_w,
+                        ah,
+                        false,
+                        subviews_map,
+                        frames_map,
+                        hidden_map,
+                        meta_map,
+                        divider_map,
+                        out,
+                        visited,
+                        depth + 1,
+                    );
+                    for entry in &mut out[prev_len..] {
+                        entry.x = ax;
+                        entry.w = pop_w;
+                        entry.y = ay;
+                        entry.h = ah;
+                    }
+                    &visible_children[1..]
+                } else {
+                    &visible_children[..]
+                };
+                let n = tabs_slice.len().max(1);
+                let avail_w = (aw - pop_w).max(60.0);
+                let tab_w = if n == 1 { avail_w } else { (avail_w / (n as f64)).max(60.0) };
+                for (ti, &ch) in tabs_slice.iter().enumerate() {
+                    let prev_len = out.len();
+                    let tab_x = ax + pop_w + (ti as f64) * tab_w;
+                    walk(
                         ch,
-                        ax + (ti as f64) * tab_w,
+                        tab_x,
                         ay,
                         local_sx,
                         local_sy,
@@ -6572,7 +6830,6 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                         visited,
                         depth + 1,
                     );
-                    let tab_x = ax + (ti as f64) * tab_w;
                     for entry in &mut out[prev_len..] {
                         entry.x = tab_x;
                         entry.w = tab_w;
@@ -6815,29 +7072,73 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                             None
                         }
                     });
-                    // In CueTemplatesSettings, InspectorContainerView is inside a flipped NSSplitView (or container)
-                    // with h=85 below QLabScrollView (h=351). Give InspectorContainerView 224px and shorten QLabScrollView
-                    // so the Cue Inspector fits completely above the Settings footer without clipping.
+                    // Expand InspectorContainerView when its active pane (plus TabBarView) exceeds its initial height
+                    // (e.g. CueTemplatesSettings starts at h=85; Workspace starts at h=186 while BasicsInspector needs 30+192=222px).
                     let mut adj_frames_opt: Option<HashMap<usize, darwin_gui::coregraphics::CGRect>> = None;
                     if children.len() >= 2 {
                         let insp_ch = children.iter().copied().find(|c| {
                             !hidden_map.get(c).copied().unwrap_or(false)
                                 && meta_map.get(c).is_some_and(|m| m.class_name == "InspectorContainerView")
                         });
-                        let scroll_ch = children.iter().copied().find(|c| {
-                            !hidden_map.get(c).copied().unwrap_or(false)
-                                && meta_map.get(c).is_some_and(|m| m.class_name == "QLabScrollView")
-                        });
-                        if let (Some(ic), Some(sc)) = (insp_ch, scroll_ch) {
-                            if let (Some(ir), Some(sr)) = (frames_map.get(&ic), frames_map.get(&sc)) {
-                                if ir.size.height < 180.0 && sr.size.height > 220.0 {
+                        if let Some(ic) = insp_ch {
+                            let above_ch = children
+                                .iter()
+                                .copied()
+                                .find(|c| {
+                                    *c != ic
+                                        && !hidden_map.get(c).copied().unwrap_or(false)
+                                        && meta_map.get(c).is_some_and(|m| m.class_name == "QLabScrollView")
+                                })
+                                .or_else(|| {
+                                    children.iter().copied().find(|c| {
+                                        *c != ic
+                                            && !hidden_map.get(c).copied().unwrap_or(false)
+                                            && frames_map.get(c).is_some_and(|r| r.size.height > 180.0)
+                                    })
+                                });
+                            if let Some(sc) = above_ch {
+                                if let (Some(ir), Some(sr)) = (frames_map.get(&ic), frames_map.get(&sc)) {
+                                    let (tb_h_needed, pane_h_needed) = subviews_map
+                                        .get(&ic)
+                                        .map(|kids| {
+                                            let tb_h = kids
+                                                .iter()
+                                                .find(|&&k| {
+                                                    !hidden_map.get(&k).copied().unwrap_or(false)
+                                                        && meta_map.get(&k).is_some_and(|m| m.class_name.contains("TabBarView"))
+                                                })
+                                                .and_then(|k| frames_map.get(k))
+                                                .map(|r| r.size.height)
+                                                .unwrap_or(30.0);
+                                            let max_pane = kids
+                                                .iter()
+                                                .filter(|&&k| {
+                                                    !hidden_map.get(&k).copied().unwrap_or(false)
+                                                        && !meta_map.get(&k).is_some_and(|m| m.class_name.contains("TabBarView"))
+                                                })
+                                                .filter_map(|k| frames_map.get(k).map(|r| r.size.height))
+                                                .fold(0.0f64, f64::max);
+                                            (tb_h, max_pane)
+                                        })
+                                        .unwrap_or((30.0, 0.0));
+                                    let desired_ih = if ir.size.height < 180.0 && sr.size.height > 220.0 {
+                                        228.0f64
+                                    } else if pane_h_needed > 80.0 && (tb_h_needed + pane_h_needed) > ir.size.height + 2.0 {
+                                        (tb_h_needed + pane_h_needed).min(240.0)
+                                    } else {
+                                        ir.size.height
+                                    };
                                     let total_h = ir.size.height + sr.size.height;
-                                    let target_ih = 228.0f64.min((total_h - 170.0).max(ir.size.height));
+                                    let min_top_h = if meta_map.get(&sc).is_some_and(|m| m.class_name == "QLabScrollView") {
+                                        170.0
+                                    } else {
+                                        260.0
+                                    };
+                                    let target_ih = desired_ih.min((total_h - min_top_h).max(ir.size.height));
                                     let delta = target_ih - ir.size.height;
-                                    if delta > 20.0 {
+                                    if delta > 2.0 {
                                         let mut fm = frames_map.clone();
                                         if is_flipped {
-                                            // Flipped NSSplitView: top pane at y=0 (sc), bottom pane below (ic)
                                             if let Some(sr_m) = fm.get_mut(&sc) {
                                                 sr_m.size.height = (sr_m.size.height - delta).max(120.0);
                                             }
@@ -6846,7 +7147,6 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                                                 ir_m.size.height += delta;
                                             }
                                         } else {
-                                            // Unflipped container: bottom pane at lower y (ic), top pane above (sc)
                                             if let Some(ir_m) = fm.get_mut(&ic) {
                                                 ir_m.size.height += delta;
                                             }
@@ -6856,7 +7156,7 @@ fn collect_live_controls_for_window(nswin: usize, win_w: f64, win_h: f64) -> Vec
                                             }
                                         }
                                         // InspectorContainerView is y-up: pin TabBarView to the top of the expanded container
-                                        // and place the active inspector pane directly below TabBarView (never double-lifting!).
+                                        // and place the active inspector pane directly below TabBarView.
                                         let new_ih = fm.get(&ic).map(|r| r.size.height).unwrap_or(target_ih);
                                         if let Some(ic_kids) = subviews_map.get(&ic) {
                                             let tb_h = ic_kids
@@ -7056,12 +7356,18 @@ fn render_dirty_nib_windows() {
         };
         if let Some((_, iy, _, ih)) = inspector_rect {
             let default_sy = ((h as f64 - (iy + ih)).round() as i32 - 5).clamp(165, (h as i32 - 90).max(190));
-            WORKSPACE_SPLIT_Y
+            let user_dragged = WORKSPACE_SPLIT_USER_DRAGGED
                 .lock()
                 .unwrap()
-                .get_or_insert_with(HashMap::new)
-                .entry(nswin)
-                .or_insert(default_sy);
+                .as_ref()
+                .is_some_and(|s| s.contains(&nswin));
+            let mut split_guard = WORKSPACE_SPLIT_Y.lock().unwrap();
+            let split_map = split_guard.get_or_insert_with(HashMap::new);
+            if !user_dragged {
+                split_map.insert(nswin, default_sy);
+            } else {
+                split_map.entry(nswin).or_insert(default_sy);
+            }
         }
         let cue_bar_y_range: Option<(f64, f64)> = if has_cue_list {
             let mut min_y = f64::INFINITY;
@@ -7079,13 +7385,33 @@ fn render_dirty_nib_windows() {
         } else {
             None
         };
-        let inspector_has_tabs = controls.iter().any(|c| {
-            c.kind == crate::nib::NibViewKind::Label
-                && !c.title.is_empty()
-                && c.y >= 340.0
-                && c.y <= 385.0
-                && c.h <= 32.0
-        });
+        let inspector_has_tabs = has_cue_list
+            && inspector_rect.is_some()
+            && !controls.iter().any(|c| c.title == "No Cue Selected")
+            && controls.iter().any(|c| {
+                if c.class_name.contains("TabBarView") {
+                    let tc_sel = sel_register_name(c"tabCount".as_ptr());
+                    let tc_imp = resolve_macho_imp(c.view as *mut c_void, tc_sel);
+                    if tc_imp != 0 {
+                        let f: extern "C" fn(*mut c_void, *const c_char) -> usize =
+                            unsafe { core::mem::transmute(tc_imp) };
+                        if f(c.view as *mut c_void, tc_sel) > 0 {
+                            return true;
+                        }
+                    }
+                }
+                if let Some((ix, iy, iw, ih)) = inspector_rect {
+                    c.class_name != "InspectorContainerView"
+                        && c.kind != crate::nib::NibViewKind::Panel
+                        && c.kind != crate::nib::NibViewKind::Container
+                        && c.x >= ix - 2.0
+                        && c.x + c.w <= ix + iw + 24.0
+                        && c.y >= iy - 2.0
+                        && c.y + c.h <= iy + ih + 2.0
+                } else {
+                    false
+                }
+            });
         // Detect a top TabBarView in secondary/Settings windows (e.g. General | File Management | Display,
         // Keyboard | Workspace MIDI | OSC) so overlapping sub-panes shift cleanly below the tab bar.
         let settings_tab_bar: Option<(i32, i32, i32, i32)> = if !has_cue_list {
@@ -7231,10 +7557,15 @@ fn render_dirty_nib_windows() {
                 continue;
             }
             let is_cuebar_top = has_cue_list && pre_ry <= 155 && c.kind == crate::nib::NibViewKind::Button;
+            let in_inspector_band = inspector_rect.is_some_and(|(_, iy, _, ih)| {
+                c.y + c.h <= iy + ih + 2.0
+            });
             let in_cuelist_band = !is_cuebar_top
+                && !in_inspector_band
+                && !c.class_name.contains("TabBarView")
                 && cue_list_shift_x > 1.0
                 && cue_list_bounds.is_some_and(|(min_y, max_y)| {
-                    c.y + c.h >= min_y - 4.0 && c.y <= max_y + 4.0 && c.x >= cue_list_shift_x - 8.0
+                    c.y >= min_y - 1.0 && c.y <= max_y + 4.0 && c.x >= cue_list_shift_x - 8.0
                 });
             let (eff_x, eff_w) = if expand_cuelist {
                 (0.0, w as f64)
@@ -7486,10 +7817,22 @@ fn render_dirty_nib_windows() {
                             0
                         };
                         if n_tabs >= 2 && n_tabs <= 16 {
-                            let tab_w = (prw as f64) / (n_tabs as f64);
+                            let has_leading_btn = controls.iter().any(|k| {
+                                k.kind == crate::nib::NibViewKind::Button
+                                    && k.w <= 40.0
+                                    && (k.x - c.x).abs() <= 2.0
+                                    && (k.y - c.y).abs() <= 2.0
+                                    && (k.h - c.h).abs() <= 4.0
+                            });
+                            let pop_w = if has_leading_btn { 34 } else { 0 };
+                            let avail_w = (prw - pop_w).max(n_tabs as i32);
+                            let tab_w = (avail_w as f64) / (n_tabs as f64);
+                            if pop_w > 0 {
+                                fill_rect_bgra(&mut pixels, w, h, prx + pop_w, pry + 4, 1, (prh - 8).max(4), [0x52, 0x4E, 0x4E, 0xFF]);
+                            }
                             for ti in 0..n_tabs {
-                                let tx0 = prx + ((ti as f64) * tab_w).round() as i32;
-                                let tx1 = prx + (((ti + 1) as f64) * tab_w).round() as i32;
+                                let tx0 = prx + pop_w + ((ti as f64) * tab_w).round() as i32;
+                                let tx1 = prx + pop_w + (((ti + 1) as f64) * tab_w).round() as i32;
                                 let tw = (tx1 - tx0).max(1);
                                 if sel_tab >= 0 && ti == sel_tab as usize {
                                     fill_rect_bgra(&mut pixels, w, h, tx0 + 1, pry + 1, tw - 2, prh - 2, [0x4A, 0x45, 0x45, 0xFF]);
@@ -8249,6 +8592,8 @@ fn render_dirty_nib_windows() {
                     };
                     if has_cue_list
                         && !is_go
+                        && !in_inspector_band
+                        && c.image_name != "pop-out"
                         && (c.class_name == "CueRowButton"
                             || c.class_name == "CueRowDisclosureButton"
                             || (ry >= 150 && ry <= 380 && rw <= 44 && rh <= 32))
@@ -8351,18 +8696,44 @@ fn render_dirty_nib_windows() {
                         && !icon_label.is_empty()
                         && (matches!(icon_label, "Small" | "Medium" | "Large")
                             || c.image_name.to_ascii_lowercase().contains("radio"));
-                    let is_checkbox_btn = !is_go
+                    if c.class_name == "CueColorButton" {
+                        let cname = read_guest_string_prop(c.view, c"colorName");
+                        let swatch = match cname.to_ascii_lowercase().as_str() {
+                            "red" => [0x38, 0x38, 0xD8, 0xFF],
+                            "orange" => [0x28, 0x82, 0xE6, 0xFF],
+                            "yellow" => [0x30, 0xC8, 0xE0, 0xFF],
+                            "green" => [0x48, 0xB8, 0x48, 0xFF],
+                            "blue" => [0xE6, 0x88, 0x28, 0xFF],
+                            "purple" => [0xC8, 0x50, 0xB8, 0xFF],
+                            "gray" | "grey" => [0x78, 0x74, 0x74, 0xFF],
+                            _ => [0x38, 0x35, 0x35, 0xFF],
+                        };
+                        let sw_col = if btn_disabled { [0x2C, 0x29, 0x29, 0xFF] } else { swatch };
+                        let brd_col = if btn_disabled { [0x48, 0x44, 0x44, 0xFF] } else { [0x6E, 0x6A, 0x6A, 0xFF] };
+                        fill_rect_bgra(&mut pixels, w, h, rx + 1, btn_y + 1, (rw - 2).max(4), (btn_h - 2).max(4), sw_col);
+                        stroke_rect_bgra(&mut pixels, w, h, rx + 1, btn_y + 1, (rw - 2).max(4), (btn_h - 2).max(4), brd_col);
+                        continue;
+                    }
+                    let is_img_checkbox = !is_go
                         && !is_radio_btn
                         && !c.bordered
-                        && !has_cue_list
-                        && rw >= 80
-                        && rh <= 28
-                        && !icon_label.is_empty()
-                        && !icon_label.contains("Check for Updates")
-                        && !icon_label.contains("Documentation")
-                        && !icon_label.contains("Tutorials")
-                        && !icon_label.contains("Support")
-                        && !icon_label.contains("->");
+                        && c.image_name.starts_with("checkbox")
+                        && !icon_label.is_empty();
+                    let is_right_checkbox = is_img_checkbox
+                        && (icon_label.trim_end().ends_with(':') || c.alignment == 1);
+                    let is_checkbox_btn = is_img_checkbox
+                        || (!is_go
+                            && !is_radio_btn
+                            && !c.bordered
+                            && !has_cue_list
+                            && rw >= 80
+                            && rh <= 28
+                            && !icon_label.is_empty()
+                            && !icon_label.contains("Check for Updates")
+                            && !icon_label.contains("Documentation")
+                            && !icon_label.contains("Tutorials")
+                            && !icon_label.contains("Support")
+                            && !icon_label.contains("->"));
                     let car_btn_img = if !is_go && !drew_panel_icon && !is_checkbox_btn && !is_radio_btn {
                         lookup_car_image(&c.image_name).or_else(|| {
                             if is_cue_toolbar_btn && !icon_label.is_empty() {
@@ -8453,17 +8824,18 @@ fn render_dirty_nib_windows() {
                         } else {
                             icon_label
                         };
-                        let is_checkbox = !is_go
-                            && !is_radio_btn
-                            && !c.bordered
-                            && !has_cue_list
-                            && rw >= 100
-                            && rh <= 28
-                            && !draw_lbl.contains("Check for Updates")
-                            && !draw_lbl.contains("Documentation")
-                            && !draw_lbl.contains("Tutorials")
-                            && !draw_lbl.contains("Support")
-                            && !draw_lbl.contains("->");
+                        let is_checkbox = is_img_checkbox
+                            || (!is_go
+                                && !is_radio_btn
+                                && !c.bordered
+                                && !has_cue_list
+                                && rw >= 100
+                                && rh <= 28
+                                && !draw_lbl.contains("Check for Updates")
+                                && !draw_lbl.contains("Documentation")
+                                && !draw_lbl.contains("Tutorials")
+                                && !draw_lbl.contains("Support")
+                                && !draw_lbl.contains("->"));
                         if is_radio_btn {
                             let checked = BUTTON_STATES
                                 .lock()
@@ -8498,7 +8870,7 @@ fn render_dirty_nib_windows() {
                             continue;
                         }
                         if is_checkbox {
-                            let cbx = rx + 2;
+                            let cbx = if is_right_checkbox { rx + rw - 15 } else { rx + 2 };
                             let cby = ry + (rh - 13) / 2;
                             let checked = BUTTON_STATES
                                 .lock()
@@ -8530,8 +8902,10 @@ fn render_dirty_nib_windows() {
                         } else {
                             12.0
                         };
-                        let draw_lbl = if !c.bordered && c.alignment == 1 {
+                        let draw_lbl = if is_right_checkbox || (!c.bordered && c.alignment == 1) {
                             draw_lbl.trim_end()
+                        } else if is_img_checkbox {
+                            draw_lbl.trim()
                         } else {
                             draw_lbl
                         };
@@ -8539,6 +8913,8 @@ fn render_dirty_nib_windows() {
                         let is_popup_btn = c.class_name.contains("PopUpButton") && c.bordered && rw >= 48;
                         let tx = if is_go {
                             12 + (124 - measured_w) / 2
+                        } else if is_right_checkbox {
+                            rx + rw - 15 - 6 - measured_w
                         } else if is_checkbox {
                             rx + 22
                         } else if is_popup_btn {
@@ -8959,7 +9335,7 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
             return true;
         }
         let is_checkbox = !btn.bordered
-            && btn.w >= 100.0
+            && (btn.w >= 100.0 || btn.image_name.starts_with("checkbox"))
             && btn.h <= 28.0
             && !btn.title.is_empty()
             && !btn.class_name.contains("GoButton");
@@ -9012,8 +9388,20 @@ fn hit_test_and_dispatch_nib_click(nswin: usize, x: f64, cocoa_y: f64) -> bool {
                 unsafe { core::mem::transmute(tc_imp) };
             let n = tc_fn(tb.view as *mut c_void, tc_sel);
             if n > 0 && n <= 32 {
-                let tab_w = (tb.w / (n as f64)).max(1.0);
-                let tidx = (((x - tb.x) / tab_w).floor() as usize).min(n - 1);
+                let has_leading_btn = controls.iter().any(|k| {
+                    k.kind == crate::nib::NibViewKind::Button
+                        && k.w <= 40.0
+                        && (k.x - tb.x).abs() <= 2.0
+                        && (k.y - tb.y).abs() <= 2.0
+                        && (k.h - tb.h).abs() <= 4.0
+                });
+                let pop_w = if has_leading_btn { 34.0 } else { 0.0 };
+                if pop_w > 0.0 && x < tb.x + pop_w {
+                    return false;
+                }
+                let avail_w = (tb.w - pop_w).max(1.0);
+                let tab_w = (avail_w / (n as f64)).max(1.0);
+                let tidx = (((x - (tb.x + pop_w)) / tab_w).floor().max(0.0) as usize).min(n - 1);
                 let tai_fn: extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_void =
                     unsafe { core::mem::transmute(tai_imp) };
                 let tab_obj = tai_fn(tb.view as *mut c_void, tai_sel, tidx);
@@ -10637,6 +11025,9 @@ pub fn pump_x11_events() -> usize {
                     if let Some(m) = WORKSPACE_SPLIT_Y.lock().unwrap().as_mut() {
                         m.remove(&nswin);
                     }
+                    if let Some(s) = WORKSPACE_SPLIT_USER_DRAGGED.lock().unwrap().as_mut() {
+                        s.remove(&nswin);
+                    }
                     post_ns_notification("NSWindowDidResizeNotification", nswin as *mut c_void);
                     mark_window_dirty(nswin);
                 }
@@ -11088,6 +11479,11 @@ pub fn pump_x11_events() -> usize {
                         .unwrap()
                         .get_or_insert_with(HashMap::new)
                         .insert(nswin, clamped);
+                    WORKSPACE_SPLIT_USER_DRAGGED
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashSet::new)
+                        .insert(nswin);
                     mark_window_dirty(nswin);
                     continue;
                 }
@@ -12836,21 +13232,8 @@ pub extern "C" fn objc_msg_send_builtin(
                 if cur.is_null() || part.is_empty() {
                     return core::ptr::null_mut();
                 }
-                if let Ok(cs) = CString::new(part) {
-                    let gsel = sel_register_name(cs.as_ptr());
-                    let imp = resolve_macho_imp(cur, gsel);
-                    if imp != 0 {
-                        let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
-                            unsafe { core::mem::transmute(imp) };
-                        cur = f(cur, gsel);
-                        continue;
-                    }
-                }
-                if cf::cf_get_type_id(cur) == cf::cf_dictionary_get_type_id() {
-                    cur = cf::cf_dictionary_get_value(cur, cf::create_cf_string_from_str(part)) as *mut c_void;
-                } else {
-                    return core::ptr::null_mut();
-                }
+                let k = cf::create_cf_string_from_str(part);
+                cur = kvc_value_for_key(cur, k);
             }
             cur
         }
@@ -14617,13 +15000,14 @@ pub extern "C" fn objc_msg_send_builtin(
             core::ptr::null(),
             core::ptr::null(),
         ),
-        "objectForKey:" | "valueForKey:" | "objectForKeyedSubscript:" => {
+        "objectForKey:" | "objectForKeyedSubscript:" => {
             if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
                 cf::cf_preferences_copy_app_value(a1, core::ptr::null())
             } else {
                 cf::cf_dictionary_get_value(self_obj, a1) as *mut c_void
             }
         }
+        "valueForKey:" => kvc_value_for_key(self_obj, a1),
         "setObject:forKey:" | "setObject:forKeyedSubscript:" => {
             if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
                 cf::cf_preferences_set_value(
@@ -16332,9 +16716,58 @@ pub extern "C" fn objc_msg_send_builtin(
                 }
             }
         }
-        "setStringValue:" | "setPlaceholderString:" | "setAttributedStringValue:" | "setObjectValue:" => {
+        "cell" => {
+            let ctrl = self_obj as usize;
+            let is_ctrl = NIB_VIEW_META
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&ctrl));
+            if !is_ctrl {
+                core::ptr::null_mut()
+            } else {
+                let existing = CONTROL_CELLS
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&ctrl).copied());
+                if let Some(cptr) = existing {
+                    cptr as *mut c_void
+                } else {
+                    let cptr = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void) as usize;
+                    CONTROL_CELLS
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(ctrl, cptr);
+                    CELL_TO_CONTROL
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(cptr, ctrl);
+                    cptr as *mut c_void
+                }
+            }
+        }
+        "controlView" => {
+            let owner = CELL_TO_CONTROL
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .unwrap_or(0);
+            owner as *mut c_void
+        }
+        "setStringValue:" | "setPlaceholderString:" | "setPlaceholderAttributedString:" | "setAttributedStringValue:" | "setObjectValue:" => {
             let sname_cur = sel_str(sel);
-            let val = if sname_cur == "setAttributedStringValue:" {
+            let target_key = CELL_TO_CONTROL
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .unwrap_or(self_obj as usize);
+            let is_placeholder_sel = sname_cur == "setPlaceholderString:" || sname_cur == "setPlaceholderAttributedString:";
+            let val = if sname_cur == "setAttributedStringValue:" || sname_cur == "setPlaceholderAttributedString:" {
                 ATTRIBUTED_STRINGS
                     .lock()
                     .unwrap()
@@ -16357,17 +16790,19 @@ pub extern "C" fn objc_msg_send_builtin(
             };
             let val = val.trim_end_matches('\0').to_string();
 
-            if sname_cur == "setPlaceholderString:" {
-                TEXT_PLACEHOLDERS
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(HashMap::new)
-                    .insert(self_obj as usize, val.clone());
+            if is_placeholder_sel {
+                let mut ph = TEXT_PLACEHOLDERS.lock().unwrap();
+                let map = ph.get_or_insert_with(HashMap::new);
+                if val.is_empty() {
+                    map.remove(&target_key);
+                } else {
+                    map.insert(target_key, val.clone());
+                }
             }
             {
                 let mut guard = NIB_VIEW_META.lock().unwrap();
                 let map = guard.get_or_insert_with(HashMap::new);
-                let meta = map.entry(self_obj as usize).or_insert_with(|| NibViewMeta {
+                let meta = map.entry(target_key).or_insert_with(|| NibViewMeta {
                     kind: crate::nib::NibViewKind::Label,
                     class_name: "NSTextField".to_string(),
                     title: String::new(),
@@ -16382,8 +16817,12 @@ pub extern "C" fn objc_msg_send_builtin(
                     action: 0,
                     target: 0,
                 });
-                if sname_cur == "setPlaceholderString:" {
-                    if meta.title.is_empty() && !val.is_empty() {
+                if is_placeholder_sel {
+                    if meta.kind != crate::nib::NibViewKind::TextField
+                        && meta.kind != crate::nib::NibViewKind::TextView
+                        && meta.title.is_empty()
+                        && !val.is_empty()
+                    {
                         meta.title = val;
                     }
                 } else if !val.is_empty() || sname_cur == "setStringValue:" {
@@ -16394,7 +16833,7 @@ pub extern "C" fn objc_msg_send_builtin(
                 .lock()
                 .unwrap()
                 .as_ref()
-                .and_then(|m| m.get(&(self_obj as usize)).copied())
+                .and_then(|m| m.get(&target_key).copied())
             {
                 mark_window_dirty(win);
             }
@@ -23584,6 +24023,64 @@ mod tests {
         let mloc = loc_fn(ev_cls, c"mouseLocation".as_ptr());
         assert_eq!(mloc.x, 310.0);
         assert_eq!(mloc.y, 275.0);
+    }
+
+    #[test]
+    fn nscontrol_cell_proxy_and_kvc_value_for_key_collections() {
+        let tf = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        NIB_VIEW_META
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                tf as usize,
+                NibViewMeta {
+                    kind: crate::nib::NibViewKind::TextField,
+                    class_name: "QLabTextField".to_string(),
+                    title: String::new(),
+                    image_name: String::new(),
+                    bordered: true,
+                    is_default: false,
+                    is_vertical: false,
+                    segments: Vec::new(),
+                    columns: Vec::new(),
+                    font_size: 12.0,
+                    alignment: 0,
+                    action: 0,
+                    target: 0,
+                },
+            );
+        let cell = msg_send0(tf, c"cell");
+        assert!(!cell.is_null());
+        assert_ne!(cell, tf, "cell proxy must be distinct from control to avoid recursion");
+        assert_eq!(msg_send0(cell, c"controlView"), tf);
+        let ph = cf::create_cf_string_from_str("(Untitled Video Cue)");
+        let _ = msg_send1(cell, sel_register_name(c"setPlaceholderString:".as_ptr()), ph);
+        let stored_ph = TEXT_PLACEHOLDERS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(tf as usize)).cloned());
+        assert_eq!(stored_ph.as_deref(), Some("(Untitled Video Cue)"));
+        let stored_title = NIB_VIEW_META
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&(tf as usize)).map(|v| v.title.clone()));
+        assert_eq!(stored_title.as_deref(), Some(""));
+
+        let d1 = cf::cf_dictionary_create_mutable(core::ptr::null(), 0, core::ptr::null(), core::ptr::null());
+        let d2 = cf::cf_dictionary_create_mutable(core::ptr::null(), 0, core::ptr::null(), core::ptr::null());
+        let k_name = cf::create_cf_string_from_str("name");
+        cf::cf_dictionary_set_value(d1, k_name, cf::create_cf_string_from_str("CueA"));
+        cf::cf_dictionary_set_value(d2, k_name, cf::create_cf_string_from_str("CueB"));
+        let arr = cf::cf_array_create_mutable(core::ptr::null(), 2, core::ptr::null());
+        cf::cf_array_append_value(arr, d1);
+        cf::cf_array_append_value(arr, d2);
+        let res = msg_send1(arr, sel_register_name(c"valueForKey:".as_ptr()), k_name);
+        assert_eq!(cf::cf_array_get_count(res), 2);
+        assert_eq!(cf::read_cf_string(cf::cf_array_get_value_at_index(res, 0) as *mut c_void).as_deref(), Some("CueA"));
+        assert_eq!(cf::read_cf_string(cf::cf_array_get_value_at_index(res, 1) as *mut c_void).as_deref(), Some("CueB"));
     }
 
     #[test]
