@@ -264,6 +264,7 @@ pub(super) fn connect_nib_outlet(src: *mut c_void, label: &str, dst: *mut c_void
             | "view"
             | "textField"
             | "imageView"
+            | "content"
             | "initialFirstResponder"
     ) {
         msg_send1(src, sel, dst);
@@ -272,34 +273,69 @@ pub(super) fn connect_nib_outlet(src: *mut c_void, label: &str, dst: *mut c_void
     false
 }
 
-/// Instantiate the main nib's custom objects with `owner` as File's Owner, connect their outlets, and
-/// send `-awakeFromNib`. UI objects (windows, views, menus) are not materialized yet.
-pub(super) fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: *mut c_void) -> *mut c_void {
+pub(super) fn load_main_nib(
+    resources: &std::path::Path,
+    nib_name: &str,
+    owner: *mut c_void,
+) -> *mut c_void {
+    load_main_nib_with_top_level(resources, nib_name, owner).0
+}
+
+pub(super) fn load_main_nib_with_top_level(
+    resources: &std::path::Path,
+    nib_name: &str,
+    owner: *mut c_void,
+) -> (*mut c_void, Vec<*mut c_void>) {
     let lang = std::env::var("LANG")
         .ok()
         .and_then(|l| l.split(['_', '.', '-']).next().map(str::to_string))
         .filter(|l| !l.is_empty() && l != "C" && l != "POSIX")
         .unwrap_or_else(|| "en".to_string());
     let Some(path) = crate::nib::locate_nib(resources, nib_name, &lang) else {
-        eprintln!("[macrun] NSApplicationMain: main nib '{nib_name}' not found under {}", resources.display());
-        return core::ptr::null_mut();
+        eprintln!(
+            "[macrun] NSApplicationMain: main nib '{nib_name}' not found under {}",
+            resources.display()
+        );
+        return (core::ptr::null_mut(), Vec::new());
     };
     let Ok(data) = std::fs::read(&path) else {
         eprintln!("[macrun] NSApplicationMain: cannot read {}", path.display());
-        return core::ptr::null_mut();
+        return (core::ptr::null_mut(), Vec::new());
     };
     if !crate::nib::NibArchive::is_nib_archive(&data) {
         eprintln!(
             "[macrun] NSApplicationMain: {} is a legacy NSKeyedArchiver nib (unsupported); continuing without it",
             path.display()
         );
-        return core::ptr::null_mut();
+        return (core::ptr::null_mut(), Vec::new());
     }
-    let nib = match crate::nib::NibArchive::parse(&data) {
+    instantiate_nib_archive_bytes_named(&data, owner, true, Some(&path.display().to_string()))
+}
+
+pub(in crate::objc) fn instantiate_nib_archive_bytes(
+    data: &[u8],
+    owner: *mut c_void,
+    open_visible_windows: bool,
+) -> (*mut c_void, Vec<*mut c_void>) {
+    instantiate_nib_archive_bytes_named(data, owner, open_visible_windows, None)
+}
+
+fn instantiate_nib_archive_bytes_named(
+    data: &[u8],
+    owner: *mut c_void,
+    open_visible_windows: bool,
+    source_label: Option<&str>,
+) -> (*mut c_void, Vec<*mut c_void>) {
+    if !crate::nib::NibArchive::is_nib_archive(data) {
+        return (core::ptr::null_mut(), Vec::new());
+    }
+    let nib = match crate::nib::NibArchive::parse(data) {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("[macrun] NSApplicationMain: failed to parse {}: {e}", path.display());
-            return core::ptr::null_mut();
+            if let Some(lbl) = source_label {
+                eprintln!("[macrun] NSApplicationMain: failed to parse {lbl}: {e}");
+            }
+            return (core::ptr::null_mut(), Vec::new());
         }
     };
     let plan = nib.main_plan();
@@ -424,7 +460,50 @@ pub(super) fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: 
                     });
                 let view = objc_alloc(cls);
                 if !view.is_null() {
+                    if !spec.identifier.is_empty() {
+                        VIEW_IDENTIFIERS
+                            .lock()
+                            .insert(view as usize, spec.identifier.clone());
+                    }
+                    for (cell_id, nib_bytes) in &spec.reusable_view_nibs {
+                        TABLE_REGISTERED_NIBS
+                            .lock()
+                            .insert((view as usize, cell_id.clone()), nib_bytes.clone());
+                    }
                     live.insert(*idx, view);
+                }
+            }
+            crate::nib::NibRole::Controller(cspec) => {
+                if cspec.shared_defaults || cspec.class_name == "NSUserDefaultsController" {
+                    let udc = shared_user_defaults_controller();
+                    if !udc.is_null() {
+                        live.insert(*idx, udc);
+                    }
+                } else {
+                    let cls = CString::new(cspec.class_name.as_str())
+                        .ok()
+                        .map(|c| objc_look_up_class(c.as_ptr()) as *mut c_void)
+                        .filter(|p| !p.is_null())
+                        .unwrap_or_else(|| {
+                            (&raw const crate::objc_extra::OBJC_CLASS_NSOBJECTCONTROLLER)
+                                as *mut c_void
+                        });
+                    let ctrl = objc_alloc_init(cls);
+                    if !ctrl.is_null() {
+                        let kind = match cspec.class_name.as_str() {
+                            s if s.contains("ArrayController") => ControllerKind::Array,
+                            s if s.contains("TreeController") => ControllerKind::Tree,
+                            _ => ControllerKind::Object,
+                        };
+                        let _ = init_controller_instance(
+                            ctrl as usize,
+                            kind,
+                            cspec.editable,
+                            cspec.avoids_empty_selection,
+                        );
+                        live.insert(*idx, ctrl);
+                        created.push(ctrl);
+                    }
                 }
             }
         }
@@ -787,6 +866,13 @@ pub(super) fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: 
             eprintln!("[macrun-appkit] nib: unresolved outlet '{}'", out.label);
         }
     }
+    let mut bindings_wired = 0usize;
+    for b in &plan.bindings {
+        if let (Some(&src), Some(&dst)) = (live.get(&b.source), live.get(&b.destination)) {
+            establish_binding(src, &b.binding, dst, &b.key_path, core::ptr::null_mut());
+            bindings_wired += 1;
+        }
+    }
     let awake = sel_register_name(c"awakeFromNib".as_ptr());
     let mut awakened: Vec<*mut c_void> = Vec::new();
     for obj in created.iter().copied().chain(core::iter::once(owner)) {
@@ -817,35 +903,63 @@ pub(super) fn load_main_nib(resources: &std::path::Path, nib_name: &str, owner: 
             }
         }
     }
-    for win in visible_wins {
-        msg_send1(
-            win,
-            sel_register_name(c"makeKeyAndOrderFront:".as_ptr()),
-            app,
-        );
+    if open_visible_windows {
+        for win in visible_wins {
+            msg_send1(
+                win,
+                sel_register_name(c"makeKeyAndOrderFront:".as_ptr()),
+                app,
+            );
+        }
     }
     if appkit_trace() {
-        eprintln!(
-            "[macrun-appkit] loaded main nib {} (owner={:?}, {} objects, {} windows, {} menus, {}/{} outlets, {} actions wired, {} skipped)",
-            path.display(),
-            plan.owner_class,
-            created.len(),
-            win_count,
-            menu_count,
-            wired,
-            plan.outlets.len(),
-            actions_wired,
-            plan.skipped_connections
-        );
+        if let Some(lbl) = source_label {
+            eprintln!(
+                "[macrun-appkit] loaded nib {lbl} (owner={:?}, {} objects, {} windows, {} menus, {}/{} outlets, {} actions, {} bindings wired, {} skipped)",
+                plan.owner_class,
+                created.len(),
+                win_count,
+                menu_count,
+                wired,
+                plan.outlets.len(),
+                actions_wired,
+                bindings_wired,
+                plan.skipped_connections
+            );
+        }
     }
-    plan.roles
+    let first_win = plan
+        .roles
         .iter()
         .find_map(|(idx, role)| {
             matches!(role, crate::nib::NibRole::Window(_))
                 .then(|| live.get(idx).copied())
                 .flatten()
         })
-        .unwrap_or(core::ptr::null_mut())
+        .unwrap_or(core::ptr::null_mut());
+    let mut top_level: Vec<*mut c_void> = plan
+        .top_level_objects
+        .iter()
+        .filter_map(|idx| live.get(idx).copied())
+        .filter(|p| !p.is_null())
+        .collect();
+    if top_level.is_empty() {
+        for (idx, role) in &plan.roles {
+            if !matches!(
+                role,
+                crate::nib::NibRole::Owner
+                    | crate::nib::NibRole::Application
+                    | crate::nib::NibRole::FirstResponder
+            ) {
+                if let Some(&ptr) = live.get(idx) {
+                    if !ptr.is_null() && VIEW_TO_SUPER.lock().get(&(ptr as usize)).is_none() {
+                        top_level.push(ptr);
+                    }
+                }
+            }
+        }
+    }
+    (first_win, top_level)
 }
 
 /// Strict `<key>K</key><string>V</string>` lookup in an XML property list.

@@ -9,6 +9,8 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "backingScaleFactor" | "contentsScale" | "userSpaceScaleFactor" | "alphaValue" | "dividerThickness" => {
             objc_return_one_f64 as *const () as usize
         }
+        "minPossiblePositionOfDividerAtIndex:" => objc_split_min_possible_pos as *const () as usize,
+        "maxPossiblePositionOfDividerAtIndex:" => objc_split_max_possible_pos as *const () as usize,
         "constant" => objc_constraint_constant as *const () as usize,
         "doubleValue" => objc_number_double_value as *const () as usize,
         "floatValue" => objc_number_float_value as *const () as usize,

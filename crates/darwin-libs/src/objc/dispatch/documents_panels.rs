@@ -31,12 +31,16 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let pos = if xmm0.is_finite() { xmm0 } else { 0.0 };
             let idx = a1 as isize;
             let sv = self_obj as usize;
-            SPLIT_DIVIDER_POS.lock()
-                .insert((sv, idx), pos);
             let is_vert = NIB_VIEW_META.lock().get(&sv)
                 .is_some_and(|m| m.is_vertical);
             let sv_size = WINDOW_FRAMES.lock().get(&sv).copied()
                 .map(|r| r.size);
+            let max_dim = sv_size
+                .map(|sz| if is_vert { sz.width } else { sz.height })
+                .unwrap_or(pos.max(0.0));
+            let pos = constrain_split_divider_pos(self_obj, pos, idx, max_dim);
+            SPLIT_DIVIDER_POS.lock()
+                .insert((sv, idx), pos);
             let visible: Vec<usize> = {
                 let kids = VIEW_SUBVIEWS.lock().get(&sv).cloned()
                     .unwrap_or_default();
@@ -103,6 +107,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     for (ch, osz, nsz) in resized {
                         propagate_view_resize(ch, osz, nsz);
                     }
+                    notify_split_view_did_resize(self_obj);
+                    post_ns_notification("NSSplitViewDidResizeSubviewsNotification", self_obj);
                 }
             }
             if let Some(win) = VIEW_TO_WINDOW.lock().get(&sv).copied()
@@ -414,7 +420,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if let Some(nib_name) = cf::read_cf_string(a1) {
                 let res_dir = main_bundle_root().join("Contents/Resources");
                 let owner = a2 as *mut c_void;
-                let _ = load_main_nib(&res_dir, &nib_name, owner);
+                let (_, top_objs) = load_main_nib_with_top_level(&res_dir, &nib_name, owner);
+                if a3 != 0 && is_valid_ptr(a3) {
+                    let ptrs: Vec<*const c_void> =
+                        top_objs.iter().map(|&p| p as *const c_void).collect();
+                    let arr = cf::cf_array_create(
+                        core::ptr::null(),
+                        ptrs.as_ptr(),
+                        ptrs.len() as isize,
+                        core::ptr::null(),
+                    );
+                    unsafe { *(a3 as *mut *mut c_void) = arr };
+                }
                 1usize as *mut c_void
             } else {
                 core::ptr::null_mut()

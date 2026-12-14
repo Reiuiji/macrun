@@ -291,6 +291,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null(),
         ),
         "addObject:" => {
+            if is_object_controller(self_obj) {
+                controller_add_object(self_obj, a1);
+                return core::ptr::null_mut();
+            }
             let handled_set = {
                 let mut g = MUTABLE_SETS.lock();
                 let map = &mut *g;
@@ -310,6 +314,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "removeObject:" | "removeObjectIdenticalTo:" => {
+            if is_object_controller(self_obj) {
+                controller_remove_object(self_obj, a1);
+                return core::ptr::null_mut();
+            }
             if let Some(items) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize))
             {
                 items.retain(|&x| x != a1 as usize);

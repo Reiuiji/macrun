@@ -60,6 +60,80 @@ pub(in crate::objc) type MainSelectorJob = (
 pub(in crate::objc) static MAIN_THREAD_SELECTOR_QUEUE: Mutex<std::collections::VecDeque<MainSelectorJob>> =
     Mutex::new(std::collections::VecDeque::new());
 pub(in crate::objc) static MAIN_THREAD_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+/// Active generic `NSSplitView` divider drag: `(nswin, split_view_ptr, divider_idx, is_vertical)`.
+static ACTIVE_GENERIC_SPLIT_DRAG: Mutex<Option<(usize, usize, isize, bool)>> = Mutex::new(None);
+
+fn try_begin_generic_split_view_drag(nswin: usize, x: i32, y: i32) -> bool {
+    let Some(cv) = view_for_window(nswin) else {
+        return false;
+    };
+    let fx = x as f64;
+    let fy = y as f64;
+    for sv in collect_view_subtree(cv).into_iter().rev() {
+        if is_view_or_ancestor_hidden(sv) {
+            continue;
+        }
+        let is_split = objc_opt_is_kind_of_class(
+            sv as *const c_void,
+            (&raw const crate::objc_extra::OBJC_CLASS_NSSPLITVIEW) as *const c_void,
+        ) != 0
+            || NIB_VIEW_META.lock().get(&sv).is_some_and(|m| {
+                m.class_name == "NSSplitView" || m.class_name.ends_with("SplitView")
+            });
+        if !is_split {
+            continue;
+        }
+        let Some((ow, rx, ry, rw, rh)) = view_content_top_down_rect(sv) else {
+            continue;
+        };
+        if ow != nswin || rw <= 8.0 || rh <= 8.0 {
+            continue;
+        }
+        if fx < rx || fx > rx + rw || fy < ry || fy > ry + rh {
+            continue;
+        }
+        let is_vert = NIB_VIEW_META
+            .lock()
+            .get(&sv)
+            .is_some_and(|m| m.is_vertical);
+        let visible: Vec<usize> = {
+            let kids = VIEW_SUBVIEWS.lock().get(&sv).cloned().unwrap_or_default();
+            let hid = VIEW_HIDDEN.lock();
+            kids.into_iter()
+                .filter(|k| !hid.get(k).copied().unwrap_or(false))
+                .collect()
+        };
+        if visible.len() < 2 {
+            continue;
+        }
+        let max_dim = if is_vert { rw } else { rh };
+        let local_coord = if is_vert { fx - rx } else { fy - ry };
+        for i in 0..(visible.len() - 1) {
+            let c0 = visible[i];
+            let r0 = WINDOW_FRAMES.lock().get(&c0).copied().unwrap_or_default();
+            if r0.size.width <= 0.0 || r0.size.height <= 0.0 {
+                continue;
+            }
+            let div_pos = SPLIT_DIVIDER_POS
+                .lock()
+                .get(&(sv, i as isize))
+                .copied()
+                .unwrap_or_else(|| {
+                    if is_vert {
+                        r0.origin.x + r0.size.width
+                    } else {
+                        r0.origin.y + r0.size.height
+                    }
+                });
+            if div_pos > 2.0 && div_pos < max_dim - 2.0 && (local_coord - div_pos).abs() <= 4.0 {
+                *ACTIVE_GENERIC_SPLIT_DRAG.lock().unwrap() =
+                    Some((nswin, sv, i as isize, is_vert));
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub fn drain_main_thread_selectors() -> usize {
     let mut fired = 0usize;
@@ -344,6 +418,9 @@ pub fn pump_x11_events() -> usize {
                     timestamp: now,
                 });
                 CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
+                if button == 1 && try_begin_generic_split_view_drag(nswin, x, y) {
+                    continue;
+                }
                 if button == 1 && try_handle_qlab_workspace_left_click(nswin, frame, x, y) {
                     continue;
                 }
@@ -433,6 +510,14 @@ pub fn pump_x11_events() -> usize {
                     lookup_imp_from_class(cls, sel_str(sel_register_name(sel.as_ptr()))) != 0
                 }) == Some(true);
                 if button == 1 {
+                    let mut gen_drag = ACTIVE_GENERIC_SPLIT_DRAG.lock().unwrap();
+                    if gen_drag.is_some_and(|(w, _, _, _)| w == nswin) {
+                        *gen_drag = None;
+                        drop(gen_drag);
+                        mark_window_dirty(nswin);
+                        continue;
+                    }
+                    drop(gen_drag);
                     let mut drag = ACTIVE_SPLIT_DRAG.lock().unwrap();
                     if *drag == Some(nswin) {
                         *drag = None;
@@ -518,6 +603,33 @@ pub fn pump_x11_events() -> usize {
                 let mods = map_x11_modifiers(state);
                 CURRENT_MODIFIER_FLAGS.store(mods, Ordering::Relaxed);
                 let pressed = CURRENT_PRESSED_BUTTONS.load(Ordering::Relaxed);
+                if (pressed & 1) != 0 {
+                    let gen_drag = *ACTIVE_GENERIC_SPLIT_DRAG.lock().unwrap();
+                    if let Some((drag_win, sv, div_idx, is_vert)) = gen_drag {
+                        if drag_win == nswin {
+                            if let Some((_, rx, ry, _rw, _rh)) = view_content_top_down_rect(sv) {
+                                let raw_pos = if is_vert {
+                                    (x as f64 - rx).max(0.0)
+                                } else {
+                                    (y as f64 - ry).max(0.0)
+                                };
+                                let set_pos_fn: extern "C" fn(
+                                    *mut c_void,
+                                    *const c_char,
+                                    f64,
+                                    isize,
+                                ) = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                                set_pos_fn(
+                                    sv as *mut c_void,
+                                    sel_register_name(c"setPosition:ofDividerAtIndex:".as_ptr()),
+                                    raw_pos,
+                                    div_idx,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if (pressed & 1) != 0 && *ACTIVE_SPLIT_DRAG.lock().unwrap() == Some(nswin) {
                     let frame = window_frame_or_default(nswin);
                     let max_y = (frame.size.height as i32 - 90).max(190);

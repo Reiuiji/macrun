@@ -814,4 +814,5 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     WK_WEBVIEW_HTML.lock().remove(&ptr);
     MTL_DEVICE_NAMES.lock().remove(&ptr);
     BLOCK_OP_BLOCKS.lock().remove(&ptr);
+    cleanup_bindings_for_object(ptr);
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use crate::{cf, menubar};
 
 mod archiver;
+mod bindings;
 mod classes;
 mod dispatch;
 mod events;
@@ -30,6 +31,7 @@ mod view_layout;
 mod tests;
 
 use archiver::*;
+use bindings::*;
 pub use classes::*;
 pub use dispatch::objc_msg_send_builtin;
 use events::*;

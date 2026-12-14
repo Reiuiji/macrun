@@ -657,7 +657,6 @@ thread_local! {
     pub(super) static IN_SPLIT_DELEGATE: Cell<bool> = const { Cell::new(false) };
 }
 
-#[allow(dead_code)]
 pub(super) fn notify_split_view_did_resize(sv: *mut c_void) {
     if IN_SPLIT_DELEGATE.with(|c| c.get()) {
         return;
@@ -684,12 +683,12 @@ pub(super) fn notify_split_view_did_resize(sv: *mut c_void) {
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn constrain_split_divider_pos(sv: *mut c_void, pos: f64, idx: isize, max_dim: f64) -> f64 {
     let mut lo = 0.0f64;
     let mut hi = max_dim.max(0.0);
+    let mut proposed = pos;
     if IN_SPLIT_DELEGATE.with(|c| c.get()) {
-        return pos.clamp(lo, hi);
+        return proposed.clamp(lo, hi);
     }
     let del = WINDOW_DELEGATES.lock().get(&(sv as usize)).copied()
         .unwrap_or(0);
@@ -715,9 +714,54 @@ pub(super) fn constrain_split_divider_pos(sv: *mut c_void, pos: f64, idx: isize,
                 hi = v;
             }
         }
+        proposed = proposed.clamp(lo, hi.max(lo));
+        let pos_sel = sel_register_name(c"splitView:constrainSplitPosition:ofSubviewAt:".as_ptr());
+        let pos_imp = resolve_macho_imp(del as *mut c_void, pos_sel);
+        if pos_imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, f64, isize) -> f64 =
+                unsafe { core::mem::transmute(pos_imp) };
+            let v = f(del as *mut c_void, pos_sel, sv, proposed, idx);
+            if v.is_finite() {
+                proposed = v.clamp(lo, hi.max(lo));
+            }
+        }
         IN_SPLIT_DELEGATE.with(|c| c.set(false));
     }
-    pos.clamp(lo, hi.max(lo))
+    proposed.clamp(lo, hi.max(lo))
+}
+
+pub(super) extern "C" fn objc_split_min_possible_pos(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    idx: isize,
+) -> f64 {
+    let is_vert = NIB_VIEW_META
+        .lock()
+        .get(&(self_obj as usize))
+        .is_some_and(|m| m.is_vertical);
+    let max_dim = WINDOW_FRAMES
+        .lock()
+        .get(&(self_obj as usize))
+        .map(|r| if is_vert { r.size.width } else { r.size.height })
+        .unwrap_or(1000.0);
+    constrain_split_divider_pos(self_obj, 0.0, idx, max_dim)
+}
+
+pub(super) extern "C" fn objc_split_max_possible_pos(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    idx: isize,
+) -> f64 {
+    let is_vert = NIB_VIEW_META
+        .lock()
+        .get(&(self_obj as usize))
+        .is_some_and(|m| m.is_vertical);
+    let max_dim = WINDOW_FRAMES
+        .lock()
+        .get(&(self_obj as usize))
+        .map(|r| if is_vert { r.size.width } else { r.size.height })
+        .unwrap_or(1000.0);
+    constrain_split_divider_pos(self_obj, max_dim, idx, max_dim)
 }
 
 #[repr(C)]

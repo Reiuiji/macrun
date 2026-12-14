@@ -382,6 +382,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             } else {
                 BUTTON_STATES.lock()
                     .insert(self_obj as usize, a1 as isize);
+                let bool_obj = if (a1 as isize) != 0 {
+                    cf::K_CF_BOOLEAN_TRUE.0
+                } else {
+                    cf::K_CF_BOOLEAN_FALSE.0
+                } as *mut c_void;
+                propagate_reverse_binding(self_obj, "value", bool_obj);
                 if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied() {
                     mark_window_dirty(win);
                 }

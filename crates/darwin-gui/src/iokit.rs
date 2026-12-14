@@ -3,28 +3,376 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 
 // ============================================================================
-// CoreVideo DisplayLink & Host Clock
+// CoreVideo DisplayLink & Host Clock (Verified against Xcode 27.2 CVDisplayLink.h / CVBase.h)
 // ============================================================================
+
+static GUEST_THREAD_INIT: OnceLock<fn()> = OnceLock::new();
+
+/// Register a callback (such as `darwin_libs::init_thread_tsd`) executed once at the
+/// start of any `CVDisplayLink` worker thread before invoking guest Mach-O code.
+pub fn set_guest_thread_init_hook(hook: fn()) {
+    let _ = GUEST_THREAD_INIT.set(hook);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CVTime {
+    pub time_value: i64,
+    pub time_scale: i32,
+    pub flags: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CVSMPTETime {
+    pub subframes: i16,
+    pub subframe_divisor: i16,
+    pub counter: u32,
+    pub type_: u32,
+    pub flags: u32,
+    pub hours: i16,
+    pub minutes: i16,
+    pub seconds: i16,
+    pub frames: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CVTimeStamp {
+    pub version: u32,
+    pub video_time_scale: i32,
+    pub video_time: i64,
+    pub host_time: u64,
+    pub rate_scalar: f64,
+    pub video_refresh_period: i64,
+    pub smpte_time: CVSMPTETime,
+    pub flags: u64,
+    pub reserved: u64,
+}
+
+pub type CVDisplayLinkOutputCallback = extern "C" fn(
+    display_link: *mut c_void,
+    in_now: *const CVTimeStamp,
+    in_output_time: *const CVTimeStamp,
+    flags_in: u64,
+    flags_out: *mut u64,
+    user_info: *mut c_void,
+) -> c_int;
+
+const K_CV_RETURN_SUCCESS: c_int = 0;
+const K_CV_RETURN_INVALID_ARGUMENT: c_int = -6661;
+const K_CV_RETURN_DISPLAY_LINK_CALLBACKS_NOT_SET: c_int = -6673;
+const K_CV_TIMESTAMP_VIDEO_HOST_RATE_PERIOD_VALID: u64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4);
+
+struct DisplayLinkState {
+    display_id: AtomicU32,
+    running: AtomicBool,
+    refs: AtomicUsize,
+    callback: Mutex<Option<(CVDisplayLinkOutputCallback, usize)>>,
+    block_handler: AtomicUsize,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+static DISPLAY_LINKS: LazyLock<Mutex<HashMap<usize, Arc<DisplayLinkState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_DISPLAY_LINK_ID: AtomicUsize = AtomicUsize::new(0x4356_444c_0001);
+
+fn alloc_display_link(display_id: u32) -> *mut c_void {
+    let handle = NEXT_DISPLAY_LINK_ID.fetch_add(8, Ordering::Relaxed);
+    let st = Arc::new(DisplayLinkState {
+        display_id: AtomicU32::new(display_id),
+        running: AtomicBool::new(false),
+        refs: AtomicUsize::new(1),
+        callback: Mutex::new(None),
+        block_handler: AtomicUsize::new(0),
+        worker: Mutex::new(None),
+    });
+    DISPLAY_LINKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, st);
+    handle as *mut c_void
+}
+
+fn get_display_link(link: *mut c_void) -> Option<Arc<DisplayLinkState>> {
+    if link.is_null() {
+        return None;
+    }
+    DISPLAY_LINKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(link as usize))
+        .cloned()
+}
+
+pub extern "C" fn cv_display_link_get_type_id() -> usize {
+    0x4356_444c
+}
 
 pub extern "C" fn cv_display_link_create(
-    _display_id: u32,
+    display_id: u32,
     out_link: *mut *mut c_void,
 ) -> c_int {
-    if !out_link.is_null() {
-        unsafe { *out_link = core::ptr::null_mut() };
+    if out_link.is_null() {
+        return K_CV_RETURN_INVALID_ARGUMENT;
     }
-    -6660 // kCVReturnError (causes Qt/AppKit to use standard timer fallback)
+    unsafe { *out_link = alloc_display_link(display_id) };
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_create_with_cg_displays(
+    displays: *const u32,
+    count: isize,
+    out_link: *mut *mut c_void,
+) -> c_int {
+    if out_link.is_null() {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    }
+    let id = if !displays.is_null() && count > 0 {
+        unsafe { *displays }
+    } else {
+        1
+    };
+    unsafe { *out_link = alloc_display_link(id) };
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_create_with_opengl_mask(
+    _mask: u32,
+    out_link: *mut *mut c_void,
+) -> c_int {
+    cv_display_link_create(1, out_link)
 }
 
 pub extern "C" fn cv_display_link_create_with_active_displays(
     out_link: *mut *mut c_void,
 ) -> c_int {
-    if !out_link.is_null() {
-        unsafe { *out_link = core::ptr::null_mut() };
+    cv_display_link_create(1, out_link)
+}
+
+pub extern "C" fn cv_display_link_set_current_cg_display(
+    link: *mut c_void,
+    display_id: u32,
+) -> c_int {
+    let Some(st) = get_display_link(link) else {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    };
+    st.display_id.store(display_id, Ordering::Relaxed);
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_set_current_cg_display_from_opengl(
+    link: *mut c_void,
+    _cgl_ctx: *mut c_void,
+    _cgl_pf: *mut c_void,
+) -> c_int {
+    if get_display_link(link).is_none() {
+        return K_CV_RETURN_INVALID_ARGUMENT;
     }
-    -6660
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_get_current_cg_display(link: *mut c_void) -> u32 {
+    get_display_link(link)
+        .map(|s| s.display_id.load(Ordering::Relaxed))
+        .unwrap_or(1)
+}
+
+pub extern "C" fn cv_display_link_set_output_callback(
+    link: *mut c_void,
+    callback: Option<CVDisplayLinkOutputCallback>,
+    user_info: *mut c_void,
+) -> c_int {
+    let Some(st) = get_display_link(link) else {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    };
+    st.block_handler.store(0, Ordering::Release);
+    *st.callback.lock().unwrap_or_else(|e| e.into_inner()) =
+        callback.map(|cb| (cb, user_info as usize));
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_set_output_handler(
+    link: *mut c_void,
+    handler_block: *mut c_void,
+) -> c_int {
+    let Some(st) = get_display_link(link) else {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    };
+    if handler_block.is_null() {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    }
+    *st.callback.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    st.block_handler
+        .store(handler_block as usize, Ordering::Release);
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_start(link: *mut c_void) -> c_int {
+    let Some(st) = get_display_link(link) else {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    };
+    let has_cb = st
+        .callback
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+        || st.block_handler.load(Ordering::Acquire) != 0;
+    if !has_cb {
+        return K_CV_RETURN_DISPLAY_LINK_CALLBACKS_NOT_SET;
+    }
+    if st.running.swap(true, Ordering::AcqRel) {
+        return K_CV_RETURN_SUCCESS;
+    }
+    let link_addr = link as usize;
+    let st_thread = Arc::clone(&st);
+    let handle = std::thread::Builder::new()
+        .name("cv-display-link".into())
+        .spawn(move || {
+            if let Some(init) = GUEST_THREAD_INIT.get() {
+                init();
+            }
+            const SCALE: i32 = 60_000;
+            const PERIOD_TICKS: i64 = 1_000; // 60.0 Hz
+            const PERIOD_NS: u64 = 16_666_667;
+            let mut next_tick = std::time::Instant::now();
+            while st_thread.running.load(Ordering::Acquire) {
+                let now_ns = cv_get_current_host_time();
+                let video_ticks = ((now_ns as u128 * SCALE as u128) / 1_000_000_000u128) as i64;
+                let in_now = CVTimeStamp {
+                    version: 0,
+                    video_time_scale: SCALE,
+                    video_time: video_ticks,
+                    host_time: now_ns,
+                    rate_scalar: 1.0,
+                    video_refresh_period: PERIOD_TICKS,
+                    smpte_time: CVSMPTETime::default(),
+                    flags: K_CV_TIMESTAMP_VIDEO_HOST_RATE_PERIOD_VALID,
+                    reserved: 0,
+                };
+                let in_out = CVTimeStamp {
+                    video_time: video_ticks + PERIOD_TICKS,
+                    host_time: now_ns.saturating_add(PERIOD_NS),
+                    ..in_now
+                };
+                let mut flags_out: u64 = 0;
+                let cb_opt = *st_thread
+                    .callback
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((cb, uinfo)) = cb_opt {
+                    let _ = cb(
+                        link_addr as *mut c_void,
+                        &raw const in_now,
+                        &raw const in_out,
+                        0,
+                        &raw mut flags_out,
+                        uinfo as *mut c_void,
+                    );
+                } else {
+                    let blk = st_thread.block_handler.load(Ordering::Acquire);
+                    if blk >= 0x10000 {
+                        let invoke = unsafe { *((blk + 16) as *const usize) };
+                        if invoke != 0 {
+                            let f: extern "C" fn(
+                                *mut c_void,
+                                *mut c_void,
+                                *const CVTimeStamp,
+                                *const CVTimeStamp,
+                                u64,
+                                *mut u64,
+                            ) -> c_int = unsafe { core::mem::transmute(invoke) };
+                            let _ = f(
+                                blk as *mut c_void,
+                                link_addr as *mut c_void,
+                                &raw const in_now,
+                                &raw const in_out,
+                                0,
+                                &raw mut flags_out,
+                            );
+                        }
+                    }
+                }
+                next_tick += Duration::from_nanos(PERIOD_NS);
+                let now_inst = std::time::Instant::now();
+                if next_tick > now_inst {
+                    std::thread::sleep(next_tick - now_inst);
+                } else {
+                    next_tick = now_inst;
+                }
+            }
+        })
+        .ok();
+    *st.worker.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_stop(link: *mut c_void) -> c_int {
+    let Some(st) = get_display_link(link) else {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    };
+    st.running.store(false, Ordering::Release);
+    if let Some(jh) = st.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if jh.thread().id() != std::thread::current().id() {
+            let _ = jh.join();
+        }
+    }
+    K_CV_RETURN_SUCCESS
+}
+
+pub extern "C" fn cv_display_link_is_running(link: *mut c_void) -> u8 {
+    get_display_link(link)
+        .map(|s| u8::from(s.running.load(Ordering::Acquire)))
+        .unwrap_or(0)
+}
+
+pub extern "C" fn cv_display_link_retain(link: *mut c_void) -> *mut c_void {
+    if let Some(st) = get_display_link(link) {
+        st.refs.fetch_add(1, Ordering::Relaxed);
+    }
+    link
+}
+
+pub extern "C" fn cv_display_link_release(link: *mut c_void) {
+    let Some(st) = get_display_link(link) else {
+        return;
+    };
+    if st.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let _ = cv_display_link_stop(link);
+        DISPLAY_LINKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(link as usize));
+    }
+}
+
+pub extern "C" fn cv_display_link_get_nominal_refresh_period(_link: *mut c_void) -> CVTime {
+    CVTime {
+        time_value: 1_000,
+        time_scale: 60_000,
+        flags: 0,
+    }
+}
+
+pub extern "C" fn cv_display_link_get_output_latency(_link: *mut c_void) -> CVTime {
+    CVTime {
+        time_value: 1_000,
+        time_scale: 60_000,
+        flags: 0,
+    }
+}
+
+pub extern "C" fn cv_display_link_get_actual_refresh_period(link: *mut c_void) -> f64 {
+    if cv_display_link_is_running(link) != 0 {
+        1.0 / 60.0
+    } else {
+        0.0
+    }
 }
 
 pub extern "C" fn cv_get_current_host_time() -> u64 {
@@ -290,14 +638,33 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     }
 
     // CoreVideo & Host Clock
+    reg!("_CVDisplayLinkGetTypeID", cv_display_link_get_type_id);
     reg!("_CVDisplayLinkCreateWithCGDisplay", cv_display_link_create);
+    reg!("_CVDisplayLinkCreateWithCGDisplays", cv_display_link_create_with_cg_displays);
+    reg!("_CVDisplayLinkCreateWithOpenGLDisplayMask", cv_display_link_create_with_opengl_mask);
     reg!("_CVDisplayLinkCreateWithActiveCGDisplays", cv_display_link_create_with_active_displays);
-    reg!("_CVDisplayLinkSetOutputCallback", cv_display_link_noop);
-    reg!("_CVDisplayLinkStart", cv_display_link_noop);
-    reg!("_CVDisplayLinkStop", cv_display_link_noop);
-    reg!("_CVDisplayLinkIsRunning", cv_display_link_noop);
-    reg!("_CVDisplayLinkRelease", cv_display_link_noop);
-    reg!("_CVDisplayLinkGetCurrentCGDisplay", cv_display_link_noop);
+    reg!("_CVDisplayLinkSetCurrentCGDisplay", cv_display_link_set_current_cg_display);
+    reg!(
+        "_CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext",
+        cv_display_link_set_current_cg_display_from_opengl
+    );
+    reg!("_CVDisplayLinkGetCurrentCGDisplay", cv_display_link_get_current_cg_display);
+    reg!("_CVDisplayLinkSetOutputCallback", cv_display_link_set_output_callback);
+    reg!("_CVDisplayLinkSetOutputHandler", cv_display_link_set_output_handler);
+    reg!("_CVDisplayLinkStart", cv_display_link_start);
+    reg!("_CVDisplayLinkStop", cv_display_link_stop);
+    reg!("_CVDisplayLinkIsRunning", cv_display_link_is_running);
+    reg!("_CVDisplayLinkRetain", cv_display_link_retain);
+    reg!("_CVDisplayLinkRelease", cv_display_link_release);
+    reg!(
+        "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod",
+        cv_display_link_get_nominal_refresh_period
+    );
+    reg!("_CVDisplayLinkGetOutputVideoLatency", cv_display_link_get_output_latency);
+    reg!(
+        "_CVDisplayLinkGetActualOutputVideoRefreshPeriod",
+        cv_display_link_get_actual_refresh_period
+    );
     reg!("_CVGetCurrentHostTime", cv_get_current_host_time);
     reg!("_CVGetHostClockFrequency", cv_get_host_clock_frequency);
     reg!("_CVGetHostClockMinimumTimeDelta", cv_get_host_clock_min_delta);
@@ -460,5 +827,52 @@ mod tests {
             0
         );
         assert_eq!(assertion_id, 1);
+    }
+
+    #[test]
+    fn cv_display_link_lifecycle_and_60hz_callback_ticks() {
+        assert_eq!(core::mem::size_of::<CVTime>(), 16);
+        assert_eq!(core::mem::size_of::<CVSMPTETime>(), 24);
+        assert_eq!(core::mem::size_of::<CVTimeStamp>(), 80);
+
+        static TICKS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn on_tick(
+            _link: *mut c_void,
+            in_now: *const CVTimeStamp,
+            in_out: *const CVTimeStamp,
+            _flags_in: u64,
+            _flags_out: *mut u64,
+            user_info: *mut c_void,
+        ) -> c_int {
+            let now = unsafe { &*in_now };
+            let out = unsafe { &*in_out };
+            assert_eq!(now.video_time_scale, 60_000);
+            assert!(out.host_time > now.host_time);
+            assert_eq!(user_info as usize, 0xbeef);
+            TICKS.fetch_add(1, Ordering::AcqRel);
+            0
+        }
+
+        let mut link: *mut c_void = core::ptr::null_mut();
+        assert_eq!(cv_display_link_create_with_active_displays(&raw mut link), 0);
+        assert!(!link.is_null());
+        // Cannot start before callback is set
+        assert_eq!(cv_display_link_start(link), -6673);
+        assert_eq!(
+            cv_display_link_set_output_callback(link, Some(on_tick), 0xbeef as *mut c_void),
+            0
+        );
+        TICKS.store(0, Ordering::Release);
+        assert_eq!(cv_display_link_start(link), 0);
+        assert_eq!(cv_display_link_is_running(link), 1);
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while TICKS.load(Ordering::Acquire) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(TICKS.load(Ordering::Acquire) >= 2);
+        assert_eq!(cv_display_link_stop(link), 0);
+        assert_eq!(cv_display_link_is_running(link), 0);
+        cv_display_link_release(link);
     }
 }

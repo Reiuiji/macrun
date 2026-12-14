@@ -252,6 +252,61 @@ impl NibArchive {
         }
     }
 
+    /// Raw bytes of an archived `NSData` / `NSMutableData` object.
+    pub fn data_at(&self, idx: usize) -> Option<Vec<u8>> {
+        let obj = self.objects.get(idx)?;
+        for key in ["NS.bytes", "NS.data", "UINibEncoderEmptyKey"] {
+            if let Some((_, v)) = obj.values.iter().find(|(k, _)| k == key) {
+                match v {
+                    NibValue::Data(d) => return Some(d.clone()),
+                    NibValue::Object(o) => return self.data_at(*o),
+                    _ => {}
+                }
+            }
+        }
+        obj.values.iter().find_map(|(_, v)| match v {
+            NibValue::Data(d) => Some(d.clone()),
+            _ => None,
+        })
+    }
+
+    /// `(key_obj_idx, val_obj_idx)` pairs of an archived `NSDictionary` / `NSMutableDictionary`.
+    pub fn dict_pairs(&self, idx: usize) -> Vec<(usize, usize)> {
+        let Some(obj) = self.objects.get(idx) else {
+            return Vec::new();
+        };
+        // Keyed format: `NS.key.0` / `NS.object.0`, or alternating `UINibEncoderEmptyKey` refs.
+        let mut explicit_keys: Vec<(usize, usize)> = Vec::new();
+        let mut explicit_vals: Vec<(usize, usize)> = Vec::new();
+        let mut empty_refs: Vec<usize> = Vec::new();
+        for (k, v) in &obj.values {
+            let NibValue::Object(o) = v else { continue };
+            if *o >= self.objects.len() {
+                continue;
+            }
+            if let Some(n) = k.strip_prefix("NS.key.").and_then(|s| s.parse::<usize>().ok()) {
+                explicit_keys.push((n, *o));
+            } else if let Some(n) = k.strip_prefix("NS.object.").and_then(|s| s.parse::<usize>().ok()) {
+                explicit_vals.push((n, *o));
+            } else if k == "UINibEncoderEmptyKey" {
+                empty_refs.push(*o);
+            }
+        }
+        if !explicit_keys.is_empty() && explicit_keys.len() == explicit_vals.len() {
+            explicit_keys.sort_by_key(|&(n, _)| n);
+            explicit_vals.sort_by_key(|&(n, _)| n);
+            return explicit_keys
+                .into_iter()
+                .zip(explicit_vals)
+                .map(|((_, k), (_, v))| (k, v))
+                .collect();
+        }
+        empty_refs
+            .chunks_exact(2)
+            .map(| pair| (pair[0], pair[1]))
+            .collect()
+    }
+
     /// Elements of an archived `NSArray` / `NSMutableArray` / `NSSet` (inlined `UINibEncoderEmptyKey` refs).
     pub fn array_elements(&self, idx: usize) -> Vec<usize> {
         let Some(obj) = self.objects.get(idx) else {
@@ -292,6 +347,7 @@ pub enum NibViewKind {
 pub struct NibViewSpec {
     pub kind: NibViewKind,
     pub class_name: String,
+    pub identifier: String,
     pub title: String,
     pub image_name: String,
     pub bordered: bool,
@@ -317,6 +373,8 @@ pub struct NibViewSpec {
     pub width: f64,
     pub height: f64,
     pub children: Vec<usize>,
+    /// Embedded view-based `NSTableView` / `NSOutlineView` reusable cell nibs (`identifier -> NIBArchive bytes`).
+    pub reusable_view_nibs: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -377,8 +435,26 @@ pub enum NibRole {
     Menu(NibMenuSpec),
     /// An archived `NSMenuItem`.
     MenuItem(NibMenuItemSpec),
-    /// An archived `NSView` / `NSTextField` / `NSButton` / `NSTextView` / `NSImageView`.
+    /// An archived `NSView` / `NSTextField` / `NSButton` / `NSTextView` / `NSImageView` / `NSTableCellView`.
     View(NibViewSpec),
+    /// An archived Cocoa Bindings controller (`NSObjectController`, `NSArrayController`, `NSTreeController`, `NSUserDefaultsController`).
+    Controller(NibControllerSpec),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NibControllerSpec {
+    pub class_name: String,
+    pub shared_defaults: bool,
+    pub editable: bool,
+    pub avoids_empty_selection: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NibBindingSpec {
+    pub source: usize,
+    pub destination: usize,
+    pub binding: String,
+    pub key_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -408,6 +484,10 @@ pub struct NibMainPlan {
     pub actions: Vec<NibAction>,
     /// Decoded `NSLayoutConstraint` entries attached to views in the nib.
     pub constraints: Vec<NibConstraintSpec>,
+    /// Decoded `NSNibBindingConnector` Cocoa Bindings entries, in archive order.
+    pub bindings: Vec<NibBindingSpec>,
+    /// Top-level nib object indices (objects whose `NSObjectsValues` parent is `NSRoot`).
+    pub top_level_objects: Vec<usize>,
     /// Index of the `_NSMainMenu` `NSMenu`, if present.
     pub main_menu: Option<usize>,
     /// Number of connections that were skipped (bindings, etc.).
@@ -553,6 +633,8 @@ impl NibArchive {
                 }
                 "NSView"
                 | "NSCustomView"
+                | "NSTableCellView"
+                | "NSTableRowView"
                 | "NSScrollView"
                 | "NSClipView"
                 | "NSBox"
@@ -592,6 +674,7 @@ impl NibArchive {
                     } else {
                         parse_ns_rect(&frame_str)
                     };
+                    let identifier = nib.string_field(idx, "NSIdentifier").unwrap_or_default();
                     let mut title = String::new();
                     let mut image_name = String::new();
                     let mut editable = false;
@@ -842,11 +925,32 @@ impl NibArchive {
                             }
                         }
                     }
+                    let mut reusable_view_nibs: Vec<(String, Vec<u8>)> = Vec::new();
+                    if let Some(dict_idx) = nib.obj_field(idx, "NSTableViewArchivedReusableViewsKey") {
+                        for (k_idx, v_idx) in nib.dict_pairs(dict_idx) {
+                            let Some(ident) = nib.string_at(k_idx).filter(|s| !s.is_empty()) else {
+                                continue;
+                            };
+                            let nib_bytes = if nib.class_of(v_idx) == "NSNib" {
+                                match nib.field(v_idx, "NSNibFileData") {
+                                    Some(NibValue::Data(d)) => Some(d.clone()),
+                                    Some(NibValue::Object(d_idx)) => nib.data_at(*d_idx),
+                                    _ => None,
+                                }
+                            } else {
+                                nib.data_at(v_idx)
+                            };
+                            if let Some(bytes) = nib_bytes.filter(|b| !b.is_empty()) {
+                                reusable_view_nibs.push((ident, bytes));
+                            }
+                        }
+                    }
                     plan.roles.push((
                         idx,
                         NibRole::View(NibViewSpec {
                             kind,
                             class_name,
+                            identifier,
                             title,
                             image_name,
                             bordered,
@@ -871,6 +975,7 @@ impl NibArchive {
                             width,
                             height,
                             children: children.clone(),
+                            reusable_view_nibs,
                         }),
                     ));
                     for ch in children {
@@ -919,15 +1024,59 @@ impl NibArchive {
                         classify_rec(nib, plan, visible_windows, sub, depth + 1);
                     }
                 }
+                "NSObjectController"
+                | "NSArrayController"
+                | "NSTreeController"
+                | "NSUserDefaultsController" => {
+                    let raw_cls = nib.class_of(idx);
+                    let class_name = nib
+                        .string_field(idx, "NSClassName")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| raw_cls.to_string());
+                    let shared_defaults = nib.bool_field(idx, "NSSharedInstance").unwrap_or(
+                        raw_cls == "NSUserDefaultsController",
+                    );
+                    let editable = nib.bool_field(idx, "NSEditable").unwrap_or(true);
+                    let avoids_empty_selection =
+                        nib.bool_field(idx, "NSAvoidsEmptySelection").unwrap_or(true);
+                    plan.roles.push((
+                        idx,
+                        NibRole::Controller(NibControllerSpec {
+                            class_name,
+                            shared_defaults,
+                            editable,
+                            avoids_empty_selection,
+                        }),
+                    ));
+                }
                 _ => {}
             }
         }
 
         // Top-level objects come from the NSObjectsKeys/NSObjectsValues parallel arrays.
-        if let Some(keys) = self.obj_field(od, "NSObjectsKeys") {
-            for idx in self.array_elements(keys) {
-                classify_rec(self, &mut plan, &visible_windows, idx, 0);
+        let obj_keys = self
+            .obj_field(od, "NSObjectsKeys")
+            .map(|k| self.array_elements(k))
+            .unwrap_or_default();
+        let obj_vals = self
+            .obj_field(od, "NSObjectsValues")
+            .map(|v| self.array_elements(v))
+            .unwrap_or_default();
+        if !obj_keys.is_empty() && obj_keys.len() == obj_vals.len() {
+            for (&k, &p) in obj_keys.iter().zip(obj_vals.iter()) {
+                if Some(p) == plan.owner && Some(k) != plan.owner && !plan.top_level_objects.contains(&k) {
+                    plan.top_level_objects.push(k);
+                }
             }
+        } else {
+            for &k in &obj_keys {
+                if Some(k) != plan.owner && !plan.top_level_objects.contains(&k) {
+                    plan.top_level_objects.push(k);
+                }
+            }
+        }
+        for idx in obj_keys {
+            classify_rec(self, &mut plan, &visible_windows, idx, 0);
         }
         // Also discover any top-level NSMenu (`_NSMainMenu`) or NSWindowTemplate in the archive.
         for idx in 0..self.objects.len() {
@@ -972,6 +1121,24 @@ impl NibArchive {
                         source: src,
                         target: dst,
                         selector: sel,
+                    });
+                } else if class == "NSNibBindingConnector" {
+                    let (Some(src), Some(dst), Some(binding), Some(key_path)) = (
+                        self.obj_field(c, "NSSource"),
+                        self.obj_field(c, "NSDestination"),
+                        self.string_field(c, "NSBinding"),
+                        self.string_field(c, "NSKeyPath"),
+                    ) else {
+                        plan.skipped_connections += 1;
+                        continue;
+                    };
+                    classify_rec(self, &mut plan, &visible_windows, src, 0);
+                    classify_rec(self, &mut plan, &visible_windows, dst, 0);
+                    plan.bindings.push(NibBindingSpec {
+                        source: src,
+                        destination: dst,
+                        binding,
+                        key_path,
                     });
                 } else {
                     plan.skipped_connections += 1;
@@ -1288,5 +1455,111 @@ pub(crate) mod tests {
         assert_eq!(c.second_item, Some(4));
         assert_eq!(c.second_attr, 3);
         assert!((c.constant - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decodes_controllers_and_binding_connectors() {
+        use NibValue::Object as O;
+        let data = build_archive(&[
+            /* 0 */ ("NSIBObjectData", vec![
+                ("NSRoot", O(1)),
+                ("NSObjectsKeys", O(2)),
+                ("NSObjectsValues", O(3)),
+                ("NSConnections", O(4)),
+            ]),
+            /* 1 */ ("NSCustomObject", vec![("NSClassName", O(5))]),
+            /* 2 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(6)), ("UINibEncoderEmptyKey", O(7))]),
+            /* 3 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(1)), ("UINibEncoderEmptyKey", O(1))]),
+            /* 4 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(8))]),
+            /* 5 */ ("NSString", vec![("NS.bytes", s("FileOwner"))]),
+            /* 6 */ ("NSObjectController", vec![
+                ("NSEditable", NibValue::Bool(true)),
+                ("NSAvoidsEmptySelection", NibValue::Bool(false)),
+            ]),
+            /* 7 */ ("NSTextField", vec![
+                ("NSFrame", O(9)),
+                ("NSIdentifier", O(10)),
+            ]),
+            /* 8 */ ("NSNibBindingConnector", vec![
+                ("NSSource", O(7)),
+                ("NSDestination", O(6)),
+                ("NSBinding", O(11)),
+                ("NSKeyPath", O(12)),
+                ("NSNibBindingConnectorVersion", NibValue::Int(2)),
+            ]),
+            /* 9  */ ("NSString", vec![("NS.bytes", s("{{10, 20}, {120, 22}}"))]),
+            /* 10 */ ("NSString", vec![("NS.bytes", s("cueNameField"))]),
+            /* 11 */ ("NSString", vec![("NS.bytes", s("value"))]),
+            /* 12 */ ("NSString", vec![("NS.bytes", s("selection.qName"))]),
+        ]);
+        let nib = NibArchive::parse(&data).unwrap();
+        let plan = nib.main_plan();
+        assert_eq!(plan.top_level_objects, vec![6, 7]);
+        assert_eq!(
+            plan.role_of(6),
+            Some(&NibRole::Controller(NibControllerSpec {
+                class_name: "NSObjectController".to_string(),
+                shared_defaults: false,
+                editable: true,
+                avoids_empty_selection: false,
+            }))
+        );
+        match plan.role_of(7) {
+            Some(NibRole::View(v)) => assert_eq!(v.identifier, "cueNameField"),
+            other => panic!("expected view role, got {other:?}"),
+        }
+        assert_eq!(plan.bindings.len(), 1);
+        assert_eq!(
+            plan.bindings[0],
+            NibBindingSpec {
+                source: 7,
+                destination: 6,
+                binding: "value".to_string(),
+                key_path: "selection.qName".to_string(),
+            }
+        );
+        assert_eq!(plan.skipped_connections, 0);
+    }
+
+    #[test]
+    fn decodes_reusable_table_cell_nibs() {
+        use NibValue::Object as O;
+        let embedded_cell_nib = build_archive(&[
+            /* 0 */ ("NSIBObjectData", vec![("NSRoot", O(1)), ("NSObjectsKeys", O(2))]),
+            /* 1 */ ("NSCustomObject", vec![("NSClassName", O(3))]),
+            /* 2 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(4))]),
+            /* 3 */ ("NSString", vec![("NS.bytes", s("NSObject"))]),
+            /* 4 */ ("NSTableCellView", vec![("NSIdentifier", O(5)), ("NSFrameSize", O(6))]),
+            /* 5 */ ("NSString", vec![("NS.bytes", s("NameCell"))]),
+            /* 6 */ ("NSString", vec![("NS.bytes", s("{200, 24}"))]),
+        ]);
+        let outer = build_archive(&[
+            /* 0 */ ("NSIBObjectData", vec![("NSRoot", O(1)), ("NSObjectsKeys", O(2))]),
+            /* 1 */ ("NSCustomObject", vec![("NSClassName", O(3))]),
+            /* 2 */ ("NSArray", vec![("UINibEncoderEmptyKey", O(4))]),
+            /* 3 */ ("NSString", vec![("NS.bytes", s("Owner"))]),
+            /* 4 */ ("NSOutlineView", vec![
+                ("NSFrameSize", O(5)),
+                ("NSTableViewArchivedReusableViewsKey", O(6)),
+            ]),
+            /* 5 */ ("NSString", vec![("NS.bytes", s("{600, 400}"))]),
+            /* 6 */ ("NSMutableDictionary", vec![
+                ("UINibEncoderEmptyKey", O(7)),
+                ("UINibEncoderEmptyKey", O(8)),
+            ]),
+            /* 7 */ ("NSString", vec![("NS.bytes", s("NameCell"))]),
+            /* 8 */ ("NSNib", vec![("NSNibFileData", O(9))]),
+            /* 9 */ ("NSData", vec![("NS.bytes", NibValue::Data(embedded_cell_nib.clone()))]),
+        ]);
+        let nib = NibArchive::parse(&outer).unwrap();
+        let plan = nib.main_plan();
+        match plan.role_of(4) {
+            Some(NibRole::View(v)) => {
+                assert_eq!(v.reusable_view_nibs.len(), 1);
+                assert_eq!(v.reusable_view_nibs[0].0, "NameCell");
+                assert_eq!(v.reusable_view_nibs[0].1, embedded_cell_nib);
+            }
+            other => panic!("expected view role, got {other:?}"),
+        }
     }
 }

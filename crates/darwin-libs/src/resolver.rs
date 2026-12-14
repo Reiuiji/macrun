@@ -757,6 +757,9 @@ impl LibSystemResolver {
             read_cf_url_path: cf::read_cf_url_path,
         });
         darwin_gui::coretext::init_ct_keys();
+        darwin_gui::iokit::set_guest_thread_init_hook(|| {
+            crate::init_thread_tsd();
+        });
         darwin_gui::coregraphics::set_cf_dict_int_lookup(|dict, key| {
             let val = cf::cf_dictionary_get_value(dict, key);
             if val.is_null() {
@@ -1002,5 +1005,13 @@ mod resolver_audit {
             ),
             1
         );
+
+        // Pure lazy-materialized SDK class chain: NSPathCell -> NSActionCell -> NSCell -> NSObject
+        let path_cell_cls = resolver
+            .resolve(None, "_OBJC_CLASS_$_NSPathCell")
+            .expect("lazy NSPathCell class");
+        let path_cell = objc::objc_alloc(path_cell_cls as *mut c_void);
+        let action_cell_cls = objc::objc_look_up_class(c"NSActionCell".as_ptr());
+        assert_eq!(objc::objc_opt_is_kind_of_class(path_cell, action_cell_cls), 1);
     }
 }

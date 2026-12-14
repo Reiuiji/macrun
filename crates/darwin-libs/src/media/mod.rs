@@ -573,12 +573,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         cm_sample_buffer_get_sample_attachments_array
     );
 
-    // CoreVideo
-    reg!(
-        "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod",
-        cv_display_link_get_nominal_refresh_period
-    );
-    reg!("_CVDisplayLinkRetain", cv_display_link_retain);
+    // CoreVideo (CVDisplayLink symbols are registered in darwin_gui::iokit)
     reg!("_CVPixelBufferGetTypeID", cv_pixel_buffer_get_type_id);
     reg!("_CVPixelBufferCreate", cv_pixel_buffer_create);
     reg!(

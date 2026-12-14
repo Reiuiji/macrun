@@ -1,3 +1,4 @@
+mod bindings_controllers;
 mod collections;
 mod controls_tables;
 mod documents_panels;
@@ -30,6 +31,7 @@ pub(super) struct MsgArgs {
 type DomainDispatcher = fn(&MsgArgs, &mut bool) -> *mut c_void;
 
 const DOMAIN_MODULES: &[(&str, &[&str], DomainDispatcher)] = &[
+    ("bindings_controllers", bindings_controllers::SELECTORS, bindings_controllers::dispatch),
     ("collections", collections::SELECTORS, collections::dispatch),
     ("kvo_archiver", kvo_archiver::SELECTORS, kvo_archiver::dispatch),
     ("strings_values", strings_values::SELECTORS, strings_values::dispatch),
@@ -55,6 +57,11 @@ static SELECTOR_TABLE: LazyLock<HashMap<&'static str, DomainDispatcher>> = LazyL
     }
     map
 });
+
+#[inline]
+pub(in crate::objc) fn has_builtin_selector(sname: &str) -> bool {
+    SELECTOR_TABLE.contains_key(sname)
+}
 
 pub extern "C" fn objc_msg_send_builtin(
     self_obj: *mut c_void,
@@ -123,6 +130,7 @@ mod dispatch_audit {
     use super::*;
 
     const DISPATCH_SOURCES: &[(&str, &[&str], &str)] = &[
+        ("bindings_controllers", bindings_controllers::SELECTORS, include_str!("bindings_controllers.rs")),
         ("collections", collections::SELECTORS, include_str!("collections.rs")),
         ("kvo_archiver", kvo_archiver::SELECTORS, include_str!("kvo_archiver.rs")),
         ("strings_values", strings_values::SELECTORS, include_str!("strings_values.rs")),

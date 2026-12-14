@@ -12,18 +12,6 @@ pub struct CVTime {
     pub flags: i32,
 }
 
-pub extern "C" fn cv_display_link_get_nominal_refresh_period(_dl: *const c_void) -> CVTime {
-    CVTime {
-        time_value: 1000,
-        time_scale: 60000,
-        flags: 0,
-    }
-}
-
-pub extern "C" fn cv_display_link_retain(dl: *mut c_void) -> *mut c_void {
-    dl
-}
-
 #[derive(Clone)]
 pub(super) struct PlaneInfo {
     pub(super) width: usize,

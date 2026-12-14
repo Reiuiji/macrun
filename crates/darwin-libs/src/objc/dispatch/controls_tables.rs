@@ -220,11 +220,19 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                         && meta.title.is_empty()
                         && !val.is_empty()
                     {
-                        meta.title = val;
+                        meta.title = val.clone();
                     }
                 } else if !val.is_empty() || sname_cur == "setStringValue:" {
-                    meta.title = val;
+                    meta.title = val.clone();
                 }
+            }
+            if sname_cur == "setStringValue:" || sname_cur == "setObjectValue:" {
+                let bound_val = if a1.is_null() {
+                    cf::create_cf_string_from_str(&val)
+                } else {
+                    a1
+                };
+                propagate_reverse_binding(target_key as *mut c_void, "value", bound_val);
             }
             if let Some(win) = VIEW_TO_WINDOW.lock().get(&target_key).copied()
             {
@@ -342,6 +350,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
                     m.title = t;
                 }
+                let idx_i64 = idx as i64;
+                let idx_num =
+                    cf::cf_number_create(core::ptr::null(), 4, (&raw const idx_i64) as *const c_void);
+                propagate_reverse_binding(self_obj, "selectedIndex", idx_num);
             }
             core::ptr::null_mut()
         }
@@ -381,6 +393,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
                     m.title = want;
                 }
+                propagate_reverse_binding(self_obj, "selectedValue", a1);
             }
             core::ptr::null_mut()
         }
@@ -393,6 +406,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if let Some(m) = NIB_VIEW_META.lock().get_mut(&(self_obj as usize)) {
                     m.title = t;
                 }
+                let want_i64 = want as i64;
+                let tag_num =
+                    cf::cf_number_create(core::ptr::null(), 4, (&raw const want_i64) as *const c_void);
+                propagate_reverse_binding(self_obj, "selectedTag", tag_num);
             }
             core::ptr::null_mut()
         }
@@ -578,8 +595,45 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
-        "levelForItem:" | "levelForRow:" => 0usize as *mut c_void,
-        "parentForItem:" => core::ptr::null_mut(),
+        "levelForItem:" => {
+            if a1.is_null() {
+                return (-1isize as usize) as *mut c_void;
+            }
+            let lvl = OUTLINE_ITEM_LEVELS
+                .lock()
+                .get(&(self_obj as usize, a1 as usize))
+                .copied()
+                .unwrap_or(0);
+            (lvl as usize) as *mut c_void
+        }
+        "levelForRow:" => {
+            let tv = self_obj as usize;
+            let row = a1 as usize;
+            let item = OUTLINE_ROW_ITEMS
+                .lock()
+                .get(&tv)
+                .and_then(|v| v.get(row).copied())
+                .unwrap_or(0);
+            if item == 0 {
+                return (-1isize as usize) as *mut c_void;
+            }
+            let lvl = OUTLINE_ITEM_LEVELS
+                .lock()
+                .get(&(tv, item))
+                .copied()
+                .unwrap_or(0);
+            (lvl as usize) as *mut c_void
+        }
+        "parentForItem:" => {
+            if a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            OUTLINE_ITEM_PARENTS
+                .lock()
+                .get(&(self_obj as usize, a1 as usize))
+                .copied()
+                .unwrap_or(0) as *mut c_void
+        }
         "childIndexForItem:" => {
             let item = a1 as usize;
             let idx = OUTLINE_ROW_ITEMS.lock().get(&(self_obj as usize))
@@ -661,8 +715,142 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .unwrap_or(-1);
             idx as *mut c_void
         }
-        "rowViewAtRow:makeIfNecessary:" | "viewAtColumn:row:makeIfNecessary:" => {
-            objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void)
+        "rowViewAtRow:makeIfNecessary:" => {
+            let tv = self_obj as usize;
+            let row = a1 as usize;
+            let make = (a2 & 0xff) != 0;
+            if let Some(&cached) = TABLE_CACHED_ROW_VIEWS.lock().get(&(tv, row)) {
+                return cached as *mut c_void;
+            }
+            if !make {
+                return core::ptr::null_mut();
+            }
+            let del = WINDOW_DELEGATES
+                .lock()
+                .get(&tv)
+                .copied()
+                .or_else(|| TABLE_DATASOURCES.lock().get(&tv).copied())
+                .unwrap_or(0);
+            let mut rv: *mut c_void = core::ptr::null_mut();
+            if del != 0 {
+                if let Some(item) = OUTLINE_ROW_ITEMS
+                    .lock()
+                    .get(&tv)
+                    .and_then(|v| v.get(row).copied())
+                    .filter(|&i| i != 0)
+                {
+                    let osel = sel_register_name(c"outlineView:rowViewForItem:".as_ptr());
+                    let oimp = resolve_macho_imp(del as *mut c_void, osel);
+                    if oimp != 0 {
+                        let f: extern "C" fn(
+                            *mut c_void,
+                            *const c_char,
+                            *mut c_void,
+                            *mut c_void,
+                        ) -> *mut c_void = unsafe { core::mem::transmute(oimp) };
+                        rv = f(del as *mut c_void, osel, self_obj, item as *mut c_void);
+                    }
+                }
+                if rv.is_null() {
+                    let tsel = sel_register_name(c"tableView:rowViewForRow:".as_ptr());
+                    let timp = resolve_macho_imp(del as *mut c_void, tsel);
+                    if timp != 0 {
+                        let f: extern "C" fn(
+                            *mut c_void,
+                            *const c_char,
+                            *mut c_void,
+                            isize,
+                        ) -> *mut c_void = unsafe { core::mem::transmute(timp) };
+                        rv = f(del as *mut c_void, tsel, self_obj, row as isize);
+                    }
+                }
+            }
+            if rv.is_null() {
+                rv = objc_alloc(
+                    (&raw const crate::objc_extra::OBJC_CLASS_NSTABLEROWVIEW) as *mut c_void,
+                );
+            }
+            if !rv.is_null() {
+                TABLE_CACHED_ROW_VIEWS.lock().insert((tv, row), rv as usize);
+                VIEW_TABLE_ROW.lock().insert(rv as usize, row as isize);
+            }
+            rv
+        }
+        "viewAtColumn:row:makeIfNecessary:" => {
+            let tv = self_obj as usize;
+            let col = a1 as usize;
+            let row = a2;
+            let make = (a3 & 0xff) != 0;
+            if let Some(&cached) = TABLE_CACHED_CELL_VIEWS.lock().get(&(tv, col, row)) {
+                return cached as *mut c_void;
+            }
+            if !make {
+                return core::ptr::null_mut();
+            }
+            let col_ptr = TABLE_COLUMN_OBJS
+                .lock()
+                .get(&tv)
+                .and_then(|v| v.get(col).map(|(p, _, _, _)| *p))
+                .unwrap_or(0) as *mut c_void;
+            let del = WINDOW_DELEGATES
+                .lock()
+                .get(&tv)
+                .copied()
+                .or_else(|| TABLE_DATASOURCES.lock().get(&tv).copied())
+                .unwrap_or(0);
+            let mut cv: *mut c_void = core::ptr::null_mut();
+            if del != 0 {
+                if let Some(item) = OUTLINE_ROW_ITEMS
+                    .lock()
+                    .get(&tv)
+                    .and_then(|v| v.get(row).copied())
+                    .filter(|&i| i != 0)
+                {
+                    let osel =
+                        sel_register_name(c"outlineView:viewForTableColumn:item:".as_ptr());
+                    let oimp = resolve_macho_imp(del as *mut c_void, osel);
+                    if oimp != 0 {
+                        let f: extern "C" fn(
+                            *mut c_void,
+                            *const c_char,
+                            *mut c_void,
+                            *mut c_void,
+                            *mut c_void,
+                        ) -> *mut c_void = unsafe { core::mem::transmute(oimp) };
+                        cv = f(
+                            del as *mut c_void,
+                            osel,
+                            self_obj,
+                            col_ptr,
+                            item as *mut c_void,
+                        );
+                    }
+                }
+                if cv.is_null() {
+                    let tsel = sel_register_name(c"tableView:viewForTableColumn:row:".as_ptr());
+                    let timp = resolve_macho_imp(del as *mut c_void, tsel);
+                    if timp != 0 {
+                        let f: extern "C" fn(
+                            *mut c_void,
+                            *const c_char,
+                            *mut c_void,
+                            *mut c_void,
+                            isize,
+                        ) -> *mut c_void = unsafe { core::mem::transmute(timp) };
+                        cv = f(del as *mut c_void, tsel, self_obj, col_ptr, row as isize);
+                    }
+                }
+            }
+            if cv.is_null() {
+                cv = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+            }
+            if !cv.is_null() {
+                TABLE_CACHED_CELL_VIEWS
+                    .lock()
+                    .insert((tv, col, row), cv as usize);
+                VIEW_TABLE_ROW.lock().insert(cv as usize, row as isize);
+            }
+            cv
         }
         "beginUpdates" => core::ptr::null_mut(),
         "endUpdates"
@@ -696,6 +884,63 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "font" => (&raw const OBJC_CLASS_NSFONT) as *mut c_void,
         "makeViewWithIdentifier:owner:" => {
             let id = cf::read_cf_string(a1).unwrap_or_default();
+            if !id.is_empty() {
+                let nib_bytes = TABLE_REGISTERED_NIBS
+                    .lock()
+                    .get(&(self_obj as usize, id.clone()))
+                    .cloned();
+                if let Some(bytes) = nib_bytes {
+                    let (_, top_objs) =
+                        instantiate_nib_archive_bytes(&bytes, a2 as *mut c_void, false);
+                    let picked = top_objs
+                        .iter()
+                        .copied()
+                        .find(|&p| {
+                            VIEW_IDENTIFIERS
+                                .lock()
+                                .get(&(p as usize))
+                                .is_some_and(|vid| vid == &id)
+                        })
+                        .or_else(|| {
+                            top_objs.iter().copied().find(|&p| {
+                                NIB_VIEW_META.with(|m| m.contains_key(&(p as usize)))
+                                    || objc_opt_is_kind_of_class(
+                                        p as *const c_void,
+                                        (&raw const OBJC_CLASS_NSVIEW) as *const c_void,
+                                    ) != 0
+                            })
+                        })
+                        .or_else(|| top_objs.first().copied());
+                    if let Some(cell) = picked {
+                        let caddr = cell as usize;
+                        VIEW_IDENTIFIERS
+                            .lock()
+                            .entry(caddr)
+                            .or_insert_with(|| id.clone());
+                        if !CELL_TEXT_FIELDS.with(|m| m.contains_key(&caddr)) {
+                            let subs = VIEW_SUBVIEWS
+                                .lock()
+                                .get(&caddr)
+                                .cloned()
+                                .unwrap_or_default();
+                            for sub in subs {
+                                let is_tf = NIB_VIEW_META.lock().get(&sub).is_some_and(|m| {
+                                    matches!(
+                                        m.kind,
+                                        crate::nib::NibViewKind::Label
+                                            | crate::nib::NibViewKind::TextField
+                                    )
+                                });
+                                if is_tf {
+                                    CELL_TEXT_FIELDS.lock().insert(caddr, sub);
+                                    break;
+                                }
+                            }
+                        }
+                        return cell;
+                    }
+                }
+            }
             let mapped_cls_name = if id == "AuditionOutputCellView" {
                 "AuditionCellView"
             } else {
@@ -808,6 +1053,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "reloadData" => {
             let tv = self_obj as usize;
+            TABLE_CACHED_ROW_VIEWS
+                .lock()
+                .retain(|&(t, _), _| t != tv);
+            TABLE_CACHED_CELL_VIEWS
+                .lock()
+                .retain(|&(t, _, _), _| t != tv);
             let _ = reload_outline_view_rows(tv);
             let ds = TABLE_DATASOURCES.lock().get(&tv).copied()
                 .unwrap_or(0);

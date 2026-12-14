@@ -543,65 +543,162 @@ pub(in crate::objc) fn reload_outline_view_rows(tv: usize) -> bool {
     if std::env::var_os("MACRUN_TRACE_OUTLINE").is_some() {
         let tcls = macho_class_name(unsafe { *(tv as *const *const ObjcClass) } as usize).unwrap_or("?");
         let dcls = macho_class_name(unsafe { *(ds as *const *const ObjcClass) } as usize).unwrap_or("?");
-        eprintln!("[macrun-outline] reload tv=0x{tv:x}({tcls}) ds=0x{ds:x}({dcls}) count={count}");
+        eprintln!("[macrun-outline] reload tv=0x{tv:x}({tcls}) ds=0x{ds:x}({dcls}) root_count={count}");
     }
     let child_sel = sel_register_name(c"outlineView:child:ofItem:".as_ptr());
     let child_imp = resolve_macho_imp(ds as *mut c_void, child_sel);
+    OUTLINE_ITEM_LEVELS.lock().retain(|&(t, _), _| t != tv);
+    OUTLINE_ITEM_PARENTS.lock().retain(|&(t, _), _| t != tv);
+    let expanded_set = OUTLINE_EXPANDED_ITEMS
+        .lock()
+        .get(&tv)
+        .cloned()
+        .unwrap_or_default();
     let mut items = Vec::with_capacity(count);
     let mut rows = Vec::with_capacity(count);
     if child_imp != 0 {
         let cf_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, isize, *mut c_void) -> *mut c_void =
             unsafe { core::mem::transmute(child_imp) };
-        for i in 0..count {
-            let item = cf_fn(ds as *mut c_void, child_sel, tv as *mut c_void, i as isize, core::ptr::null_mut()) as usize;
-            items.push(item);
-            let qnum = read_guest_string_prop(item, c"qNumber");
-            let qtype = {
-                let t = read_guest_string_prop(item, c"type");
-                if !t.is_empty() { t } else { read_guest_string_prop(item, c"qType") }
-            };
-            let qname = {
-                let n1 = read_guest_string_prop(item, c"displayName");
-                if !n1.is_empty() {
-                    n1
-                } else {
-                    let n2 = read_guest_string_prop(item, c"listName");
-                    if !n2.is_empty() {
-                        n2
+        let mut visited = HashSet::new();
+        #[allow(clippy::too_many_arguments)]
+        fn walk_outline_children(
+            tv: usize,
+            ds: usize,
+            num_sel: *const c_char,
+            nf: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> isize,
+            child_sel: *const c_char,
+            cf_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, isize, *mut c_void) -> *mut c_void,
+            parent_item: usize,
+            level: isize,
+            expanded_set: &HashSet<usize>,
+            visited: &mut HashSet<usize>,
+            items: &mut Vec<usize>,
+            rows: &mut Vec<OutlineRowDisplay>,
+        ) {
+            if level > 16 || items.len() >= 512 {
+                return;
+            }
+            let n = nf(
+                ds as *mut c_void,
+                num_sel,
+                tv as *mut c_void,
+                parent_item as *mut c_void,
+            )
+            .clamp(0, 256) as usize;
+            for i in 0..n {
+                if items.len() >= 512 {
+                    break;
+                }
+                let item = cf_fn(
+                    ds as *mut c_void,
+                    child_sel,
+                    tv as *mut c_void,
+                    i as isize,
+                    parent_item as *mut c_void,
+                ) as usize;
+                if item == 0 || !visited.insert(item) {
+                    continue;
+                }
+                items.push(item);
+                OUTLINE_ITEM_LEVELS.lock().insert((tv, item), level);
+                if parent_item != 0 {
+                    OUTLINE_ITEM_PARENTS.lock().insert((tv, item), parent_item);
+                }
+                let qnum = read_guest_string_prop(item, c"qNumber");
+                let qtype = {
+                    let t = read_guest_string_prop(item, c"type");
+                    if !t.is_empty() {
+                        t
                     } else {
-                        let n3 = read_guest_string_prop(item, c"name");
-                        if !n3.is_empty() {
-                            n3
+                        read_guest_string_prop(item, c"qType")
+                    }
+                };
+                let mut qname = {
+                    let n1 = read_guest_string_prop(item, c"displayName");
+                    if !n1.is_empty() {
+                        n1
+                    } else {
+                        let n2 = read_guest_string_prop(item, c"listName");
+                        if !n2.is_empty() {
+                            n2
                         } else {
-                            let n4 = read_guest_string_prop(item, c"title");
-                            if !n4.is_empty() { n4 } else { qtype.clone() }
+                            let n3 = read_guest_string_prop(item, c"name");
+                            if !n3.is_empty() {
+                                n3
+                            } else {
+                                let n4 = read_guest_string_prop(item, c"title");
+                                if !n4.is_empty() {
+                                    n4
+                                } else {
+                                    qtype.clone()
+                                }
+                            }
                         }
                     }
+                };
+                if level > 0 && !qname.is_empty() {
+                    let indent = "  ".repeat(level as usize);
+                    qname = format!("{indent}{qname}");
                 }
-            };
-            let pre_w = read_guest_f64_prop(item, c"preWait");
-            let dur = read_guest_f64_prop(item, c"duration");
-            let post_w = read_guest_f64_prop(item, c"postWait");
-            rows.push(OutlineRowDisplay {
-                number: if qnum.is_empty() { format!("{}", i + 1) } else { qnum },
-                name: qname,
-                target: String::new(),
-                pre_wait: format_cue_time(pre_w),
-                duration: format_cue_time(dur),
-                post_wait: format_cue_time(post_w),
-                is_group: qtype.eq_ignore_ascii_case("Group"),
-                q_type: qtype,
-                notes: String::new(),
-                continue_mode: 0,
-                armed: true,
-                flagged: false,
-                auto_load: false,
-                has_file_targets: false,
-            });
+                let pre_w = read_guest_f64_prop(item, c"preWait");
+                let dur = read_guest_f64_prop(item, c"duration");
+                let post_w = read_guest_f64_prop(item, c"postWait");
+                rows.push(OutlineRowDisplay {
+                    number: if qnum.is_empty() {
+                        format!("{}", items.len())
+                    } else {
+                        qnum
+                    },
+                    name: qname,
+                    target: String::new(),
+                    pre_wait: format_cue_time(pre_w),
+                    duration: format_cue_time(dur),
+                    post_wait: format_cue_time(post_w),
+                    is_group: qtype.eq_ignore_ascii_case("Group"),
+                    q_type: qtype,
+                    notes: String::new(),
+                    continue_mode: 0,
+                    armed: true,
+                    flagged: false,
+                    auto_load: false,
+                    has_file_targets: false,
+                });
+                if expanded_set.contains(&item) {
+                    walk_outline_children(
+                        tv,
+                        ds,
+                        num_sel,
+                        nf,
+                        child_sel,
+                        cf_fn,
+                        item,
+                        level + 1,
+                        expanded_set,
+                        visited,
+                        items,
+                        rows,
+                    );
+                }
+            }
         }
+        walk_outline_children(
+            tv,
+            ds,
+            num_sel,
+            nf,
+            child_sel,
+            cf_fn,
+            0,
+            0,
+            &expanded_set,
+            &mut visited,
+            &mut items,
+            &mut rows,
+        );
     }
+    let total_rows = items.len();
     TABLE_ROW_COUNT.lock()
-        .insert(tv, count);
+        .insert(tv, total_rows);
     OUTLINE_ROW_ITEMS.lock()
         .insert(tv, items.clone());
     let has_cue_props = rows.iter().any(|r| !r.q_type.is_empty());

@@ -392,6 +392,12 @@ pub(in crate::objc) fn kvc_value_for_key(self_obj: *mut c_void, key_obj: *mut c_
     if self_obj.is_null() {
         return core::ptr::null_mut();
     }
+    if let Some(v) = selection_proxy_value_for_key(self_obj as usize, key_obj) {
+        return v;
+    }
+    if let Some(v) = values_proxy_value_for_key(self_obj as usize, key_obj) {
+        return v;
+    }
     if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
         return cf::cf_preferences_copy_app_value(key_obj, core::ptr::null());
     }
@@ -473,6 +479,54 @@ pub(in crate::objc) fn kvc_value_for_key(self_obj: *mut c_void, key_obj: *mut c_
                     return f(self_obj, gsel);
                 }
             }
+        }
+        if crate::objc::dispatch::has_builtin_selector(&cand) {
+            let gsel = sel_register_name(cs.as_ptr());
+            let raw = msg_send1(self_obj, gsel, core::ptr::null_mut());
+            return match cand.as_str() {
+                "isHidden"
+                | "isEnabled"
+                | "isEditable"
+                | "canAdd"
+                | "canRemove"
+                | "canInsert"
+                | "avoidsEmptySelection"
+                | "selectsInsertedObjects"
+                | "preservesSelection" => {
+                    let b = (raw as usize & 0xff) != 0;
+                    (if b {
+                        cf::K_CF_BOOLEAN_TRUE.0
+                    } else {
+                        cf::K_CF_BOOLEAN_FALSE.0
+                    }) as *mut c_void
+                }
+                "state"
+                | "tag"
+                | "selectedRow"
+                | "selectionIndex"
+                | "selectedSegment"
+                | "indexOfSelectedItem" => {
+                    let n = raw as isize as i64;
+                    cf::cf_number_create(core::ptr::null(), 4, (&raw const n) as *const c_void)
+                }
+                _ => raw,
+            };
+        }
+    }
+    if !is_objc_class(self_obj) {
+        let cls = unsafe { *(self_obj as *const *const c_void) };
+        let raw_k = key.strip_prefix('_').unwrap_or(&key);
+        let underscored = format!("_{raw_k}");
+        if let Some(off) = find_ivar_offset(cls, &[raw_k, underscored.as_str()]) {
+            if off >= core::mem::size_of::<usize>() && off < macho_instance_size(cls) {
+                return unsafe { *((self_obj as usize + off) as *const *mut c_void) };
+            }
+        }
+        if let Some(&stored) = KVC_EXTRA_PROPS
+            .lock()
+            .get(&(self_obj as usize, raw_k.to_string()))
+        {
+            return stored as *mut c_void;
         }
     }
     core::ptr::null_mut()

@@ -55,17 +55,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "didChangeValueForKey:" => {
             if !self_obj.is_null() {
                 if let Some(kp) = cf::read_cf_string(a1) {
-                    let matching: Vec<KvoObserver> = KVO_OBSERVERS.lock().get(&(self_obj as usize))
-                        .map(|list| {
-                            list.iter()
-                                .filter(|o| o.key_path == kp)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !matching.is_empty() {
-                        dispatch_kvo_notify(self_obj, &kp, &matching);
-                    }
+                    notify_kvo_and_bindings(self_obj, &kp);
                 }
             }
             core::ptr::null_mut()
@@ -83,28 +73,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             cur
         }
         "setValue:forKey:" => {
-            if !self_obj.is_null() {
-                if let Some(k) = cf::read_cf_string(a2 as *mut c_void) {
-                    if cf::cf_get_type_id(self_obj) == cf::cf_dictionary_get_type_id() {
-                        if a1.is_null() {
-                            cf::cf_dictionary_remove_value(self_obj, a2 as *const c_void);
-                        } else {
-                            cf::cf_dictionary_set_value(self_obj, a2 as *const c_void, a1 as *const c_void);
-                        }
-                        return core::ptr::null_mut();
-                    }
-                    let mut chars = k.chars();
-                    if let Some(first) = chars.next() {
-                        let setter = format!("set{}{}:", first.to_uppercase(), chars.as_str());
-                        if let Ok(cs) = CString::new(setter) {
-                            let ssel = sel_register_name(cs.as_ptr());
-                            if resolve_macho_imp(self_obj, ssel) != 0 {
-                                let _ = msg_send1(self_obj, ssel, a1);
-                            }
-                        }
-                    }
-                }
-            }
+            kvc_set_value_for_key(self_obj, a1, a2 as *mut c_void);
             core::ptr::null_mut()
         }
         "setValue:forKeyPath:" => {
@@ -170,7 +139,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 let name_ptr = unsafe { *((a1 as usize + 8) as *const *const c_char) };
                 if is_valid_ptr(name_ptr as usize) {
                     let pname = unsafe { CStr::from_ptr(name_ptr) }.to_str().unwrap_or("");
-                    matches!(pname, "NSCoding" | "NSSecureCoding" | "NSCopying" | "NSMutableCopying" | "NSObject")
+                    matches!(
+                        pname,
+                        "NSCoding"
+                            | "NSSecureCoding"
+                            | "NSCopying"
+                            | "NSMutableCopying"
+                            | "NSObject"
+                            | "NSKeyValueBindingCreation"
+                            | "NSEditor"
+                            | "NSEditorRegistration"
+                            | "NSUserInterfaceItemIdentification"
+                    )
                 } else {
                     false
                 }
