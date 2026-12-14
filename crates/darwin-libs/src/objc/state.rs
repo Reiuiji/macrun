@@ -801,6 +801,7 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     ROW_VIEW_SELECTED.lock().remove(&ptr);
     ROW_VIEW_EMPHASIZED.lock().remove(&ptr);
     ROW_VIEW_GROUP_STYLE.lock().remove(&ptr);
+    CONTROL_NUMERIC_VALUES.lock().remove(&ptr);
 
     ASSOC_OBJECTS.lock().retain(|&(obj, _), _| obj != ptr);
     KVO_OBSERVERS.lock().remove(&ptr);
@@ -825,4 +826,6 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     MTL_DEVICE_NAMES.lock().remove(&ptr);
     BLOCK_OP_BLOCKS.lock().remove(&ptr);
     cleanup_bindings_for_object(ptr);
+    cleanup_doc_and_error(ptr);
+    cleanup_drawing_ext(ptr);
 }

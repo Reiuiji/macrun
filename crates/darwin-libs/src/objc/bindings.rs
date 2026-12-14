@@ -25,7 +25,12 @@ pub(in crate::objc) struct ObjectControllerState {
     pub(in crate::objc) selection_proxy: usize,
     pub(in crate::objc) values_proxy: usize,
     pub(in crate::objc) initial_values: usize,
+    pub(in crate::objc) filter_predicate: usize,
+    pub(in crate::objc) sort_descriptors: Vec<usize>,
 }
+
+pub(in crate::objc) static SORT_DESCRIPTORS: crate::StateMap<usize, (String, bool)> =
+    crate::StateMap::new();
 
 #[derive(Clone)]
 pub(in crate::objc) struct BindingEntry {
@@ -180,6 +185,8 @@ pub(in crate::objc) fn init_controller_instance(
         selection_proxy: sel_proxy,
         values_proxy: val_proxy,
         initial_values: 0,
+        filter_predicate: 0,
+        sort_descriptors: Vec::new(),
     };
     OBJECT_CONTROLLERS.lock().insert(ctrl_ptr, st.clone());
     st
@@ -191,6 +198,78 @@ pub(in crate::objc) fn ensure_controller_state(obj: *mut c_void) -> Option<Objec
     }
     let kind = infer_controller_kind(obj)?;
     Some(init_controller_instance(obj as usize, kind, true, true))
+}
+
+pub(in crate::objc) fn compare_objects_with_sort_descriptor(
+    obj_a: *mut c_void,
+    obj_b: *mut c_void,
+    sd_ptr: usize,
+) -> isize {
+    let Some((key, ascending)) = SORT_DESCRIPTORS.lock().get(&sd_ptr).cloned() else {
+        return 0;
+    };
+    let va = if key.is_empty() {
+        obj_a
+    } else {
+        kvc_value_for_key(obj_a, cf::create_cf_string_from_str(&key))
+    };
+    let vb = if key.is_empty() {
+        obj_b
+    } else {
+        kvc_value_for_key(obj_b, cf::create_cf_string_from_str(&key))
+    };
+    let ord = if let (Some(na), Some(nb)) = (read_ns_number_f64(va), read_ns_number_f64(vb)) {
+        if na < nb {
+            -1isize
+        } else if na > nb {
+            1
+        } else {
+            0
+        }
+    } else {
+        let sa = cf::read_cf_string(va).unwrap_or_default();
+        let sb = cf::read_cf_string(vb).unwrap_or_default();
+        match sa.cmp(&sb) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    };
+    if ascending { ord } else { -ord }
+}
+
+pub(in crate::objc) fn compute_arranged_items(st: &ObjectControllerState) -> Vec<usize> {
+    let mut out: Vec<usize> = if st.filter_predicate != 0 {
+        let eval_sel = sel_register_name(c"evaluateWithObject:".as_ptr());
+        st.items
+            .iter()
+            .copied()
+            .filter(|&item| {
+                (msg_send1(st.filter_predicate as *mut c_void, eval_sel, item as *mut c_void)
+                    as usize
+                    & 0xff)
+                    != 0
+            })
+            .collect()
+    } else {
+        st.items.clone()
+    };
+    if !st.sort_descriptors.is_empty() {
+        let sds = st.sort_descriptors.clone();
+        out.sort_by(|&a, &b| {
+            for &sd in &sds {
+                let cmp = compare_objects_with_sort_descriptor(a as *mut c_void, b as *mut c_void, sd);
+                if cmp < 0 {
+                    return std::cmp::Ordering::Less;
+                }
+                if cmp > 0 {
+                    return std::cmp::Ordering::Greater;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    out
 }
 
 pub(in crate::objc) fn shared_user_defaults_controller() -> *mut c_void {

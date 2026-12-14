@@ -91,6 +91,141 @@ pub extern "C" fn pasteboard_get_item_flavor_flags(
 }
 
 // ============================================================================
+// NSPasteboard / Host Wayland & X11 Clipboard Bridge
+// ============================================================================
+
+#[derive(Default)]
+struct ClipboardState {
+    change_count: isize,
+    entries: HashMap<String, Vec<u8>>,
+}
+
+static CLIPBOARD_STATE: LazyLock<Mutex<ClipboardState>> =
+    LazyLock::new(|| Mutex::new(ClipboardState::default()));
+
+fn normalize_pboard_type(ty: &str) -> String {
+    match ty {
+        "NSStringPboardType" | "public.utf8-plain-text" | "public.plain-text" | "UTF8_STRING" | "text/plain" => {
+            "public.utf8-plain-text".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn try_host_clipboard_write(text: &str) {
+    if cfg!(test) || std::env::var_os("MACRUN_NO_HOST_CLIPBOARD").is_some() {
+        return;
+    }
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let try_cmd = |prog: &str, args: &[&str]| -> bool {
+        if let Ok(mut child) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            true
+        } else {
+            false
+        }
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && try_cmd("wl-copy", &[]) {
+        return;
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if !try_cmd("xclip", &["-selection", "clipboard"]) {
+            let _ = try_cmd("xsel", &["--clipboard", "--input"]);
+        }
+    }
+}
+
+fn try_host_clipboard_read() -> Option<String> {
+    if cfg!(test) || std::env::var_os("MACRUN_NO_HOST_CLIPBOARD").is_some() {
+        return None;
+    }
+    use std::process::Command;
+    let try_cmd = |prog: &str, args: &[&str]| -> Option<String> {
+        let out = Command::new(prog).args(args).output().ok()?;
+        if out.status.success() {
+            String::from_utf8(out.stdout).ok()
+        } else {
+            None
+        }
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Some(s) = try_cmd("wl-paste", &["--no-newline"]) {
+            return Some(s);
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if let Some(s) = try_cmd("xclip", &["-selection", "clipboard", "-o"]) {
+            return Some(s);
+        }
+        if let Some(s) = try_cmd("xsel", &["--clipboard", "--output"]) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub fn clipboard_clear() -> isize {
+    let mut g = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.entries.clear();
+    g.change_count += 1;
+    g.change_count
+}
+
+pub fn clipboard_change_count() -> isize {
+    CLIPBOARD_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .change_count
+}
+
+pub fn clipboard_set_data(pboard_type: &str, data: &[u8]) -> bool {
+    let norm = normalize_pboard_type(pboard_type);
+    if norm == "public.utf8-plain-text" {
+        if let Ok(s) = std::str::from_utf8(data) {
+            try_host_clipboard_write(s);
+        }
+    }
+    let mut g = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.entries.insert(norm, data.to_vec());
+    if pboard_type != "public.utf8-plain-text" {
+        g.entries.insert(pboard_type.to_string(), data.to_vec());
+    }
+    g.change_count += 1;
+    true
+}
+
+pub fn clipboard_get_data(pboard_type: &str) -> Option<Vec<u8>> {
+    let norm = normalize_pboard_type(pboard_type);
+    {
+        let g = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = g.entries.get(&norm).or_else(|| g.entries.get(pboard_type)) {
+            return Some(v.clone());
+        }
+    }
+    if norm == "public.utf8-plain-text" {
+        if let Some(s) = try_host_clipboard_read() {
+            return Some(s.into_bytes());
+        }
+    }
+    None
+}
+
+pub fn clipboard_types() -> Vec<String> {
+    let g = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.entries.keys().cloned().collect()
+}
+
+// ============================================================================
 // IconServices (`IconRef` slab + `PlotIconRefInContext`)
 // ============================================================================
 

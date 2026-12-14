@@ -612,19 +612,62 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             obj
         }
+        "bezierPath" => {
+            let obj = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSBEZIERPATH) as *mut c_void);
+            if !obj.is_null() {
+                BEZIER_PATHS.lock().insert(obj as usize, BezierPathState::default());
+            }
+            obj
+        }
+        "closePath" => {
+            BEZIER_PATHS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .ops
+                .push(BezierOp::ClosePath);
+            core::ptr::null_mut()
+        }
+        "addClip" => {
+            let ctx = current_cg_context();
+            if !ctx.is_null() {
+                if replay_bezier_path_to_cg(self_obj as usize, ctx).is_some() {
+                    darwin_gui::coregraphics::cg_context_clip(ctx);
+                } else if let Some(info) = BEZIER_PATH_RECTS.lock().get(&(self_obj as usize)).copied() {
+                    darwin_gui::coregraphics::cg_context_clip_to_rect(ctx, info.rect);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "lockFocus" => {
+            ns_image_lock_focus(self_obj);
+            core::ptr::null_mut()
+        }
+        "unlockFocus" => {
+            ns_image_unlock_focus();
+            core::ptr::null_mut()
+        }
+        "TIFFRepresentation" => ns_image_tiff_representation(self_obj),
+        "imageWithSystemSymbolName:accessibilityDescription:" => ns_image_system_symbol(a1),
         "setLineWidth:" => {
-            if let Some(info) = BEZIER_PATH_RECTS.lock().get_mut(&(self_obj as usize))
-            {
-                if xmm0.is_finite() && xmm0 >= 0.0 {
+            if xmm0.is_finite() && xmm0 >= 0.0 {
+                if let Some(info) = BEZIER_PATH_RECTS.lock().get_mut(&(self_obj as usize)) {
                     info.line_width = xmm0;
                 }
+                BEZIER_PATHS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .line_width = xmm0;
             }
             core::ptr::null_mut()
         }
         "fill" => {
             let ctx = current_cg_context();
             if !ctx.is_null() {
-                if let Some(info) = BEZIER_PATH_RECTS.lock().get(&(self_obj as usize)).copied()
+                if replay_bezier_path_to_cg(self_obj as usize, ctx).is_some() {
+                    darwin_gui::coregraphics::cg_context_fill_path(ctx);
+                } else if let Some(info) = BEZIER_PATH_RECTS.lock().get(&(self_obj as usize)).copied()
                 {
                     if info.rx > 0.0 || info.ry > 0.0 {
                         let p = darwin_gui::coregraphics::cg_path_create_with_rounded_rect(
@@ -649,7 +692,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "stroke" => {
             let ctx = current_cg_context();
             if !ctx.is_null() {
-                if let Some(info) = BEZIER_PATH_RECTS.lock().get(&(self_obj as usize)).copied()
+                if let Some(lw) = replay_bezier_path_to_cg(self_obj as usize, ctx) {
+                    darwin_gui::coregraphics::cg_context_save_gstate(ctx);
+                    darwin_gui::coregraphics::cg_context_set_line_width(ctx, lw);
+                    darwin_gui::coregraphics::cg_context_stroke_path(ctx);
+                    darwin_gui::coregraphics::cg_context_restore_gstate(ctx);
+                } else if let Some(info) = BEZIER_PATH_RECTS.lock().get(&(self_obj as usize)).copied()
                 {
                     darwin_gui::coregraphics::cg_context_save_gstate(ctx);
                     darwin_gui::coregraphics::cg_context_set_line_width(ctx, info.line_width);
@@ -1196,6 +1244,13 @@ pub(super) const SELECTORS: &[&str] = &[
     "CGColor",
     "fillRect:",
     "strokeRect:",
+    "bezierPath",
+    "closePath",
+    "addClip",
+    "lockFocus",
+    "unlockFocus",
+    "TIFFRepresentation",
+    "imageWithSystemSymbolName:accessibilityDescription:",
     "bezierPathWithRect:",
     "bezierPathWithRoundedRect:xRadius:yRadius:",
     "setLineWidth:",

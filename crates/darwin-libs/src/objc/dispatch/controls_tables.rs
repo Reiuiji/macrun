@@ -95,6 +95,71 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         stack_rect,
     } = *args;
     match sname {
+        "setIntValue:" | "setIntegerValue:" => {
+            let v = if sname == "setIntValue:" {
+                (a1 as usize as i32) as f64
+            } else {
+                (a1 as isize) as f64
+            };
+            set_control_numeric_value(self_obj, v);
+            core::ptr::null_mut()
+        }
+        "buttonWithTitle:target:action:" | "checkboxWithTitle:target:action:" => {
+            let is_cb = sname == "checkboxWithTitle:target:action:";
+            let btn = objc_alloc((&raw const OBJC_CLASS_NSBUTTON) as *mut c_void);
+            if !btn.is_null() {
+                let title = cf::read_cf_string(a1).unwrap_or_default();
+                NIB_VIEW_META.lock().insert(
+                    btn as usize,
+                    NibViewMeta {
+                        kind: crate::nib::NibViewKind::Button,
+                        class_name: "NSButton".to_string(),
+                        title,
+                        image_name: if is_cb { "checkbox".to_string() } else { String::new() },
+                        bordered: !is_cb,
+                        is_default: false,
+                        is_vertical: false,
+                        segments: Vec::new(),
+                        columns: Vec::new(),
+                        font_size: 13.0,
+                        alignment: if is_cb { 0 } else { 2 },
+                        action: a3,
+                        target: a2,
+                    },
+                );
+            }
+            btn
+        }
+        "labelWithString:" | "textFieldWithString:" => {
+            let is_label = sname == "labelWithString:";
+            let tf = objc_alloc((&raw const OBJC_CLASS_NSTEXTFIELD) as *mut c_void);
+            if !tf.is_null() {
+                let title = cf::read_cf_string(a1).unwrap_or_default();
+                NIB_VIEW_META.lock().insert(
+                    tf as usize,
+                    NibViewMeta {
+                        kind: if is_label {
+                            crate::nib::NibViewKind::Label
+                        } else {
+                            crate::nib::NibViewKind::TextField
+                        },
+                        class_name: "NSTextField".to_string(),
+                        title,
+                        image_name: String::new(),
+                        bordered: !is_label,
+                        is_default: false,
+                        is_vertical: false,
+                        segments: Vec::new(),
+                        columns: Vec::new(),
+                        font_size: 13.0,
+                        alignment: 0,
+                        action: 0,
+                        target: 0,
+                    },
+                );
+            }
+            tf
+        }
         "setTitle:" => {
             let title = cf::read_cf_string(a1).unwrap_or_default();
             if is_ns_menu(self_obj) {
@@ -411,6 +476,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 cf::create_cf_string_from_str(&t)
             } else if is_ns_menu_item(self_obj) {
                 let t = menubar::item_title(self_obj as usize);
+                cf::create_cf_string_from_str(&t)
+            } else if let Some(t) = NIB_VIEW_META
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|m| m.title.clone())
+                .filter(|s| !s.is_empty())
+            {
                 cf::create_cf_string_from_str(&t)
             } else {
                 empty_cf_string()
@@ -1408,6 +1480,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
 }
 
 pub(super) const SELECTORS: &[&str] = &[
+    "setIntValue:",
+    "setIntegerValue:",
+    "buttonWithTitle:target:action:",
+    "checkboxWithTitle:target:action:",
+    "labelWithString:",
+    "textFieldWithString:",
     "setTitle:",
     "setImage:",
     "setToolTip:",

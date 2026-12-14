@@ -1,5 +1,17 @@
 use super::*;
 
+fn msg_send3(
+    obj: *mut c_void,
+    sel: *const c_char,
+    a1: *mut c_void,
+    a2: usize,
+    a3: usize,
+) -> *mut c_void {
+    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize, usize) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    f(obj, sel, a1, a2, a3)
+}
+
 #[test]
 fn phase1_table_cell_view_mount_layout_and_generic_subview_paint() {
     let tv = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSTABLEVIEW) as *mut c_void);
@@ -144,4 +156,190 @@ fn phase1_scroll_view_and_view_geometry_hit_test_and_tag() {
         darwin_gui::coregraphics::CGPoint { x: 500.0, y: 50.0 },
     );
     assert!(miss.is_null());
+}
+
+#[test]
+fn phase2_nscontrol_numeric_values_and_convenience_constructors() {
+    let btn_cls = (&raw const OBJC_CLASS_NSBUTTON) as *mut c_void;
+    let tf_cls = (&raw const OBJC_CLASS_NSTEXTFIELD) as *mut c_void;
+
+    let btn = msg_send3(
+        btn_cls,
+        sel_register_name(c"buttonWithTitle:target:action:".as_ptr()),
+        cf::create_cf_string_from_str("Apply"),
+        0x1000,
+        0x2000,
+    );
+    assert!(!btn.is_null());
+    assert_eq!(cf::read_cf_string(msg_send0(btn, c"title")).as_deref(), Some("Apply"));
+
+    let cb = msg_send3(
+        btn_cls,
+        sel_register_name(c"checkboxWithTitle:target:action:".as_ptr()),
+        cf::create_cf_string_from_str("Auto-Load"),
+        0,
+        0,
+    );
+    assert!(!cb.is_null());
+    assert_eq!(cf::read_cf_string(msg_send0(cb, c"title")).as_deref(), Some("Auto-Load"));
+
+    let lbl = msg_send1(
+        tf_cls,
+        sel_register_name(c"labelWithString:".as_ptr()),
+        cf::create_cf_string_from_str("Status"),
+    );
+    assert_eq!(cf::read_cf_string(msg_send0(lbl, c"stringValue")).as_deref(), Some("Status"));
+
+    let field = msg_send1(
+        tf_cls,
+        sel_register_name(c"textFieldWithString:".as_ptr()),
+        cf::create_cf_string_from_str("12.5"),
+    );
+    assert!((objc_number_double_value(field, sel_register_name(c"doubleValue".as_ptr())) - 12.5).abs() < 1e-6);
+
+    objc_control_set_double_value(field, sel_register_name(c"setDoubleValue:".as_ptr()), 42.25);
+    assert!((objc_number_double_value(field, sel_register_name(c"doubleValue".as_ptr())) - 42.25).abs() < 1e-6);
+    assert!((objc_number_float_value(field, sel_register_name(c"floatValue".as_ptr())) - 42.25f32).abs() < 1e-4);
+
+    let _ = msg_send1(field, sel_register_name(c"setIntegerValue:".as_ptr()), 99usize as *mut c_void);
+    assert_eq!(msg_send0(field, c"integerValue") as isize, 99);
+}
+
+#[test]
+fn phase2_array_controller_sort_and_user_defaults_typed_accessors() {
+    let ac = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSARRAYCONTROLLER) as *mut c_void);
+    let make_row = |name: &str| {
+        let d = cf::cf_dictionary_create_mutable(
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        );
+        cf::cf_dictionary_set_value(
+            d,
+            cf::create_cf_string_from_str("name"),
+            cf::create_cf_string_from_str(name),
+        );
+        d
+    };
+    let r1 = make_row("Charlie");
+    let r2 = make_row("Alpha");
+    let r3 = make_row("Bravo");
+    let _ = msg_send1(ac, sel_register_name(c"addObject:".as_ptr()), r1);
+    let _ = msg_send1(ac, sel_register_name(c"addObject:".as_ptr()), r2);
+    let _ = msg_send1(ac, sel_register_name(c"addObject:".as_ptr()), r3);
+
+    let sd = msg_send2(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        sel_register_name(c"sortDescriptorWithKey:ascending:".as_ptr()),
+        cf::create_cf_string_from_str("name"),
+        1usize as *mut c_void,
+    );
+    let sd_arr = cf::cf_array_create(core::ptr::null(), &raw const sd as *const *const c_void, 1, core::ptr::null());
+    let _ = msg_send1(ac, sel_register_name(c"setSortDescriptors:".as_ptr()), sd_arr);
+
+    let arranged = msg_send0(ac, c"arrangedObjects");
+    assert_eq!(cf::cf_array_get_count(arranged), 3);
+    assert_eq!(cf::cf_array_get_value_at_index(arranged, 0) as *mut c_void, r2);
+    assert_eq!(cf::cf_array_get_value_at_index(arranged, 1) as *mut c_void, r3);
+    assert_eq!(cf::cf_array_get_value_at_index(arranged, 2) as *mut c_void, r1);
+
+    // NSUserDefaults typed accessors
+    let ud = (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void;
+    let k_dbl = cf::create_cf_string_from_str("phase2_test_dbl");
+    objc_defaults_set_double_for_key(ud, sel_register_name(c"setDouble:forKey:".as_ptr()), 3.5, k_dbl);
+    let got_d = objc_defaults_double_for_key(ud, sel_register_name(c"doubleForKey:".as_ptr()), k_dbl);
+    assert!((got_d - 3.5).abs() < 1e-6);
+
+    let k_url = cf::create_cf_string_from_str("phase2_test_url");
+    let _ = msg_send2(
+        ud,
+        sel_register_name(c"setObject:forKey:".as_ptr()),
+        cf::create_cf_string_from_str("/tmp/test.qlab5"),
+        k_url,
+    );
+    let u = msg_send1(ud, sel_register_name(c"URLForKey:".as_ptr()), k_url);
+    assert!(!u.is_null());
+}
+
+#[test]
+fn phase2_nserror_pasteboard_document_bezier_and_nsimage_focus() {
+    // NSError
+    let ui = cf::cf_dictionary_create_mutable(core::ptr::null(), 0, core::ptr::null(), core::ptr::null());
+    cf::cf_dictionary_set_value(
+        ui,
+        cf::create_cf_string_from_str("NSLocalizedDescription"),
+        cf::create_cf_string_from_str("Disk full"),
+    );
+    let err = msg_send3(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSERROR) as *mut c_void,
+        sel_register_name(c"errorWithDomain:code:userInfo:".as_ptr()),
+        cf::create_cf_string_from_str("NSPOSIXErrorDomain"),
+        28,
+        ui as usize,
+    );
+    assert_eq!(cf::read_cf_string(msg_send0(err, c"domain")).as_deref(), Some("NSPOSIXErrorDomain"));
+    assert_eq!(msg_send0(err, c"code") as isize, 28);
+    assert_eq!(cf::read_cf_string(msg_send0(err, c"localizedDescription")).as_deref(), Some("Disk full"));
+    assert_eq!(msg_send0(err, c"userInfo"), ui);
+
+    // NSPasteboard
+    let pb = (&raw const NSPASTEBOARD_GENERAL_SINGLETON) as *mut c_void;
+    let _ = msg_send0(pb, c"clearContents");
+    let ty = cf::create_cf_string_from_str("public.utf8-plain-text");
+    let _ = msg_send2(
+        pb,
+        sel_register_name(c"setString:forType:".as_ptr()),
+        cf::create_cf_string_from_str("hello macrun"),
+        ty,
+    );
+    let got = msg_send1(pb, sel_register_name(c"stringForType:".as_ptr()), ty);
+    assert_eq!(cf::read_cf_string(got).as_deref(), Some("hello macrun"));
+
+    // NSDocument file I/O
+    let doc = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSDOCUMENT) as *mut c_void);
+    let payload = b"macrun-doc-payload";
+    let data = cf::cf_data_create(core::ptr::null(), payload.as_ptr(), payload.len() as isize);
+    let ftype = cf::create_cf_string_from_str("public.data");
+    assert_eq!(
+        msg_send3(doc, sel_register_name(c"readFromData:ofType:error:".as_ptr()), data, ftype as usize, 0) as usize,
+        1
+    );
+    let _ = msg_send1(doc, sel_register_name(c"updateChangeCount:".as_ptr()), 0usize as *mut c_void);
+    assert_eq!(msg_send0(doc, c"isDocumentEdited") as usize, 1);
+
+    let tmp_path = std::env::temp_dir().join(format!("macrun_phase2_doc_{}.bin", std::process::id()));
+    let tmp_url = msg_send1(
+        (&raw const OBJC_CLASS_NSURL) as *mut c_void,
+        sel_register_name(c"fileURLWithPath:".as_ptr()),
+        cf::create_cf_string_from_str(tmp_path.to_str().unwrap()),
+    );
+    assert_eq!(
+        msg_send3(doc, sel_register_name(c"writeToURL:ofType:error:".as_ptr()), tmp_url, ftype as usize, 0) as usize,
+        1
+    );
+    assert_eq!(msg_send0(doc, c"isDocumentEdited") as usize, 0);
+    assert_eq!(std::fs::read(&tmp_path).unwrap(), payload);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // NSImage lockFocus / NSBezierPath / unlockFocus / TIFFRepresentation / SF Symbol
+    let img = objc_alloc((&raw const OBJC_CLASS_NSIMAGE) as *mut c_void);
+    IMAGE_SIZES.lock().insert(img as usize, darwin_gui::coregraphics::CGSize { width: 24.0, height: 24.0 });
+    let _ = msg_send0(img, c"lockFocus");
+    let path = msg_send0((&raw const crate::objc_extra::OBJC_CLASS_NSBEZIERPATH) as *mut c_void, c"bezierPath");
+    objc_bezier_move_to(path, sel_register_name(c"moveToPoint:".as_ptr()), darwin_gui::coregraphics::CGPoint { x: 2.0, y: 2.0 });
+    objc_bezier_line_to(path, sel_register_name(c"lineToPoint:".as_ptr()), darwin_gui::coregraphics::CGPoint { x: 20.0, y: 20.0 });
+    let _ = msg_send0(path, c"stroke");
+    let _ = msg_send0(img, c"unlockFocus");
+    let tiff = msg_send0(img, c"TIFFRepresentation");
+    assert!(!tiff.is_null());
+    assert!(cf::cf_data_get_length(tiff) > 16);
+
+    let sym = msg_send2(
+        (&raw const OBJC_CLASS_NSIMAGE) as *mut c_void,
+        sel_register_name(c"imageWithSystemSymbolName:accessibilityDescription:".as_ptr()),
+        cf::create_cf_string_from_str("gearshape"),
+        core::ptr::null_mut(),
+    );
+    assert!(!sym.is_null());
 }

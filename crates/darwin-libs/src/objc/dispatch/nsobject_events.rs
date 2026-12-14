@@ -188,6 +188,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "userInfo" => {
+            if let Some(ui) = NS_ERRORS.lock().get(&(self_obj as usize)).map(|e| e.user_info) {
+                return ui as *mut c_void;
+            }
             if is_ns_notification(self_obj) {
                 unsafe { (*(self_obj as *const NsNotificationObj)).user_info }
             } else {

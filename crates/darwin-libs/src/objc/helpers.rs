@@ -335,11 +335,118 @@ pub(super) fn read_ns_number_f64(obj: *mut c_void) -> Option<f64> {
 }
 
 pub(super) extern "C" fn objc_number_double_value(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
-    read_ns_number_f64(self_obj).unwrap_or(0.0)
+    if let Some(v) = read_ns_number_f64(self_obj) {
+        return v;
+    }
+    let key = CELL_TO_CONTROL
+        .lock()
+        .get(&(self_obj as usize))
+        .copied()
+        .unwrap_or(self_obj as usize);
+    if let Some(v) = CONTROL_NUMERIC_VALUES.lock().get(&key).copied() {
+        return v;
+    }
+    if let Some(t) = NIB_VIEW_META.lock().get(&key).map(|m| m.title.clone()) {
+        if let Ok(v) = t.trim().parse::<f64>() {
+            return v;
+        }
+    }
+    0.0
 }
 
 pub(super) extern "C" fn objc_number_float_value(self_obj: *mut c_void, _sel: *const c_char) -> f32 {
-    read_ns_number_f64(self_obj).unwrap_or(0.0) as f32
+    objc_number_double_value(self_obj, _sel) as f32
+}
+
+pub(super) fn set_control_numeric_value(self_obj: *mut c_void, val: f64) {
+    if self_obj.is_null() {
+        return;
+    }
+    let v = if val.is_finite() { val } else { 0.0 };
+    let target_key = CELL_TO_CONTROL
+        .lock()
+        .get(&(self_obj as usize))
+        .copied()
+        .unwrap_or(self_obj as usize);
+    CONTROL_NUMERIC_VALUES.lock().insert(target_key, v);
+    let text = if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    };
+    {
+        let mut guard = NIB_VIEW_META.lock();
+        if let Some(meta) = guard.get_mut(&target_key) {
+            meta.title = text;
+        }
+    }
+    let num = cf::cf_number_create(core::ptr::null(), 6, (&raw const v) as *const c_void);
+    propagate_reverse_binding(target_key as *mut c_void, "value", num);
+    if let Some(win) = VIEW_TO_WINDOW.lock().get(&target_key).copied() {
+        mark_window_dirty(win);
+    }
+}
+
+pub(super) extern "C" fn objc_control_set_double_value(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    val: f64,
+) {
+    set_control_numeric_value(self_obj, val);
+}
+
+pub(super) extern "C" fn objc_control_set_float_value(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    val: f32,
+) {
+    set_control_numeric_value(self_obj, val as f64);
+}
+
+pub(super) extern "C" fn objc_defaults_double_for_key(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    key: *const c_void,
+) -> f64 {
+    let v = cf::cf_preferences_copy_app_value(key, core::ptr::null());
+    if v.is_null() {
+        return 0.0;
+    }
+    read_ns_number_f64(v).unwrap_or(0.0)
+}
+
+pub(super) extern "C" fn objc_defaults_float_for_key(
+    self_obj: *mut c_void,
+    sel: *const c_char,
+    key: *const c_void,
+) -> f32 {
+    objc_defaults_double_for_key(self_obj, sel, key) as f32
+}
+
+pub(super) extern "C" fn objc_defaults_set_double_for_key(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+    val: f64,
+    key: *const c_void,
+) {
+    let num = cf::cf_number_create(core::ptr::null(), 6, (&raw const val) as *const c_void);
+    cf::cf_preferences_set_value(
+        key,
+        num,
+        core::ptr::null(),
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    let _ = cf::cf_preferences_synchronize(core::ptr::null(), core::ptr::null(), core::ptr::null());
+}
+
+pub(super) extern "C" fn objc_defaults_set_float_for_key(
+    self_obj: *mut c_void,
+    sel: *const c_char,
+    val: f32,
+    key: *const c_void,
+) {
+    objc_defaults_set_double_for_key(self_obj, sel, val as f64, key);
 }
 
 pub(super) extern "C" fn objc_system_font_size_for_control_size(
@@ -662,6 +769,7 @@ pub(super) static CELL_BACKGROUND_STYLE: crate::StateMap<usize, isize> = crate::
 pub(super) static ROW_VIEW_SELECTED: crate::StateMap<usize, bool> = crate::StateMap::new();
 pub(super) static ROW_VIEW_EMPHASIZED: crate::StateMap<usize, bool> = crate::StateMap::new();
 pub(super) static ROW_VIEW_GROUP_STYLE: crate::StateMap<usize, bool> = crate::StateMap::new();
+pub(super) static CONTROL_NUMERIC_VALUES: crate::StateMap<usize, f64> = crate::StateMap::new();
 
 thread_local! {
     pub(super) static IN_SPLIT_DELEGATE: Cell<bool> = const { Cell::new(false) };

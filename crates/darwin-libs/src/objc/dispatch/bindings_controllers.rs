@@ -148,13 +148,101 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     core::ptr::null(),
                 );
             };
-            let ptrs: Vec<*const c_void> = st.items.iter().map(|&p| p as *const c_void).collect();
+            let arranged = compute_arranged_items(&st);
+            let ptrs: Vec<*const c_void> = arranged.iter().map(|&p| p as *const c_void).collect();
             cf::cf_array_create(
                 core::ptr::null(),
                 ptrs.as_ptr(),
                 ptrs.len() as isize,
                 core::ptr::null(),
             )
+        }
+        "filterPredicate" => {
+            ensure_controller_state(self_obj)
+                .map(|st| st.filter_predicate as *mut c_void)
+                .unwrap_or(core::ptr::null_mut())
+        }
+        "setFilterPredicate:" => {
+            if let Some(mut st) = ensure_controller_state(self_obj) {
+                st.filter_predicate = a1 as usize;
+                OBJECT_CONTROLLERS.lock().insert(self_obj as usize, st);
+                notify_kvo_and_bindings(self_obj, "arrangedObjects");
+            }
+            core::ptr::null_mut()
+        }
+        "sortDescriptors" => {
+            let sds = ensure_controller_state(self_obj)
+                .map(|st| st.sort_descriptors)
+                .unwrap_or_default();
+            let ptrs: Vec<*const c_void> = sds.iter().map(|&p| p as *const c_void).collect();
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "setSortDescriptors:" => {
+            if let Some(mut st) = ensure_controller_state(self_obj) {
+                let mut sds = Vec::new();
+                if !a1.is_null() {
+                    let n = cf::cf_array_get_count(a1);
+                    for i in 0..n {
+                        let p = cf::cf_array_get_value_at_index(a1, i) as usize;
+                        if p != 0 {
+                            sds.push(p);
+                        }
+                    }
+                }
+                st.sort_descriptors = sds;
+                OBJECT_CONTROLLERS.lock().insert(self_obj as usize, st);
+                notify_kvo_and_bindings(self_obj, "arrangedObjects");
+            }
+            core::ptr::null_mut()
+        }
+        "selectNext:" | "selectPrevious:" => {
+            if let Some(mut st) = ensure_controller_state(self_obj) {
+                let len = compute_arranged_items(&st).len();
+                if len > 0 {
+                    let cur = st.selection_indexes.first().copied().unwrap_or(0);
+                    let next = if sname == "selectNext:" {
+                        (cur + 1).min(len - 1)
+                    } else {
+                        cur.saturating_sub(1)
+                    };
+                    st.selection_indexes = vec![next];
+                    OBJECT_CONTROLLERS.lock().insert(self_obj as usize, st);
+                    notify_kvo_and_bindings(self_obj, "selectionIndexes");
+                    notify_kvo_and_bindings(self_obj, "selectedObjects");
+                    notify_kvo_and_bindings(self_obj, "selection");
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "sortDescriptorWithKey:ascending:" | "initWithKey:ascending:" => {
+            let sd = if sname == "sortDescriptorWithKey:ascending:" || is_objc_class(self_obj) {
+                objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
+            } else {
+                self_obj
+            };
+            let key = cf::read_cf_string(a1).unwrap_or_default();
+            let asc = (a2 & 0xff) != 0;
+            if !sd.is_null() {
+                SORT_DESCRIPTORS.lock().insert(sd as usize, (key, asc));
+            }
+            sd
+        }
+        "ascending" => {
+            let asc = SORT_DESCRIPTORS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|(_, a)| *a)
+                .unwrap_or(true);
+            (if asc { 1usize } else { 0usize }) as *mut c_void
+        }
+        "compareObject:toObject:" => {
+            let ord = compare_objects_with_sort_descriptor(a1, a2 as *mut c_void, self_obj as usize);
+            (ord as usize) as *mut c_void
         }
         "selectionIndexes" => {
             let idxs = ensure_controller_state(self_obj)
@@ -721,6 +809,16 @@ pub(super) const SELECTORS: &[&str] = &[
     "selection",
     "selectedObjects",
     "arrangedObjects",
+    "filterPredicate",
+    "setFilterPredicate:",
+    "sortDescriptors",
+    "setSortDescriptors:",
+    "selectNext:",
+    "selectPrevious:",
+    "sortDescriptorWithKey:ascending:",
+    "initWithKey:ascending:",
+    "ascending",
+    "compareObject:toObject:",
     "selectionIndexes",
     "setSelectionIndexes:",
     "selectionIndex",

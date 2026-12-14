@@ -14,6 +14,12 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "constant" => objc_constraint_constant as *const () as usize,
         "doubleValue" => objc_number_double_value as *const () as usize,
         "floatValue" => objc_number_float_value as *const () as usize,
+        "setDoubleValue:" => objc_control_set_double_value as *const () as usize,
+        "setFloatValue:" => objc_control_set_float_value as *const () as usize,
+        "doubleForKey:" => objc_defaults_double_for_key as *const () as usize,
+        "floatForKey:" => objc_defaults_float_for_key as *const () as usize,
+        "setDouble:forKey:" => objc_defaults_set_double_for_key as *const () as usize,
+        "setFloat:forKey:" => objc_defaults_set_float_for_key as *const () as usize,
         "systemFontSizeForControlSize:" => {
             objc_system_font_size_for_control_size as *const () as usize
         }
@@ -45,6 +51,13 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "scrollToPoint:" => objc_scroll_to_point as *const () as usize,
         "magnification" => objc_scroll_magnification as *const () as usize,
         "setMagnification:" => objc_scroll_set_magnification as *const () as usize,
+        "moveToPoint:" => objc_bezier_move_to as *const () as usize,
+        "lineToPoint:" => objc_bezier_line_to as *const () as usize,
+        "curveToPoint:controlPoint1:controlPoint2:" => objc_bezier_curve_to as *const () as usize,
+        "appendBezierPathWithOvalInRect:" => objc_bezier_append_oval as *const () as usize,
+        "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:" => {
+            objc_bezier_append_arc as *const () as usize
+        }
         "setFrameSize:" => objc_set_frame_size as *const () as usize,
         "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
         "resizeSubviewsWithOldSize:" => objc_resize_subviews_with_old_size as *const () as usize,

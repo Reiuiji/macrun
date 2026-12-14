@@ -667,6 +667,73 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             );
             core::ptr::null_mut()
         }
+        "arrayForKey:" => {
+            let v = cf::cf_preferences_copy_app_value(a1, core::ptr::null());
+            if !v.is_null() && cf::cf_get_type_id(v) == cf::cf_array_get_type_id() {
+                v
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "dictionaryForKey:" => {
+            let v = cf::cf_preferences_copy_app_value(a1, core::ptr::null());
+            if !v.is_null() && cf::cf_get_type_id(v) == cf::cf_dictionary_get_type_id() {
+                v
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "dataForKey:" => {
+            let v = cf::cf_preferences_copy_app_value(a1, core::ptr::null());
+            if !v.is_null() && cf::cf_get_type_id(v) == cf::cf_data_get_type_id() {
+                v
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "URLForKey:" => {
+            let v = cf::cf_preferences_copy_app_value(a1, core::ptr::null());
+            if !v.is_null() {
+                if let Some(s) = cf::read_cf_string(v) {
+                    if !s.is_empty() {
+                        let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
+                        let sel = if s.starts_with('/') {
+                            sel_register_name(c"fileURLWithPath:".as_ptr())
+                        } else {
+                            sel_register_name(c"URLWithString:".as_ptr())
+                        };
+                        return msg_send1(nsurl_cls, sel, v);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "dictionaryRepresentation" => {
+            let keys = cf::cf_preferences_copy_key_list(
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+            );
+            let dict = cf::cf_dictionary_create_mutable(
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            );
+            if !keys.is_null() && !dict.is_null() {
+                let n = cf::cf_array_get_count(keys);
+                for i in 0..n {
+                    let k = cf::cf_array_get_value_at_index(keys, i);
+                    if !k.is_null() {
+                        let val = cf::cf_preferences_copy_app_value(k, core::ptr::null());
+                        if !val.is_null() {
+                            cf::cf_dictionary_set_value(dict, k, val);
+                        }
+                    }
+                }
+            }
+            dict
+        }
         "removeObjectForKey:" => {
             if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
                 cf::cf_preferences_set_value(
@@ -970,6 +1037,27 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     .unwrap_or(0);
                 return v as usize as *mut c_void;
             }
+            let key = CELL_TO_CONTROL
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(self_obj as usize);
+            if let Some(num) = CONTROL_NUMERIC_VALUES.lock().get(&key).copied() {
+                return if sname == "boolValue" {
+                    (if num != 0.0 { 1usize } else { 0usize }) as *mut c_void
+                } else {
+                    (num as i64) as usize as *mut c_void
+                };
+            }
+            if let Some(t) = NIB_VIEW_META.lock().get(&key).map(|m| m.title.clone()) {
+                if let Ok(num) = t.trim().parse::<f64>() {
+                    return if sname == "boolValue" {
+                        (if num != 0.0 { 1usize } else { 0usize }) as *mut c_void
+                    } else {
+                        (num as i64) as usize as *mut c_void
+                    };
+                }
+            }
             core::ptr::null_mut()
         }
         "description" => cf::create_cf_string_from_str("<ObjCObject>"),
@@ -1136,6 +1224,11 @@ pub(super) const SELECTORS: &[&str] = &[
     "setBool:forKey:",
     "integerForKey:",
     "setInteger:forKey:",
+    "arrayForKey:",
+    "dictionaryForKey:",
+    "dataForKey:",
+    "URLForKey:",
+    "dictionaryRepresentation",
     "removeObjectForKey:",
     "registerDefaults:",
     "synchronize",

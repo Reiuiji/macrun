@@ -505,6 +505,190 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "generalPasteboard" => (&raw const NSPASTEBOARD_GENERAL_SINGLETON) as *mut c_void,
+        "clearContents" => {
+            let cnt = darwin_gui::pasteboard::clipboard_clear();
+            (cnt as usize) as *mut c_void
+        }
+        "changeCount" => {
+            let cnt = darwin_gui::pasteboard::clipboard_change_count();
+            (cnt as usize) as *mut c_void
+        }
+        "setString:forType:" => {
+            let s = cf::read_cf_string(a1).unwrap_or_default();
+            let ty = cf::read_cf_string(a2 as *const c_void)
+                .unwrap_or_else(|| "public.utf8-plain-text".to_string());
+            let ok = darwin_gui::pasteboard::clipboard_set_data(&ty, s.as_bytes());
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "stringForType:" => {
+            let ty = cf::read_cf_string(a1)
+                .unwrap_or_else(|| "public.utf8-plain-text".to_string());
+            if let Some(bytes) = darwin_gui::pasteboard::clipboard_get_data(&ty) {
+                let s = String::from_utf8_lossy(&bytes);
+                cf::create_cf_string_from_str(&s)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "setData:forType:" => {
+            let ty = cf::read_cf_string(a2 as *const c_void)
+                .unwrap_or_else(|| "public.data".to_string());
+            let len = if a1.is_null() { 0 } else { cf::cf_data_get_length(a1).max(0) as usize };
+            let ptr = if a1.is_null() { core::ptr::null() } else { cf::cf_data_get_byte_ptr(a1) };
+            let bytes = if len > 0 && !ptr.is_null() {
+                unsafe { core::slice::from_raw_parts(ptr, len) }
+            } else {
+                &[]
+            };
+            let ok = darwin_gui::pasteboard::clipboard_set_data(&ty, bytes);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "dataForType:" => {
+            let ty = cf::read_cf_string(a1).unwrap_or_else(|| "public.data".to_string());
+            if let Some(bytes) = darwin_gui::pasteboard::clipboard_get_data(&ty) {
+                cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "types" => {
+            let tys = darwin_gui::pasteboard::clipboard_types();
+            let ptrs: Vec<*const c_void> = tys
+                .iter()
+                .map(|t| cf::create_cf_string_from_str(t) as *const c_void)
+                .collect();
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "writeObjects:" => {
+            if !a1.is_null() {
+                let n = cf::cf_array_get_count(a1);
+                for i in 0..n {
+                    let obj = cf::cf_array_get_value_at_index(a1, i);
+                    if let Some(s) = cf::read_cf_string(obj) {
+                        darwin_gui::pasteboard::clipboard_set_data("public.utf8-plain-text", s.as_bytes());
+                    }
+                }
+            }
+            1usize as *mut c_void
+        }
+        "readObjectsForClasses:options:" => {
+            if let Some(bytes) = darwin_gui::pasteboard::clipboard_get_data("public.utf8-plain-text") {
+                let s = String::from_utf8_lossy(&bytes);
+                let cf_s = cf::create_cf_string_from_str(&s) as *const c_void;
+                cf::cf_array_create(core::ptr::null(), &raw const cf_s, 1, core::ptr::null())
+            } else {
+                cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
+            }
+        }
+        "errorWithDomain:code:userInfo:" | "initWithDomain:code:userInfo:" => {
+            create_ns_error(
+                self_obj,
+                sname == "errorWithDomain:code:userInfo:",
+                a1,
+                a2 as isize,
+                a3 as *const c_void,
+            )
+        }
+        "domain" => {
+            let d = NS_ERRORS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|e| e.domain.clone())
+                .unwrap_or_default();
+            cf::create_cf_string_from_str(&d)
+        }
+        "code" => {
+            let c = NS_ERRORS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|e| e.code)
+                .unwrap_or(0);
+            (c as usize) as *mut c_void
+        }
+        "localizedDescription" => {
+            let s = ns_error_localized_description(self_obj as usize);
+            cf::create_cf_string_from_str(&s)
+        }
+        "readFromURL:ofType:error:" => {
+            let ok = ns_document_read_from_url(self_obj, a1, a2 as *const c_void, a3);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "readFromData:ofType:error:" => {
+            let ok = ns_document_read_from_data(self_obj as usize, a1, a2 as *const c_void);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "writeToURL:ofType:error:" => {
+            let ok = ns_document_write_to_url(self_obj, a1, a2 as *const c_void, a3);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "dataOfType:error:" => {
+            let bytes = NS_DOCUMENTS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.raw_data.clone())
+                .unwrap_or_default();
+            cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+        }
+        "fileURL" => NS_DOCUMENTS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|s| s.file_url as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "setFileURL:" => {
+            NS_DOCUMENTS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .file_url = a1 as usize;
+            core::ptr::null_mut()
+        }
+        "fileType" => {
+            let ft = NS_DOCUMENTS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.file_type.clone())
+                .unwrap_or_default();
+            if ft.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                cf::create_cf_string_from_str(&ft)
+            }
+        }
+        "setFileType:" => {
+            if let Some(ft) = cf::read_cf_string(a1) {
+                NS_DOCUMENTS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .file_type = ft;
+            }
+            core::ptr::null_mut()
+        }
+        "isDocumentEdited" => {
+            let edited = NS_DOCUMENTS
+                .lock()
+                .get(&(self_obj as usize))
+                .is_some_and(|s| s.change_count != 0);
+            (if edited { 1usize } else { 0usize }) as *mut c_void
+        }
+        "updateChangeCount:" => {
+            let mut g = NS_DOCUMENTS.lock();
+            let st = g.entry(self_obj as usize).or_default();
+            match a1 as usize {
+                0 => st.change_count += 1, // NSChangeDone
+                1 => st.change_count -= 1, // NSChangeUndone
+                2 => st.change_count = 0,  // NSChangeCleared
+                4 => st.change_count = 0,  // NSChangeReadOtherContents
+                5 => st.change_count += 1, // NSChangeAutosaved / Redone
+                _ => st.change_count += 1,
+            }
+            core::ptr::null_mut()
+        }
         "pasteboardItems" => {
             cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
         }
@@ -774,40 +958,29 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             mark_window_dirty(a1 as usize);
             session_id as *mut c_void
         }
-        "setMessageText:" | "setInformativeText:" | "addButtonWithTitle:" if is_class_named_obj(self_obj, "NSAlert") => {
-            let t = cf::read_cf_string(a1).unwrap_or_default();
-            let mut g = NS_ALERTS.lock();
-            let e = g.entry(self_obj as usize).or_default();
-            match sname {
-                "setMessageText:" => e.0 = t,
-                "setInformativeText:" => e.1 = t,
-                _ => e.2.push(t),
+        "setMessageText:" | "setInformativeText:" | "addButtonWithTitle:" => {
+            if is_class_named_obj(self_obj, "NSAlert") {
+                let t = cf::read_cf_string(a1).unwrap_or_default();
+                let mut g = NS_ALERTS.lock();
+                let e = g.entry(self_obj as usize).or_default();
+                if sname == "setMessageText:" {
+                    e.0 = t;
+                } else if sname == "setInformativeText:" {
+                    e.1 = t;
+                } else {
+                    e.2.push(t);
+                }
             }
             core::ptr::null_mut()
         }
-        "messageText" | "informativeText" if is_class_named_obj(self_obj, "NSAlert") => {
-            let g = NS_ALERTS.lock();
-            let e = g.get(&(self_obj as usize));
-            let s = e.map(|e| if sname == "messageText" { e.0.clone() } else { e.1.clone() }).unwrap_or_default();
-            cf::create_cf_string_from_str(&s)
-        }
-        "runModal" | "beginSheetModalForWindow:completionHandler:" if is_class_named_obj(self_obj, "NSAlert") => {
-            let (msg, info, btns) = NS_ALERTS.lock().get(&(self_obj as usize)).cloned()
-                .unwrap_or_default();
-            eprintln!("[macrun] NSAlert: {msg:?} — {info:?} buttons={btns:?}");
-            const NS_ALERT_FIRST_BUTTON_RETURN: usize = 1000;
-            if sname == "beginSheetModalForWindow:completionHandler:" && a2 != 0 {
-                #[repr(C)]
-                struct Blk { _isa: *const c_void, _f: i32, _r: i32, invoke: usize }
-                let b = a2 as *const Blk;
-                let inv = unsafe { (*b).invoke };
-                if inv != 0 {
-                    let f: extern "C" fn(*mut c_void, isize) = unsafe { core::mem::transmute(inv) };
-                    f(a2 as *mut c_void, NS_ALERT_FIRST_BUTTON_RETURN as isize);
-                }
-                return core::ptr::null_mut();
+        "messageText" | "informativeText" => {
+            if is_class_named_obj(self_obj, "NSAlert") {
+                let g = NS_ALERTS.lock();
+                let e = g.get(&(self_obj as usize));
+                let s = e.map(|e| if sname == "messageText" { e.0.clone() } else { e.1.clone() }).unwrap_or_default();
+                return cf::create_cf_string_from_str(&s);
             }
-            NS_ALERT_FIRST_BUTTON_RETURN as *mut c_void
+            empty_cf_string()
         }
         "openPanel" | "savePanel" => {
             let is_save = sname == "savePanel";
@@ -835,15 +1008,64 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
+        "canChooseFiles" => {
+            let v = FILE_PANELS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.can_choose_files)
+                .unwrap_or(true);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
         "setCanChooseDirectories:" => {
             if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
                 st.can_choose_dirs = (a1 as usize & 0xff) != 0;
             }
             core::ptr::null_mut()
         }
+        "canChooseDirectories" => {
+            let v = FILE_PANELS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.can_choose_dirs)
+                .unwrap_or(false);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
         "setAllowsMultipleSelection:" => {
             if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
                 st.allows_multiple = (a1 as usize & 0xff) != 0;
+            }
+            core::ptr::null_mut()
+        }
+        "allowsMultipleSelection" => {
+            let v = FILE_PANELS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.allows_multiple)
+                .unwrap_or(false);
+            (if v { 1usize } else { 0usize }) as *mut c_void
+        }
+        "directoryURL" => {
+            let dir = FILE_PANELS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.initial_dir.clone())
+                .unwrap_or_default();
+            if dir.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
+                msg_send1(
+                    nsurl_cls,
+                    sel_register_name(c"fileURLWithPath:".as_ptr()),
+                    cf::create_cf_string_from_str(&dir),
+                )
+            }
+        }
+        "setDirectoryURL:" => {
+            if let Some(path) = url_to_host_path(a1) {
+                if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                    st.initial_dir = path;
+                }
             }
             core::ptr::null_mut()
         }
@@ -882,6 +1104,24 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "runModal" | "beginSheetModalForWindow:completionHandler:" | "beginWithCompletionHandler:" => {
+            if is_class_named_obj(self_obj, "NSAlert") {
+                let (msg, info, btns) = NS_ALERTS.lock().get(&(self_obj as usize)).cloned()
+                    .unwrap_or_default();
+                eprintln!("[macrun] NSAlert: {msg:?} — {info:?} buttons={btns:?}");
+                const NS_ALERT_FIRST_BUTTON_RETURN: usize = 1000;
+                if sname == "beginSheetModalForWindow:completionHandler:" && a2 != 0 {
+                    #[repr(C)]
+                    struct Blk { _isa: *const c_void, _f: i32, _r: i32, invoke: usize }
+                    let b = a2 as *const Blk;
+                    let inv = unsafe { (*b).invoke };
+                    if inv != 0 {
+                        let f: extern "C" fn(*mut c_void, isize) = unsafe { core::mem::transmute(inv) };
+                        f(a2 as *mut c_void, NS_ALERT_FIRST_BUTTON_RETURN as isize);
+                    }
+                    return core::ptr::null_mut();
+                }
+                return NS_ALERT_FIRST_BUTTON_RETURN as *mut c_void;
+            }
             let panel_opt = FILE_PANELS.lock().get(&(self_obj as usize)).cloned();
             if let Some(st) = panel_opt {
                 let chosen = run_linux_file_panel(&st);
@@ -1038,6 +1278,30 @@ pub(super) const SELECTORS: &[&str] = &[
     "currentEvent",
     "pasteboardWithName:",
     "generalPasteboard",
+    "clearContents",
+    "changeCount",
+    "setString:forType:",
+    "stringForType:",
+    "setData:forType:",
+    "dataForType:",
+    "types",
+    "writeObjects:",
+    "readObjectsForClasses:options:",
+    "errorWithDomain:code:userInfo:",
+    "initWithDomain:code:userInfo:",
+    "domain",
+    "code",
+    "localizedDescription",
+    "readFromURL:ofType:error:",
+    "readFromData:ofType:error:",
+    "writeToURL:ofType:error:",
+    "dataOfType:error:",
+    "fileURL",
+    "setFileURL:",
+    "fileType",
+    "setFileType:",
+    "isDocumentEdited",
+    "updateChangeCount:",
     "pasteboardItems",
     "initWithPasteboardWriter:",
     "initWithSize:",
@@ -1093,5 +1357,42 @@ pub(super) const SELECTORS: &[&str] = &[
     "setMessageText:",
     "setInformativeText:",
     "addButtonWithTitle:",
-    "NSAlert",
+    "messageText",
+    "informativeText",
+    "openPanel",
+    "savePanel",
+    "setCanChooseFiles:",
+    "canChooseFiles",
+    "setCanChooseDirectories:",
+    "canChooseDirectories",
+    "setAllowsMultipleSelection:",
+    "allowsMultipleSelection",
+    "directoryURL",
+    "setDirectoryURL:",
+    "setNameFieldStringValue:",
+    "setAllowedFileTypes:",
+    "setAllowedContentTypes:",
+    "setPrompt:",
+    "setMessage:",
+    "URLs",
+    "URL",
+    "runModal",
+    "beginSheetModalForWindow:completionHandler:",
+    "beginWithCompletionHandler:",
+    "runModalSession:",
+    "endModalSession:",
+    "stopModal",
+    "stopModalWithCode:",
+    "modalWindow",
+    "isActive",
+    "acceptsFirstResponder",
+    "acceptsFirstMouse:",
+    "canBecomeKeyWindow",
+    "canBecomeMainWindow",
+    "isKeyWindow",
+    "isMainWindow",
+    "keyWindow",
+    "mainWindow",
+    "makeKeyWindow",
+    "makeMainWindow",
 ];
