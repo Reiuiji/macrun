@@ -28,10 +28,182 @@ pub(in crate::objc) static CA_ANIMATIONS: crate::StateMap<usize, CaBasicAnimStat
     crate::StateMap::new();
 pub(in crate::objc) static LAYER_ANIMATIONS: crate::StateMap<usize, HashMap<String, usize>> =
     crate::StateMap::new();
+pub(in crate::objc) static CA_GRADIENT_COLORS: crate::StateMap<usize, Vec<[f64; 4]>> =
+    crate::StateMap::new();
+pub(in crate::objc) static CA_SHAPE_PATHS: crate::StateMap<usize, usize> =
+    crate::StateMap::new();
+pub(in crate::objc) static CA_SHAPE_FILL_COLORS: crate::StateMap<usize, [f64; 4]> =
+    crate::StateMap::new();
+pub(in crate::objc) static CA_SHAPE_STROKE_COLORS: crate::StateMap<usize, [f64; 4]> =
+    crate::StateMap::new();
+
+pub(in crate::objc) fn cg_color_to_rgba_f64(c: *const c_void) -> Option<[f64; 4]> {
+    if c.is_null() {
+        return None;
+    }
+    let n = darwin_gui::coregraphics::cg_color_get_number_of_components(c);
+    let comps = darwin_gui::coregraphics::cg_color_get_components(c);
+    if comps.is_null() || n == 0 {
+        return None;
+    }
+    unsafe {
+        if n >= 4 {
+            Some([*comps, *comps.add(1), *comps.add(2), *comps.add(3)])
+        } else if n == 2 {
+            let g = *comps;
+            Some([g, g, g, *comps.add(1)])
+        } else if n == 3 {
+            Some([*comps, *comps.add(1), *comps.add(2), 1.0])
+        } else {
+            let g = *comps;
+            Some([g, g, g, 1.0])
+        }
+    }
+}
+
+pub(in crate::objc) fn render_calayer_in_context(
+    layer: usize,
+    cg: *mut c_void,
+    is_root: bool,
+) {
+    if layer == 0 || cg.is_null() {
+        return;
+    }
+    let st = CA_LAYERS.lock().get(&layer).cloned().unwrap_or_default();
+    if st.opacity <= 0.001 {
+        return;
+    }
+    let frame = WINDOW_FRAMES
+        .lock()
+        .get(&layer)
+        .copied()
+        .unwrap_or(darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+        });
+    let w = frame.size.width;
+    let h = frame.size.height;
+
+    darwin_gui::coregraphics::cg_context_save_gstate(cg);
+    if !is_root {
+        darwin_gui::coregraphics::cg_context_translate_ctm(cg, frame.origin.x, frame.origin.y);
+    }
+    if st.opacity < 0.999 {
+        darwin_gui::coregraphics::cg_context_set_alpha(cg, st.opacity);
+    }
+
+    // Background color fill
+    if let Some([r, g, b, a]) = st.bg_rgba {
+        if w > 0.0 && h > 0.0 {
+            darwin_gui::coregraphics::cg_context_set_rgb_fill_color(
+                cg,
+                r as f64 / 255.0,
+                g as f64 / 255.0,
+                b as f64 / 255.0,
+                a as f64 / 255.0,
+            );
+            darwin_gui::coregraphics::cg_context_fill_rect(
+                cg,
+                darwin_gui::coregraphics::CGRect {
+                    origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                    size: darwin_gui::coregraphics::CGSize { width: w, height: h },
+                },
+            );
+        }
+    }
+
+    // CAGradientLayer linear gradient (default startPoint=(0.5,0) -> endPoint=(0.5,1))
+    if let Some(colors) = CA_GRADIENT_COLORS.lock().get(&layer).cloned() {
+        if colors.len() >= 2 && w > 0.0 && h > 0.0 {
+            darwin_gui::coregraphics::cg_context_save_gstate(cg);
+            let rect = darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                size: darwin_gui::coregraphics::CGSize { width: w, height: h },
+            };
+            if st.corner_radius > 0.0 {
+                let r = st.corner_radius.min(w * 0.5).min(h * 0.5);
+                let path = darwin_gui::coregraphics::cg_path_create_with_rounded_rect(
+                    rect,
+                    r,
+                    r,
+                    core::ptr::null(),
+                );
+                if !path.is_null() {
+                    darwin_gui::coregraphics::cg_context_begin_path(cg);
+                    darwin_gui::coregraphics::cg_context_add_path(cg, path);
+                    darwin_gui::coregraphics::cg_context_clip(cg);
+                    darwin_gui::coregraphics::cg_path_release(path);
+                }
+            } else {
+                darwin_gui::coregraphics::cg_context_clip_to_rect(cg, rect);
+            }
+            let cs = darwin_gui::coregraphics::cg_color_space_create_rgb();
+            let mut comps = Vec::with_capacity(colors.len() * 4);
+            let mut locs = Vec::with_capacity(colors.len());
+            let denom = (colors.len() - 1) as f64;
+            for (i, c) in colors.iter().enumerate() {
+                comps.extend_from_slice(c);
+                locs.push(i as f64 / denom);
+            }
+            let grad = darwin_gui::coregraphics::cg_gradient_create_with_color_components(
+                cs,
+                comps.as_ptr(),
+                locs.as_ptr(),
+                colors.len(),
+            );
+            if !grad.is_null() {
+                // On macOS CALayer (bottom-up CGContext), startPoint=(0.5,0) is bottom (y=0)
+                // and endPoint=(0.5,1) is top (y=h).
+                darwin_gui::coregraphics::cg_context_draw_linear_gradient(
+                    cg,
+                    grad,
+                    darwin_gui::coregraphics::CGPoint { x: w * 0.5, y: 0.0 },
+                    darwin_gui::coregraphics::CGPoint { x: w * 0.5, y: h },
+                    3, // drawsBeforeStartLocation | drawsAfterEndLocation
+                );
+                darwin_gui::coregraphics::cg_gradient_release(grad);
+            }
+            darwin_gui::coregraphics::cg_color_space_release(cs);
+            darwin_gui::coregraphics::cg_context_restore_gstate(cg);
+        }
+    }
+
+    // CAShapeLayer path fill / stroke
+    if let Some(path_ptr) = CA_SHAPE_PATHS.lock().get(&layer).copied() {
+        if path_ptr != 0 {
+            if let Some([r, g, b, a]) = CA_SHAPE_FILL_COLORS.lock().get(&layer).copied() {
+                darwin_gui::coregraphics::cg_context_begin_path(cg);
+                darwin_gui::coregraphics::cg_context_add_path(cg, path_ptr as *const c_void);
+                darwin_gui::coregraphics::cg_context_set_rgb_fill_color(cg, r, g, b, a);
+                darwin_gui::coregraphics::cg_context_fill_path(cg);
+            }
+            if let Some([r, g, b, a]) = CA_SHAPE_STROKE_COLORS.lock().get(&layer).copied() {
+                darwin_gui::coregraphics::cg_context_begin_path(cg);
+                darwin_gui::coregraphics::cg_context_add_path(cg, path_ptr as *const c_void);
+                darwin_gui::coregraphics::cg_context_set_rgb_stroke_color(cg, r, g, b, a);
+                darwin_gui::coregraphics::cg_context_stroke_path(cg);
+            }
+        }
+    }
+
+    for sub in st.sublayers {
+        render_calayer_in_context(sub, cg, false);
+    }
+
+    darwin_gui::coregraphics::cg_context_restore_gstate(cg);
+}
 
 pub(in crate::objc) fn cleanup_calayer_state(ptr: usize) {
     CA_ANIMATIONS.lock().remove(&ptr);
     LAYER_ANIMATIONS.lock().remove(&ptr);
+    CA_GRADIENT_COLORS.lock().remove(&ptr);
+    if let Some(p) = CA_SHAPE_PATHS.lock().remove(&ptr) {
+        if p != 0 {
+            darwin_gui::coregraphics::cg_path_release(p as *mut c_void);
+        }
+    }
+    CA_SHAPE_FILL_COLORS.lock().remove(&ptr);
+    CA_SHAPE_STROKE_COLORS.lock().remove(&ptr);
 }
 
 pub(in crate::objc) fn calayer_remove_from_superlayer(layer: usize) {
@@ -311,6 +483,17 @@ pub(in crate::objc) extern "C" fn objc_ca_anim_set_duration(
             .or_default()
             .duration = if dur.is_finite() && dur >= 0.0 { dur } else { 0.25 };
     }
+}
+
+pub(in crate::objc) extern "C" fn objc_ca_anim_duration(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> f64 {
+    CA_ANIMATIONS
+        .lock()
+        .get(&(self_obj as usize))
+        .map(|s| s.duration)
+        .unwrap_or(0.0)
 }
 
 pub(in crate::objc) extern "C" fn objc_calayer_opacity(

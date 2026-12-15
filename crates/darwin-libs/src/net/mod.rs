@@ -1,5 +1,7 @@
 //! Darwin <-> Linux networking ABI translation (`addrinfo`, `sockaddr`, sockets, `select`).
 
+pub mod network_fw;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
@@ -599,6 +601,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_gss_delete_sec_context", darwin_gss_delete_sec_context);
     reg!("_gss_display_status", darwin_gss_display_status);
     reg!("_gss_import_name", darwin_gss_import_name);
+    reg!("_gss_compare_name", darwin_gss_compare_name);
+    reg!("_gss_indicate_mechs", darwin_gss_indicate_mechs);
     reg!("_gss_init_sec_context", darwin_gss_init_sec_context);
     reg!("_gss_release_buffer", darwin_gss_release_buffer);
     reg!("_gss_release_cred", darwin_gss_release_cred);

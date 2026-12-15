@@ -43,6 +43,7 @@ use bindings::*;
 use calayer::*;
 pub use classes::*;
 pub use dispatch::objc_msg_send_builtin;
+pub(crate) use doc_pasteboard::{NS_ERRORS, NsErrorState};
 use doc_pasteboard::*;
 use drawing_ext::*;
 use events::*;
@@ -181,6 +182,19 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSBitmapImageRep", &raw const OBJC_CLASS_NSBITMAPIMAGEREP);
     reg!("_OBJC_CLASS_$_NSGraphicsContext", &raw const OBJC_CLASS_NSGRAPHICSCONTEXT);
     reg!("_OBJC_CLASS_$_NSConstantArray", &raw const OBJC_CLASS_NSCONSTANTARRAY);
+    // AppKit Cocoa Bindings & ValueTransformer string constants
+    for (sym, val) in [
+        ("_NSValueBinding", "value"),
+        ("_NSEnabledBinding", "enabled"),
+        ("_NSHiddenBinding", "hidden"),
+        ("_NSTitleBinding", "title"),
+        ("_NSContentBinding", "content"),
+        ("_NSSelectedIndexBinding", "selectedIndex"),
+        ("_NSValueTransformerNameBindingOption", "NSValueTransformerName"),
+        ("_NSNegateBooleanTransformerName", "NSNegateBoolean"),
+    ] {
+        s.insert(sym, cf::leak_cf_string_cell(val));
+    }
     reg!("_OBJC_CLASS_$_NSData", &raw const OBJC_CLASS_NSDATA);
     reg!("_OBJC_CLASS_$_NSTimeZone", &raw const OBJC_CLASS_NSTIMEZONE);
     reg!("_OBJC_CLASS_$_NSHost", &raw const OBJC_CLASS_NSHOST);
@@ -231,7 +245,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_objc_alloc", objc_alloc);
     reg!("_objc_alloc_init", objc_alloc_init);
     reg!("_objc_msgSend", objc_msg_send);
-    reg!("_objc_msgSend_stret", objc_msg_send_stret);
+    reg!("_objc_msgSend_stret", objc_msg_send_stret_abi);
     reg!("_objc_msgSend_fpret", objc_msg_send_fpret);
     reg!("_objc_msgSendSuper2", objc_msg_send_super2);
     reg!("_sel_registerName", sel_register_name);

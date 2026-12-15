@@ -53,17 +53,81 @@ pub(super) unsafe fn set_minor_zero(minor_status: *mut u32) {
     }
 }
 
+pub(super) fn gss_owned_names() -> &'static Mutex<HashMap<usize, Vec<u8>>> {
+    static NAMES: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub extern "C" fn darwin_gss_import_name(
     minor_status: *mut u32,
-    _input_name_buffer: *const GssBufferDesc,
+    input_name_buffer: *const GssBufferDesc,
     _input_name_type: *const GssOidDesc,
     output_name: *mut *mut c_void,
 ) -> u32 {
     unsafe { set_minor_zero(minor_status) };
-    if !output_name.is_null() {
-        unsafe { *output_name = core::ptr::null_mut() };
+    if input_name_buffer.is_null() || output_name.is_null() {
+        return GSS_S_FAILURE;
     }
-    GSS_S_FAILURE
+    let buf = unsafe { &*input_name_buffer };
+    if buf.value.is_null() || buf.length == 0 {
+        unsafe { *output_name = core::ptr::null_mut() };
+        return GSS_S_FAILURE;
+    }
+    let raw = unsafe { core::slice::from_raw_parts(buf.value as *const u8, buf.length) }.to_vec();
+    let boxed = Box::into_raw(Box::new(raw.clone())) as *mut c_void;
+    gss_owned_names().lock().unwrap().insert(boxed as usize, raw);
+    unsafe { *output_name = boxed };
+    GSS_S_COMPLETE
+}
+
+pub extern "C" fn darwin_gss_compare_name(
+    minor_status: *mut u32,
+    name1: *const c_void,
+    name2: *const c_void,
+    name_equal: *mut c_int,
+) -> u32 {
+    unsafe { set_minor_zero(minor_status) };
+    let eq = if name1 == name2 && !name1.is_null() {
+        1
+    } else {
+        let map = gss_owned_names().lock().unwrap();
+        match (map.get(&(name1 as usize)), map.get(&(name2 as usize))) {
+            (Some(a), Some(b)) if a == b => 1,
+            _ => 0,
+        }
+    };
+    if !name_equal.is_null() {
+        unsafe { *name_equal = eq };
+    }
+    GSS_S_COMPLETE
+}
+
+pub extern "C" fn darwin_gss_indicate_mechs(
+    minor_status: *mut u32,
+    mech_set: *mut *mut GssOidSetDesc,
+) -> u32 {
+    unsafe { set_minor_zero(minor_status) };
+    if mech_set.is_null() {
+        return GSS_S_FAILURE;
+    }
+    // Kerberos 5 OID: 1.2.840.113554.1.2.2
+    let krb5_oid: Vec<u8> = vec![0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+    let mut owned = OwnedOidSet {
+        oids: Vec::new(),
+        bytes: vec![krb5_oid],
+    };
+    let desc = GssOidDesc {
+        length: owned.bytes[0].len() as u32,
+        elements: owned.bytes[0].as_ptr(),
+    };
+    owned.oids.push(desc);
+    let set = Box::into_raw(Box::new(GssOidSetDesc {
+        count: owned.oids.len(),
+        elements: owned.oids.as_mut_ptr(),
+    }));
+    gss_owned_oid_sets().lock().unwrap().insert(set as usize, owned);
+    unsafe { *mech_set = set };
+    GSS_S_COMPLETE
 }
 
 pub extern "C" fn darwin_gss_acquire_cred(
@@ -330,19 +394,43 @@ pub extern "C" fn darwin_gss_inquire_cred(
 
 pub extern "C" fn darwin_gss_display_name(
     minor_status: *mut u32,
-    _input_name: *const c_void,
+    input_name: *const c_void,
     output_name_buffer: *mut GssBufferDesc,
     output_name_type: *mut *mut c_void,
 ) -> u32 {
     unsafe { set_minor_zero(minor_status) };
+    let name_bytes = gss_owned_names()
+        .lock()
+        .unwrap()
+        .get(&(input_name as usize))
+        .cloned();
+    let Some(bytes) = name_bytes else {
+        if !output_name_buffer.is_null() {
+            unsafe {
+                (*output_name_buffer).length = 0;
+                (*output_name_buffer).value = core::ptr::null_mut();
+            }
+        }
+        if !output_name_type.is_null() {
+            unsafe { *output_name_type = core::ptr::null_mut() };
+        }
+        return GSS_S_FAILURE;
+    };
     if !output_name_buffer.is_null() {
+        let mut boxed = bytes.clone().into_boxed_slice();
+        let ptr = boxed.as_mut_ptr() as *mut c_void;
+        let len = boxed.len();
+        core::mem::forget(boxed);
+        gss_owned_buffers().lock().unwrap().insert(ptr as usize);
         unsafe {
-            (*output_name_buffer).length = 0;
-            (*output_name_buffer).value = core::ptr::null_mut();
+            (*output_name_buffer).length = len;
+            (*output_name_buffer).value = ptr;
         }
     }
     if !output_name_type.is_null() {
-        unsafe { *output_name_type = core::ptr::null_mut() };
+        unsafe {
+            *output_name_type = (&raw const GSS_C_NT_HOSTBASED_SERVICE_OID_DESC) as *mut c_void;
+        }
     }
-    GSS_S_FAILURE
+    GSS_S_COMPLETE
 }

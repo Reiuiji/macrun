@@ -1364,6 +1364,214 @@ pub fn reverse_lookup_local_ip(ip: std::net::IpAddr) -> Option<String> {
     None
 }
 
+// ============================================================================
+// Real DNS-SD `TXTRecord*` API (`<dns_sd.h>`, RFC 6763 length-prefixed TXT)
+// ============================================================================
+
+#[repr(C)]
+pub struct TxtRecordRef {
+    pub private_data: [u8; 16],
+}
+
+static TXT_RECORDS: std::sync::LazyLock<Mutex<HashMap<usize, Vec<u8>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn txt_record_key(r: *const TxtRecordRef) -> usize {
+    r as usize
+}
+
+fn parse_txt_entries(raw: &[u8]) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let len = raw[i] as usize;
+        i += 1;
+        if i + len > raw.len() {
+            break;
+        }
+        let entry = &raw[i..i + len];
+        i += len;
+        if let Some(eq) = entry.iter().position(|&b| b == b'=') {
+            let k = String::from_utf8_lossy(&entry[..eq]).into_owned();
+            let v = entry[eq + 1..].to_vec();
+            out.push((k, Some(v)));
+        } else {
+            let k = String::from_utf8_lossy(entry).into_owned();
+            out.push((k, None));
+        }
+    }
+    out
+}
+
+fn encode_txt_entries(entries: &[(String, Option<Vec<u8>>)]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for (k, v) in entries {
+        let mut item = k.as_bytes().to_vec();
+        if let Some(val) = v {
+            item.push(b'=');
+            item.extend_from_slice(val);
+        }
+        if item.len() <= 255 {
+            raw.push(item.len() as u8);
+            raw.extend_from_slice(&item);
+        }
+    }
+    raw
+}
+
+pub extern "C" fn darwin_txt_record_create(
+    txt_record: *mut TxtRecordRef,
+    _buffer_len: u16,
+    _buffer: *mut c_void,
+) {
+    if txt_record.is_null() {
+        return;
+    }
+    unsafe { core::ptr::write_bytes(txt_record as *mut u8, 0, core::mem::size_of::<TxtRecordRef>()) };
+    TXT_RECORDS.lock().unwrap().insert(txt_record_key(txt_record), Vec::new());
+}
+
+pub extern "C" fn darwin_txt_record_deallocate(txt_record: *mut TxtRecordRef) {
+    if txt_record.is_null() {
+        return;
+    }
+    TXT_RECORDS.lock().unwrap().remove(&txt_record_key(txt_record));
+}
+
+pub extern "C" fn darwin_txt_record_set_value(
+    txt_record: *mut TxtRecordRef,
+    key: *const c_char,
+    value_size: u8,
+    value: *const c_void,
+) -> i32 {
+    if txt_record.is_null() || key.is_null() {
+        return -65540; // kDNSServiceErr_BadParam
+    }
+    let k = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+    let v = if value.is_null() {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(value as *const u8, value_size as usize) }.to_vec())
+    };
+    let mut map = TXT_RECORDS.lock().unwrap();
+    let buf = map.entry(txt_record_key(txt_record)).or_default();
+    let mut entries = parse_txt_entries(buf);
+    entries.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
+    entries.push((k, v));
+    *buf = encode_txt_entries(&entries);
+    0 // kDNSServiceErr_NoError
+}
+
+pub extern "C" fn darwin_txt_record_remove_value(
+    txt_record: *mut TxtRecordRef,
+    key: *const c_char,
+) -> i32 {
+    if txt_record.is_null() || key.is_null() {
+        return -65540;
+    }
+    let k = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+    let mut map = TXT_RECORDS.lock().unwrap();
+    if let Some(buf) = map.get_mut(&txt_record_key(txt_record)) {
+        let mut entries = parse_txt_entries(buf.as_slice());
+        let before = entries.len();
+        entries.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
+        *buf = encode_txt_entries(&entries);
+        if entries.len() < before {
+            return 0;
+        }
+    }
+    -65548 // kDNSServiceErr_NoSuchKey
+}
+
+pub extern "C" fn darwin_txt_record_get_length(txt_record: *const TxtRecordRef) -> u16 {
+    if txt_record.is_null() {
+        return 0;
+    }
+    TXT_RECORDS
+        .lock()
+        .unwrap()
+        .get(&txt_record_key(txt_record))
+        .map(|v| v.len().min(u16::MAX as usize) as u16)
+        .unwrap_or(0)
+}
+
+pub extern "C" fn darwin_txt_record_get_bytes_ptr(txt_record: *const TxtRecordRef) -> *const c_void {
+    if txt_record.is_null() {
+        return core::ptr::null();
+    }
+    TXT_RECORDS
+        .lock()
+        .unwrap()
+        .get(&txt_record_key(txt_record))
+        .map(|v| v.as_ptr() as *const c_void)
+        .unwrap_or(core::ptr::null())
+}
+
+pub extern "C" fn darwin_txt_record_get_count(txt_len: u16, txt_record: *const c_void) -> u16 {
+    if txt_record.is_null() || txt_len == 0 {
+        return 0;
+    }
+    let raw = unsafe { core::slice::from_raw_parts(txt_record as *const u8, txt_len as usize) };
+    parse_txt_entries(raw).len() as u16
+}
+
+pub extern "C" fn darwin_txt_record_contains_key(
+    txt_len: u16,
+    txt_record: *const c_void,
+    key: *const c_char,
+) -> c_int {
+    if txt_record.is_null() || txt_len == 0 || key.is_null() {
+        return 0;
+    }
+    let k = unsafe { CStr::from_ptr(key) }.to_string_lossy();
+    let raw = unsafe { core::slice::from_raw_parts(txt_record as *const u8, txt_len as usize) };
+    if parse_txt_entries(raw)
+        .iter()
+        .any(|(ek, _)| ek.eq_ignore_ascii_case(k.as_ref()))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn darwin_txt_record_get_value_ptr(
+    txt_len: u16,
+    txt_record: *const c_void,
+    key: *const c_char,
+    value_len: *mut u8,
+) -> *const c_void {
+    if !value_len.is_null() {
+        unsafe { *value_len = 0 };
+    }
+    if txt_record.is_null() || txt_len == 0 || key.is_null() {
+        return core::ptr::null();
+    }
+    let k = unsafe { CStr::from_ptr(key) }.to_string_lossy();
+    let raw = unsafe { core::slice::from_raw_parts(txt_record as *const u8, txt_len as usize) };
+    let mut i = 0usize;
+    while i < raw.len() {
+        let len = raw[i] as usize;
+        i += 1;
+        if i + len > raw.len() {
+            break;
+        }
+        let entry = &raw[i..i + len];
+        if let Some(eq) = entry.iter().position(|&b| b == b'=') {
+            let ek = String::from_utf8_lossy(&entry[..eq]);
+            if ek.eq_ignore_ascii_case(k.as_ref()) {
+                let v = &entry[eq + 1..];
+                if !value_len.is_null() {
+                    unsafe { *value_len = v.len() as u8 };
+                }
+                return v.as_ptr() as *const c_void;
+            }
+        }
+        i += len;
+    }
+    core::ptr::null()
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
         ($name:expr, $ptr:expr) => {
@@ -1378,6 +1586,15 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_DNSServiceConstructFullName", dns_service_construct_full_name);
     reg!("_DNSServiceRefSockFD", dns_service_ref_sockfd);
     reg!("_DNSServiceRefDeallocate", dns_service_ref_deallocate);
+    reg!("_TXTRecordCreate", darwin_txt_record_create);
+    reg!("_TXTRecordDeallocate", darwin_txt_record_deallocate);
+    reg!("_TXTRecordSetValue", darwin_txt_record_set_value);
+    reg!("_TXTRecordRemoveValue", darwin_txt_record_remove_value);
+    reg!("_TXTRecordGetLength", darwin_txt_record_get_length);
+    reg!("_TXTRecordGetBytesPtr", darwin_txt_record_get_bytes_ptr);
+    reg!("_TXTRecordGetCount", darwin_txt_record_get_count);
+    reg!("_TXTRecordContainsKey", darwin_txt_record_contains_key);
+    reg!("_TXTRecordGetValuePtr", darwin_txt_record_get_value_ptr);
 }
 
 #[cfg(test)]

@@ -125,6 +125,55 @@ pub extern "C" fn darwin_glk_quat_slerp(q0: GlkQuaternion, q1: GlkQuaternion, t:
     GlkQuaternion { q: [out[0] / len, out[1] / len, out[2] / len, out[3] / len] }
 }
 
+pub extern "C" fn darwin_glk_mat4_invert(m: GlkMatrix4, is_invertible: *mut bool) -> GlkMatrix4 {
+    let mut a = [[0.0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = m.m[c * 4 + r] as f64;
+        }
+        a[r][4 + r] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for r in (col + 1)..4 {
+            if a[r][col].abs() > best {
+                best = a[r][col].abs();
+                pivot = r;
+            }
+        }
+        if best < 1e-12 {
+            if !is_invertible.is_null() {
+                unsafe { *is_invertible = false };
+            }
+            return GLK_MAT4_IDENTITY;
+        }
+        a.swap(col, pivot);
+        let div = a[col][col];
+        for j in 0..8 {
+            a[col][j] /= div;
+        }
+        for r in 0..4 {
+            if r != col {
+                let factor = a[r][col];
+                for j in 0..8 {
+                    a[r][j] -= factor * a[col][j];
+                }
+            }
+        }
+    }
+    if !is_invertible.is_null() {
+        unsafe { *is_invertible = true };
+    }
+    let mut out = [0.0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[c * 4 + r] = a[r][4 + c] as f32;
+        }
+    }
+    GlkMatrix4 { m: out }
+}
+
 pub extern "C" fn darwin_glk_mat4_mul(a: GlkMatrix4, b: GlkMatrix4) -> GlkMatrix4 {
     let mut m = [0.0f32; 16];
     for col in 0..4 {
@@ -201,6 +250,7 @@ pub(crate) fn register_explicit_shims(reg: &mut HashMap<&'static str, usize>) {
     reg!("_SCDynamicStoreCopyConsoleUser", darwin_sc_copy_console_user);
     reg.entry("_GLKMatrix3Identity").or_insert((&raw const GLK_MAT3_IDENTITY) as usize);
     reg.entry("_GLKMatrix4Identity").or_insert((&raw const GLK_MAT4_IDENTITY) as usize);
+    reg.entry("_GLKMatrix4Invert").or_insert(darwin_glk_mat4_invert as *const () as usize);
     reg.entry("_GLKQuaternionIdentity").or_insert((&raw const GLK_QUAT_IDENTITY) as usize);
     reg.entry("_kCMTimeIndefinite").or_insert((&raw const CM_TIME_INDEFINITE) as usize);
     reg.entry("_kCMTimeInvalid").or_insert((&raw const CM_TIME_INVALID) as usize);

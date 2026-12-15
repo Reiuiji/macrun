@@ -309,7 +309,7 @@ pub extern "C" fn objc_system_uptime(_self: *mut c_void, _sel: *const c_char) ->
 }
 
 pub(super) fn read_ns_number_f64(obj: *mut c_void) -> Option<f64> {
-    if obj.is_null() || is_objc_class(obj) {
+    if !is_valid_ptr(obj as usize) || is_objc_class(obj) {
         return None;
     }
     let mut out_f64: f64 = 0.0;
@@ -335,6 +335,9 @@ pub(super) fn read_ns_number_f64(obj: *mut c_void) -> Option<f64> {
 }
 
 pub(super) extern "C" fn objc_number_double_value(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    if let Some((v, _)) = super::dispatch::foundation_ext_real::MEASUREMENTS.lock().get(&(self_obj as usize)).copied() {
+        return v;
+    }
     if let Some(v) = read_ns_number_f64(self_obj) {
         return v;
     }
@@ -358,16 +361,59 @@ pub(super) extern "C" fn objc_number_float_value(self_obj: *mut c_void, _sel: *c
     objc_number_double_value(self_obj, _sel) as f32
 }
 
+pub(super) static CONTROL_MIN_MAX: crate::StateMap<usize, (Option<f64>, Option<f64>)> =
+    crate::StateMap::new();
+
+pub(super) extern "C" fn objc_control_set_min_value(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    val: f64,
+) {
+    if !self_obj.is_null() && val.is_finite() {
+        CONTROL_MIN_MAX
+            .lock()
+            .entry(self_obj as usize)
+            .or_default()
+            .0 = Some(val);
+    }
+}
+
+pub(super) extern "C" fn objc_control_set_max_value(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    val: f64,
+) {
+    if !self_obj.is_null() && val.is_finite() {
+        CONTROL_MIN_MAX
+            .lock()
+            .entry(self_obj as usize)
+            .or_default()
+            .1 = Some(val);
+    }
+}
+
 pub(super) fn set_control_numeric_value(self_obj: *mut c_void, val: f64) {
     if self_obj.is_null() {
         return;
     }
-    let v = if val.is_finite() { val } else { 0.0 };
+    let mut v = if val.is_finite() { val } else { 0.0 };
     let target_key = CELL_TO_CONTROL
         .lock()
         .get(&(self_obj as usize))
         .copied()
         .unwrap_or(self_obj as usize);
+    if let Some((min_v, max_v)) = CONTROL_MIN_MAX.lock().get(&target_key).copied() {
+        if let Some(lo) = min_v {
+            if v < lo {
+                v = lo;
+            }
+        }
+        if let Some(hi) = max_v {
+            if v > hi {
+                v = hi;
+            }
+        }
+    }
     CONTROL_NUMERIC_VALUES.lock().insert(target_key, v);
     let text = if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
@@ -404,11 +450,12 @@ pub(super) extern "C" fn objc_control_set_float_value(
 }
 
 pub(super) extern "C" fn objc_defaults_double_for_key(
-    _self_obj: *mut c_void,
+    self_obj: *mut c_void,
     _sel: *const c_char,
     key: *const c_void,
 ) -> f64 {
-    let v = cf::cf_preferences_copy_app_value(key, core::ptr::null());
+    let app_id = super::dispatch::user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
+    let v = cf::cf_preferences_copy_app_value(key, app_id);
     if v.is_null() {
         return 0.0;
     }
@@ -424,20 +471,21 @@ pub(super) extern "C" fn objc_defaults_float_for_key(
 }
 
 pub(super) extern "C" fn objc_defaults_set_double_for_key(
-    _self_obj: *mut c_void,
+    self_obj: *mut c_void,
     _sel: *const c_char,
     val: f64,
     key: *const c_void,
 ) {
+    let app_id = super::dispatch::user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
     let num = cf::cf_number_create(core::ptr::null(), 6, (&raw const val) as *const c_void);
     cf::cf_preferences_set_value(
         key,
         num,
-        core::ptr::null(),
+        app_id,
         core::ptr::null(),
         core::ptr::null(),
     );
-    let _ = cf::cf_preferences_synchronize(core::ptr::null(), core::ptr::null(), core::ptr::null());
+    let _ = cf::cf_preferences_synchronize(app_id, core::ptr::null(), core::ptr::null());
 }
 
 pub(super) extern "C" fn objc_defaults_set_float_for_key(
@@ -772,6 +820,7 @@ pub(super) static ROW_VIEW_GROUP_STYLE: crate::StateMap<usize, bool> = crate::St
 pub(super) static CONTROL_NUMERIC_VALUES: crate::StateMap<usize, f64> = crate::StateMap::new();
 pub(super) static USER_NOTIFICATION_BODIES: crate::StateMap<usize, String> = crate::StateMap::new();
 pub(super) static USER_NOTIFICATION_REQUESTS: crate::StateMap<usize, (String, usize)> = crate::StateMap::new();
+pub(super) static USER_NOTIFICATION_BADGES: crate::StateMap<usize, usize> = crate::StateMap::new();
 
 thread_local! {
     pub(super) static IN_SPLIT_DELEGATE: Cell<bool> = const { Cell::new(false) };
@@ -1117,13 +1166,26 @@ pub(super) fn format_ns_string(fmt: &str, args: &[usize], fargs: &[f64]) -> Stri
             i += 1;
             continue;
         }
-        // Skip flags, width, precision, length modifiers
+        // Parse flags, width, precision, length modifiers
+        let mut zero_pad = false;
+        let mut left_align = false;
         while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            if bytes[i] == b'0' {
+                zero_pad = true;
+            } else if bytes[i] == b'-' {
+                left_align = true;
+            }
             i += 1;
         }
+        let wstart = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
+        let width: usize = if i > wstart {
+            std::str::from_utf8(&bytes[wstart..i]).ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+        } else {
+            0
+        };
         let mut prec: Option<usize> = None;
         if i < bytes.len() && bytes[i] == b'.' {
             i += 1;
@@ -1175,19 +1237,43 @@ pub(super) fn format_ns_string(fmt: &str, args: &[usize], fargs: &[f64]) -> Stri
             }
             b'd' | b'i' => {
                 let v = if long_mod { arg as isize as i64 } else { arg as i32 as i64 };
-                out.push_str(&v.to_string());
+                if width > 0 && zero_pad && !left_align {
+                    out.push_str(&format!("{v:0width$}"));
+                } else if width > 0 {
+                    out.push_str(&format!("{v:width$}"));
+                } else {
+                    out.push_str(&v.to_string());
+                }
             }
             b'u' => {
                 let v = if long_mod { arg as u64 } else { arg as u32 as u64 };
-                out.push_str(&v.to_string());
+                if width > 0 && zero_pad && !left_align {
+                    out.push_str(&format!("{v:0width$}"));
+                } else if width > 0 {
+                    out.push_str(&format!("{v:width$}"));
+                } else {
+                    out.push_str(&v.to_string());
+                }
             }
             b'x' => {
                 let v = if long_mod { arg as u64 } else { arg as u32 as u64 };
-                out.push_str(&format!("{v:x}"));
+                if width > 0 && zero_pad && !left_align {
+                    out.push_str(&format!("{v:0width$x}"));
+                } else if width > 0 {
+                    out.push_str(&format!("{v:width$x}"));
+                } else {
+                    out.push_str(&format!("{v:x}"));
+                }
             }
             b'X' => {
                 let v = if long_mod { arg as u64 } else { arg as u32 as u64 };
-                out.push_str(&format!("{v:X}"));
+                if width > 0 && zero_pad && !left_align {
+                    out.push_str(&format!("{v:0width$X}"));
+                } else if width > 0 {
+                    out.push_str(&format!("{v:width$X}"));
+                } else {
+                    out.push_str(&format!("{v:X}"));
+                }
             }
             b'p' => out.push_str(&format!("0x{arg:x}")),
             b's' => {

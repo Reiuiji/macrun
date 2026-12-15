@@ -432,8 +432,11 @@ pub extern "C" fn cv_pixel_buffer_pool_create(
     if !pixel_buffer_attrs.is_null() {
         for (sym, target) in [
             ("Width", &raw mut w),
+            ("kCVPixelBufferWidthKey", &raw mut w),
             ("Height", &raw mut h),
+            ("kCVPixelBufferHeightKey", &raw mut h),
             ("PixelFormatType", core::ptr::null_mut()),
+            ("kCVPixelBufferPixelFormatTypeKey", core::ptr::null_mut()),
         ] {
             let key = cf::create_cf_string_from_str(sym);
             let val = cf::cf_dictionary_get_value(pixel_buffer_attrs, key);

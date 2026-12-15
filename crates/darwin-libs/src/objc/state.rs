@@ -58,8 +58,11 @@ pub(super) struct UndoManagerState {
     pub(super) grouping_level: usize,
     pub(super) groups_by_event: bool,
     pub(super) pending_name: String,
+    pub(super) undoing: bool,
+    pub(super) redoing: bool,
 }
 pub(super) static UNDO_MANAGERS: crate::StateMap<usize, UndoManagerState> = crate::StateMap::new();
+pub(super) static UNDO_PROXIES: crate::StateMap<usize, (usize, usize)> = crate::StateMap::new();
 
 #[derive(Clone)]
 pub(super) struct CaLayerState {
@@ -221,6 +224,12 @@ pub(super) fn dispatch_kvo_notify(target: *mut c_void, key_path: &str, observers
     let obs_sel = sel_register_name(c"observeValueForKeyPath:ofObject:change:context:".as_ptr());
     let kp_cf = cf::create_cf_string_from_str(key_path);
     let change = cf::cf_dictionary_create_mutable(core::ptr::null(), 0, core::ptr::null(), core::ptr::null());
+    let new_val = kvc_value_for_key(target, kp_cf);
+    if !new_val.is_null() {
+        let new_key = cf::create_cf_string_from_str("new");
+        cf::cf_dictionary_set_value(change, new_key, new_val);
+        cf::cf_release(new_key);
+    }
     for obs in observers {
         if !is_valid_ptr(obs.observer) {
             continue;
@@ -381,6 +390,14 @@ pub(super) fn is_ns_notification(obj: *const c_void) -> bool {
 }
 
 pub(super) fn post_ns_notification(name_str: &str, object: *mut c_void) {
+    post_ns_notification_with_user_info(name_str, object, core::ptr::null_mut());
+}
+
+pub(super) fn post_ns_notification_with_user_info(
+    name_str: &str,
+    object: *mut c_void,
+    user_info: *mut c_void,
+) {
     let matches: Vec<NotificationObserver> = {
         let obs = NOTIFICATION_OBSERVERS.lock().unwrap();
         obs.iter()
@@ -398,7 +415,7 @@ pub(super) fn post_ns_notification(name_str: &str, object: *mut c_void) {
         isa: &raw const OBJC_CLASS_NSNOTIFICATION,
         name: cf::create_cf_string_from_str(name_str),
         object,
-        user_info: core::ptr::null_mut(),
+        user_info,
     };
     let notif_ptr = (&raw const notif) as *mut c_void;
     for obs in matches {
@@ -838,6 +855,7 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     CONTROL_NUMERIC_VALUES.lock().remove(&ptr);
     USER_NOTIFICATION_BODIES.lock().remove(&ptr);
     USER_NOTIFICATION_REQUESTS.lock().remove(&ptr);
+    crate::objc_extra::zero_weak_refs_for(ptr);
 
     ASSOC_OBJECTS.lock().retain(|&(obj, _), _| obj != ptr);
     KVO_OBSERVERS.lock().remove(&ptr);

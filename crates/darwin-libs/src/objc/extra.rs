@@ -519,8 +519,16 @@ pub extern "C" fn class_get_property(_cls: *const c_void, _name: *const c_char) 
     core::ptr::null()
 }
 
-/// Exchange two method implementations (safe no-op).
-pub extern "C" fn method_exchange_implementations(_m1: *mut c_void, _m2: *mut c_void) {}
+/// Exchange two Objective-C method implementations (`method_exchangeImplementations`).
+pub extern "C" fn method_exchange_implementations(m1: *mut c_void, m2: *mut c_void) {
+    if m1.is_null() || m2.is_null() {
+        return;
+    }
+    let imp1 = crate::objc::objc_method_get_imp(m1);
+    let imp2 = crate::objc::objc_method_get_imp(m2);
+    crate::objc::objc_method_set_imp(m1, imp2);
+    crate::objc::objc_method_set_imp(m2, imp1);
+}
 
 /// Retain and autorelease an Objective-C object.
 pub extern "C" fn objc_retain_autorelease(obj: *mut c_void) -> *mut c_void {
@@ -537,10 +545,48 @@ pub extern "C" fn objc_unsafe_claim_autoreleased_return_value(obj: *mut c_void) 
     obj
 }
 
-/// Store a weak reference at `loc` and return `obj`.
+static WEAK_REFS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<usize, Vec<usize>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Zero all `__weak` slots currently pointing to `obj_addr` (called on `dealloc`).
+pub(crate) fn zero_weak_refs_for(obj_addr: usize) {
+    if obj_addr == 0 {
+        return;
+    }
+    let slots = WEAK_REFS.lock().unwrap().remove(&obj_addr);
+    if let Some(slots) = slots {
+        for slot in slots {
+            if slot != 0 {
+                let loc = slot as *mut *mut c_void;
+                unsafe {
+                    if (*loc) as usize == obj_addr {
+                        *loc = core::ptr::null_mut();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Store a zeroing weak reference at `loc` and return `obj`.
 pub extern "C" fn objc_store_weak(loc: *mut *mut c_void, obj: *mut c_void) -> *mut c_void {
     if !loc.is_null() {
+        let prev = unsafe { *loc } as usize;
+        let loc_addr = loc as usize;
+        let mut map = WEAK_REFS.lock().unwrap();
+        if prev != 0 {
+            if let Some(v) = map.get_mut(&prev) {
+                v.retain(|&s| s != loc_addr);
+            }
+        }
         unsafe { *loc = obj };
+        if !obj.is_null() {
+            let entry = map.entry(obj as usize).or_default();
+            if !entry.contains(&loc_addr) {
+                entry.push(loc_addr);
+            }
+        }
     }
     obj
 }
@@ -550,13 +596,25 @@ pub extern "C" fn objc_load_weak_retained(loc: *const *mut c_void) -> *mut c_voi
     if loc.is_null() {
         core::ptr::null_mut()
     } else {
-        objc_retain(unsafe { *loc })
+        let obj = unsafe { *loc };
+        if obj.is_null() {
+            core::ptr::null_mut()
+        } else {
+            objc_retain(obj)
+        }
     }
 }
 
-/// Clear a weak reference slot at `loc`.
+/// Clear a weak reference slot at `loc` and unregister it from the weak table.
 pub extern "C" fn objc_destroy_weak(loc: *mut *mut c_void) {
     if !loc.is_null() {
+        let prev = unsafe { *loc } as usize;
+        let loc_addr = loc as usize;
+        if prev != 0 {
+            if let Some(v) = WEAK_REFS.lock().unwrap().get_mut(&prev) {
+                v.retain(|&s| s != loc_addr);
+            }
+        }
         unsafe { *loc = core::ptr::null_mut() };
     }
 }

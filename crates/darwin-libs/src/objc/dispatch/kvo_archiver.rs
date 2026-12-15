@@ -1,6 +1,8 @@
 use crate::objc::*;
 use super::MsgArgs;
 
+static HTTP_URL_RESPONSES: crate::StateMap<usize, i64> = crate::StateMap::new();
+
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
     let MsgArgs {
@@ -62,6 +64,75 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "valueForKeyPath:" => {
             let kp = cf::read_cf_string(a1).unwrap_or_default();
+            if kp == "@count" {
+                let n = cf::cf_array_get_count(self_obj).max(0) as i64;
+                return cf::cf_number_create(core::ptr::null(), 4, (&raw const n) as *const c_void);
+            }
+            if let Some((op, prop_key)) = kp.strip_prefix('@').and_then(|rest| rest.split_once('.')) {
+                if matches!(op, "sum" | "max" | "min" | "avg") {
+                    let count = cf::cf_array_get_count(self_obj).max(0) as usize;
+                    let mut vals: Vec<f64> = Vec::with_capacity(count);
+                    let mut all_int = true;
+                    let cprop = std::ffi::CString::new(prop_key).ok();
+                    let prop_sel = cprop.as_ref().map(|c| sel_register_name(c.as_ptr()));
+                    let key_cf = cf::create_cf_string_from_str(prop_key);
+                    for i in 0..count {
+                        let elem = cf::cf_array_get_value_at_index(self_obj, i as isize) as *mut c_void;
+                        if elem.is_null() {
+                            continue;
+                        }
+                        let mut got = None;
+                        if let Some(sel_p) = prop_sel {
+                            if let Some((imp, ret_ch)) = lookup_imp_and_ret_type(elem, prop_key) {
+                                if imp != 0 {
+                                    if ret_ch == b'd' {
+                                        let f: extern "C" fn(*mut c_void, *const c_char) -> f64 =
+                                            unsafe { core::mem::transmute(imp) };
+                                        got = Some((f(elem, sel_p), false));
+                                    } else if ret_ch == b'f' {
+                                        let f: extern "C" fn(*mut c_void, *const c_char) -> f32 =
+                                            unsafe { core::mem::transmute(imp) };
+                                        got = Some((f(elem, sel_p) as f64, false));
+                                    } else if matches!(ret_ch, b'q' | b'i' | b'l' | b'Q' | b'I' | b'L' | b'c' | b'B') {
+                                        let f: extern "C" fn(*mut c_void, *const c_char) -> isize =
+                                            unsafe { core::mem::transmute(imp) };
+                                        got = Some((f(elem, sel_p) as f64, true));
+                                    }
+                                }
+                            }
+                        }
+                        if got.is_none() {
+                            let v = kvc_value_for_key(elem, key_cf);
+                            if let Some(n) = read_ns_number_f64(v) {
+                                got = Some((n, n.fract().abs() < 1e-12));
+                            }
+                        }
+                        if let Some((num, is_i)) = got {
+                            vals.push(num);
+                            if !is_i {
+                                all_int = false;
+                            }
+                        }
+                    }
+                    cf::cf_release(key_cf);
+                    let res = match op {
+                        "sum" => vals.iter().sum::<f64>(),
+                        "max" => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        "min" => vals.iter().copied().fold(f64::INFINITY, f64::min),
+                        "avg" => {
+                            all_int = false;
+                            if vals.is_empty() { 0.0 } else { vals.iter().sum::<f64>() / (vals.len() as f64) }
+                        }
+                        _ => 0.0,
+                    };
+                    if all_int && res.is_finite() {
+                        let iv = res.round() as i64;
+                        return cf::cf_number_create(core::ptr::null(), 4, (&raw const iv) as *const c_void);
+                    }
+                    let fv = if res.is_finite() { res } else { 0.0 };
+                    return cf::cf_number_create(core::ptr::null(), 6, (&raw const fv) as *const c_void);
+                }
+            }
             let mut cur = self_obj;
             for part in kp.split('.') {
                 if cur.is_null() || part.is_empty() {
@@ -117,11 +188,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     return (f(blk as *mut c_void, a1, core::ptr::null_mut()) as usize) as *mut c_void;
                 }
             }
+            if let Some(ok) = super::foundation_ext_real::eval_format_predicate(self_obj, a1) {
+                return (if ok { 1usize } else { 0usize }) as *mut c_void;
+            }
             core::ptr::null_mut()
         }
         "filteredArrayUsingPredicate:" => {
             let out = cf::cf_array_create_mutable(core::ptr::null(), 0, core::ptr::null());
-            if !self_obj.is_null() && !a1.is_null() && cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+            if !self_obj.is_null() && !a1.is_null() {
                 let n = cf::cf_array_get_count(self_obj).max(0);
                 let eval_sel = sel_register_name(c"evaluateWithObject:".as_ptr());
                 for i in 0..n {
@@ -134,26 +208,73 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             out
         }
         "conformsToProtocol:" => {
-            // Check ObjC protocol struct { isa, const char *name, ... }
-            let ok = if is_valid_ptr(a1 as usize) {
-                let name_ptr = unsafe { *((a1 as usize + 8) as *const *const c_char) };
-                if is_valid_ptr(name_ptr as usize) {
-                    let pname = unsafe { CStr::from_ptr(name_ptr) }.to_str().unwrap_or("");
-                    matches!(
-                        pname,
-                        "NSCoding"
-                            | "NSSecureCoding"
-                            | "NSCopying"
-                            | "NSMutableCopying"
-                            | "NSObject"
-                            | "NSKeyValueBindingCreation"
-                            | "NSEditor"
-                            | "NSEditorRegistration"
-                            | "NSUserInterfaceItemIdentification"
-                    )
-                } else {
-                    false
+            fn valid_cstr_ptr(p: usize) -> bool {
+                (0x10000..0x0000_7fff_ffff_ffff).contains(&p)
+            }
+            fn proto_name(p: usize) -> Option<&'static str> {
+                if !is_valid_ptr(p) {
+                    return None;
                 }
+                let name_ptr = unsafe { *((p + 8) as *const *const c_char) };
+                if !valid_cstr_ptr(name_ptr as usize) {
+                    return None;
+                }
+                unsafe { CStr::from_ptr(name_ptr) }.to_str().ok()
+            }
+            fn proto_list_matches(list_ptr: usize, target: &str, depth: u8) -> bool {
+                if !is_valid_ptr(list_ptr) || depth > 8 {
+                    return false;
+                }
+                let count = unsafe { *(list_ptr as *const usize) }.min(256);
+                for i in 0..count {
+                    let p = unsafe { *((list_ptr + 8 + i * 8) as *const usize) };
+                    if proto_name(p) == Some(target) {
+                        return true;
+                    }
+                    if is_valid_ptr(p) {
+                        let sub = unsafe { *((p + 16) as *const usize) };
+                        if sub != 0 && proto_list_matches(sub, target, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            let ok = if let Some(pname) = proto_name(a1 as usize) {
+                let mut matched = matches!(
+                    pname,
+                    "NSCoding"
+                        | "NSSecureCoding"
+                        | "NSCopying"
+                        | "NSMutableCopying"
+                        | "NSObject"
+                        | "NSKeyValueBindingCreation"
+                        | "NSEditor"
+                        | "NSEditorRegistration"
+                        | "NSUserInterfaceItemIdentification"
+                );
+                if !matched && is_valid_ptr(self_obj as usize) {
+                    let mut cls = unsafe { *(self_obj as *const *const MachOObjcClass) };
+                    for _ in 0..32 {
+                        if !is_valid_ptr(cls as usize) {
+                            break;
+                        }
+                        let ro_ptr = unsafe { (((*cls).data as usize) & !7usize) as *const MachOClassRo };
+                        if is_valid_ptr(ro_ptr as usize) {
+                            let protos = unsafe { (*ro_ptr).base_protocols as usize };
+                            if protos != 0 && proto_list_matches(protos, pname, 0) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        let sup = unsafe { (*cls).superclass };
+                        if sup.is_null() || sup == cls {
+                            break;
+                        }
+                        cls = sup;
+                    }
+                }
+                matched
             } else {
                 false
             };
@@ -209,17 +330,31 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .unwrap_or_default();
             cf::create_cf_string_from_str(&name)
         }
+        "prepareWithInvocationTarget:" => {
+            let proxy = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            UNDO_PROXIES
+                .lock()
+                .insert(proxy as usize, (self_obj as usize, a1 as usize));
+            proxy
+        }
         "registerUndoWithTarget:selector:object:" => {
             let mut g = UNDO_MANAGERS.lock();
             let st = g.entry(self_obj as usize).or_default();
             let name = st.pending_name.clone();
-            st.undo_stack.push(UndoAction {
+            let act = UndoAction {
                 target: a1 as usize,
                 selector: a2,
                 arg: a3,
                 name,
-            });
-            st.redo_stack.clear();
+            };
+            if st.undoing {
+                st.redo_stack.push(act);
+            } else {
+                st.undo_stack.push(act);
+                if !st.redoing {
+                    st.redo_stack.clear();
+                }
+            }
             core::ptr::null_mut()
         }
         "canUndo" => {
@@ -233,25 +368,55 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             (if ok { 1usize } else { 0usize }) as *mut c_void
         }
         "undo" => {
-            let act = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)).and_then(|st| st.undo_stack.pop());
+            let (act, redo_len_before) = {
+                let mut g = UNDO_MANAGERS.lock();
+                if let Some(st) = g.get_mut(&(self_obj as usize)) {
+                    let a = st.undo_stack.pop();
+                    let rl = st.redo_stack.len();
+                    if a.is_some() {
+                        st.undoing = true;
+                    }
+                    (a, rl)
+                } else {
+                    (None, 0)
+                }
+            };
             if let Some(act) = act {
                 if act.target != 0 && act.selector != 0 {
                     let _ = msg_send1(act.target as *mut c_void, act.selector as *const c_char, act.arg as *mut c_void);
                 }
                 if let Some(st) = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)) {
-                    st.redo_stack.push(act);
+                    st.undoing = false;
+                    if st.redo_stack.len() == redo_len_before {
+                        st.redo_stack.push(act);
+                    }
                 }
             }
             core::ptr::null_mut()
         }
         "redo" => {
-            let act = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)).and_then(|st| st.redo_stack.pop());
+            let (act, undo_len_before) = {
+                let mut g = UNDO_MANAGERS.lock();
+                if let Some(st) = g.get_mut(&(self_obj as usize)) {
+                    let a = st.redo_stack.pop();
+                    let ul = st.undo_stack.len();
+                    if a.is_some() {
+                        st.redoing = true;
+                    }
+                    (a, ul)
+                } else {
+                    (None, 0)
+                }
+            };
             if let Some(act) = act {
                 if act.target != 0 && act.selector != 0 {
                     let _ = msg_send1(act.target as *mut c_void, act.selector as *const c_char, act.arg as *mut c_void);
                 }
                 if let Some(st) = UNDO_MANAGERS.lock().get_mut(&(self_obj as usize)) {
-                    st.undo_stack.push(act);
+                    st.redoing = false;
+                    if st.undo_stack.len() == undo_len_before {
+                        st.undo_stack.push(act);
+                    }
                 }
             }
             core::ptr::null_mut()
@@ -269,9 +434,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "stringFromDate:" => {
-            let ts = ns_date_abs_time(a1 as usize).unwrap_or_else(current_cf_absolute_time);
-            let unix = (ts + NSDATE_EPOCH_OFFSET) as i64;
-            cf::create_cf_string_from_str(&format!("{unix}"))
+            super::foundation_ext_real::format_date_for_formatter(self_obj, a1)
         }
         "bundleWithIdentifier:" => (&raw const NSBUNDLE_MAIN_SINGLETON) as *mut c_void,
         // --- Tier 3: NSLayoutConstraint Auto Layout & CALayer / CATransaction ---
@@ -377,13 +540,76 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "setBackgroundColor:" | "setBorderColor:" => {
             let is_bg = sname == "setBackgroundColor:";
+            let rgba = cg_color_to_rgba_f64(a1).map(|[r, g, b, a]| {
+                [
+                    (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                ]
+            });
             let mut g = CA_LAYERS.lock();
             let st = g.entry(self_obj as usize).or_default();
             if is_bg {
-                st.bg_rgba = Some([0x28, 0x25, 0x25, 0xFF]);
+                st.bg_rgba = rgba;
             } else {
-                st.border_rgba = Some([0x54, 0x50, 0x50, 0xFF]);
+                st.border_rgba = rgba;
             }
+            core::ptr::null_mut()
+        }
+        "setBounds:" => {
+            let r = sanitize_view_rect(stack_rect);
+            let mut guard = WINDOW_FRAMES.lock();
+            let entry = guard.entry(self_obj as usize).or_insert(r);
+            entry.size = r.size;
+            core::ptr::null_mut()
+        }
+        "setColors:" => {
+            if !a1.is_null() {
+                let n = cf::cf_array_get_count(a1).max(0);
+                let mut cols = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let c = cf::cf_array_get_value_at_index(a1, i);
+                    if let Some(rgba) = cg_color_to_rgba_f64(c) {
+                        cols.push(rgba);
+                    }
+                }
+                CA_GRADIENT_COLORS.lock().insert(self_obj as usize, cols);
+            }
+            core::ptr::null_mut()
+        }
+        "setPath:" => {
+            if let Some(old) = CA_SHAPE_PATHS.lock().remove(&(self_obj as usize)) {
+                if old != 0 {
+                    darwin_gui::coregraphics::cg_path_release(old as *mut c_void);
+                }
+            }
+            if !a1.is_null() {
+                let copied = darwin_gui::coregraphics::cg_path_create_copy(a1);
+                if !copied.is_null() {
+                    CA_SHAPE_PATHS.lock().insert(self_obj as usize, copied as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setFillColor:" => {
+            if let Some(rgba) = cg_color_to_rgba_f64(a1) {
+                CA_SHAPE_FILL_COLORS.lock().insert(self_obj as usize, rgba);
+            } else {
+                CA_SHAPE_FILL_COLORS.lock().remove(&(self_obj as usize));
+            }
+            core::ptr::null_mut()
+        }
+        "setStrokeColor:" => {
+            if let Some(rgba) = cg_color_to_rgba_f64(a1) {
+                CA_SHAPE_STROKE_COLORS.lock().insert(self_obj as usize, rgba);
+            } else {
+                CA_SHAPE_STROKE_COLORS.lock().remove(&(self_obj as usize));
+            }
+            core::ptr::null_mut()
+        }
+        "renderInContext:" => {
+            render_calayer_in_context(self_obj as usize, a1, true);
             core::ptr::null_mut()
         }
         "setCornerRadius:" => {
@@ -552,6 +778,17 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 mark_layer_dirty(self_obj as usize);
             }
             core::ptr::null_mut()
+        }
+        "animationForKey:" => {
+            if let Some(key) = cf::read_cf_string(a1) {
+                LAYER_ANIMATIONS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .and_then(|m| m.get(&key).copied())
+                    .unwrap_or(0) as *mut c_void
+            } else {
+                core::ptr::null_mut()
+            }
         }
         "removeAnimationForKey:" => {
             if let Some(key) = cf::read_cf_string(a1) {
@@ -826,6 +1063,28 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
+        // --- NSURL URLWithString: & URL components ---
+        "URLWithString:" => cf::cf_url_create_with_string(core::ptr::null(), a1, core::ptr::null()),
+        "scheme" => cf::cf_url_copy_scheme(self_obj),
+        "host" => cf::cf_url_copy_host_name(self_obj),
+        "port" => {
+            let p = cf::cf_url_get_port_number(self_obj);
+            if p >= 0 {
+                let v = p as i64;
+                cf::cf_number_create(core::ptr::null(), 4, (&raw const v) as *const c_void)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "query" => cf::cf_url_copy_query_string(self_obj, core::ptr::null()),
+        "fragment" => cf::cf_url_copy_fragment(self_obj, core::ptr::null()),
+        "statusCode" => {
+            HTTP_URL_RESPONSES
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(200) as usize as *mut c_void
+        }
         // --- Tier 0: NSURLSession (backed by host libcurl.so.4) ---
         "sharedSession" | "sessionWithConfiguration:" => {
             objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
@@ -841,13 +1100,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             } else {
                 String::new()
             };
+            let copied_blk = if a2 != 0 {
+                crate::dispatch::block_copy(a2 as *mut c_void) as usize
+            } else {
+                0
+            };
             let task = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
             URL_SESSION_TASKS.lock()
                 .insert(
                     task as usize,
                     UrlSessionTaskSpec {
                         url: url_str,
-                        completion_block: a2 as usize,
+                        completion_block: copied_blk,
                     },
                 );
             task
@@ -859,18 +1123,24 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     let blk = spec.completion_block;
                     let url = spec.url;
                     std::thread::spawn(move || {
+                        crate::init_thread_tsd();
                         let res = crate::host_bridges::host_http_get(&url, 10);
                         let invoke = unsafe { *((blk + 16) as *const usize) };
                         if invoke != 0 {
                             let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) =
                                 unsafe { core::mem::transmute(invoke) };
-                            if let Some((_status, body)) = res {
+                            if let Some((status, body)) = res {
                                 let data = cf::cf_data_create(
                                     core::ptr::null(),
                                     body.as_ptr(),
                                     body.len() as isize,
                                 );
-                                f(blk as *mut c_void, data, core::ptr::null_mut(), core::ptr::null_mut());
+                                let resp = objc_alloc(
+                                    (&raw const crate::objc_extra::OBJC_CLASS_NSHTTPURLRESPONSE)
+                                        as *mut c_void,
+                                );
+                                HTTP_URL_RESPONSES.lock().insert(resp as usize, status as i64);
+                                f(blk as *mut c_void, data, resp, core::ptr::null_mut());
                             } else {
                                 f(blk as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
                             }
@@ -925,10 +1195,28 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         // --- Tier 3: NSTabView tab switching ---
         "addTabViewItem:" => {
             if !a1.is_null() {
-                let mut g = TAB_VIEW_ITEMS.lock();
-                let items = g.entry(self_obj as usize).or_default();
-                if !items.contains(&(a1 as usize)) {
-                    items.push(a1 as usize);
+                let was_empty = {
+                    let mut g = TAB_VIEW_ITEMS.lock();
+                    let items = g.entry(self_obj as usize).or_default();
+                    let empty = items.is_empty();
+                    if !items.contains(&(a1 as usize)) {
+                        items.push(a1 as usize);
+                    }
+                    empty
+                };
+                if was_empty {
+                    TAB_VIEW_SELECTED.lock().insert(self_obj as usize, 0);
+                    if let Some(del) = WINDOW_DELEGATES.lock().get(&(self_obj as usize)).copied() {
+                        if is_valid_ptr(del) {
+                            let dsel = sel_register_name(c"tabView:didSelectTabViewItem:".as_ptr());
+                            let imp = resolve_macho_imp(del as *mut c_void, dsel);
+                            if imp != 0 {
+                                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) =
+                                    unsafe { core::mem::transmute(imp) };
+                                f(del as *mut c_void, dsel, self_obj, a1);
+                            }
+                        }
+                    }
                 }
             }
             core::ptr::null_mut()
@@ -1002,6 +1290,17 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .unwrap_or(isize::MAX);
             idx as *mut c_void
         }
+        "initWithIdentifier:" => {
+            if let Some(id) = cf::read_cf_string(a1) {
+                VIEW_IDENTIFIERS.lock().insert(self_obj as usize, id);
+            }
+            self_obj
+        }
+        "initWithFrame:pullsDown:" => {
+            let r = sanitize_view_rect(stack_rect);
+            WINDOW_FRAMES.lock().insert(self_obj as usize, r);
+            self_obj
+        }
         "selectTabViewItemWithIdentifier:" => {
             let want = cf::read_cf_string(a1).unwrap_or_default();
             let items = TAB_VIEW_ITEMS
@@ -1016,6 +1315,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     .is_some_and(|id| id == &want)
             }) {
                 TAB_VIEW_SELECTED.lock().insert(self_obj as usize, idx);
+                let item_ptr = items[idx] as *mut c_void;
+                if let Some(del) = WINDOW_DELEGATES.lock().get(&(self_obj as usize)).copied() {
+                    if is_valid_ptr(del) {
+                        let dsel = sel_register_name(c"tabView:didSelectTabViewItem:".as_ptr());
+                        let imp = resolve_macho_imp(del as *mut c_void, dsel);
+                        if imp != 0 {
+                            let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) =
+                                unsafe { core::mem::transmute(imp) };
+                            f(del as *mut c_void, dsel, self_obj, item_ptr);
+                        }
+                    }
+                }
             }
             core::ptr::null_mut()
         }
@@ -1381,6 +1692,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "groupsByEvent",
     "setActionName:",
     "undoActionName",
+    "prepareWithInvocationTarget:",
     "registerUndoWithTarget:selector:object:",
     "canUndo",
     "canRedo",
@@ -1396,6 +1708,12 @@ pub(super) const SELECTORS: &[&str] = &[
     "setActive:",
     "setBackgroundColor:",
     "setBorderColor:",
+    "setBounds:",
+    "setColors:",
+    "setPath:",
+    "setFillColor:",
+    "setStrokeColor:",
+    "renderInContext:",
     "setCornerRadius:",
     "setBorderWidth:",
     "setOpacity:",
@@ -1415,6 +1733,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "setToValue:",
     "toValue",
     "addAnimation:forKey:",
+    "animationForKey:",
     "removeAnimationForKey:",
     "removeAllAnimations",
     "begin",
@@ -1457,6 +1776,13 @@ pub(super) const SELECTORS: &[&str] = &[
     "constraintLessThanOrEqualToConstant:",
     "isVertical",
     "adjustSubviews",
+    "URLWithString:",
+    "scheme",
+    "host",
+    "port",
+    "query",
+    "fragment",
+    "statusCode",
     "sharedSession",
     "sessionWithConfiguration:",
     "dataTaskWithURL:completionHandler:",
@@ -1475,6 +1801,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "tabViewItemAtIndex:",
     "removeTabViewItem:",
     "indexOfTabViewItemWithIdentifier:",
+    "initWithIdentifier:",
+    "initWithFrame:pullsDown:",
     "selectTabViewItemWithIdentifier:",
     "firstItem",
     "secondItem",

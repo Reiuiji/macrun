@@ -20,16 +20,91 @@ fn write_out<T>(ptr: *mut T, val: T) {
 // AudioToolbox
 // ============================================================================
 
-pub extern "C" fn audio_converter_new(
-    _in_src: *const c_void,
-    _in_dst: *const c_void,
-    out_converter: *mut *mut c_void,
-) -> i32 {
-    write_out(out_converter, core::ptr::null_mut());
-    PARAM_ERR
+struct AudioConverterState {
+    src: AuStreamBasicDesc,
+    dst: AuStreamBasicDesc,
 }
 
-pub extern "C" fn audio_converter_dispose(_converter: *mut c_void) -> i32 {
+static AUDIO_CONVERTERS: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, AudioConverterState>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub extern "C" fn audio_converter_new(
+    in_src: *const c_void,
+    in_dst: *const c_void,
+    out_converter: *mut *mut c_void,
+) -> i32 {
+    if in_src.is_null() || in_dst.is_null() || out_converter.is_null() {
+        write_out(out_converter, core::ptr::null_mut());
+        return PARAM_ERR;
+    }
+    let src = unsafe { *(in_src as *const AuStreamBasicDesc) };
+    let dst = unsafe { *(in_dst as *const AuStreamBasicDesc) };
+    let handle = Box::into_raw(Box::new(0x4143_4E56u64)) as *mut c_void;
+    AUDIO_CONVERTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle as usize, AudioConverterState { src, dst });
+    write_out(out_converter, handle);
+    0
+}
+
+pub extern "C" fn audio_converter_convert_buffer(
+    converter: *mut c_void,
+    in_input_data_size: u32,
+    in_input_data: *const c_void,
+    io_output_data_size: *mut u32,
+    out_output_data: *mut c_void,
+) -> i32 {
+    if converter.is_null()
+        || in_input_data.is_null()
+        || io_output_data_size.is_null()
+        || out_output_data.is_null()
+    {
+        return PARAM_ERR;
+    }
+    let g = AUDIO_CONVERTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = g.get(&(converter as usize)) else {
+        return PARAM_ERR;
+    };
+    let max_out = unsafe { *io_output_data_size } as usize;
+    let src_is_float = (st.src.format_flags & 1) != 0;
+    let dst_is_float = (st.dst.format_flags & 1) != 0;
+
+    if !src_is_float && st.src.bits_per_channel == 16 && dst_is_float && st.dst.bits_per_channel == 32 {
+        let count = (in_input_data_size as usize / 2).min(max_out / 4);
+        let inp = unsafe { core::slice::from_raw_parts(in_input_data as *const i16, count) };
+        let out = unsafe { core::slice::from_raw_parts_mut(out_output_data as *mut f32, count) };
+        for i in 0..count {
+            out[i] = (inp[i] as f32) / 32768.0;
+        }
+        unsafe { *io_output_data_size = (count * 4) as u32 };
+        return 0;
+    }
+    if src_is_float && st.src.bits_per_channel == 32 && !dst_is_float && st.dst.bits_per_channel == 16 {
+        let count = (in_input_data_size as usize / 4).min(max_out / 2);
+        let inp = unsafe { core::slice::from_raw_parts(in_input_data as *const f32, count) };
+        let out = unsafe { core::slice::from_raw_parts_mut(out_output_data as *mut i16, count) };
+        for i in 0..count {
+            out[i] = (inp[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        }
+        unsafe { *io_output_data_size = (count * 2) as u32 };
+        return 0;
+    }
+    let copy_len = (in_input_data_size as usize).min(max_out);
+    unsafe {
+        core::ptr::copy_nonoverlapping(in_input_data as *const u8, out_output_data as *mut u8, copy_len);
+        *io_output_data_size = copy_len as u32;
+    }
+    0
+}
+
+pub extern "C" fn audio_converter_dispose(converter: *mut c_void) -> i32 {
+    if !converter.is_null() {
+        AUDIO_CONVERTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(converter as usize));
+    }
     0
 }
 
@@ -538,14 +613,48 @@ pub extern "C" fn audio_unit_set_property(
 }
 
 pub extern "C" fn audio_unit_render(
-    _unit: *mut c_void,
-    _io_action_flags: *mut u32,
-    _in_time_stamp: *const c_void,
-    _in_output_bus: u32,
-    _in_num_frames: u32,
-    _io_data: *mut c_void,
+    unit: *mut c_void,
+    io_action_flags: *mut u32,
+    in_time_stamp: *const c_void,
+    in_output_bus: u32,
+    in_num_frames: u32,
+    io_data: *mut c_void,
 ) -> i32 {
-    K_AUDIO_UNIT_ERR_INVALID_PROPERTY
+    if unit.is_null() || io_data.is_null() {
+        return K_AUDIO_UNIT_ERR_INVALID_PROPERTY;
+    }
+    let (render_proc, render_ref_con) = {
+        let g = AUDIO_UNITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = g.get(&(unit as usize)) else {
+            return K_AUDIO_UNIT_ERR_INVALID_PROPERTY;
+        };
+        (st.render_proc, st.render_ref_con)
+    };
+    if render_proc == 0 {
+        return 0;
+    }
+    let mut local_flags: u32 = 0;
+    let flags_ptr = if io_action_flags.is_null() {
+        &raw mut local_flags
+    } else {
+        io_action_flags
+    };
+    let render_fn: extern "C" fn(
+        *mut c_void,
+        *mut u32,
+        *const c_void,
+        u32,
+        u32,
+        *mut c_void,
+    ) -> i32 = unsafe { core::mem::transmute(render_proc) };
+    render_fn(
+        render_ref_con as *mut c_void,
+        flags_ptr,
+        in_time_stamp,
+        in_output_bus,
+        in_num_frames,
+        io_data,
+    )
 }
 
 // ============================================================================
@@ -641,6 +750,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 
     // AudioToolbox (15)
     reg!("_AudioConverterNew", audio_converter_new);
+    reg!("_AudioConverterConvertBuffer", audio_converter_convert_buffer);
     reg!("_AudioConverterDispose", audio_converter_dispose);
     reg!("_AudioConverterReset", audio_converter_reset);
     reg!("_AudioConverterFillComplexBuffer", audio_converter_fill_complex_buffer);
@@ -702,6 +812,7 @@ mod tests {
 
         let expected = [
             "_AudioConverterNew",
+            "_AudioConverterConvertBuffer",
             "_AudioConverterDispose",
             "_AudioConverterReset",
             "_AudioConverterFillComplexBuffer",
@@ -741,8 +852,8 @@ mod tests {
             "_MIDIObjectGetIntegerProperty",
         ];
 
-        assert_eq!(expected.len(), 38);
-        assert_eq!(syms.len(), 38);
+        assert_eq!(expected.len(), 39);
+        assert_eq!(syms.len(), 39);
         for name in expected {
             let addr = syms.get(name).copied().unwrap_or(0);
             assert_ne!(addr, 0, "missing or null symbol: {name}");

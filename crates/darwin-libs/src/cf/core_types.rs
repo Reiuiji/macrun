@@ -408,8 +408,22 @@ unsafe impl Sync for CfObject {}
 pub(super) const CF_HEAP_MAGIC: u64 = 0x4346_4f42_4a31_5f5f;
 
 pub(super) fn alloc_cf(kind: CfKind, payload: CfPayload) -> *mut c_void {
+    let isa = match kind {
+        CfKind::Null => &raw const crate::objc::OBJC_CLASS_NSNULL,
+        CfKind::String => &raw const crate::objc::OBJC_CLASS_NSSTRING,
+        CfKind::Array => &raw const crate::objc::OBJC_CLASS_NSARRAY,
+        CfKind::Dictionary => &raw const crate::objc::OBJC_CLASS_NSDICTIONARY,
+        CfKind::Data => &raw const crate::objc::OBJC_CLASS_NSDATA,
+        CfKind::Number | CfKind::Boolean => &raw const crate::objc::OBJC_CLASS_NSNUMBER,
+        CfKind::Set => &raw const crate::objc_extra::OBJC_CLASS_NSSET,
+        CfKind::Url => &raw const crate::objc::OBJC_CLASS_NSURL,
+        CfKind::Date => &raw const crate::objc::OBJC_CLASS_NSDATE,
+        CfKind::Error => &raw const crate::objc_extra::OBJC_CLASS_NSERROR,
+        CfKind::AttributedString => &raw const crate::objc::OBJC_CLASS_NSATTRIBUTEDSTRING,
+        _ => &raw const crate::objc::OBJC_CLASS_NSOBJECT,
+    };
     let obj = Box::new(CfObject {
-        isa: &raw const crate::objc::OBJC_CLASS_NSOBJECT,
+        isa,
         magic: CF_HEAP_MAGIC,
         kind,
         refcount: AtomicUsize::new(1),
@@ -557,6 +571,21 @@ pub extern "C" fn cf_release(cf: *mut c_void) {
 pub extern "C" fn cf_get_type_id(cf: *const c_void) -> u64 {
     if let Some(obj) = unsafe { as_cf_obj(cf) } {
         return obj.kind as u64;
+    }
+    if is_valid_cf_ptr(cf) {
+        let isa = unsafe { *(cf as *const usize) };
+        if isa == (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTDICTIONARY) as usize {
+            return CfKind::Dictionary as u64;
+        }
+        if isa == (&raw const crate::objc::OBJC_CLASS_NSCONSTANTARRAY) as usize {
+            return CfKind::Array as u64;
+        }
+        if isa == (&raw const crate::objc::OBJC_CLASS_NSCONSTANTINTNUM) as usize
+            || isa == (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTDOUBLENUMBER) as usize
+            || isa == (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTFLOATNUMBER) as usize
+        {
+            return CfKind::Number as u64;
+        }
     }
     if let Some(tid) = crate::media::try_cf_type_id(cf) {
         return tid;

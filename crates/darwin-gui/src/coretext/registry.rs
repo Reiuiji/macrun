@@ -32,6 +32,15 @@ pub(super) static FONT_REGISTRY: Mutex<FontRegistry> = Mutex::new(FontRegistry {
 
 // Static crisp OSS fonts first (avoid uninstantiated variable fonts like AdwaitaSans whose default master is Thin!)
 pub(super) const HOST_FALLBACK_FONTS: &[&str] = &[
+    // URW Base35 Helvetica-metric clones (exact 0.75/0.25 ascent/descent metrics for Helvetica)
+    "/usr/local/share/fonts/urw-base35/NimbusSans-Regular.otf",
+    "/usr/local/share/fonts/urw-base35/NimbusSans-Bold.otf",
+    "/usr/local/share/fonts/urw-base35/NimbusSans-Italic.otf",
+    "/usr/local/share/fonts/urw-base35/NimbusSans-BoldItalic.otf",
+    "/usr/share/fonts/urw-base35/NimbusSans-Regular.otf",
+    "/usr/share/fonts/urw-base35/NimbusSans-Bold.otf",
+    "/usr/share/fonts/urw-base35/NimbusSans-Italic.otf",
+    "/usr/share/fonts/urw-base35/NimbusSans-BoldItalic.otf",
     // Arch Linux
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/noto/NotoSans-Bold.ttf",
@@ -290,6 +299,8 @@ pub(super) fn match_font_locked(
         if !req_low.is_empty() {
             if fam_low == req_low || ps_low == req_low {
                 score += 100;
+            } else if req_low.contains("helvetica") && fam_low == "nimbus sans" {
+                score += 90;
             } else if fam_low.contains(&req_low) || req_low.contains(&fam_low) {
                 score += 60;
             }

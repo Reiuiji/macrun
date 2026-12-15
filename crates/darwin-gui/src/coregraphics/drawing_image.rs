@@ -488,6 +488,31 @@ pub extern "C" fn cg_context_fill_rect(ctx: *mut c_void, rect: CGRect) {
     let x1 = ((tr.origin.x + tr.size.width).ceil() as isize).min(c.width as isize).max(0) as usize;
     let mem_y0 = ((c.height as f64 - (tr.origin.y + tr.size.height)).floor() as isize).max(0) as usize;
     let mem_y1 = ((c.height as f64 - tr.origin.y).ceil() as isize).min(c.height as isize).max(0) as usize;
+    if let Some(ref pat) = c.fill_pattern {
+        let pw = pat.width.max(1);
+        let ph = pat.height.max(1);
+        for y in mem_y0..mem_y1 {
+            let cg_y = c.height as f64 - 1.0 - y as f64;
+            let ty_cg = cg_y.rem_euclid(pat.y_step);
+            let py = ((ph as f64 - 1.0 - ty_cg).round() as isize).clamp(0, (ph - 1) as isize) as usize;
+            for x in x0..x1 {
+                let tx_cg = (x as f64).rem_euclid(pat.x_step);
+                let px = (tx_cg.floor() as isize).clamp(0, (pw - 1) as isize) as usize;
+                let off = (py * pw + px) * 4;
+                if off + 3 < pat.rgba.len() {
+                    let pa = (pat.rgba[off + 3] as f64 / 255.0) * pat.alpha * c.global_alpha;
+                    if pa > 0.0 {
+                        let a_src = pat.rgba[off + 3] as f64 / 255.0;
+                        let r = if a_src > 0.001 { (pat.rgba[off] as f64 / 255.0) / a_src } else { 0.0 };
+                        let g = if a_src > 0.001 { (pat.rgba[off + 1] as f64 / 255.0) / a_src } else { 0.0 };
+                        let b = if a_src > 0.001 { (pat.rgba[off + 2] as f64 / 255.0) / a_src } else { 0.0 };
+                        blend_ctx_pixel_rgba(c, x, y, [r.min(1.0), g.min(1.0), b.min(1.0), pa.min(1.0)], 255);
+                    }
+                }
+            }
+        }
+        return;
+    }
     for y in mem_y0..mem_y1 {
         for x in x0..x1 {
             blend_ctx_pixel(c, x, y, 255);
@@ -665,6 +690,64 @@ pub extern "C" fn cg_color_space_get_model(cs: *const c_void) -> c_int {
     } else {
         1 // kCGColorSpaceModelRGB
     }
+}
+
+pub extern "C" fn cg_color_space_get_number_of_components(cs: *const c_void) -> usize {
+    if cs.is_null() {
+        0
+    } else if cs as usize == (&raw const GRAY_COLORSPACE_TAG) as usize {
+        1
+    } else {
+        3
+    }
+}
+
+/// Extract tightly packed RGBA8 pixels `(width, height, rgba)` from a `CGImageRef`.
+pub fn cg_image_copy_rgba_pixels(img: *const c_void) -> Option<(u32, u32, Vec<u8>)> {
+    let obj = unsafe { as_cg_image(img)? };
+    let w = obj.width;
+    let h = obj.height;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (alpha_info, little) = channel_layout(obj.bitmap_info);
+    let bpp = (obj.bits_per_pixel / 8).max(4);
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let row_off = y * obj.bytes_per_row;
+        for x in 0..w {
+            let src = row_off + x * bpp;
+            if src + 4 > obj.pixels.len() {
+                continue;
+            }
+            let (b0, b1, b2, b3) = (
+                obj.pixels[src],
+                obj.pixels[src + 1],
+                obj.pixels[src + 2],
+                obj.pixels[src + 3],
+            );
+            // alpha_info: 1=PremultLast, 2=PremultFirst, 3=Last, 4=First, 5=NoneSkipLast, 6=NoneSkipFirst
+            let (r, g, b, a) = if little {
+                // 32Little: memory order is [B, G, R, A] for First/NoneSkipFirst, or [A, B, G, R] for Last
+                match alpha_info {
+                    2 | 4 | 6 => (b2, b1, b0, if alpha_info == 6 { 255 } else { b3 }),
+                    _ => (b3, b2, b1, if alpha_info == 5 { 255 } else { b0 }),
+                }
+            } else {
+                // 32Big: memory order is [R, G, B, A] for Last/NoneSkipLast, or [A, R, G, B] for First
+                match alpha_info {
+                    2 | 4 | 6 => (b1, b2, b3, if alpha_info == 6 { 255 } else { b0 }),
+                    _ => (b0, b1, b2, if alpha_info == 5 { 255 } else { b3 }),
+                }
+            };
+            let dst = (y * w + x) * 4;
+            rgba[dst] = r;
+            rgba[dst + 1] = g;
+            rgba[dst + 2] = b;
+            rgba[dst + 3] = a;
+        }
+    }
+    Some((w as u32, h as u32, rgba))
 }
 
 pub extern "C" fn cg_context_get_text_matrix(ctx: *const c_void) -> CGAffineTransform {
@@ -997,33 +1080,75 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
         .min(c.height as isize)
         .max(0) as usize;
 
+    let is_rotated = c.ctm.b.abs() > 1e-6 || c.ctm.c.abs() > 1e-6;
+    let det = c.ctm.a * c.ctm.d - c.ctm.b * c.ctm.c;
+    let inv = if is_rotated && det.abs() > 1e-12 {
+        Some(CGAffineTransform {
+            a: c.ctm.d / det,
+            b: -c.ctm.b / det,
+            c: -c.ctm.c / det,
+            d: c.ctm.a / det,
+            tx: (c.ctm.c * c.ctm.ty - c.ctm.d * c.ctm.tx) / det,
+            ty: (c.ctm.b * c.ctm.tx - c.ctm.a * c.ctm.ty) / det,
+        })
+    } else {
+        None
+    };
+
     let flip_x = c.ctm.a < 0.0;
     let flip_y = c.ctm.d < 0.0;
     let is_copy = c.blend_mode == 17; // kCGBlendModeCopy
+    let g_alpha = c.global_alpha.clamp(0.0, 1.0);
     let src_w_f = img.width as f64;
     let src_h_f = img.height as f64;
 
     for y in y0..y1 {
-        let mut v = ((y as f64 + 0.5) - dst_mem_y0_f) / dst_h_f;
-        if !(0.0..1.0).contains(&v) {
-            v = v.clamp(0.0, 1.0 - f64::EPSILON);
-        }
-        if flip_y {
-            v = 1.0 - v;
-        }
-        let sy = v * src_h_f - 0.5;
         let row_off = y * c.bytes_per_row;
-
         for x in x0..x1 {
-            let mut u = ((x as f64 + 0.5) - dst_x0_f) / dst_w_f;
-            if !(0.0..1.0).contains(&u) {
-                u = u.clamp(0.0, 1.0 - f64::EPSILON);
+            if let Some([cx0, cy0, cx1, cy1]) = c.clip_mem_rect {
+                if x < cx0 || x >= cx1 || y < cy0 || y >= cy1 {
+                    continue;
+                }
             }
-            if flip_x {
-                u = 1.0 - u;
+            if let Some(ref mask) = c.clip_mask {
+                let idx = y * c.width + x;
+                if idx < mask.len() && mask[idx] == 0 {
+                    continue;
+                }
             }
+            let (u, v) = if let Some(inv_t) = inv {
+                let dev_x = x as f64 + 0.5;
+                let dev_y = c.height as f64 - (y as f64 + 0.5);
+                let ux = dev_x * inv_t.a + dev_y * inv_t.c + inv_t.tx;
+                let uy = dev_x * inv_t.b + dev_y * inv_t.d + inv_t.ty;
+                let uu = (ux - rect.origin.x) / rect.size.width;
+                let vv = 1.0 - (uy - rect.origin.y) / rect.size.height;
+                if !(0.0..1.0).contains(&uu) || !(0.0..1.0).contains(&vv) {
+                    continue;
+                }
+                (uu, vv)
+            } else {
+                let mut uu = ((x as f64 + 0.5) - dst_x0_f) / dst_w_f;
+                let mut vv = ((y as f64 + 0.5) - dst_mem_y0_f) / dst_h_f;
+                if !(0.0..1.0).contains(&uu) {
+                    uu = uu.clamp(0.0, 1.0 - f64::EPSILON);
+                }
+                if !(0.0..1.0).contains(&vv) {
+                    vv = vv.clamp(0.0, 1.0 - f64::EPSILON);
+                }
+                if flip_x { uu = 1.0 - uu; }
+                if flip_y { vv = 1.0 - vv; }
+                (uu, vv)
+            };
             let sx = u * src_w_f - 0.5;
-            let src_rgba = sample_cg_image_bilinear(img, sx, sy);
+            let sy = v * src_h_f - 0.5;
+            let mut src_rgba = sample_cg_image_bilinear(img, sx, sy);
+            if g_alpha < 0.9999 {
+                src_rgba[0] *= g_alpha;
+                src_rgba[1] *= g_alpha;
+                src_rgba[2] *= g_alpha;
+                src_rgba[3] *= g_alpha;
+            }
 
             let dst_off = row_off + x * c.bytes_per_pixel;
             let dst_px = unsafe { core::slice::from_raw_parts_mut(c.data_ptr.add(dst_off), c.bytes_per_pixel) };
@@ -1032,12 +1157,12 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
                 src_rgba
             } else {
                 let dst_rgba = unpack_pixel_premul(dst_px, c.bytes_per_pixel, c.bitmap_info);
-                let inv = (1.0 - src_rgba[3]).clamp(0.0, 1.0);
+                let inv_a = (1.0 - src_rgba[3]).clamp(0.0, 1.0);
                 [
-                    src_rgba[0] + dst_rgba[0] * inv,
-                    src_rgba[1] + dst_rgba[1] * inv,
-                    src_rgba[2] + dst_rgba[2] * inv,
-                    src_rgba[3] + dst_rgba[3] * inv,
+                    src_rgba[0] + dst_rgba[0] * inv_a,
+                    src_rgba[1] + dst_rgba[1] * inv_a,
+                    src_rgba[2] + dst_rgba[2] * inv_a,
+                    src_rgba[3] + dst_rgba[3] * inv_a,
                 ]
             };
 
@@ -1056,17 +1181,29 @@ pub extern "C" fn cg_rect_get_max_y(rect: CGRect) -> f64 {
 }
 
 pub extern "C" fn cg_rect_apply_affine_transform(rect: CGRect, t: CGAffineTransform) -> CGRect {
-    let x1 = rect.origin.x * t.a + rect.origin.y * t.c + t.tx;
-    let y1 = rect.origin.x * t.b + rect.origin.y * t.d + t.ty;
-    let x2 = (rect.origin.x + rect.size.width) * t.a + (rect.origin.y + rect.size.height) * t.c + t.tx;
-    let y2 = (rect.origin.x + rect.size.width) * t.b + (rect.origin.y + rect.size.height) * t.d + t.ty;
-    let min_x = x1.min(x2);
-    let min_y = y1.min(y2);
+    let corners = [
+        (rect.origin.x, rect.origin.y),
+        (rect.origin.x + rect.size.width, rect.origin.y),
+        (rect.origin.x, rect.origin.y + rect.size.height),
+        (rect.origin.x + rect.size.width, rect.origin.y + rect.size.height),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (cx, cy) in corners {
+        let tx = cx * t.a + cy * t.c + t.tx;
+        let ty = cx * t.b + cy * t.d + t.ty;
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
     CGRect {
         origin: CGPoint { x: min_x, y: min_y },
         size: CGSize {
-            width: (x1.max(x2) - min_x).abs(),
-            height: (y1.max(y2) - min_y).abs(),
+            width: (max_x - min_x).abs(),
+            height: (max_y - min_y).abs(),
         },
     }
 }

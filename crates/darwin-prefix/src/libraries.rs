@@ -72,6 +72,18 @@ const CATALOG: &[LibraryEntry] = &[
         dest_rel: "usr/lib/swift",
         cpio_patterns: &["*usr/lib/swift/macosx/*.dylib"],
     },
+    LibraryEntry {
+        id: "swift-6.3.1",
+        name: "Swift 6.3.1 Runtime (macOS)",
+        version: "6.3.1",
+        category: "Swift",
+        description: "Open-source Swift 6.3.1 macOS runtime dylibs from swift.org (matches macOS 26 / Swift 6.3 ABI).",
+        homepage: "https://www.swift.org/install/macos/",
+        download_url: "https://download.swift.org/swift-6.3.1-release/xcode/swift-6.3.1-RELEASE/swift-6.3.1-RELEASE-osx.pkg",
+        approx_download_mb: 1600,
+        dest_rel: "usr/lib/swift",
+        cpio_patterns: &["*usr/lib/swift/macosx/*.dylib"],
+    },
 ];
 
 pub fn library_catalog() -> &'static [LibraryEntry] {

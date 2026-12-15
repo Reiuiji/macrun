@@ -190,11 +190,64 @@ pub extern "C" fn cf_array_create(
     alloc_cf(CfKind::Array, CfPayload::Array(vec))
 }
 
+/// Decode a clang-emitted compile-time `NSConstantDictionary` (`@{ ... }` with constant keys/values).
+/// Layout on x86_64: `[isa: 8, options: 8, count: 8, keys: *const *const c_void, objs: *const *const c_void]`.
+pub(crate) unsafe fn as_constant_dict<'a>(
+    ptr: *const c_void,
+) -> Option<(&'a [*const c_void], &'a [*const c_void])> {
+    if !is_valid_cf_ptr(ptr) {
+        return None;
+    }
+    let isa = unsafe { *(ptr as *const usize) };
+    if isa != (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTDICTIONARY) as usize {
+        return None;
+    }
+    let count = unsafe { *((ptr as usize + 16) as *const usize) }.min(4096);
+    let keys_ptr = unsafe { *((ptr as usize + 24) as *const *const *const c_void) };
+    let objs_ptr = unsafe { *((ptr as usize + 32) as *const *const *const c_void) };
+    if count == 0 {
+        return Some((&[], &[]));
+    }
+    if keys_ptr.is_null() || objs_ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        Some((
+            core::slice::from_raw_parts(keys_ptr, count),
+            core::slice::from_raw_parts(objs_ptr, count),
+        ))
+    }
+}
+
+/// Decode a clang-emitted compile-time `NSConstantArray` (`@[ ... ]` with constant elements).
+/// Layout on x86_64: `[isa: 8, count: 8, objs: *const *const c_void]`.
+pub(crate) unsafe fn as_constant_array<'a>(ptr: *const c_void) -> Option<&'a [*const c_void]> {
+    if !is_valid_cf_ptr(ptr) {
+        return None;
+    }
+    let isa = unsafe { *(ptr as *const usize) };
+    if isa != (&raw const crate::objc::OBJC_CLASS_NSCONSTANTARRAY) as usize {
+        return None;
+    }
+    let count = unsafe { *((ptr as usize + 8) as *const usize) }.min(4096);
+    let objs_ptr = unsafe { *((ptr as usize + 16) as *const *const *const c_void) };
+    if count == 0 {
+        return Some(&[]);
+    }
+    if objs_ptr.is_null() {
+        return None;
+    }
+    unsafe { Some(core::slice::from_raw_parts(objs_ptr, count)) }
+}
+
 pub extern "C" fn cf_array_get_count(arr: *const c_void) -> isize {
     if let Some(obj) = unsafe { as_cf_obj(arr) } {
         if let CfPayload::Array(ref v) = obj.payload {
             return v.len() as isize;
         }
+    }
+    if let Some(items) = unsafe { as_constant_array(arr) } {
+        return items.len() as isize;
     }
     0
 }
@@ -208,6 +261,9 @@ pub extern "C" fn cf_array_get_value_at_index(arr: *const c_void, idx: isize) ->
                 .map(|p| p as *const c_void)
                 .unwrap_or(core::ptr::null());
         }
+    }
+    if let Some(items) = unsafe { as_constant_array(arr) } {
+        return items.get(idx as usize).copied().unwrap_or(core::ptr::null());
     }
     core::ptr::null()
 }
@@ -236,6 +292,9 @@ pub extern "C" fn cf_dictionary_create(
                 let v = *values.add(i);
                 if as_cf_obj(k).is_some() {
                     let _ = cf_retain(k as *mut c_void);
+                }
+                if as_cf_obj(v).is_some() {
+                    let _ = cf_retain(v as *mut c_void);
                 }
                 m.insert(k as usize, v as usize);
             }
@@ -276,6 +335,9 @@ pub extern "C" fn cf_dictionary_contains_key(dict: *const c_void, key: *const c_
             return if dict_find_value(m, key).is_some() { 1 } else { 0 };
         }
     }
+    if let Some((keys, _)) = unsafe { as_constant_dict(dict) } {
+        return u8::from(keys.iter().any(|&k| k == key || cf_equal(k, key) != 0));
+    }
     0
 }
 
@@ -284,6 +346,9 @@ pub extern "C" fn cf_dictionary_get_count(dict: *const c_void) -> isize {
         if let CfPayload::Dictionary(ref m) = obj.payload {
             return m.len() as isize;
         }
+    }
+    if let Some((keys, _)) = unsafe { as_constant_dict(dict) } {
+        return keys.len() as isize;
     }
     0
 }
@@ -339,6 +404,9 @@ pub extern "C" fn cf_dictionary_set_value(
 ) {
     if let Some(obj) = unsafe { as_cf_obj(dict) } {
         if let CfPayload::Dictionary(ref mut m) = obj.payload {
+            if unsafe { as_cf_obj(val) }.is_some() {
+                let _ = cf_retain(val as *mut c_void);
+            }
             if let Some(existing_k) = dict_find_key_addr(m, key) {
                 m.insert(existing_k, val as usize);
             } else {
@@ -383,6 +451,17 @@ pub extern "C" fn cf_dictionary_get_keys_and_values(
                     unsafe { *values.add(i) = v as *const c_void };
                 }
             }
+            return;
+        }
+    }
+    if let Some((ks, vs)) = unsafe { as_constant_dict(dict) } {
+        for (i, (&k, &v)) in ks.iter().zip(vs.iter()).enumerate() {
+            if !keys.is_null() {
+                unsafe { *keys.add(i) = k };
+            }
+            if !values.is_null() {
+                unsafe { *values.add(i) = v };
+            }
         }
     }
 }
@@ -393,6 +472,13 @@ pub extern "C" fn cf_dictionary_get_value(dict: *const c_void, key: *const c_voi
             return dict_find_value(m, key)
                 .map(|p| p as *const c_void)
                 .unwrap_or(core::ptr::null());
+        }
+    }
+    if let Some((keys, vals)) = unsafe { as_constant_dict(dict) } {
+        for (&k, &v) in keys.iter().zip(vals.iter()) {
+            if k == key || cf_equal(k, key) != 0 {
+                return v;
+            }
         }
     }
     core::ptr::null()
@@ -537,6 +623,132 @@ pub extern "C" fn cf_attributed_string_get_string(a_str: *const c_void) -> *mut 
         return a_str as *mut c_void;
     }
     core::ptr::null_mut()
+}
+
+/// Range-based attribute runs for mutable `CFAttributedString` / `NSAttributedString`.
+/// Maps `a_str_ptr -> Vec<(start_utf16, end_utf16, attr_name, val_ptr)>`.
+static CF_ATTR_RUNS: crate::StateMap<usize, Vec<(usize, usize, String, usize)>> =
+    crate::StateMap::new();
+
+pub extern "C" fn cf_attributed_string_create_mutable(
+    _alloc: *const c_void,
+    _max_length: isize,
+) -> *mut c_void {
+    let string_ref = create_cf_string_from_str("") as usize;
+    alloc_cf(
+        CfKind::AttributedString,
+        CfPayload::AttributedString {
+            text: String::new(),
+            string_ref,
+            attrs: HashMap::new(),
+        },
+    )
+}
+
+pub extern "C" fn cf_attributed_string_replace_string(
+    a_str: *mut c_void,
+    range: CfRange,
+    replacement: *const c_void,
+) {
+    let repl = read_cf_string(replacement).unwrap_or_default();
+    let Some(obj) = (unsafe { as_cf_obj(a_str) }) else {
+        return;
+    };
+    if let CfPayload::AttributedString {
+        ref mut text,
+        ref mut string_ref,
+        ..
+    } = obj.payload
+    {
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        let start = (range.location.max(0) as usize).min(u16s.len());
+        let end = start.saturating_add(range.length.max(0) as usize).min(u16s.len());
+        let mut new_u16 = Vec::with_capacity(u16s.len() - (end - start) + repl.len());
+        new_u16.extend_from_slice(&u16s[..start]);
+        new_u16.extend(repl.encode_utf16());
+        new_u16.extend_from_slice(&u16s[end..]);
+        *text = String::from_utf16_lossy(&new_u16);
+        *string_ref = create_cf_string_from_str(text) as usize;
+    }
+}
+
+pub extern "C" fn cf_attributed_string_set_attribute(
+    a_str: *mut c_void,
+    range: CfRange,
+    attr_name: *const c_void,
+    value: *const c_void,
+) {
+    let Some(kname) = read_cf_string(attr_name) else {
+        return;
+    };
+    let start = range.location.max(0) as usize;
+    let end = start.saturating_add(range.length.max(0) as usize);
+    if let Some(obj) = unsafe { as_cf_obj(a_str) } {
+        if let CfPayload::AttributedString { ref mut attrs, .. } = obj.payload {
+            attrs.insert(kname.clone(), value as usize);
+        }
+    }
+    let mut runs = CF_ATTR_RUNS.lock();
+    let list = runs.entry(a_str as usize).or_default();
+    list.push((start, end, kname, value as usize));
+}
+
+pub fn cf_attributed_string_attributes_at_index(
+    a_str: *const c_void,
+    index: usize,
+) -> (*mut c_void, usize, usize) {
+    let total_len = cf_attributed_string_get_length(a_str).max(0) as usize;
+    let dict = alloc_cf(CfKind::Dictionary, CfPayload::Dictionary(HashMap::new()));
+    let mut eff_start = 0usize;
+    let mut eff_end = total_len;
+    if let Some(list) = CF_ATTR_RUNS.lock().get(&(a_str as usize)).cloned() {
+        let mut matched_any = false;
+        for (s, e, k, v) in &list {
+            if index >= *s && index < *e {
+                let kcf = create_cf_string_from_str(k);
+                cf_dictionary_set_value(dict, kcf, *v as *const c_void);
+                if !matched_any {
+                    eff_start = *s;
+                    eff_end = *e;
+                    matched_any = true;
+                } else {
+                    eff_start = eff_start.max(*s);
+                    eff_end = eff_end.min(*e);
+                }
+            } else if *e <= index {
+                eff_start = eff_start.max(*e);
+            } else if *s > index {
+                eff_end = eff_end.min(*s);
+            }
+        }
+    } else if let Some(obj) = unsafe { as_cf_obj(a_str) } {
+        if let CfPayload::AttributedString { ref attrs, .. } = obj.payload {
+            for (k, &v) in attrs {
+                let kcf = create_cf_string_from_str(k);
+                cf_dictionary_set_value(dict, kcf, v as *const c_void);
+            }
+        }
+    }
+    (dict, eff_start, eff_end.saturating_sub(eff_start))
+}
+
+pub extern "C" fn cf_string_replace_all(the_string: *mut c_void, replacement: *const c_void) {
+    let repl = read_cf_string(replacement).unwrap_or_default();
+    if let Some(obj) = unsafe { as_cf_obj(the_string) } {
+        if let CfPayload::String(ref mut s) = obj.payload {
+            *s = repl;
+        }
+    }
+}
+
+pub fn cf_string_append_str(the_string: *mut c_void, extra: &str) -> bool {
+    if let Some(obj) = unsafe { as_cf_obj(the_string) } {
+        if let CfPayload::String(ref mut s) = obj.payload {
+            s.push_str(extra);
+            return true;
+        }
+    }
+    false
 }
 
 pub extern "C" fn cf_attributed_string_get_length(a_str: *const c_void) -> isize {
@@ -694,14 +906,30 @@ pub extern "C" fn cf_number_get_value(
     if out_ptr.is_null() {
         return 0;
     }
-    let Some(obj) = (unsafe { as_cf_obj(num) }) else {
+    let (iv, fv) = if let Some(obj) = unsafe { as_cf_obj(num) } {
+        match obj.payload {
+            CfPayload::NumberI64(v) => (v, v as f64),
+            CfPayload::NumberF64(v) => (v as i64, v),
+            CfPayload::Boolean(b) => (if b { 1 } else { 0 }, if b { 1.0 } else { 0.0 }),
+            _ => return 0,
+        }
+    } else if !num.is_null() && (num as usize) >= 0x10000 && (num as usize) < 0x0000_7fff_ffff_ffff {
+        // Also decode clang-emitted static NSConstantIntegerNumber / NSConstantDoubleNumber / NSConstantFloatNumber literals
+        let isa = unsafe { *(num as *const usize) };
+        if isa == (&raw const crate::objc::OBJC_CLASS_NSCONSTANTINTNUM) as usize {
+            let v = unsafe { *((num as *const u8).add(16) as *const i64) };
+            (v, v as f64)
+        } else if isa == (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTDOUBLENUMBER) as usize {
+            let v = unsafe { *((num as *const u8).add(8) as *const f64) };
+            (v as i64, v)
+        } else if isa == (&raw const crate::objc_extra::OBJC_CLASS_NSCONSTANTFLOATNUMBER) as usize {
+            let v = unsafe { *((num as *const u8).add(8) as *const f32) } as f64;
+            (v as i64, v)
+        } else {
+            return 0;
+        }
+    } else {
         return 0;
-    };
-    let (iv, fv) = match obj.payload {
-        CfPayload::NumberI64(v) => (v, v as f64),
-        CfPayload::NumberF64(v) => (v as i64, v),
-        CfPayload::Boolean(b) => (if b { 1 } else { 0 }, if b { 1.0 } else { 0.0 }),
-        _ => return 0,
     };
     unsafe {
         match num_type {
@@ -1079,11 +1307,21 @@ pub extern "C" fn cf_set_add_value(set: *mut c_void, value: *const c_void) {
     if let Some(obj) = unsafe { as_cf_obj(set) } {
         if let CfPayload::Array(ref mut v) = obj.payload {
             let p = value as usize;
-            if !v.contains(&p) {
+            if !v.iter().any(|&x| x == p || cf_equal(x as *const c_void, value) != 0) {
                 v.push(p);
             }
         }
     }
+}
+
+pub extern "C" fn cf_set_contains_value(set: *const c_void, value: *const c_void) -> u8 {
+    if let Some(obj) = unsafe { as_cf_obj(set) } {
+        if let CfPayload::Array(ref v) = obj.payload {
+            let p = value as usize;
+            return u8::from(v.iter().any(|&x| x == p || cf_equal(x as *const c_void, value) != 0));
+        }
+    }
+    0
 }
 
 pub extern "C" fn cf_set_get_count(set: *const c_void) -> isize {
@@ -1115,15 +1353,74 @@ pub extern "C" fn cf_bag_get_type_id() -> u64 {
     CfKind::Bag as u64
 }
 
-pub extern "C" fn cf_error_get_domain(_err: *const c_void) -> *mut c_void {
-    create_cf_string_from_str("NSCocoaErrorDomain")
+pub extern "C" fn cf_error_create(
+    _alloc: *const c_void,
+    domain: *const c_void,
+    code: isize,
+    user_info: *const c_void,
+) -> *mut c_void {
+    let dom = read_cf_string(domain).unwrap_or_else(|| "NSCocoaErrorDomain".to_string());
+    if !user_info.is_null() && unsafe { as_cf_obj(user_info) }.is_some() {
+        let _ = cf_retain(user_info as *mut c_void);
+    }
+    let ptr = alloc_cf(CfKind::Error, CfPayload::RunLoop);
+    crate::objc::NS_ERRORS.lock().insert(
+        ptr as usize,
+        crate::objc::NsErrorState {
+            domain: dom,
+            code,
+            user_info: user_info as usize,
+        },
+    );
+    ptr
 }
 
-pub extern "C" fn cf_error_copy_description(_err: *const c_void) -> *mut c_void {
+pub extern "C" fn cf_error_get_code(err: *const c_void) -> isize {
+    crate::objc::NS_ERRORS
+        .lock()
+        .get(&(err as usize))
+        .map(|st| st.code)
+        .unwrap_or(0)
+}
+
+pub extern "C" fn cf_error_get_domain(err: *const c_void) -> *mut c_void {
+    let dom = crate::objc::NS_ERRORS
+        .lock()
+        .get(&(err as usize))
+        .map(|st| st.domain.clone())
+        .unwrap_or_else(|| "NSCocoaErrorDomain".to_string());
+    create_cf_string_from_str(&dom)
+}
+
+pub extern "C" fn cf_error_copy_description(err: *const c_void) -> *mut c_void {
+    if let Some(st) = crate::objc::NS_ERRORS.lock().get(&(err as usize)).cloned() {
+        if st.user_info != 0 {
+            let key = create_cf_string_from_str("NSLocalizedDescription");
+            let val = cf_dictionary_get_value(st.user_info as *const c_void, key);
+            cf_release(key);
+            if !val.is_null() {
+                if let Some(s) = read_cf_string(val) {
+                    if !s.is_empty() {
+                        return create_cf_string_from_str(&s);
+                    }
+                }
+            }
+        }
+        return create_cf_string_from_str(&format!("{} error {}", st.domain, st.code));
+    }
     create_cf_string_from_str("Error")
 }
 
-pub extern "C" fn cf_error_copy_user_info(_err: *const c_void) -> *mut c_void {
+pub extern "C" fn cf_error_copy_user_info(err: *const c_void) -> *mut c_void {
+    if let Some(st) = crate::objc::NS_ERRORS.lock().get(&(err as usize)).cloned() {
+        if st.user_info != 0 {
+            let ptr = st.user_info as *mut c_void;
+            if unsafe { as_cf_obj(ptr) }.is_some() {
+                let _ = cf_retain(ptr);
+            }
+            return ptr;
+        }
+    }
     alloc_cf(CfKind::Dictionary, CfPayload::Dictionary(HashMap::new()))
 }
 
@@ -1284,13 +1581,151 @@ pub extern "C" fn cf_url_copy_absolute_url(url: *const c_void) -> *mut c_void {
     alloc_cf(CfKind::Url, CfPayload::Url(String::new()))
 }
 
+pub fn parse_url_parts(raw: &str) -> (Option<String>, Option<String>, Option<i32>, String, Option<String>, Option<String>) {
+    // Strip fragment (#...)
+    let (before_frag, frag) = match raw.find('#') {
+        Some(i) => (&raw[..i], Some(raw[i + 1..].to_string())),
+        None => (raw, None),
+    };
+    // Strip query (?...)
+    let (before_query, query) = match before_frag.find('?') {
+        Some(i) => (&before_frag[..i], Some(before_frag[i + 1..].to_string())),
+        None => (before_frag, None),
+    };
+    if let Some(pos) = before_query.find("://") {
+        let scheme = before_query[..pos].to_string();
+        let rest = &before_query[pos + 3..];
+        if scheme.eq_ignore_ascii_case("file") {
+            let path = if rest.starts_with('/') {
+                rest.to_string()
+            } else if let Some(s) = rest.find('/') {
+                rest[s..].to_string()
+            } else {
+                format!("/{rest}")
+            };
+            return (Some(scheme), None, None, path, query, frag);
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(s) => (&rest[..s], rest[s..].to_string()),
+            None => (rest, String::new()),
+        };
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let (host, port) = if let Some(colon) = host_port.rfind(':') {
+            if let Ok(p) = host_port[colon + 1..].parse::<i32>() {
+                (Some(host_port[..colon].to_string()), Some(p))
+            } else {
+                (Some(host_port.to_string()), None)
+            }
+        } else if !host_port.is_empty() {
+            (Some(host_port.to_string()), None)
+        } else {
+            (None, None)
+        };
+        (Some(scheme), host, port, path, query, frag)
+    } else {
+        (Some("file".to_string()), None, None, before_query.to_string(), query, frag)
+    }
+}
+
+pub extern "C" fn cf_url_create_with_string(
+    _alloc: *const c_void,
+    url_string: *const c_void,
+    base_url: *const c_void,
+) -> *mut c_void {
+    let Some(s) = read_cf_string(url_string) else {
+        return core::ptr::null_mut();
+    };
+    if s.is_empty() {
+        return core::ptr::null_mut();
+    }
+    let full = if s.contains("://") || base_url.is_null() {
+        s
+    } else if let Some(base) = read_cf_url_path(base_url) {
+        if base.ends_with('/') {
+            format!("{base}{}", s.trim_start_matches('/'))
+        } else {
+            format!("{base}/{}", s.trim_start_matches('/'))
+        }
+    } else {
+        s
+    };
+    alloc_cf(CfKind::Url, CfPayload::Url(full))
+}
+
 pub extern "C" fn cf_url_get_string(url: *const c_void) -> *mut c_void {
     if let Some(obj) = unsafe { as_cf_obj(url) } {
         if let CfPayload::Url(ref path) = obj.payload {
+            if path.contains("://") {
+                return create_cf_string_from_str(path);
+            }
             return create_cf_string_from_str(&format!("file://{path}"));
         }
     }
     create_cf_string_from_str("")
+}
+
+pub extern "C" fn cf_url_copy_scheme(url: *const c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cf_obj(url) } {
+        if let CfPayload::Url(ref raw) = obj.payload {
+            if let Some(s) = parse_url_parts(raw).0 {
+                return create_cf_string_from_str(&s);
+            }
+        }
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn cf_url_copy_host_name(url: *const c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cf_obj(url) } {
+        if let CfPayload::Url(ref raw) = obj.payload {
+            if let Some(h) = parse_url_parts(raw).1 {
+                return create_cf_string_from_str(&h);
+            }
+        }
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn cf_url_get_port_number(url: *const c_void) -> i32 {
+    if let Some(obj) = unsafe { as_cf_obj(url) } {
+        if let CfPayload::Url(ref raw) = obj.payload {
+            if let Some(p) = parse_url_parts(raw).2 {
+                return p;
+            }
+        }
+    }
+    -1
+}
+
+pub extern "C" fn cf_url_copy_path(url: *const c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cf_obj(url) } {
+        if let CfPayload::Url(ref raw) = obj.payload {
+            return create_cf_string_from_str(&parse_url_parts(raw).3);
+        }
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn cf_url_copy_query_string(url: *const c_void, _chars_to_leave: *const c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cf_obj(url) } {
+        if let CfPayload::Url(ref raw) = obj.payload {
+            if let Some(q) = parse_url_parts(raw).4 {
+                return create_cf_string_from_str(&q);
+            }
+        }
+    }
+    core::ptr::null_mut()
+}
+
+pub extern "C" fn cf_url_copy_fragment(url: *const c_void, _chars_to_leave: *const c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cf_obj(url) } {
+        if let CfPayload::Url(ref raw) = obj.payload {
+            if let Some(f) = parse_url_parts(raw).5 {
+                return create_cf_string_from_str(&f);
+            }
+        }
+    }
+    core::ptr::null_mut()
 }
 
 pub extern "C" fn cf_url_enumerator_create_for_mounted_volumes(

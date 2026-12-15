@@ -3,10 +3,10 @@
 use super::*;
 
 #[derive(Clone)]
-pub(in crate::objc) struct NsErrorState {
-    pub(in crate::objc) domain: String,
-    pub(in crate::objc) code: isize,
-    pub(in crate::objc) user_info: usize,
+pub(crate) struct NsErrorState {
+    pub(crate) domain: String,
+    pub(crate) code: isize,
+    pub(crate) user_info: usize,
 }
 
 #[derive(Clone, Default)]
@@ -17,7 +17,7 @@ pub(in crate::objc) struct NsDocumentState {
     pub(in crate::objc) raw_data: Vec<u8>,
 }
 
-pub(in crate::objc) static NS_ERRORS: crate::StateMap<usize, NsErrorState> =
+pub(crate) static NS_ERRORS: crate::StateMap<usize, NsErrorState> =
     crate::StateMap::new();
 pub(in crate::objc) static NS_DOCUMENTS: crate::StateMap<usize, NsDocumentState> =
     crate::StateMap::new();
@@ -74,15 +74,15 @@ pub(in crate::objc) fn url_to_host_path(url_obj: *const c_void) -> Option<String
     if !path_cf.is_null() {
         if let Some(s) = cf::read_cf_string(path_cf) {
             if !s.is_empty() {
-                return Some(s);
+                return Some(darwin_sys::vfs::translate_path_str(&s));
             }
         }
     }
     let s = cf::read_cf_string(url_obj)?;
     if let Some(stripped) = s.strip_prefix("file://") {
-        Some(stripped.to_string())
+        Some(darwin_sys::vfs::translate_path_str(stripped))
     } else if s.starts_with('/') {
-        Some(s)
+        Some(darwin_sys::vfs::translate_path_str(&s))
     } else {
         None
     }
@@ -212,6 +212,9 @@ pub(in crate::objc) fn ns_document_write_to_url(
             .map(|s| s.raw_data.clone())
             .unwrap_or_default()
     };
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     match std::fs::write(&path, &bytes) {
         Ok(()) => {
             let mut g = NS_DOCUMENTS.lock();

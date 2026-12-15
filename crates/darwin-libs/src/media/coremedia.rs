@@ -239,6 +239,110 @@ pub extern "C" fn cm_block_buffer_replace_data_bytes(
     0
 }
 
+pub extern "C" fn cm_block_buffer_create_empty(
+    _alloc: *const c_void,
+    _sub_block_capacity: u32,
+    _flags: u32,
+    block_buffer_out: *mut *mut c_void,
+) -> c_int {
+    if block_buffer_out.is_null() {
+        return -12700;
+    }
+    let ptr = Box::into_raw(Box::new(CmBlockBufferObj {
+        magic: K_CM_BLOCK_BUFFER_MAGIC,
+        refcount: AtomicUsize::new(1),
+        data: Mutex::new(Vec::new()),
+    })) as *mut c_void;
+    unsafe { *block_buffer_out = ptr };
+    0
+}
+
+pub extern "C" fn cm_block_buffer_append_memory_block(
+    the_buffer: *mut c_void,
+    memory_block: *mut c_void,
+    block_length: usize,
+    _block_allocator: *const c_void,
+    _custom_block_source: *const c_void,
+    offset_to_data: usize,
+    data_length: usize,
+    _flags: u32,
+) -> c_int {
+    let Some(b) = (unsafe { as_block_buf(the_buffer) }) else {
+        return -12700;
+    };
+    let len = data_length.max(block_length.saturating_sub(offset_to_data));
+    let mut guard = b.data.lock().unwrap();
+    let old_len = guard.len();
+    guard.resize(old_len + len, 0);
+    if !memory_block.is_null() && data_length > 0 {
+        let copy_len = data_length.min(len);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (memory_block as *const u8).add(offset_to_data),
+                guard.as_mut_ptr().add(old_len),
+                copy_len,
+            );
+        }
+    }
+    0
+}
+
+pub extern "C" fn cm_block_buffer_copy_data_bytes(
+    the_source_buffer: *const c_void,
+    offset_to_data: usize,
+    data_length: usize,
+    destination: *mut c_void,
+) -> c_int {
+    if destination.is_null() {
+        return -12700;
+    }
+    let Some(b) = (unsafe { as_block_buf(the_source_buffer) }) else {
+        return -12700;
+    };
+    let guard = b.data.lock().unwrap();
+    if offset_to_data.saturating_add(data_length) > guard.len() {
+        return -12701;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            guard.as_ptr().add(offset_to_data),
+            destination as *mut u8,
+            data_length,
+        );
+    }
+    0
+}
+
+pub extern "C" fn cm_audio_sample_buffer_create_with_packet_descriptions(
+    allocator: *const c_void,
+    data_buffer: *mut c_void,
+    _data_ready: u8,
+    _make_data_ready_cb: *const c_void,
+    _make_data_ready_refcon: *mut c_void,
+    format_description: *mut c_void,
+    num_samples: isize,
+    sbuf_pts: CMTime,
+    _packet_descs: *const c_void,
+    sbuf_out: *mut *mut c_void,
+) -> c_int {
+    let timing = CMSampleTimingInfo {
+        duration: CMTime { value: 1, timescale: 48000, flags: 1, epoch: 0 },
+        presentation_time_stamp: sbuf_pts,
+        decode_time_stamp: K_CM_TIME_INVALID,
+    };
+    cm_sample_buffer_create_ready(
+        allocator,
+        data_buffer,
+        format_description,
+        num_samples,
+        1,
+        &raw const timing,
+        0,
+        core::ptr::null(),
+        sbuf_out,
+    )
+}
+
 // ============================================================================
 // CMFormatDescription
 // ============================================================================

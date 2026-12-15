@@ -799,36 +799,132 @@ pub(crate) extern "C" fn darwin_signal(sig: c_int, handler: usize) -> usize {
     0
 }
 
+#[repr(C)]
+struct LinuxSigaction {
+    sa_sigaction: usize,
+    sa_flags: c_ulong,
+    sa_restorer: usize,
+    sa_mask: [u64; 16],
+}
+
+#[repr(C)]
+struct DarwinSiginfo {
+    si_signo: c_int,
+    si_errno: c_int,
+    si_code: c_int,
+    si_pid: c_int,
+    si_uid: u32,
+    si_status: c_int,
+    si_addr: *mut c_void,
+    si_value: usize,
+    si_band: c_long,
+    __pad: [c_ulong; 7],
+}
+
+unsafe extern "C" {
+    #[link_name = "sigaction"]
+    fn host_sigaction(signum: c_int, act: *const LinuxSigaction, oldact: *mut LinuxSigaction) -> c_int;
+    #[link_name = "pthread_kill"]
+    fn host_pthread_kill(thread: usize, sig: c_int) -> c_int;
+}
+
+static DARWIN_SIG_HANDLERS: [AtomicUsize; 65] = [const { AtomicUsize::new(0) }; 65];
+static DARWIN_SIG_FLAGS: [AtomicUsize; 65] = [const { AtomicUsize::new(0) }; 65];
+static DARWIN_SIG_NUMS: [AtomicUsize; 65] = [const { AtomicUsize::new(0) }; 65];
+
+extern "C" fn darwin_signal_trampoline(lsig: c_int, _linfo: *const c_void, luctx: *mut c_void) {
+    if lsig <= 0 || lsig >= 65 {
+        return;
+    }
+    let idx = lsig as usize;
+    let handler = DARWIN_SIG_HANDLERS[idx].load(Ordering::Acquire);
+    if handler <= 1 {
+        return;
+    }
+    let flags = DARWIN_SIG_FLAGS[idx].load(Ordering::Acquire);
+    let dsig = DARWIN_SIG_NUMS[idx].load(Ordering::Acquire) as c_int;
+    let dsig = if dsig > 0 { dsig } else { lsig };
+    if (flags & 0x40) != 0 {
+        // SA_SIGINFO on Darwin
+        let mut dinfo = DarwinSiginfo {
+            si_signo: dsig,
+            si_errno: 0,
+            si_code: 0,
+            si_pid: 0,
+            si_uid: 0,
+            si_status: 0,
+            si_addr: core::ptr::null_mut(),
+            si_value: 0,
+            si_band: 0,
+            __pad: [0; 7],
+        };
+        let f: extern "C" fn(c_int, *mut DarwinSiginfo, *mut c_void) =
+            unsafe { core::mem::transmute(handler) };
+        f(dsig, &mut dinfo, luctx);
+    } else {
+        let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(handler) };
+        f(dsig);
+    }
+}
+
 pub(crate) extern "C" fn darwin_sigaction(
     sig: c_int,
     act: *const DarwinSigaction,
     oact: *mut DarwinSigaction,
 ) -> c_int {
-    if !oact.is_null() {
-        unsafe {
-            *oact = DarwinSigaction {
-                sa_handler: 0,
-                sa_mask: 0,
-                sa_flags: 0,
-            };
-        }
-    }
     let lsig = darwin_to_linux_signal(sig);
     if lsig <= 0 || lsig > 64 {
         set_darwin_errno(DARWIN_EINVAL);
         return -1;
+    }
+    let idx = lsig as usize;
+    if !oact.is_null() {
+        unsafe {
+            *oact = DarwinSigaction {
+                sa_handler: DARWIN_SIG_HANDLERS[idx].load(Ordering::Acquire),
+                sa_mask: 0,
+                sa_flags: DARWIN_SIG_FLAGS[idx].load(Ordering::Acquire) as c_int,
+            };
+        }
     }
     if is_protected_host_signal(lsig) {
         return 0;
     }
     if !act.is_null() {
         let a = unsafe { &*act };
-        // SA_SIGINFO = 0x40 on Darwin: skip forwarding extended handlers (incompatible siginfo/ucontext)
-        if (a.sa_flags & 0x40) == 0 && (a.sa_handler <= 1 || lsig == 13) {
+        DARWIN_SIG_HANDLERS[idx].store(a.sa_handler, Ordering::Release);
+        DARWIN_SIG_FLAGS[idx].store(a.sa_flags as usize, Ordering::Release);
+        DARWIN_SIG_NUMS[idx].store(sig as usize, Ordering::Release);
+        if a.sa_handler <= 1 {
             unsafe { signal(lsig, a.sa_handler) };
+        } else {
+            // SA_SIGINFO (0x04) | SA_RESTART (0x10000000) on Linux x86_64
+            let mut lflags: c_ulong = 0x04;
+            if (a.sa_flags & 0x02) != 0 {
+                lflags |= 0x1000_0000; // SA_RESTART
+            }
+            let lact = LinuxSigaction {
+                sa_sigaction: darwin_signal_trampoline as *const () as usize,
+                sa_flags: lflags,
+                sa_restorer: 0,
+                sa_mask: [0; 16],
+            };
+            unsafe { host_sigaction(lsig, &lact, core::ptr::null_mut()) };
         }
     }
     0
+}
+
+pub(crate) extern "C" fn darwin_pthread_kill(thread: usize, sig: c_int) -> c_int {
+    if sig == 0 {
+        return unsafe { host_pthread_kill(thread, 0) };
+    }
+    let lsig = darwin_to_linux_signal(sig);
+    if lsig <= 0 || lsig > 64 {
+        return DARWIN_EINVAL;
+    }
+    let rc = unsafe { host_pthread_kill(thread, lsig) };
+    if rc == 0 { 0 } else { linux_to_darwin_errno(rc) }
 }
 
 pub(crate) extern "C" fn darwin_sigprocmask(_how: c_int, _set: *const u32, oset: *mut u32) -> c_int {

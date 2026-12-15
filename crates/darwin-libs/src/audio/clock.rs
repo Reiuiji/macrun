@@ -410,6 +410,12 @@ pub extern "C" fn ca_clock_set_property(
                 10 => 23.976,
                 _ => 30.0,
             };
+        } else if prop_id == 0x746d_706f && bytes.len() >= 16 {
+            // kCAClockProperty_TempoMap ('tmpo'): CATempoMapEntry { beats: f64, tempo_bpm: f64 }
+            let bpm = f64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+            if bpm.is_finite() && bpm > 0.0 {
+                st.tempo_bpm = bpm;
+            }
         }
         st.properties.insert(prop_id, bytes);
         st.listeners.clone()

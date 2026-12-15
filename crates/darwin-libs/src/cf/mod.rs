@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 mod bundle_url;
 mod collections;
+mod containers_stream;
 mod core_types;
 mod coreservices_security;
 pub mod ext;
@@ -79,6 +80,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFRunLoopRemoveTimer", cf_run_loop_remove_timer);
     reg!("_CFRunLoopContainsObserver", cf_run_loop_contains_observer);
     reg!("_CFRunLoopObserverCreate", cf_run_loop_observer_create);
+    reg!("_CFRunLoopObserverCreateWithHandler", cf_run_loop_observer_create_with_handler);
     reg!("_CFRunLoopObserverInvalidate", cf_run_loop_observer_invalidate);
     reg!("_CFRunLoopObserverIsValid", cf_run_loop_observer_is_valid);
     reg!("_CFRunLoopObserverGetActivities", cf_run_loop_observer_get_activities);
@@ -93,7 +95,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFRunLoopSourceSignal", cf_run_loop_source_signal);
     reg!("_CFRunLoopStop", cf_run_loop_stop);
     reg!("_CFRunLoopTimerCreate", cf_run_loop_timer_create);
-    reg!("_CFRunLoopTimerCreateWithHandler", cf_run_loop_create_obj);
+    reg!("_CFRunLoopTimerCreateWithHandler", cf_run_loop_timer_create_with_handler);
     reg!("_CFRunLoopTimerGetInterval", cf_run_loop_timer_get_interval);
     reg!("_CFRunLoopTimerInvalidate", cf_run_loop_timer_invalidate);
     reg!("_CFRunLoopTimerSetNextFireDate", cf_run_loop_timer_set_next_fire_date);
@@ -109,6 +111,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFSocketSetSocketFlags", cf_socket_set_socket_flags);
     reg!("_CFURLCreateWithFileSystemPath", cf_url_create_with_file_system_path);
     reg!("_CFPreferencesCopyAppValue", cf_preferences_copy_app_value);
+    reg!("_CFPreferencesSetAppValue", cf_preferences_set_app_value);
+    reg!("_CFPreferencesAppSynchronize", cf_preferences_app_synchronize);
+    reg!("_CFPreferencesGetAppIntegerValue", cf_preferences_get_app_integer_value);
+    reg!("_CFPreferencesGetAppBooleanValue", cf_preferences_get_app_boolean_value);
     reg!("_CFPreferencesCopyValue", cf_preferences_copy_value);
     reg!("_CFPreferencesCopyKeyList", cf_preferences_copy_key_list);
     reg!("_CFPreferencesSetValue", cf_preferences_set_value);
@@ -156,8 +162,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFRunLoopTimerSetTolerance", cf_run_loop_noop);
     reg!("_CFMachPortInvalidate", cf_run_loop_noop);
     reg!("_CFMachPortCreateRunLoopSource", cf_run_loop_create_obj);
-    reg!("_CFPropertyListCreateData", cf_return_null);
-    reg!("_CFPropertyListCreateWithData", cf_return_null);
+    reg!("_CFPropertyListCreateData", cf_property_list_create_data);
+    reg!("_CFPropertyListCreateWithData", cf_property_list_create_with_data);
     reg!("_CFPropertyListCreateFromXMLData", cf_return_null);
     reg!("_CFLocaleCopyCurrent", cf_locale_copy_current);
     reg!("_CFLocaleGetSystem", cf_locale_copy_current);
@@ -223,8 +229,14 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFURLCopyFileSystemPath", cf_url_copy_file_system_path);
     reg!("_CFURLGetFileSystemRepresentation", cf_url_get_file_system_representation);
     reg!("_CFURLCreateFromFileSystemRepresentation", cf_url_create_from_fs_rep);
-    reg!("_CFURLCreateWithString", cf_return_null);
+    reg!("_CFURLCreateWithString", cf_url_create_with_string);
     reg!("_CFURLGetString", cf_url_get_string);
+    reg!("_CFURLCopyScheme", cf_url_copy_scheme);
+    reg!("_CFURLCopyHostName", cf_url_copy_host_name);
+    reg!("_CFURLGetPortNumber", cf_url_get_port_number);
+    reg!("_CFURLCopyPath", cf_url_copy_path);
+    reg!("_CFURLCopyQueryString", cf_url_copy_query_string);
+    reg!("_CFURLCopyFragment", cf_url_copy_fragment);
     reg!("_CFURLCopyResourcePropertiesForKeys", cf_return_null);
     reg!("_CFURLCopyResourcePropertyForKey", cf_return_zero_u8);
     reg!("_CFURLCreateBookmarkDataFromFile", cf_return_null);
@@ -366,15 +378,18 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFSetCreate", cf_set_create);
     reg!("_CFSetCreateMutable", cf_set_create_mutable);
     reg!("_CFSetAddValue", cf_set_add_value);
+    reg!("_CFSetContainsValue", cf_set_contains_value);
     reg!("_CFSetGetCount", cf_set_get_count);
     reg!("_CFSetGetValues", cf_set_get_values);
     reg!("_CFErrorGetTypeID", cf_error_get_type_id);
     reg!("_CFNullGetTypeID", cf_null_get_type_id);
     reg!("_CFBagGetTypeID", cf_bag_get_type_id);
-    reg!("_CFErrorGetCode", cf_return_zero_isize);
+    reg!("_CFErrorCreate", cf_error_create);
+    reg!("_CFErrorGetCode", cf_error_get_code);
     reg!("_CFErrorGetDomain", cf_error_get_domain);
     reg!("_CFErrorCopyDescription", cf_error_copy_description);
     reg!("_CFErrorCopyUserInfo", cf_error_copy_user_info);
+    reg!("_CFStringReplaceAll", cf_string_replace_all);
     reg!("_CFStringGetCharacterAtIndex", cf_string_get_character_at_index);
     reg!("_CFStringGetMaximumSizeOfFileSystemRepresentation", cf_string_get_max_fs_rep_size);
     reg!("_CFStringFindWithOptions", cf_string_find_with_options);
@@ -394,8 +409,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFNetworkCopyProxiesForURL", cf_plugin_find_factories);
     reg!("_CFNetworkExecuteProxyAutoConfigurationURL", cf_return_null);
     reg!("_LSCopyDefaultApplicationURLForURL", cf_return_null);
-    reg!("_UTTypeCreatePreferredIdentifierForTag", cf_return_null);
-    reg!("_UTTypeConformsTo", cf_return_zero_u8);
+    // `_UTTypeCreatePreferredIdentifierForTag` and `_UTTypeConformsTo` are provided by `frameworks::net_sec_real`.
     reg!("_SecTrustSettingsCopyCertificates", sec_trust_settings_copy_certificates);
     reg!("_SecTrustSettingsCopyTrustSettings", sec_trust_settings_copy_trust_settings);
     reg!("_SecItemCopyMatching", sec_item_copy_matching);
@@ -449,10 +463,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_SecAccessControlCreateWithFlags", cf_run_loop_create_obj);
     reg!("_SecKeyGetTypeID", sec_key_get_type_id);
     reg!("_SecKeyIsAlgorithmSupported", cf_return_zero_u8);
-    reg!("_SecKeyCreateRandomKey", sec_clear_err_return_null_3);
-    reg!("_SecKeyCopyPublicKey", cf_return_null);
+    // `_SecKeyCreateRandomKey`, `_SecKeyCopyPublicKey`, `_SecKeyCreateSignature` are provided by `frameworks::net_sec_real`.
     reg!("_SecKeyCopyExternalRepresentation", sec_clear_err_return_null_2);
-    reg!("_SecKeyCreateSignature", sec_key_create_signature);
     reg!("_SecIdentityCopyCertificate", sec_return_item_not_found);
     reg!("_SecIdentityCopyPrivateKey", sec_return_item_not_found);
     reg!("_SecIdentitySearchCreate", sec_return_item_not_found);
@@ -641,6 +653,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         ("__kCFSystemVersionBuildVersionKey", "ProductBuildVersion"),
         ("__kCFSystemVersionProductVersionExtraKey", "ProductVersionExtra"),
         ("_kCFErrorDescriptionKey", "NSLocalizedDescription"),
+        ("_kCFErrorLocalizedDescriptionKey", "NSLocalizedDescription"),
         ("_NSDefaultRunLoopMode", "kCFRunLoopDefaultMode"),
         ("_NSCalendarIdentifierGregorian", "gregorian"),
         ("_NSLocaleCountryCode", "kCFLocaleCountryCodeKey"),
@@ -745,8 +758,12 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFShow", cf_show);
     reg!("_CFAttributedStringGetTypeID", cf_attributed_string_get_type_id);
     reg!("_CFAttributedStringCreate", cf_attributed_string_create);
+    reg!("_CFAttributedStringCreateMutable", cf_attributed_string_create_mutable);
+    reg!("_CFAttributedStringReplaceString", cf_attributed_string_replace_string);
+    reg!("_CFAttributedStringSetAttribute", cf_attributed_string_set_attribute);
     reg!("_CFAttributedStringGetString", cf_attributed_string_get_string);
     reg!("_CFAttributedStringGetLength", cf_attributed_string_get_length);
+    containers_stream::register_symbols(s);
 
     darwin_gui::coregraphics::set_cf_attr_bridge(darwin_gui::coregraphics::CfAttrBridge {
         read_attr_string: read_cf_attributed_string_for_coretext,

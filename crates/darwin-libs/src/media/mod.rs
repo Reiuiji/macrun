@@ -177,14 +177,57 @@ pub extern "C" fn cm_time_make_with_seconds(seconds: f64, preferred_timescale: i
     }
 }
 
+fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn lcm_timescale(a: i32, b: i32) -> i32 {
+    if a <= 0 && b <= 0 {
+        return 600;
+    }
+    if a <= 0 {
+        return b;
+    }
+    if b <= 0 {
+        return a;
+    }
+    let g = gcd_i64(a as i64, b as i64);
+    let l = (a as i64 / g).saturating_mul(b as i64);
+    l.min(i32::MAX as i64) as i32
+}
+
 pub extern "C" fn cm_time_add(lhs: CMTime, rhs: CMTime) -> CMTime {
-    let ts = if lhs.timescale > 0 { lhs.timescale } else if rhs.timescale > 0 { rhs.timescale } else { 600 };
+    let ts = lcm_timescale(lhs.timescale, rhs.timescale);
     cm_time_make_with_seconds(cm_time_to_secs(lhs) + cm_time_to_secs(rhs), ts)
 }
 
 pub extern "C" fn cm_time_subtract(lhs: CMTime, rhs: CMTime) -> CMTime {
-    let ts = if lhs.timescale > 0 { lhs.timescale } else if rhs.timescale > 0 { rhs.timescale } else { 600 };
+    let ts = lcm_timescale(lhs.timescale, rhs.timescale);
     cm_time_make_with_seconds(cm_time_to_secs(lhs) - cm_time_to_secs(rhs), ts)
+}
+
+pub extern "C" fn cm_time_convert_scale(
+    time: CMTime,
+    new_timescale: i32,
+    _method: u32,
+) -> CMTime {
+    if (time.flags & 1) == 0 || time.timescale == 0 || new_timescale <= 0 {
+        return K_CM_TIME_INVALID;
+    }
+    let val = ((time.value as i128) * (new_timescale as i128)) / (time.timescale as i128);
+    CMTime {
+        value: val as i64,
+        timescale: new_timescale,
+        flags: time.flags,
+        epoch: time.epoch,
+    }
 }
 
 pub extern "C" fn cm_time_compare(t1: CMTime, t2: CMTime) -> i32 {
@@ -213,6 +256,35 @@ pub extern "C" fn cm_time_range_make(start: CMTime, duration: CMTime) -> CMTimeR
 
 pub extern "C" fn cm_time_range_get_end(range: CMTimeRange) -> CMTime {
     cm_time_add(range.start, range.duration)
+}
+
+pub extern "C" fn cm_time_range_get_intersection(r1: CMTimeRange, r2: CMTimeRange) -> CMTimeRange {
+    let s1 = cm_time_to_secs(r1.start);
+    let e1 = cm_time_to_secs(cm_time_range_get_end(r1));
+    let s2 = cm_time_to_secs(r2.start);
+    let e2 = cm_time_to_secs(cm_time_range_get_end(r2));
+    let start = if s1 >= s2 { r1.start } else { r2.start };
+    let end_secs = e1.min(e2);
+    let start_secs = s1.max(s2);
+    if end_secs <= start_secs {
+        CMTimeRange {
+            start: K_CM_TIME_ZERO,
+            duration: K_CM_TIME_ZERO,
+        }
+    } else {
+        let ts = lcm_timescale(r1.duration.timescale, r2.duration.timescale);
+        CMTimeRange {
+            start,
+            duration: cm_time_make_with_seconds(end_secs - start_secs, ts),
+        }
+    }
+}
+
+pub extern "C" fn cm_time_range_contains_time(range: CMTimeRange, time: CMTime) -> u8 {
+    let s = cm_time_to_secs(range.start);
+    let e = cm_time_to_secs(cm_time_range_get_end(range));
+    let t = cm_time_to_secs(time);
+    if t >= s && t < e { 1 } else { 0 }
 }
 
 pub extern "C" fn cm_time_copy_description(_alloc: *const c_void, t: CMTime) -> *mut c_void {
@@ -572,6 +644,19 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         "_CMSampleBufferGetSampleAttachmentsArray",
         cm_sample_buffer_get_sample_attachments_array
     );
+    reg!("_CMBlockBufferCreateEmpty", cm_block_buffer_create_empty);
+    reg!(
+        "_CMBlockBufferAppendMemoryBlock",
+        cm_block_buffer_append_memory_block
+    );
+    reg!(
+        "_CMBlockBufferCopyDataBytes",
+        cm_block_buffer_copy_data_bytes
+    );
+    reg!(
+        "_CMAudioSampleBufferCreateWithPacketDescriptions",
+        cm_audio_sample_buffer_create_with_packet_descriptions
+    );
 
     // CoreVideo (CVDisplayLink symbols are registered in darwin_gui::iokit)
     reg!("_CVPixelBufferGetTypeID", cv_pixel_buffer_get_type_id);
@@ -679,12 +764,15 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_kCMTimePositiveInfinity", &raw const K_CM_TIME_POSITIVE_INFINITY);
     reg!("_CMTimeAdd", cm_time_add);
     reg!("_CMTimeSubtract", cm_time_subtract);
+    reg!("_CMTimeConvertScale", cm_time_convert_scale);
     reg!("_CMTimeCompare", cm_time_compare);
     reg!("_CMTimeMakeWithSeconds", cm_time_make_with_seconds);
     reg!("_CMTimeMultiply", cm_time_multiply);
     reg!("_CMTimeMultiplyByFloat64", cm_time_multiply_by_float64);
     reg!("_CMTimeRangeMake", cm_time_range_make);
     reg!("_CMTimeRangeGetEnd", cm_time_range_get_end);
+    reg!("_CMTimeRangeGetIntersection", cm_time_range_get_intersection);
+    reg!("_CMTimeRangeContainsTime", cm_time_range_contains_time);
     reg!("_CMTimeCopyDescription", cm_time_copy_description);
     reg!("_CMAudioFormatDescriptionGetChannelLayout", cm_audio_format_description_get_channel_layout);
     reg!("_CMAudioFormatDescriptionGetStreamBasicDescription", cm_audio_format_description_get_stream_basic_description);

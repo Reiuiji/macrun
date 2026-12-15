@@ -23,7 +23,21 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let img = objc_alloc((&raw const OBJC_CLASS_NSIMAGE) as *mut c_void);
             if !img.is_null() && !name.is_empty() {
                 NSIMAGE_NAMES.lock()
-                    .insert(img as usize, name);
+                    .insert(img as usize, name.clone());
+                if let Some(ci) = lookup_car_image(&name) {
+                    let scale = if ci.scale >= 100 {
+                        (ci.scale as f64) / 100.0
+                    } else {
+                        (ci.scale.max(1)) as f64
+                    };
+                    IMAGE_SIZES.lock().insert(
+                        img as usize,
+                        darwin_gui::coregraphics::CGSize {
+                            width: (ci.width as f64) / scale,
+                            height: (ci.height as f64) / scale,
+                        },
+                    );
+                }
             }
             img
         }
@@ -614,6 +628,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let s = ns_error_localized_description(self_obj as usize);
             cf::create_cf_string_from_str(&s)
         }
+        "initWithContentsOfURL:ofType:error:" => {
+            let ok = ns_document_read_from_url(self_obj, a1, a2 as *const c_void, a3);
+            if ok {
+                self_obj
+            } else {
+                core::ptr::null_mut()
+            }
+        }
         "readFromURL:ofType:error:" => {
             let ok = ns_document_read_from_url(self_obj, a1, a2 as *const c_void, a3);
             (if ok { 1usize } else { 0usize }) as *mut c_void
@@ -692,7 +714,19 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "pasteboardItems" => {
             cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
         }
-        "initWithPasteboardWriter:" | "initWithSize:" => self_obj,
+        "initWithPasteboardWriter:" => self_obj,
+        "initWithSize:" => {
+            if !self_obj.is_null() && xmm0.is_finite() && xmm1.is_finite() && xmm0 > 0.0 && xmm1 > 0.0 {
+                IMAGE_SIZES.lock().insert(
+                    self_obj as usize,
+                    darwin_gui::coregraphics::CGSize {
+                        width: xmm0,
+                        height: xmm1,
+                    },
+                );
+            }
+            self_obj
+        }
         "setDraggingFrame:contents:" | "registerForDraggedTypes:" | "unregisterDraggedTypes" => {
             core::ptr::null_mut()
         }
@@ -1094,6 +1128,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             cf::cf_array_create(core::ptr::null(), url_ptrs.as_ptr(), url_ptrs.len() as isize, core::ptr::null())
         }
         "URL" => {
+            if let Some(u) = super::foundation_ext_real::url_from_components(self_obj) {
+                return u;
+            }
             let first = FILE_PANELS.lock().get(&(self_obj as usize)).and_then(|st| st.urls.first().cloned());
             if let Some(path) = first {
                 let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
@@ -1292,6 +1329,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "domain",
     "code",
     "localizedDescription",
+    "initWithContentsOfURL:ofType:error:",
     "readFromURL:ofType:error:",
     "readFromData:ofType:error:",
     "writeToURL:ofType:error:",

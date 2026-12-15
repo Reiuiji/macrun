@@ -653,6 +653,46 @@ pub(super) fn convert_point_impl(
                 return darwin_gui::coregraphics::CGPoint { x: px, y: py };
             }
         }
+        // Windowless view-tree coordinate conversion: walk VIEW_TO_SUPER to root.
+        let view_root_top_down = |start: usize| -> (usize, f64, f64, f64) {
+            let mut cur = start;
+            let mut ox = 0.0f64;
+            let mut oy = 0.0f64;
+            let own_h = height_for_view(start as *mut c_void).unwrap_or(0.0);
+            for _ in 0..64 {
+                let sup = VIEW_TO_SUPER.lock().get(&cur).copied().unwrap_or(0);
+                if sup == 0 || sup == cur {
+                    break;
+                }
+                let frame = WINDOW_FRAMES.lock().get(&cur).copied();
+                if let Some(f) = frame {
+                    let sup_flipped = view_is_flipped(sup as *mut c_void);
+                    let sup_h = height_for_view(sup as *mut c_void).unwrap_or(0.0);
+                    ox += f.origin.x;
+                    oy += if sup_flipped {
+                        f.origin.y
+                    } else {
+                        sup_h - f.origin.y - f.size.height
+                    };
+                }
+                cur = sup;
+            }
+            (cur, ox, oy, own_h)
+        };
+        if from_view != 0 && to_view != 0 {
+            let (r_from, fx, fy, fh) = view_root_top_down(from_view);
+            let (r_to, tx, ty, th) = view_root_top_down(to_view);
+            if r_from == r_to {
+                let f_flipped = view_is_flipped(from_view as *mut c_void);
+                let t_flipped = view_is_flipped(to_view as *mut c_void);
+                let rx = fx + pt.x;
+                let ry = fy + if f_flipped { pt.y } else { fh - pt.y };
+                return darwin_gui::coregraphics::CGPoint {
+                    x: rx - tx,
+                    y: if t_flipped { ry - ty } else { th - (ry - ty) },
+                };
+            }
+        }
         let self_flipped = view_is_flipped(self_obj);
         let other_flipped = view_is_flipped(other_view);
         if self_flipped != other_flipped {

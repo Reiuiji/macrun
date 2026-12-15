@@ -161,9 +161,104 @@ pub(super) fn write_plist_value(ptr: *const c_void, indent: usize, out: &mut Str
             }
             _ => out.push_str(&format!("{pad}<string></string>\n")),
         }
+    } else if let Some((ks, vs)) = unsafe { super::collections::as_constant_dict(ptr) } {
+        let mut pairs: Vec<(String, *const c_void)> = ks
+            .iter()
+            .zip(vs.iter())
+            .filter_map(|(&k, &v)| read_cf_string(k).map(|ks| (ks, v)))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        if pairs.is_empty() {
+            out.push_str(&format!("{pad}<dict/>\n"));
+        } else {
+            out.push_str(&format!("{pad}<dict>\n"));
+            let ip = " ".repeat(indent + 2);
+            for (k, v) in pairs {
+                out.push_str(&format!("{ip}<key>{}</key>\n", xml_escape(&k)));
+                write_plist_value(v, indent + 2, out);
+            }
+            out.push_str(&format!("{pad}</dict>\n"));
+        }
+    } else if let Some(items) = unsafe { super::collections::as_constant_array(ptr) } {
+        if items.is_empty() {
+            out.push_str(&format!("{pad}<array/>\n"));
+        } else {
+            out.push_str(&format!("{pad}<array>\n"));
+            for &item in items {
+                write_plist_value(item, indent + 2, out);
+            }
+            out.push_str(&format!("{pad}</array>\n"));
+        }
     } else {
-        out.push_str(&format!("{pad}<string></string>\n"));
+        let mut n: i64 = 0;
+        let mut f: f64 = 0.0;
+        if cf_number_get_value(ptr, 4, (&raw mut n) as *mut c_void) != 0 {
+            if cf_number_get_value(ptr, 6, (&raw mut f) as *mut c_void) != 0 && (f - (n as f64)).abs() > 1e-12 {
+                out.push_str(&format!("{pad}<real>{f}</real>\n"));
+            } else {
+                out.push_str(&format!("{pad}<integer>{n}</integer>\n"));
+            }
+        } else {
+            out.push_str(&format!("{pad}<string></string>\n"));
+        }
     }
+}
+
+pub extern "C" fn cf_property_list_create_data(
+    _alloc: *const c_void,
+    plist: *const c_void,
+    _format: isize,
+    _options: usize,
+    out_error: *mut *mut c_void,
+) -> *mut c_void {
+    if !out_error.is_null() {
+        unsafe { *out_error = core::ptr::null_mut() };
+    }
+    if plist.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n",
+    );
+    write_plist_value(plist, 0, &mut xml);
+    xml.push_str("</plist>\n");
+    let bytes = xml.as_bytes();
+    cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+}
+
+pub extern "C" fn cf_property_list_create_with_data(
+    _alloc: *const c_void,
+    data: *const c_void,
+    _options: usize,
+    out_format: *mut isize,
+    out_error: *mut *mut c_void,
+) -> *mut c_void {
+    if !out_error.is_null() {
+        unsafe { *out_error = core::ptr::null_mut() };
+    }
+    if !out_format.is_null() {
+        unsafe { *out_format = 100 }; // kCFPropertyListXMLFormat_v1_0
+    }
+    let Some(bytes) = read_cf_data_bytes(data) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(s) = core::str::from_utf8(&bytes) else {
+        return core::ptr::null_mut();
+    };
+    let body = if let Some(pos) = s.find("<plist") {
+        if let Some(gt) = s[pos..].find('>') {
+            &s[pos + gt + 1..]
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    parse_plist_value(body, 0)
+        .map(|(v, _)| v)
+        .unwrap_or(core::ptr::null_mut())
 }
 
 pub(super) fn serialize_prefs_plist(map: &HashMap<String, usize>) -> String {
@@ -474,6 +569,67 @@ pub extern "C" fn cf_preferences_copy_app_value(
     app_id: *const c_void,
 ) -> *mut c_void {
     cf_preferences_copy_value(key, app_id, core::ptr::null(), core::ptr::null())
+}
+
+pub extern "C" fn cf_preferences_set_app_value(
+    key: *const c_void,
+    value: *const c_void,
+    app_id: *const c_void,
+) {
+    cf_preferences_set_value(key, value, app_id, core::ptr::null(), core::ptr::null());
+}
+
+pub extern "C" fn cf_preferences_app_synchronize(app_id: *const c_void) -> u8 {
+    cf_preferences_synchronize(app_id, core::ptr::null(), core::ptr::null())
+}
+
+pub extern "C" fn cf_preferences_get_app_integer_value(
+    key: *const c_void,
+    app_id: *const c_void,
+    key_exists_and_has_valid_format: *mut u8,
+) -> isize {
+    let val = cf_preferences_copy_app_value(key, app_id);
+    if val.is_null() {
+        if !key_exists_and_has_valid_format.is_null() {
+            unsafe { *key_exists_and_has_valid_format = 0 };
+        }
+        return 0;
+    }
+    let mut out: i64 = 0;
+    let ok = cf_number_get_value(val, 4, (&raw mut out) as *mut c_void) != 0;
+    cf_release(val);
+    if !key_exists_and_has_valid_format.is_null() {
+        unsafe { *key_exists_and_has_valid_format = u8::from(ok) };
+    }
+    if ok { out as isize } else { 0 }
+}
+
+pub extern "C" fn cf_preferences_get_app_boolean_value(
+    key: *const c_void,
+    app_id: *const c_void,
+    key_exists_and_has_valid_format: *mut u8,
+) -> u8 {
+    let val = cf_preferences_copy_app_value(key, app_id);
+    if val.is_null() {
+        if !key_exists_and_has_valid_format.is_null() {
+            unsafe { *key_exists_and_has_valid_format = 0 };
+        }
+        return 0;
+    }
+    let mut out: i64 = 0;
+    let ok = cf_number_get_value(val, 4, (&raw mut out) as *mut c_void) != 0;
+    cf_release(val);
+    if !key_exists_and_has_valid_format.is_null() {
+        unsafe { *key_exists_and_has_valid_format = u8::from(ok) };
+    }
+    if ok && out != 0 { 1 } else { 0 }
+}
+
+pub fn cf_preferences_remove_domain(app_id: *const c_void) {
+    let domain = normalize_pref_app_id(app_id);
+    CF_PREFS.lock().remove(&domain);
+    let path = pref_plist_path(&domain);
+    let _ = std::fs::remove_file(path);
 }
 
 pub extern "C" fn cf_preferences_copy_key_list(

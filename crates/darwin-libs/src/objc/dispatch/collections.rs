@@ -109,11 +109,21 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "UTF8String" => cf::cf_string_get_cstring_ptr(self_obj, 0x0800_0100) as *mut c_void,
         "length" => {
-            if cf::cf_get_type_id(self_obj) == cf::cf_data_get_type_id() {
+            let tid = cf::cf_get_type_id(self_obj);
+            if tid == cf::cf_data_get_type_id() {
                 cf::cf_data_get_length(self_obj) as usize as *mut c_void
+            } else if tid == cf::cf_attributed_string_get_type_id() {
+                cf::cf_attributed_string_get_length(self_obj) as usize as *mut c_void
             } else {
                 cf::cf_string_get_length(self_obj) as usize as *mut c_void
             }
+        }
+        "appendBytes:length:" => {
+            cf::cf_data_append_bytes(self_obj, a1 as *const u8, a2 as isize);
+            core::ptr::null_mut()
+        }
+        "isEqualToDictionary:" => {
+            (cf::cf_equal(self_obj, a1) as usize) as *mut c_void
         }
         "bytes" => cf::cf_data_get_byte_ptr(self_obj) as *mut c_void,
         "dataWithBytes:length:" | "initWithBytes:length:" => {
@@ -295,18 +305,22 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 controller_add_object(self_obj, a1);
                 return core::ptr::null_mut();
             }
-            let handled_set = {
-                let mut g = MUTABLE_SETS.lock();
-                let map = &mut *g;
-                if let Some(items) = map.get_mut(&(self_obj as usize)) {
-                    let item = a1 as usize;
-                    if item != 0 && !items.contains(&item) {
-                        items.push(item);
+            let existing_set = MUTABLE_SETS.lock().get(&(self_obj as usize)).cloned();
+            let handled_set = if let Some(items) = existing_set {
+                let item = a1 as usize;
+                let already = item == 0
+                    || items.iter().any(|&x| {
+                        x == item
+                            || (x != 0 && cf::cf_equal(x as *const c_void, a1 as *const c_void) != 0)
+                    });
+                if !already {
+                    if let Some(m) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize)) {
+                        m.push(item);
                     }
-                    true
-                } else {
-                    false
                 }
+                true
+            } else {
+                false
             };
             if !handled_set {
                 cf::cf_array_append_value(self_obj, a1 as *const c_void);
@@ -318,9 +332,22 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 controller_remove_object(self_obj, a1);
                 return core::ptr::null_mut();
             }
-            if let Some(items) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize))
-            {
-                items.retain(|&x| x != a1 as usize);
+            let set_snapshot = MUTABLE_SETS.lock().get(&(self_obj as usize)).cloned();
+            if let Some(items) = set_snapshot {
+                let identical = sname == "removeObjectIdenticalTo:";
+                let kept: Vec<usize> = items
+                    .into_iter()
+                    .filter(|&x| {
+                        !(x == a1 as usize
+                            || (!identical
+                                && x != 0
+                                && !a1.is_null()
+                                && cf::cf_equal(x as *const c_void, a1 as *const c_void) != 0))
+                    })
+                    .collect();
+                if let Some(m) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize)) {
+                    *m = kept;
+                }
                 return core::ptr::null_mut();
             }
             let identical = sname == "removeObjectIdenticalTo:";
@@ -576,6 +603,66 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 core::ptr::null(),
             )
         }
+        "sortedArrayUsingSelector:" | "sortUsingSelector:" => {
+            let cmp_sel = a1 as *const c_char;
+            let mut items: Vec<*const c_void> = Vec::new();
+            let is_set = MUTABLE_SETS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .map(|v| {
+                    items = v.into_iter().map(|p| p as *const c_void).collect();
+                })
+                .is_some();
+            if !is_set {
+                if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                    let n = cf::cf_array_get_count(self_obj).max(0);
+                    for i in 0..n {
+                        items.push(cf::cf_array_get_value_at_index(self_obj, i));
+                    }
+                } else if is_valid_ptr(self_obj as usize)
+                    && unsafe { *(self_obj as *const usize) }
+                        == (&raw const OBJC_CLASS_NSCONSTANTARRAY) as usize
+                {
+                    let count = unsafe { *((self_obj as usize + 8) as *const usize) }.min(4096);
+                    let ptrs =
+                        unsafe { *((self_obj as usize + 16) as *const *const *const c_void) };
+                    if !ptrs.is_null() {
+                        for i in 0..count {
+                            items.push(unsafe { *ptrs.add(i) });
+                        }
+                    }
+                }
+            }
+            if !cmp_sel.is_null() && items.len() > 1 {
+                items.sort_by(|&x, &y| {
+                    if x.is_null() || y.is_null() {
+                        return (x as usize).cmp(&(y as usize));
+                    }
+                    let ord = msg_send1(x as *mut c_void, cmp_sel, y as *mut c_void) as isize;
+                    ord.cmp(&0)
+                });
+            }
+            if sname == "sortUsingSelector:" {
+                if is_set {
+                    if let Some(v) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize)) {
+                        *v = items.into_iter().map(|p| p as usize).collect();
+                    }
+                } else if cf::cf_get_type_id(self_obj) == cf::cf_array_get_type_id() {
+                    cf::cf_array_remove_all_values(self_obj);
+                    for p in items {
+                        cf::cf_array_append_value(self_obj, p);
+                    }
+                }
+                return core::ptr::null_mut();
+            }
+            cf::cf_array_create(
+                core::ptr::null(),
+                items.as_ptr(),
+                items.len() as isize,
+                core::ptr::null(),
+            )
+        }
         "sortedArrayUsingComparator:" | "sortUsingComparator:" => {
             let block = a1 as usize;
             let mut items: Vec<*const c_void> = Vec::new();
@@ -632,14 +719,21 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             NS_NOT_FOUND as *mut c_void
         }
         "containsObject:" => {
-            if let Some(items) = MUTABLE_SETS.lock().get(&(self_obj as usize))
-            {
-                let has = items.contains(&(a1 as usize));
+            if let Some(items) = MUTABLE_SETS.lock().get(&(self_obj as usize)).cloned() {
+                let has = items.iter().any(|&x| {
+                    x == a1 as usize
+                        || (x != 0
+                            && !a1.is_null()
+                            && cf::cf_equal(x as *const c_void, a1 as *const c_void) != 0)
+                });
                 return (if has { 1usize } else { 0usize }) as *mut c_void;
             }
             let cnt = cf::cf_array_get_count(self_obj).max(0) as isize;
             for i in 0..cnt {
-                if cf::cf_array_get_value_at_index(self_obj, i) == a1 as *const c_void {
+                let v = cf::cf_array_get_value_at_index(self_obj, i);
+                if v == a1 as *const c_void
+                    || (!v.is_null() && !a1.is_null() && cf::cf_equal(v, a1 as *const c_void) != 0)
+                {
                     return 1usize as *mut c_void;
                 }
             }
@@ -656,6 +750,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             } else {
                 core::ptr::null_mut()
             }
+        }
+        "containsString:" => {
+            let s = cf::read_cf_string(self_obj).unwrap_or_default();
+            let sub = cf::read_cf_string(a1).unwrap_or_default();
+            let ok = !sub.is_empty() && s.contains(&sub);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
         }
         "hasPrefix:" => {
             let ok = match (cf::read_cf_string(self_obj), cf::read_cf_string(a1)) {
@@ -920,11 +1020,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if let Some(existing) = MUTABLE_SETS.lock().get(&(a1 as usize)).cloned()
                 {
                     items = existing;
-                } else if cf::cf_get_type_id(a1) == cf::cf_array_get_type_id() {
+                } else {
                     let n = cf::cf_array_get_count(a1).max(0);
                     for i in 0..n {
                         let v = cf::cf_array_get_value_at_index(a1, i) as usize;
-                        if !items.contains(&v) {
+                        if v != 0 && !items.iter().any(|&x| x == v || cf::cf_equal(x as *const c_void, v as *const c_void) != 0) {
                             items.push(v);
                         }
                     }
@@ -1080,6 +1180,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "fileSystemRepresentation",
     "UTF8String",
     "length",
+    "appendBytes:length:",
+    "isEqualToDictionary:",
     "bytes",
     "dataWithBytes:length:",
     "initWithBytes:length:",
@@ -1111,6 +1213,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "sortUsingFunction:context:",
     "sortedArrayUsingComparator:",
     "sortUsingComparator:",
+    "sortedArrayUsingSelector:",
+    "sortUsingSelector:",
     "indexOfObject:",
     "indexOfObjectIdenticalTo:",
     "containsObject:",
@@ -1118,6 +1222,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "objectAtIndexedSubscript:",
     "firstObject",
     "lastObject",
+    "containsString:",
     "hasPrefix:",
     "hasSuffix:",
     "componentsJoinedByString:",

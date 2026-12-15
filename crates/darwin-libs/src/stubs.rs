@@ -212,7 +212,22 @@ pub(crate) fn resolve_lazy_sdk_symbol(symbol: &str) -> Option<usize> {
         return Some(crate::libsystem_ext::libsys_zero_data_addr());
     }
 
-    // 2. CFString / NSString constant cells
+    // 2. Default zero-returning C function stubs take precedence over `string_lists`
+    //    when a symbol is clearly a C function (not a `_k*`, `*Key`, or `*Notification` constant),
+    //    preventing jumping into a non-executable CFString heap cell (SIGSEGV si_code=2).
+    let looks_like_const_key = symbol.starts_with("_k")
+        || symbol.ends_with("Key")
+        || symbol.ends_with("Notification")
+        || symbol.ends_with("Exception");
+    if !looks_like_const_key {
+        for (list, stub_fn) in &idx.func_lists {
+            if list.contains(symbol) {
+                return Some(stub_fn());
+            }
+        }
+    }
+
+    // 3. CFString / NSString constant cells
     for list in &idx.string_lists {
         if let Some((static_sym, val)) = list.get(symbol) {
             let mut guard = LAZY_STRING_CELLS.lock().unwrap();
@@ -223,10 +238,12 @@ pub(crate) fn resolve_lazy_sdk_symbol(symbol: &str) -> Option<usize> {
         }
     }
 
-    // 3. Default zero-returning C function stubs
-    for (list, stub_fn) in &idx.func_lists {
-        if list.contains(symbol) {
-            return Some(stub_fn());
+    // 4. Remaining C function stubs (for `_k*` / `*Key` symbols that weren't in `string_lists`)
+    if looks_like_const_key {
+        for (list, stub_fn) in &idx.func_lists {
+            if list.contains(symbol) {
+                return Some(stub_fn());
+            }
         }
     }
 

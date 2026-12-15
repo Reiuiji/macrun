@@ -239,6 +239,134 @@ pub extern "C" fn cg_data_provider_release(provider: *mut c_void) {
 pub(super) const CG_CTX_MAGIC: u64 = 0x4347_4354_5831_5f5f;
 
 #[derive(Clone)]
+pub(super) struct CGPatternTile {
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) x_step: f64,
+    pub(super) y_step: f64,
+    pub(super) rgba: Vec<u8>, // top-down RGBA8888 (premultiplied or straight)
+    pub(super) alpha: f64,
+}
+
+#[repr(C)]
+pub struct CGPatternCallbacks {
+    pub version: u32,
+    pub draw_pattern: Option<extern "C" fn(*mut c_void, *mut c_void)>,
+    pub release_info: Option<extern "C" fn(*mut c_void)>,
+}
+
+const CG_PATTERN_MAGIC: u64 = 0x4347_5041_5454_4552; // "CGPATTER"
+
+#[repr(C)]
+struct CGPatternObj {
+    magic: u64,
+    refcount: AtomicUsize,
+    tile: CGPatternTile,
+    info: *mut c_void,
+    release_info: Option<extern "C" fn(*mut c_void)>,
+}
+
+pub extern "C" fn cg_color_space_create_pattern(_base: *const c_void) -> *mut c_void {
+    cg_color_space_create_rgb()
+}
+
+pub extern "C" fn cg_pattern_create(
+    info: *mut c_void,
+    bounds: CGRect,
+    _matrix: CGAffineTransform,
+    x_step: f64,
+    y_step: f64,
+    _tiling: i32,
+    _is_colored: bool,
+    callbacks: *const CGPatternCallbacks,
+) -> *mut c_void {
+    let w = (bounds.size.width.ceil().max(1.0) as usize).min(1024);
+    let h = (bounds.size.height.ceil().max(1.0) as usize).min(1024);
+    let mut rgba = vec![0u8; w * h * 4];
+    let tile_ctx = cg_bitmap_context_create(
+        rgba.as_mut_ptr() as *mut c_void,
+        w,
+        h,
+        8,
+        w * 4,
+        core::ptr::null(),
+        1 | (1 << 12), // kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big (RGBA)
+    );
+    let mut release_info = None;
+    if !tile_ctx.is_null() && !callbacks.is_null() {
+        let cb = unsafe { &*callbacks };
+        release_info = cb.release_info;
+        if let Some(draw_fn) = cb.draw_pattern {
+            if bounds.origin.x != 0.0 || bounds.origin.y != 0.0 {
+                cg_context_translate_ctm(tile_ctx, -bounds.origin.x, -bounds.origin.y);
+            }
+            draw_fn(info, tile_ctx);
+        }
+        cg_context_release(tile_ctx);
+    }
+    let xs = if x_step.is_finite() && x_step.abs() > 0.5 { x_step.abs() } else { w as f64 };
+    let ys = if y_step.is_finite() && y_step.abs() > 0.5 { y_step.abs() } else { h as f64 };
+    Box::into_raw(Box::new(CGPatternObj {
+        magic: CG_PATTERN_MAGIC,
+        refcount: AtomicUsize::new(1),
+        tile: CGPatternTile {
+            width: w,
+            height: h,
+            x_step: xs,
+            y_step: ys,
+            rgba,
+            alpha: 1.0,
+        },
+        info,
+        release_info,
+    })) as *mut c_void
+}
+
+pub extern "C" fn cg_pattern_release(pattern: *mut c_void) {
+    if !is_valid_ptr_addr(pattern) {
+        return;
+    }
+    let obj = unsafe { &*(pattern as *const CGPatternObj) };
+    if obj.magic != CG_PATTERN_MAGIC {
+        return;
+    }
+    if obj.refcount.fetch_sub(1, Ordering::Release) == 1 {
+        core::sync::atomic::fence(Ordering::Acquire);
+        let boxed = unsafe { Box::from_raw(pattern as *mut CGPatternObj) };
+        if let Some(rel) = boxed.release_info {
+            rel(boxed.info);
+        }
+    }
+}
+
+pub extern "C" fn cg_context_set_fill_pattern(
+    ctx: *mut c_void,
+    pattern: *const c_void,
+    components: *const f64,
+) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    if !is_valid_ptr_addr(pattern) {
+        c.fill_pattern = None;
+        return;
+    }
+    let obj = unsafe { &*(pattern as *const CGPatternObj) };
+    if obj.magic != CG_PATTERN_MAGIC {
+        c.fill_pattern = None;
+        return;
+    }
+    let mut tile = obj.tile.clone();
+    if !components.is_null() {
+        let a = unsafe { *components };
+        if a.is_finite() {
+            tile.alpha = a.clamp(0.0, 1.0);
+        }
+    }
+    c.fill_pattern = Some(tile);
+}
+
+#[derive(Clone)]
 pub(super) struct CGGState {
     pub(super) ctm: CGAffineTransform,
     pub(super) fill_rgba: [f64; 4],
@@ -253,6 +381,9 @@ pub(super) struct CGGState {
     pub(super) shadow_blur: f64,
     pub(super) shadow_rgba: Option<[f64; 4]>,
     pub(super) clip_mem_rect: Option<[usize; 4]>, // [x0, y0, x1, y1] in memory pixel space
+    pub(super) clip_mask: Option<Vec<u8>>,
+    pub(super) global_alpha: f64,
+    pub(super) fill_pattern: Option<CGPatternTile>,
 }
 
 #[repr(C)]
@@ -278,6 +409,9 @@ pub(super) struct CGBitmapCtx {
     pub(super) shadow_blur: f64,
     pub(super) shadow_rgba: Option<[f64; 4]>,
     pub(super) clip_mem_rect: Option<[usize; 4]>,
+    pub(super) clip_mask: Option<Vec<u8>>,
+    pub(super) global_alpha: f64,
+    pub(super) fill_pattern: Option<CGPatternTile>,
     pub(super) path_elems: Vec<(i32, [CGPoint; 3])>,
     pub(super) path_cur_pt: Option<CGPoint>,
     pub(super) text_matrix: CGAffineTransform,
@@ -357,6 +491,9 @@ pub extern "C" fn cg_bitmap_context_create(
         shadow_blur: 0.0,
         shadow_rgba: None,
         clip_mem_rect: None,
+        clip_mask: None,
+        global_alpha: 1.0,
+        fill_pattern: None,
         path_elems: Vec::new(),
         path_cur_pt: None,
         text_matrix: CG_AFFINE_TRANSFORM_IDENTITY,
@@ -428,6 +565,7 @@ pub extern "C" fn cg_context_rotate_ctm(ctx: *mut c_void, angle: f64) {
 pub extern "C" fn cg_context_set_alpha(ctx: *mut c_void, alpha: f64) {
     if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
         let a = alpha.clamp(0.0, 1.0);
+        c.global_alpha = a;
         c.fill_rgba[3] = a;
         c.stroke_rgba[3] = a;
     }
@@ -494,6 +632,58 @@ pub extern "C" fn cg_context_clip(ctx: *mut c_void) {
             Some([ox0, oy0, ox1, oy1]) => Some([ox0.max(nx0), oy0.max(ny0), ox1.min(nx1), oy1.min(ny1)]),
             None => Some([nx0, ny0, nx1, ny1]),
         };
+        let total = c.width.saturating_mul(c.height);
+        if total > 0 && total <= 16_777_216 {
+            let mut mask = vec![0u8; total];
+            let mut xs: Vec<(f64, i32)> = Vec::new();
+            for py in ny0..ny1 {
+                let sy = py as f64 + 0.5;
+                xs.clear();
+                for (pts, _) in &subpaths {
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    let n = pts.len();
+                    for i in 0..n {
+                        let (ax, ay) = pts[i];
+                        let (bx, by) = pts[(i + 1) % n];
+                        if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                            let t = (sy - ay) / (by - ay);
+                            let ix = ax + t * (bx - ax);
+                            let dir = if by > ay { 1 } else { -1 };
+                            xs.push((ix, dir));
+                        }
+                    }
+                }
+                if xs.is_empty() {
+                    continue;
+                }
+                xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut wind = 0i32;
+                let row_off = py * c.width;
+                for i in 0..xs.len().saturating_sub(1) {
+                    wind += xs[i].1;
+                    if wind != 0 {
+                        let sx0 = (xs[i].0.floor() as isize).clamp(nx0 as isize, nx1 as isize) as usize;
+                        let sx1 = (xs[i + 1].0.ceil() as isize).clamp(nx0 as isize, nx1 as isize) as usize;
+                        for px in sx0..sx1 {
+                            mask[row_off + px] = 1;
+                        }
+                    }
+                }
+            }
+            if let Some(ref mut prev) = c.clip_mask {
+                if prev.len() == mask.len() {
+                    for i in 0..prev.len() {
+                        prev[i] &= mask[i];
+                    }
+                } else {
+                    c.clip_mask = Some(mask);
+                }
+            } else {
+                c.clip_mask = Some(mask);
+            }
+        }
     }
 }
 
@@ -522,6 +712,9 @@ pub extern "C" fn cg_context_save_gstate(ctx: *mut c_void) {
             shadow_blur: c.shadow_blur,
             shadow_rgba: c.shadow_rgba,
             clip_mem_rect: c.clip_mem_rect,
+            clip_mask: c.clip_mask.clone(),
+            global_alpha: c.global_alpha,
+            fill_pattern: c.fill_pattern.clone(),
         });
     }
 }
@@ -542,6 +735,9 @@ pub extern "C" fn cg_context_restore_gstate(ctx: *mut c_void) {
             c.shadow_blur = gs.shadow_blur;
             c.shadow_rgba = gs.shadow_rgba;
             c.clip_mem_rect = gs.clip_mem_rect;
+            c.clip_mask = gs.clip_mask;
+            c.global_alpha = gs.global_alpha;
+            c.fill_pattern = gs.fill_pattern;
         }
     }
 }
@@ -675,6 +871,12 @@ pub(super) fn blend_ctx_pixel_rgba(c: &CGBitmapCtx, mx: usize, my: usize, rgba: 
             return;
         }
     }
+    if let Some(ref mask) = c.clip_mask {
+        let idx = my * c.width + mx;
+        if idx < mask.len() && mask[idx] == 0 {
+            return;
+        }
+    }
     let off = my * c.bytes_per_row + mx * c.bytes_per_pixel;
     let alpha = ((cov_u8 as f64 / 255.0) * rgba[3]).clamp(0.0, 1.0);
     if alpha <= 0.0 {
@@ -685,21 +887,66 @@ pub(super) fn blend_ctx_pixel_rgba(c: &CGBitmapCtx, mx: usize, my: usize, rgba: 
         let out = (alpha + old * (1.0 - alpha)).clamp(0.0, 1.0);
         unsafe { *c.data_ptr.add(off) = (out * 255.0 + 0.5) as u8 };
     } else if c.bytes_per_pixel == 4 {
-        let p = unsafe { c.data_ptr.add(off) };
-        let sr = rgba[0].clamp(0.0, 1.0) * alpha;
-        let sg = rgba[1].clamp(0.0, 1.0) * alpha;
-        let sb = rgba[2].clamp(0.0, 1.0) * alpha;
-        let inv = 1.0 - alpha;
-        unsafe {
-            let db = *p as f64 / 255.0;
-            let dg = *p.add(1) as f64 / 255.0;
-            let dr = *p.add(2) as f64 / 255.0;
-            let da = *p.add(3) as f64 / 255.0;
-            *p = ((sb + db * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            *p.add(1) = ((sg + dg * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            *p.add(2) = ((sr + dr * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            *p.add(3) = ((alpha + da * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
+        let p = unsafe { core::slice::from_raw_parts_mut(c.data_ptr.add(off), 4) };
+        let sa = alpha;
+        let sc = [
+            rgba[0].clamp(0.0, 1.0),
+            rgba[1].clamp(0.0, 1.0),
+            rgba[2].clamp(0.0, 1.0),
+        ];
+        let sr = sc[0] * sa;
+        let sg = sc[1] * sa;
+        let sb = sc[2] * sa;
+        let dst = unpack_pixel_premul(p, 4, c.bitmap_info);
+        let da = dst[3].clamp(0.0, 1.0);
+        let inv_sa = 1.0 - sa;
+        let out = match c.blend_mode {
+            16 => [0.0, 0.0, 0.0, 0.0], // kCGBlendModeClear
+            17 => [sr, sg, sb, sa],      // kCGBlendModeCopy
+            27 => [
+                (sr + dst[0]).min(1.0),
+                (sg + dst[1]).min(1.0),
+                (sb + dst[2]).min(1.0),
+                (sa + da).min(1.0),
+            ], // kCGBlendModePlusLighter
+            1 | 2 | 3 | 4 | 5 => {
+                // Separable Porter-Duff blend modes:
+                // out_c = (1 - da)*sc_pm + (1 - sa)*dc_pm + sa*da*B(dc_str, sc_str)
+                let dc = if da > 1e-6 {
+                    [dst[0] / da, dst[1] / da, dst[2] / da]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let blend_ch = |cb: f64, cs: f64| -> f64 {
+                    match c.blend_mode {
+                        1 => cb * cs,                             // Multiply
+                        2 => cb + cs - cb * cs,                   // Screen
+                        3 => {
+                            if cb <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
+                        } // Overlay
+                        4 => cb.min(cs),                          // Darken
+                        5 => cb.max(cs),                          // Lighten
+                        _ => cs,
+                    }
+                };
+                let inv_da = 1.0 - da;
+                let sda = sa * da;
+                [
+                    (inv_da * sr + inv_sa * dst[0] + sda * blend_ch(dc[0], sc[0])).clamp(0.0, 1.0),
+                    (inv_da * sg + inv_sa * dst[1] + sda * blend_ch(dc[1], sc[1])).clamp(0.0, 1.0),
+                    (inv_da * sb + inv_sa * dst[2] + sda * blend_ch(dc[2], sc[2])).clamp(0.0, 1.0),
+                    (sa + da * inv_sa).clamp(0.0, 1.0),
+                ]
+            }
+            _ => [
+                (sr + dst[0] * inv_sa).clamp(0.0, 1.0),
+                (sg + dst[1] * inv_sa).clamp(0.0, 1.0),
+                (sb + dst[2] * inv_sa).clamp(0.0, 1.0),
+                (sa + da * inv_sa).clamp(0.0, 1.0),
+            ],
+        };
+        let packed = pack_pixel_from_premul(out, 4, c.bitmap_info);
+        p.copy_from_slice(&packed);
     }
 }
 

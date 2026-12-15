@@ -435,6 +435,21 @@ pub extern "C" fn cg_path_add_line_to_point(
     }
 }
 
+pub extern "C" fn cg_path_add_quad_curve_to_point(
+    path: *mut c_void,
+    m: *const CGAffineTransform,
+    cpx: f64,
+    cpy: f64,
+    x: f64,
+    y: f64,
+) {
+    if let Some(p) = unsafe { as_cg_path_mut(path) } {
+        let cp = apply_opt_transform(m, cpx, cpy);
+        let end = apply_opt_transform(m, x, y);
+        p.elems.push((2, [cp, end, CG_POINT_ZERO]));
+    }
+}
+
 pub extern "C" fn cg_path_add_curve_to_point(
     path: *mut c_void,
     m: *const CGAffineTransform,
@@ -468,6 +483,15 @@ pub extern "C" fn cg_path_add_rounded_rect(
 ) {
     if let Some(p) = unsafe { as_cg_path_mut(path) } {
         push_rounded_rect_elems(&mut p.elems, m, rect, corner_width, corner_height);
+    }
+}
+
+pub extern "C" fn cg_context_add_ellipse_in_rect(ctx: *mut c_void, rect: CGRect) {
+    let p = cg_path_create_mutable();
+    if !p.is_null() {
+        cg_path_add_ellipse_in_rect(p, core::ptr::null(), rect);
+        cg_context_add_path(ctx, p);
+        cg_path_release(p);
     }
 }
 
@@ -531,4 +555,11 @@ pub fn cg_path_bounding_rect(path: *const c_void) -> Option<CGRect> {
     } else {
         None
     }
+}
+
+pub extern "C" fn cg_path_get_bounding_box(path: *const c_void) -> CGRect {
+    cg_path_bounding_rect(path).unwrap_or(CGRect {
+        origin: CGPoint { x: f64::INFINITY, y: f64::INFINITY },
+        size: CGSize { width: 0.0, height: 0.0 },
+    })
 }

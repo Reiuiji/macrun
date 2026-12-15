@@ -1442,6 +1442,11 @@ pub extern "C" fn gl_ortho(l: f64, r: f64, b: f64, t: f64, n: f64, f_far: f64) {
 }
 
 pub extern "C" fn gl_noop_void() {}
+pub extern "C" fn cgl_destroy_pixel_format(pix: *mut c_void) -> c_int {
+    cgl_release_pixel_format(pix);
+    0
+}
+
 pub extern "C" fn gl_noop_u32(_a: u32) {}
 pub extern "C" fn gl_noop_ptr(_p: *const f32) {}
 
@@ -1456,6 +1461,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGLDescribePixelFormat", cgl_describe_pixel_format);
     reg!("_CGLRetainPixelFormat", cgl_retain_pixel_format);
     reg!("_CGLReleasePixelFormat", cgl_release_pixel_format);
+    reg!("_CGLDestroyPixelFormat", cgl_destroy_pixel_format);
     reg!("_CGLCreateContext", cgl_create_context);
     reg!("_CGLDestroyContext", cgl_destroy_context);
     reg!("_CGLRetainContext", cgl_retain_context);

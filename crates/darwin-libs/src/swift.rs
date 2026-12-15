@@ -30,7 +30,7 @@ const LARGE_IMMORTAL_BIT: u64 = 0x8000_0000_0000_0000;
 /// Flags in `count_and_flags` (bits 48..63) for large strings.
 const FLAG_IS_ASCII: u64 = 1 << 63;
 const FLAG_IS_NFC: u64 = 1 << 62;
-const FLAG_IS_NATIVE: u64 = 1 << 61;
+const FLAG_IS_NATIVE: u64 = 1 << 60;
 
 /// Swift 5 16-byte `String` value (returned in `rax:rdx` on x86_64 System V ABI).
 #[repr(C)]
@@ -54,16 +54,19 @@ pub fn swift_string_from_str(s: &str) -> SwiftString {
         };
     }
 
-    // Allocate a null-terminated UTF-8 buffer prefixed by 32 zero bytes so `ptr - 32` is valid.
-    let mut buf = vec![0u8; SWIFT_STRING_NATIVE_BIAS + bytes.len() + 1];
-    buf[SWIFT_STRING_NATIVE_BIAS..SWIFT_STRING_NATIVE_BIAS + bytes.len()].copy_from_slice(bytes);
-    let base_ptr = Box::into_raw(buf.into_boxed_slice()) as *const u8 as usize;
-
+    // Allocate a null-terminated UTF-8 buffer prefixed by 32 bytes so `ptr + 32` is UTF-8 start.
+    // For immortal large strings (`LARGE_IMMORTAL_BIT`), `FLAG_IS_NATIVE` (`isTailAllocated`) must
+    // be 0 so real `libswiftCore.dylib` reads the length from `count_and_flags` rather than a
+    // `__StringStorage` header at `base_ptr + 16`.
     let mut flags = FLAG_IS_NATIVE;
     if bytes.is_ascii() {
         flags |= FLAG_IS_ASCII | FLAG_IS_NFC;
     }
     let count_and_flags = ((bytes.len() as u64) & 0x0000_ffff_ffff_ffff) | flags;
+    let mut buf = vec![0u8; SWIFT_STRING_NATIVE_BIAS + bytes.len() + 1];
+    buf[16..24].copy_from_slice(&count_and_flags.to_le_bytes());
+    buf[SWIFT_STRING_NATIVE_BIAS..SWIFT_STRING_NATIVE_BIAS + bytes.len()].copy_from_slice(bytes);
+    let base_ptr = Box::into_raw(buf.into_boxed_slice()) as *const u8 as usize;
     let object = LARGE_IMMORTAL_BIT | (base_ptr as u64 & 0x00ff_ffff_ffff_ffff);
     SwiftString {
         count_and_flags,
@@ -87,7 +90,7 @@ pub fn read_swift_string(s: SwiftString) -> String {
 
     // 2. Bridged Cocoa NSString (`0x40..0x7F` or `0xC0..0xDF` where bit 62 = isBridged)
     let is_bridged = (s.object & (1u64 << 62)) != 0;
-    let ptr = (s.object & 0x00ff_ffff_ffff_ffff) as usize;
+    let ptr = (s.object & 0x0000_ffff_ffff_ffff) as usize;
     if ptr < 0x10000 || ptr >= 0x0000_7fff_ffff_ffff {
         return String::new();
     }
@@ -129,6 +132,25 @@ pub extern "C" fn swift_string_bridge_to_objc(count_and_flags: u64, object: u64)
     cf::create_cf_string_from_str(&s)
 }
 
+/// `Int._bridgeToObjectiveC() -> NSNumber` (`self: Int` is a 1-word value type passed in `rdi`)
+pub extern "C" fn swift_int_bridge_to_objc(val: i64) -> *mut c_void {
+    cf::cf_number_create(core::ptr::null(), 4, (&raw const val) as *const c_void)
+}
+
+/// `NSString.init(stringLiteral: StaticString)` (`rdi` = startPtr, `rsi` = utf8CodeUnitCount, `rdx` = flags)
+pub extern "C" fn swift_nsstring_init_string_literal(
+    start_ptr: *const u8,
+    byte_len: usize,
+    _flags: u8,
+) -> *mut c_void {
+    if start_ptr.is_null() || byte_len == 0 {
+        return cf::create_cf_string_from_str("");
+    }
+    let slice = unsafe { core::slice::from_raw_parts(start_ptr, byte_len.min(1 << 20)) };
+    let s = String::from_utf8_lossy(slice);
+    cf::create_cf_string_from_str(&s)
+}
+
 /// `static String._conditionallyBridgeFromObjectiveC(_ source: NSString, result: inout String?) -> Bool`
 pub extern "C" fn swift_string_conditionally_bridge_from_objc(
     ns_str: *const c_void,
@@ -154,12 +176,49 @@ pub extern "C" fn swift_string_force_bridge_from_objc(
 }
 
 /// `String.count.getter -> Int`
+/// `StaticString.description.getter -> String`
+pub extern "C" fn swift_static_string_description(
+    start_ptr: *const u8,
+    byte_size: usize,
+    _flags: u8,
+) -> SwiftString {
+    if start_ptr.is_null() || byte_size == 0 {
+        return swift_string_from_str("");
+    }
+    let slice = unsafe { core::slice::from_raw_parts(start_ptr, byte_size.min(1 << 20)) };
+    let s = String::from_utf8_lossy(slice);
+    swift_string_from_str(&s)
+}
+
 pub extern "C" fn swift_string_count(count_and_flags: u64, object: u64) -> isize {
     let s = read_swift_string(SwiftString {
         count_and_flags,
         object,
     });
     s.chars().count() as isize
+}
+
+/// `String.UTF16View._nativeGetOffset(for: String.Index) -> Int`
+pub extern "C" fn swift_string_utf16_native_offset(
+    index_raw_bits: u64,
+    count_and_flags: u64,
+    object: u64,
+) -> isize {
+    let s = read_swift_string(SwiftString {
+        count_and_flags,
+        object,
+    });
+    let byte_off = ((index_raw_bits >> 16) as usize).min(s.len());
+    let mut utf16 = 0usize;
+    let mut b = 0usize;
+    for ch in s.chars() {
+        if b >= byte_off {
+            break;
+        }
+        utf16 += ch.len_utf16();
+        b += ch.len_utf8();
+    }
+    utf16 as isize
 }
 
 /// `String.UTF8View._foreignCount() -> Int`
@@ -1503,6 +1562,14 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         swift_string_bridge_to_objc
     );
     reg!(
+        "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF",
+        swift_int_bridge_to_objc
+    );
+    reg!(
+        "_$sSo8NSStringC10FoundationE13stringLiteralABs12StaticStringV_tcfC",
+        swift_nsstring_init_string_literal
+    );
+    reg!(
         "_$sSS10FoundationE34_conditionallyBridgeFromObjectiveC_6resultSbSo8NSStringC_SSSgztFZ",
         swift_string_conditionally_bridge_from_objc
     );
@@ -1511,6 +1578,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         swift_string_force_bridge_from_objc
     );
     reg!("_$sSS5countSivg", swift_string_count);
+    reg!("_$ss12StaticStringV11descriptionSSvg", swift_static_string_description);
+    reg!("_$sSS9UTF16ViewV16_nativeGetOffset3forSiSS5IndexV_tF", swift_string_utf16_native_offset);
     reg!("_$sSS8UTF8ViewV13_foreignCountSiyF", swift_string_utf8_foreign_count);
     reg!("_$sSS10FoundationE8EncodingV4utf8ACvgZ", swift_string_encoding_utf8);
     reg!("_$sSS10FoundationE8EncodingVMa", swift_metadata_accessor_dummy);

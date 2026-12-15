@@ -1227,45 +1227,77 @@ pub fn cmd_goldia(mut args: Vec<String>) -> ExitCode {
         let _ = fs::create_dir_all(&act);
 
         let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("macrun"));
-        let mut cmd = Command::new(&self_exe);
-        cmd.arg("run");
-        if let Some(ref p) = prefix_dir {
-            cmd.arg("--prefix").arg(p);
-        }
-        if let Some(ref m) = macos_ver {
-            cmd.arg("--macos").arg(m);
-        }
-        cmd.arg("--timeout").arg(timeout_secs.to_string());
-        cmd.arg(&app);
-        cmd.arg("--headless");
-        if isolate {
-            cmd.arg("--isolate-suites");
-        }
-        if let Some(ref sf) = suite_filter {
-            cmd.arg("--suite").arg(sf);
-        }
-        if let Some(ref pf) = probe_filter {
-            cmd.arg("--probe").arg(pf);
-        }
-        cmd.arg("--out").arg(&act);
-
         if !json_mode {
             eprintln!("==> Executing {} on Linux via macrun...", app.display());
         }
         let t0 = Instant::now();
-        match cmd.status() {
-            Ok(st) => {
-                if !json_mode {
-                    eprintln!(
-                        "==> Goldia finished in {:.2}s (exit status: {st})",
-                        t0.elapsed().as_secs_f64()
-                    );
+
+        // Discover suite list from golden-baseline/probes/*.json so host Rust isolates each suite
+        // in its own clean `macrun run` OS process (avoiding nested guest posix_spawn overhead).
+        let mut suites_to_run: Vec<String> = Vec::new();
+        if isolate && suite_filter.is_none() {
+            if let Some(ref base) = baseline_dir {
+                if let Ok(rd) = fs::read_dir(base.join("probes")) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                suites_to_run.push(stem.to_string());
+                            }
+                        }
+                    }
                 }
             }
-            Err(e) => {
+            suites_to_run.sort();
+        }
+
+        let per_suite_timeout = (timeout_secs / 3).clamp(15, 45);
+        if suites_to_run.is_empty() {
+            let mut cmd = Command::new(&self_exe);
+            cmd.arg("run");
+            if let Some(ref p) = prefix_dir {
+                cmd.arg("--prefix").arg(p);
+            }
+            if let Some(ref m) = macos_ver {
+                cmd.arg("--macos").arg(m);
+            }
+            cmd.arg("--timeout").arg(timeout_secs.to_string());
+            cmd.arg(&app);
+            cmd.arg("--headless");
+            if let Some(ref sf) = suite_filter {
+                cmd.arg("--suite").arg(sf);
+            }
+            if let Some(ref pf) = probe_filter {
+                cmd.arg("--probe").arg(pf);
+            }
+            cmd.arg("--out").arg(&act);
+            if let Err(e) = cmd.status() {
                 eprintln!("macrun goldia verify: failed to execute {}: {e}", self_exe.display());
                 return ExitCode::FAILURE;
             }
+        } else {
+            for sname in &suites_to_run {
+                let mut cmd = Command::new(&self_exe);
+                cmd.arg("run");
+                if let Some(ref p) = prefix_dir {
+                    cmd.arg("--prefix").arg(p);
+                }
+                if let Some(ref m) = macos_ver {
+                    cmd.arg("--macos").arg(m);
+                }
+                cmd.arg("--timeout").arg(per_suite_timeout.to_string());
+                cmd.arg(&app);
+                cmd.arg("--headless");
+                cmd.arg("--suite").arg(sname);
+                if let Some(ref pf) = probe_filter {
+                    cmd.arg("--probe").arg(pf);
+                }
+                cmd.arg("--out").arg(&act);
+                let _ = cmd.status();
+            }
+        }
+        if !json_mode {
+            eprintln!("==> Goldia suites finished in {:.2}s", t0.elapsed().as_secs_f64());
         }
         actual_dir = Some(act);
     } else if sub != "diff" {

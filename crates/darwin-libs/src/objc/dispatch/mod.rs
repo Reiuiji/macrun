@@ -2,11 +2,14 @@ mod bindings_controllers;
 mod collections;
 mod controls_tables;
 mod documents_panels;
+pub(in crate::objc) mod foundation_ext_real;
+pub(in crate::objc) mod foundation_io;
 mod graphics_views;
 mod kvo_archiver;
 mod menus_windows;
 mod nsobject_events;
 mod strings_values;
+pub(in crate::objc) use strings_values::user_defaults_app_id;
 
 use std::sync::LazyLock;
 
@@ -33,6 +36,8 @@ type DomainDispatcher = fn(&MsgArgs, &mut bool) -> *mut c_void;
 const DOMAIN_MODULES: &[(&str, &[&str], DomainDispatcher)] = &[
     ("bindings_controllers", bindings_controllers::SELECTORS, bindings_controllers::dispatch),
     ("collections", collections::SELECTORS, collections::dispatch),
+    ("foundation_ext_real", foundation_ext_real::SELECTORS, foundation_ext_real::dispatch),
+    ("foundation_io", foundation_io::SELECTORS, foundation_io::dispatch),
     ("kvo_archiver", kvo_archiver::SELECTORS, kvo_archiver::dispatch),
     ("strings_values", strings_values::SELECTORS, strings_values::dispatch),
     ("menus_windows", menus_windows::SELECTORS, menus_windows::dispatch),
@@ -79,6 +84,25 @@ pub extern "C" fn objc_msg_send_builtin(
     if self_obj.is_null() || sel.is_null() {
         return core::ptr::null_mut();
     }
+    if let Some((um_ptr, target_ptr)) = UNDO_PROXIES.lock().remove(&(self_obj as usize)) {
+        let mut g = UNDO_MANAGERS.lock();
+        let st = g.entry(um_ptr).or_default();
+        let act = UndoAction {
+            target: target_ptr,
+            selector: sel as usize,
+            arg: a1 as usize,
+            name: st.pending_name.clone(),
+        };
+        if st.undoing {
+            st.redo_stack.push(act);
+        } else {
+            st.undo_stack.push(act);
+            if !st.redoing {
+                st.redo_stack.clear();
+            }
+        }
+        return core::ptr::null_mut();
+    }
     let sname = sel_str(sel);
     if trace_objc() {
         let cname = unsafe {
@@ -115,6 +139,76 @@ pub extern "C" fn objc_msg_send_builtin(
             return res;
         }
     }
+    // Objective-C fast forwarding (`forwardingTargetForSelector:`) and full forwarding (`forwardInvocation:`)
+    if !self_obj.is_null()
+        && is_valid_ptr(self_obj as usize)
+        && !matches!(
+            sname,
+            "forwardingTargetForSelector:"
+                | "methodSignatureForSelector:"
+                | "forwardInvocation:"
+                | "dealloc"
+                | "retain"
+                | "release"
+                | "autorelease"
+                | "respondsToSelector:"
+        )
+    {
+        let fts_sel = sel_register_name(c"forwardingTargetForSelector:".as_ptr());
+        let fts_imp = resolve_macho_imp(self_obj, fts_sel);
+        if fts_imp != 0 {
+            let f: extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void =
+                unsafe { core::mem::transmute(fts_imp) };
+            let target = f(self_obj, fts_sel, sel);
+            if !target.is_null() && target != self_obj && is_valid_ptr(target as usize) {
+                let timp = resolve_macho_imp(target, sel);
+                if timp != 0 {
+                    let tf: extern "C" fn(
+                        *mut c_void,
+                        *const c_char,
+                        *mut c_void,
+                        usize,
+                        usize,
+                        usize,
+                    ) -> *mut c_void = unsafe { core::mem::transmute(timp) };
+                    return tf(target, sel, a1, a2, a3, a4);
+                }
+            }
+        }
+        let ms_sel = sel_register_name(c"methodSignatureForSelector:".as_ptr());
+        let ms_imp = resolve_macho_imp(self_obj, ms_sel);
+        if ms_imp != 0 {
+            let mf: extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void =
+                unsafe { core::mem::transmute(ms_imp) };
+            let sig = mf(self_obj, ms_sel, sel);
+            if !sig.is_null() {
+                let fi_sel = sel_register_name(c"forwardInvocation:".as_ptr());
+                let fi_imp = resolve_macho_imp(self_obj, fi_sel);
+                if fi_imp != 0 {
+                    let inv = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                    if !inv.is_null() {
+                        nsobject_events::NS_INVOCATIONS.lock().insert(
+                            inv as usize,
+                            nsobject_events::NsInvocationState {
+                                selector: sel as usize,
+                                args: [a1 as usize, a2, a3, a4],
+                                ret: 0,
+                            },
+                        );
+                        let ff: extern "C" fn(*mut c_void, *const c_char, *mut c_void) =
+                            unsafe { core::mem::transmute(fi_imp) };
+                        ff(self_obj, fi_sel, inv);
+                        let ret = nsobject_events::NS_INVOCATIONS
+                            .lock()
+                            .remove(&(inv as usize))
+                            .map(|st| st.ret)
+                            .unwrap_or(0);
+                        return ret as *mut c_void;
+                    }
+                }
+            }
+        }
+    }
     if trace_unknown_sel() {
         eprintln!(
             "[macrun-unknown-sel] -[{} {sname}] (self=0x{:x})",
@@ -132,6 +226,7 @@ mod dispatch_audit {
     const DISPATCH_SOURCES: &[(&str, &[&str], &str)] = &[
         ("bindings_controllers", bindings_controllers::SELECTORS, include_str!("bindings_controllers.rs")),
         ("collections", collections::SELECTORS, include_str!("collections.rs")),
+        ("foundation_io", foundation_io::SELECTORS, include_str!("foundation_io.rs")),
         ("kvo_archiver", kvo_archiver::SELECTORS, include_str!("kvo_archiver.rs")),
         ("strings_values", strings_values::SELECTORS, include_str!("strings_values.rs")),
         ("menus_windows", menus_windows::SELECTORS, include_str!("menus_windows.rs")),

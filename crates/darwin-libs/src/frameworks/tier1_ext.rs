@@ -100,12 +100,44 @@ pub extern "C" fn darwin_ca_transform3d_rotate(t: CaTransform3D, angle: f64, x: 
     darwin_ca_transform3d_concat(darwin_ca_transform3d_make_rotation(angle, x, y, z), t)
 }
 pub extern "C" fn darwin_ca_transform3d_invert(t: CaTransform3D) -> CaTransform3D {
-    if darwin_ca_transform3d_is_affine(t) {
-        let aff = darwin_ca_transform3d_get_affine(t);
-        let inv = crate::cg_ext::darwin_cg_affine_invert(aff);
-        return darwin_ca_transform3d_make_affine(inv);
+    let mut a = [
+        [t.m11, t.m12, t.m13, t.m14, 1.0, 0.0, 0.0, 0.0],
+        [t.m21, t.m22, t.m23, t.m24, 0.0, 1.0, 0.0, 0.0],
+        [t.m31, t.m32, t.m33, t.m34, 0.0, 0.0, 1.0, 0.0],
+        [t.m41, t.m42, t.m43, t.m44, 0.0, 0.0, 0.0, 1.0],
+    ];
+    for col in 0..4 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for r in (col + 1)..4 {
+            if a[r][col].abs() > best {
+                best = a[r][col].abs();
+                pivot = r;
+            }
+        }
+        if best < 1e-12 {
+            return t;
+        }
+        a.swap(col, pivot);
+        let div = a[col][col];
+        for j in 0..8 {
+            a[col][j] /= div;
+        }
+        for r in 0..4 {
+            if r != col {
+                let factor = a[r][col];
+                for j in 0..8 {
+                    a[r][j] -= factor * a[col][j];
+                }
+            }
+        }
     }
-    t
+    CaTransform3D {
+        m11: a[0][4], m12: a[0][5], m13: a[0][6], m14: a[0][7],
+        m21: a[1][4], m22: a[1][5], m23: a[1][6], m24: a[1][7],
+        m31: a[2][4], m32: a[2][5], m33: a[2][6], m34: a[2][7],
+        m41: a[3][4], m42: a[3][5], m43: a[3][6], m44: a[3][7],
+    }
 }
 pub extern "C" fn darwin_ca_transform3d_make_affine(m: CgAffineTransform) -> CaTransform3D {
     CaTransform3D {

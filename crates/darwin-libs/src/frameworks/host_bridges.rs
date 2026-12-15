@@ -1391,7 +1391,6 @@ struct ImageSourceObj {
 }
 
 static IMAGE_SOURCES: crate::StateMap<usize, ImageSourceObj> = crate::StateMap::new();
-static NEXT_IMAGE_SRC_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x7100_0000);
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
@@ -1419,7 +1418,7 @@ pub extern "C" fn darwin_cg_image_source_create_with_data(
     let Some((w, h, bgra)) = decode_image_bytes(bytes) else {
         return core::ptr::null_mut();
     };
-    let id = NEXT_IMAGE_SRC_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+    let id = Box::into_raw(Box::new([0u64; 4])) as usize;
     IMAGE_SOURCES.lock()
         .insert(id, ImageSourceObj { width: w, height: h, bgra });
     id as *mut c_void
@@ -1443,7 +1442,7 @@ pub extern "C" fn darwin_cg_image_source_create_with_url(
     let Some((w, h, bgra)) = decode_image_bytes(&bytes) else {
         return core::ptr::null_mut();
     };
-    let id = NEXT_IMAGE_SRC_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+    let id = Box::into_raw(Box::new([0u64; 4])) as usize;
     IMAGE_SOURCES.lock()
         .insert(id, ImageSourceObj { width: w, height: h, bgra });
     id as *mut c_void
@@ -1523,48 +1522,19 @@ fn forward_host_c_library(
 }
 
 // ============================================================================
-// Tier 0/4: Network.framework (`nw_path_monitor_*`, `nw_connection_*`, `nw_endpoint_*`)
+// Tier 0/4: Network.framework (re-exported from `crate::net::network_fw`)
 // ============================================================================
-
-static NEXT_NW_OBJ_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x7200_0000);
-
-pub extern "C" fn darwin_nw_path_monitor_create() -> *mut c_void {
-    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
-}
-pub extern "C" fn darwin_nw_path_monitor_create_with_type(_iftype: c_int) -> *mut c_void {
-    darwin_nw_path_monitor_create()
-}
-pub extern "C" fn darwin_nw_path_monitor_set_queue(_mon: *mut c_void, _queue: *mut c_void) {}
-pub extern "C" fn darwin_nw_path_monitor_set_update_handler(_mon: *mut c_void, _handler: *mut c_void) {}
-pub extern "C" fn darwin_nw_path_monitor_start(_mon: *mut c_void) {}
-pub extern "C" fn darwin_nw_path_monitor_cancel(_mon: *mut c_void) {}
-/// `nw_path_status_satisfied` = 1
-pub extern "C" fn darwin_nw_path_get_status(_path: *const c_void) -> c_int {
-    1
-}
-pub extern "C" fn darwin_nw_path_uses_interface_type(_path: *const c_void, iftype: c_int) -> bool {
-    iftype == 1 || iftype == 3 // wifi or wired ethernet
-}
-pub extern "C" fn darwin_nw_endpoint_create_host(_host: *const c_char, _port: *const c_char) -> *mut c_void {
-    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
-}
-pub extern "C" fn darwin_nw_parameters_create_secure_tcp(_tls: *const c_void, _tcp: *const c_void) -> *mut c_void {
-    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
-}
-pub extern "C" fn darwin_nw_parameters_create_secure_udp(_dtls: *const c_void, _udp: *const c_void) -> *mut c_void {
-    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
-}
-pub extern "C" fn darwin_nw_connection_create(_endpoint: *const c_void, _params: *const c_void) -> *mut c_void {
-    NEXT_NW_OBJ_ID.fetch_add(16, std::sync::atomic::Ordering::Relaxed) as *mut c_void
-}
-pub extern "C" fn darwin_nw_connection_set_queue(_conn: *mut c_void, _queue: *mut c_void) {}
-pub extern "C" fn darwin_nw_connection_set_state_changed_handler(_conn: *mut c_void, _handler: *mut c_void) {}
-pub extern "C" fn darwin_nw_connection_start(_conn: *mut c_void) {}
-pub extern "C" fn darwin_nw_connection_cancel(_conn: *mut c_void) {}
-pub extern "C" fn darwin_nw_retain(obj: *mut c_void) -> *mut c_void {
-    obj
-}
-pub extern "C" fn darwin_nw_release(_obj: *mut c_void) {}
+#[allow(unused_imports)]
+pub use crate::net::network_fw::{
+    darwin_nw_connection_cancel, darwin_nw_connection_create, darwin_nw_connection_set_queue,
+    darwin_nw_connection_set_state_changed_handler, darwin_nw_connection_start,
+    darwin_nw_endpoint_create_host, darwin_nw_parameters_create_secure_tcp,
+    darwin_nw_parameters_create_secure_udp, darwin_nw_path_get_status,
+    darwin_nw_path_monitor_cancel, darwin_nw_path_monitor_create,
+    darwin_nw_path_monitor_create_with_type, darwin_nw_path_monitor_set_queue,
+    darwin_nw_path_monitor_set_update_handler, darwin_nw_path_monitor_start,
+    darwin_nw_path_uses_interface_type, darwin_nw_release, darwin_nw_retain,
+};
 
 // ============================================================================
 // Tier 0: Darwin libSystem math/locale helpers (`___isfinited`, `___fpclassifyd`, `___mb_cur_max`, `_getprogname`)
@@ -1640,25 +1610,8 @@ pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
     reg.insert("_CGImageSourceCopyPropertiesAtIndex", darwin_cg_image_source_copy_properties_at_index as *const () as usize);
     reg.insert("_MTLCreateSystemDefaultDevice", darwin_mtl_create_system_default_device as *const () as usize);
 
-    // Network.framework
-    reg.insert("_nw_path_monitor_create", darwin_nw_path_monitor_create as *const () as usize);
-    reg.insert("_nw_path_monitor_create_with_type", darwin_nw_path_monitor_create_with_type as *const () as usize);
-    reg.insert("_nw_path_monitor_set_queue", darwin_nw_path_monitor_set_queue as *const () as usize);
-    reg.insert("_nw_path_monitor_set_update_handler", darwin_nw_path_monitor_set_update_handler as *const () as usize);
-    reg.insert("_nw_path_monitor_start", darwin_nw_path_monitor_start as *const () as usize);
-    reg.insert("_nw_path_monitor_cancel", darwin_nw_path_monitor_cancel as *const () as usize);
-    reg.insert("_nw_path_get_status", darwin_nw_path_get_status as *const () as usize);
-    reg.insert("_nw_path_uses_interface_type", darwin_nw_path_uses_interface_type as *const () as usize);
-    reg.insert("_nw_endpoint_create_host", darwin_nw_endpoint_create_host as *const () as usize);
-    reg.insert("_nw_parameters_create_secure_tcp", darwin_nw_parameters_create_secure_tcp as *const () as usize);
-    reg.insert("_nw_parameters_create_secure_udp", darwin_nw_parameters_create_secure_udp as *const () as usize);
-    reg.insert("_nw_connection_create", darwin_nw_connection_create as *const () as usize);
-    reg.insert("_nw_connection_set_queue", darwin_nw_connection_set_queue as *const () as usize);
-    reg.insert("_nw_connection_set_state_changed_handler", darwin_nw_connection_set_state_changed_handler as *const () as usize);
-    reg.insert("_nw_connection_start", darwin_nw_connection_start as *const () as usize);
-    reg.insert("_nw_connection_cancel", darwin_nw_connection_cancel as *const () as usize);
-    reg.insert("_nw_retain", darwin_nw_retain as *const () as usize);
-    reg.insert("_nw_release", darwin_nw_release as *const () as usize);
+    // Network.framework (real TCP/path-monitor implementation in `crate::net::network_fw`)
+    crate::net::network_fw::register_symbols(reg);
 
     // /usr/lib/libsqlite3.dylib -> host libsqlite3.so.0
     forward_host_c_library(
@@ -1699,6 +1652,8 @@ pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
             ("_sqlite3_free", c"sqlite3_free"),
             ("_sqlite3_malloc", c"sqlite3_malloc"),
             ("_sqlite3_libversion", c"sqlite3_libversion"),
+            ("_sqlite3_libversion_number", c"sqlite3_libversion_number"),
+            ("_sqlite3_sourceid", c"sqlite3_sourceid"),
         ],
     );
 
@@ -1790,6 +1745,97 @@ pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
             ("_libiconv_open", c"iconv_open"),
             ("_libiconv", c"iconv"),
             ("_libiconv_close", c"iconv_close"),
+        ],
+    );
+
+    // libm math helpers (float32 + extended float64) -> host libm.so.6
+    forward_host_c_library(
+        reg,
+        &[c"libm.so.6"],
+        &[
+            ("_llround", c"llround"),
+            ("_llroundf", c"llroundf"),
+            ("_lround", c"lround"),
+            ("_lroundf", c"lroundf"),
+            ("_llrint", c"llrint"),
+            ("_llrintf", c"llrintf"),
+            ("_lrint", c"lrint"),
+            ("_lrintf", c"lrintf"),
+            ("_sinf", c"sinf"),
+            ("_cosf", c"cosf"),
+            ("_tanf", c"tanf"),
+            ("_asinf", c"asinf"),
+            ("_acosf", c"acosf"),
+            ("_atanf", c"atanf"),
+            ("_atan2f", c"atan2f"),
+            ("_sinhf", c"sinhf"),
+            ("_coshf", c"coshf"),
+            ("_tanhf", c"tanhf"),
+            ("_sinh", c"sinh"),
+            ("_cosh", c"cosh"),
+            ("_tanh", c"tanh"),
+            ("_asinh", c"asinh"),
+            ("_acosh", c"acosh"),
+            ("_atanh", c"atanh"),
+            ("_asinhf", c"asinhf"),
+            ("_acoshf", c"acoshf"),
+            ("_atanhf", c"atanhf"),
+            ("_expf", c"expf"),
+            ("_exp2", c"exp2"),
+            ("_exp2f", c"exp2f"),
+            ("_expm1", c"expm1"),
+            ("_expm1f", c"expm1f"),
+            ("_logf", c"logf"),
+            ("_log2", c"log2"),
+            ("_log2f", c"log2f"),
+            ("_log10f", c"log10f"),
+            ("_log1p", c"log1p"),
+            ("_log1pf", c"log1pf"),
+            ("_powf", c"powf"),
+            ("_sqrtf", c"sqrtf"),
+            ("_cbrt", c"cbrt"),
+            ("_cbrtf", c"cbrtf"),
+            ("_hypot", c"hypot"),
+            ("_hypotf", c"hypotf"),
+            ("_fabsf", c"fabsf"),
+            ("_fmodf", c"fmodf"),
+            ("_floorf", c"floorf"),
+            ("_ceilf", c"ceilf"),
+            ("_roundf", c"roundf"),
+            ("_trunc", c"trunc"),
+            ("_truncf", c"truncf"),
+            ("_rint", c"rint"),
+            ("_rintf", c"rintf"),
+            ("_nearbyint", c"nearbyint"),
+            ("_nearbyintf", c"nearbyintf"),
+            ("_remainder", c"remainder"),
+            ("_remainderf", c"remainderf"),
+            ("_fma", c"fma"),
+            ("_fmaf", c"fmaf"),
+            ("_fmin", c"fmin"),
+            ("_fminf", c"fminf"),
+            ("_fmax", c"fmax"),
+            ("_fmaxf", c"fmaxf"),
+            ("_copysign", c"copysign"),
+            ("_copysignf", c"copysignf"),
+            ("_ldexp", c"ldexp"),
+            ("_ldexpf", c"ldexpf"),
+            ("_frexp", c"frexp"),
+            ("_frexpf", c"frexpf"),
+            ("_modf", c"modf"),
+            ("_modff", c"modff"),
+            ("_scalbn", c"scalbn"),
+            ("_scalbnf", c"scalbnf"),
+            ("_nextafter", c"nextafter"),
+            ("_nextafterf", c"nextafterf"),
+            ("_erf", c"erf"),
+            ("_erff", c"erff"),
+            ("_erfc", c"erfc"),
+            ("_erfcf", c"erfcf"),
+            ("_lgamma", c"lgamma"),
+            ("_lgammaf", c"lgammaf"),
+            ("_tgamma", c"tgamma"),
+            ("_tgammaf", c"tgammaf"),
         ],
     );
 }

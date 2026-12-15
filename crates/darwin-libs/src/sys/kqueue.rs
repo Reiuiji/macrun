@@ -761,6 +761,18 @@ fn kevent64_internal(
                     }
                     if (ev.mask & IN_ATTRIB) != 0 {
                         notes |= NOTE_ATTRIB;
+                        // On Linux, unlinking an open file drops st_nlink to 0 and emits IN_ATTRIB
+                        // (IN_DELETE_SELF only fires once the last open fd is closed).
+                        let mut st: darwin_abi::stat::LinuxStatX86_64 = unsafe { core::mem::zeroed() };
+                        if unsafe {
+                            darwin_sys::linux::raw_syscall2(
+                                darwin_sys::linux::NR_FSTAT,
+                                ident as u64,
+                                (&raw mut st) as u64,
+                            )
+                        } == 0 && st.st_nlink == 0 {
+                            notes |= NOTE_DELETE;
+                        }
                     }
                     off = (off + hdr_sz + ev.len as usize).min(n);
                 }
@@ -984,7 +996,23 @@ fn process_epoll_events(
                     if reg.read_enabled && emitted < max_out {
                         let mut out = k;
                         out.flags |= eof_flag;
-                        out.data = 1;
+                        let mut avail: c_int = 0;
+                        const FIONREAD: u64 = 0x541B;
+                        let ioctl_rc = unsafe {
+                            darwin_sys::linux::raw_syscall3(
+                                16, // SYS_ioctl on Linux x86_64
+                                fd as u64,
+                                FIONREAD,
+                                (&raw mut avail) as u64,
+                            )
+                        };
+                        out.data = if ioctl_rc == 0 && avail > 0 {
+                            avail as i64
+                        } else if eof_flag != 0 {
+                            0
+                        } else {
+                            1
+                        };
                         unsafe { *eventlist.add(emitted) = out };
                         emitted += 1;
                         if (k.flags & EV_ONESHOT) != 0 {

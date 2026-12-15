@@ -1,6 +1,47 @@
 use crate::objc::*;
 use super::MsgArgs;
 
+struct AvPcmBufferState {
+    channels: Vec<Vec<f32>>,
+    ptrs_raw: usize,
+    frame_length: usize,
+    frame_capacity: usize,
+}
+
+static AV_PCM_BUFFERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, AvPcmBufferState>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static AV_ENGINE_FORMATS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static AV_LAST_SCHEDULED_BUF: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+static OP_DEPS: crate::StateMap<usize, Vec<usize>> = crate::StateMap::new();
+
+#[derive(Default, Clone)]
+struct NsTaskState {
+    exe_path: String,
+    args: Vec<String>,
+    stdout_pipe: usize,
+    exit_status: i32,
+}
+
+static NS_TASKS: crate::StateMap<usize, NsTaskState> = crate::StateMap::new();
+static PIPE_BUFFERS: crate::StateMap<usize, Vec<u8>> = crate::StateMap::new();
+
+#[derive(Clone, Copy)]
+pub(super) struct NsInvocationState {
+    pub(super) selector: usize,
+    pub(super) args: [usize; 4],
+    pub(super) ret: usize,
+}
+
+pub(super) static NS_INVOCATIONS: crate::StateMap<usize, NsInvocationState> =
+    crate::StateMap::new();
+
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
     let MsgArgs {
@@ -51,6 +92,54 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "pixelsWide" => BITMAP_IMAGE_REPS.lock().get(&(self_obj as usize)).map(|e| e.1)
             .unwrap_or(1) as *mut c_void,
+        "imageRepWithData:" => {
+            let len = cf::cf_data_get_length(a1).max(0) as usize;
+            let ptr = cf::cf_data_get_byte_ptr(a1);
+            let bytes = if !ptr.is_null() && len > 0 {
+                Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+            } else {
+                None
+            };
+            if let Some(b) = bytes {
+                let mut w = 0usize;
+                let mut h = 0usize;
+                // Little-endian TIFF ('II', 42)
+                if b.len() >= 12 && b[0] == b'I' && b[1] == b'I' && u16::from_le_bytes([b[2], b[3]]) == 42 {
+                    let ifd_off = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+                    if ifd_off + 2 <= b.len() {
+                        let count = u16::from_le_bytes([b[ifd_off], b[ifd_off + 1]]) as usize;
+                        for i in 0..count.min(64) {
+                            let e = ifd_off + 2 + i * 12;
+                            if e + 12 > b.len() { break; }
+                            let tag = u16::from_le_bytes([b[e], b[e + 1]]);
+                            let typ = u16::from_le_bytes([b[e + 2], b[e + 3]]);
+                            let val = if typ == 3 {
+                                u16::from_le_bytes([b[e + 8], b[e + 9]]) as usize
+                            } else {
+                                u32::from_le_bytes([b[e + 8], b[e + 9], b[e + 10], b[e + 11]]) as usize
+                            };
+                            if tag == 256 { w = val; }
+                            if tag == 257 { h = val; }
+                        }
+                    }
+                } else if b.len() >= 24 && &b[0..8] == b"\x89PNG\r\n\x1a\n" {
+                    w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]) as usize;
+                    h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]) as usize;
+                }
+                if w > 0 && h > 0 {
+                    let rep = objc_alloc(if is_objc_class(self_obj) {
+                        self_obj
+                    } else {
+                        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void
+                    });
+                    if !rep.is_null() {
+                        BITMAP_IMAGE_REPS.lock().insert(rep as usize, (0, w, h, w * 4));
+                        return rep;
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
         "pixelsHigh" => BITMAP_IMAGE_REPS.lock().get(&(self_obj as usize)).map(|e| e.2)
             .unwrap_or(1) as *mut c_void,
         "bytesPerRow" => BITMAP_IMAGE_REPS.lock().get(&(self_obj as usize)).map(|e| e.3)
@@ -59,6 +148,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             static NEXT_UUID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let n = NEXT_UUID.fetch_add(1, Ordering::Relaxed);
             cf::create_cf_string_from_str(&format!("A1B2C3D4-E5F6-4000-8000-{n:012X}"))
+        }
+        "initWithUUIDString:" => {
+            if let Some(s) = cf::read_cf_string(a1) {
+                if s.len() == 36 && s.chars().filter(|&c| c == '-').count() == 4 {
+                    return cf::create_cf_string_from_str(&s.to_ascii_uppercase());
+                }
+            }
+            core::ptr::null_mut()
         }
         "UUIDString" => {
             if cf::read_cf_string(self_obj).is_some() {
@@ -141,7 +238,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "postNotificationName:object:" | "postNotificationName:object:userInfo:" => {
             if let Some(n) = cf::read_cf_string(a1) {
-                post_ns_notification(&n, a2 as *mut c_void);
+                let ui = if sname == "postNotificationName:object:userInfo:" {
+                    a3 as *mut c_void
+                } else {
+                    core::ptr::null_mut()
+                };
+                post_ns_notification_with_user_info(&n, a2 as *mut c_void, ui);
             }
             core::ptr::null_mut()
         }
@@ -163,7 +265,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if is_ns_notification(a1) {
                 let n = unsafe { &*(a1 as *const NsNotificationObj) };
                 if let Some(name) = cf::read_cf_string(n.name) {
-                    post_ns_notification(&name, n.object);
+                    post_ns_notification_with_user_info(&name, n.object, n.user_info);
                 }
             }
             core::ptr::null_mut()
@@ -597,6 +699,261 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
+        "addDependency:" => {
+            if !self_obj.is_null() && !a1.is_null() {
+                OP_DEPS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .push(a1 as usize);
+            }
+            core::ptr::null_mut()
+        }
+        "addOperations:waitUntilFinished:" => {
+            let n = cf::cf_array_get_count(a1).max(0) as usize;
+            let mut ops = Vec::with_capacity(n);
+            for i in 0..n {
+                let op = cf::cf_array_get_value_at_index(a1, i as isize) as usize;
+                if op != 0 {
+                    ops.push(op);
+                }
+            }
+            // Topological sort respecting OP_DEPS (dependencies run first)
+            let deps_map = OP_DEPS.lock().clone();
+            let batch_set: std::collections::HashSet<usize> = ops.iter().copied().collect();
+            let mut executed: Vec<usize> = Vec::with_capacity(ops.len());
+            let mut remaining = ops;
+            for _ in 0..=remaining.len() {
+                if remaining.is_empty() {
+                    break;
+                }
+                let mut progressed = false;
+                let mut next_rem = Vec::new();
+                for op in remaining {
+                    let deps = deps_map.get(&op).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let ready = deps
+                        .iter()
+                        .all(|d| executed.contains(d) || !batch_set.contains(d));
+                    if ready {
+                        if let Some(blocks) = BLOCK_OP_BLOCKS.lock().get(&op).cloned() {
+                            for blk in blocks {
+                                let inv = unsafe { *((blk + 16) as *const usize) };
+                                if inv != 0 {
+                                    let f: extern "C" fn(*mut c_void) =
+                                        unsafe { core::mem::transmute(inv) };
+                                    f(blk as *mut c_void);
+                                }
+                            }
+                        }
+                        executed.push(op);
+                        progressed = true;
+                    } else {
+                        next_rem.push(op);
+                    }
+                }
+                if !progressed {
+                    // Break any cycle by running remaining in order
+                    for op in next_rem {
+                        if let Some(blocks) = BLOCK_OP_BLOCKS.lock().get(&op).cloned() {
+                            for blk in blocks {
+                                let inv = unsafe { *((blk + 16) as *const usize) };
+                                if inv != 0 {
+                                    let f: extern "C" fn(*mut c_void) =
+                                        unsafe { core::mem::transmute(inv) };
+                                    f(blk as *mut c_void);
+                                }
+                            }
+                        }
+                        executed.push(op);
+                    }
+                    break;
+                }
+                remaining = next_rem;
+            }
+            core::ptr::null_mut()
+        }
+        // --- NSTask / NSPipe / NSFileHandle ---
+        "pipe" => {
+            let p = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            PIPE_BUFFERS.lock().insert(p as usize, Vec::new());
+            p
+        }
+        "fileHandleForReading" => self_obj,
+        "readDataToEndOfFile" => {
+            let bytes = PIPE_BUFFERS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_default();
+            cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+        }
+        "setExecutableURL:" => {
+            let path = cf::read_cf_string(cf::cf_url_copy_file_system_path(a1, 0))
+                .or_else(|| cf::read_cf_url_path(a1))
+                .or_else(|| cf::read_cf_string(a1))
+                .unwrap_or_default();
+            NS_TASKS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .exe_path = path;
+            core::ptr::null_mut()
+        }
+        "setArguments:" => {
+            let n = cf::cf_array_get_count(a1).max(0) as usize;
+            let mut args = Vec::with_capacity(n);
+            for i in 0..n {
+                let item = cf::cf_array_get_value_at_index(a1, i as isize);
+                if let Some(s) = cf::read_cf_string(item) {
+                    args.push(s);
+                }
+            }
+            NS_TASKS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .args = args;
+            core::ptr::null_mut()
+        }
+        "setStandardOutput:" => {
+            NS_TASKS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .stdout_pipe = a1 as usize;
+            core::ptr::null_mut()
+        }
+        "launchAndReturnError:" => {
+            if !a1.is_null() && is_valid_ptr(a1 as usize) {
+                unsafe { *(a1 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let st = NS_TASKS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_default();
+            if st.exe_path.is_empty() {
+                return 0usize as *mut c_void;
+            }
+            let host_exe = darwin_sys::vfs::translate_path_str(&st.exe_path);
+            let cmd_exe = if std::path::Path::new(&host_exe).exists() {
+                host_exe
+            } else {
+                st.exe_path.clone()
+            };
+            match std::process::Command::new(&cmd_exe).args(&st.args).output() {
+                Ok(out) => {
+                    if st.stdout_pipe != 0 {
+                        PIPE_BUFFERS.lock().insert(st.stdout_pipe, out.stdout);
+                    }
+                    let code = out.status.code().unwrap_or(0);
+                    NS_TASKS
+                        .lock()
+                        .entry(self_obj as usize)
+                        .or_default()
+                        .exit_status = code;
+                    1usize as *mut c_void
+                }
+                Err(_) => 0usize as *mut c_void,
+            }
+        }
+        "waitUntilExit" => core::ptr::null_mut(),
+        "terminationStatus" => {
+            NS_TASKS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.exit_status as isize as usize)
+                .unwrap_or(0) as *mut c_void
+        }
+        // --- NSFileManager extended operations ---
+        "copyItemAtPath:toPath:error:" => {
+            if a3 != 0 && is_valid_ptr(a3) {
+                unsafe { *(a3 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let ok = match (cf::read_cf_string(a1), cf::read_cf_string(a2 as *const c_void)) {
+                (Some(src), Some(dst)) => {
+                    let hs = darwin_sys::vfs::translate_path_str(&src);
+                    let hd = darwin_sys::vfs::translate_path_str(&dst);
+                    std::fs::copy(&hs, &hd).is_ok()
+                }
+                _ => false,
+            };
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "createSymbolicLinkAtPath:withDestinationPath:error:" => {
+            if a3 != 0 && is_valid_ptr(a3) {
+                unsafe { *(a3 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let ok = match (cf::read_cf_string(a1), cf::read_cf_string(a2 as *const c_void)) {
+                (Some(path), Some(dest)) => {
+                    let hp = darwin_sys::vfs::translate_path_str(&path);
+                    let _ = std::fs::remove_file(&hp);
+                    std::os::unix::fs::symlink(&dest, &hp).is_ok()
+                }
+                _ => false,
+            };
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        "contentsEqualAtPath:andPath:" => {
+            let eq = match (cf::read_cf_string(a1), cf::read_cf_string(a2 as *const c_void)) {
+                (Some(p1), Some(p2)) => {
+                    let h1 = darwin_sys::vfs::translate_path_str(&p1);
+                    let h2 = darwin_sys::vfs::translate_path_str(&p2);
+                    match (std::fs::read(&h1), std::fs::read(&h2)) {
+                        (Ok(b1), Ok(b2)) => b1 == b2,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            (if eq { 1usize } else { 0usize }) as *mut c_void
+        }
+        "destinationOfSymbolicLinkAtPath:error:" => {
+            if a2 != 0 && is_valid_ptr(a2) {
+                unsafe { *(a2 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            if let Some(p) = cf::read_cf_string(a1) {
+                let hp = darwin_sys::vfs::translate_path_str(&p);
+                if let Ok(target) = std::fs::read_link(&hp) {
+                    return cf::create_cf_string_from_str(&target.to_string_lossy());
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "contentsOfDirectoryAtPath:error:" => {
+            if a2 != 0 && is_valid_ptr(a2) {
+                unsafe { *(a2 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let arr = cf::cf_array_create_mutable(core::ptr::null(), 0, core::ptr::null());
+            if let Some(p) = cf::read_cf_string(a1) {
+                let hp = darwin_sys::vfs::translate_path_str(&p);
+                if let Ok(rd) = std::fs::read_dir(&hp) {
+                    for entry in rd.flatten() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            let s = cf::create_cf_string_from_str(name);
+                            cf::cf_array_append_value(arr, s);
+                        }
+                    }
+                }
+            }
+            arr
+        }
+        // --- NSProcessInfo ---
+        "physicalMemory" => {
+            unsafe extern "C" {
+                fn sysconf(name: c_int) -> isize;
+            }
+            const SC_PAGESIZE: c_int = 30;
+            const SC_PHYS_PAGES: c_int = 85;
+            let pages = unsafe { sysconf(SC_PHYS_PAGES) }.max(1) as u64;
+            let page_sz = unsafe { sysconf(SC_PAGESIZE) }.max(4096) as u64;
+            (pages.saturating_mul(page_sz)) as usize as *mut c_void
+        }
+        "processorCount" => {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1) as *mut c_void
+        }
         "addOperationWithBlock:" => {
             if !a1.is_null() {
                 let copied = crate::dispatch::block_copy(a1);
@@ -714,6 +1071,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             f(self_obj, sel_register_name(c"description".as_ptr()))
         }
         "load" | "initialize" | "finalize" | "doesNotRecognizeSelector:" | "forwardInvocation:" => {
+            if sname == "load" {
+                if let Some(ok) = super::foundation_io::nsbundle_try_load(self_obj as usize) {
+                    return (if ok { 1usize } else { 0usize }) as *mut c_void;
+                }
+            }
             core::ptr::null_mut()
         }
         "forwardingTargetForSelector:" => core::ptr::null_mut(),
@@ -745,6 +1107,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if a1.is_null() {
                 core::ptr::null_mut()
             } else {
+                let target_imp = resolve_macho_imp(self_obj, a1 as *const c_char);
+                let in_builtin = super::SELECTOR_TABLE.contains_key(sel_str(a1 as *const c_char));
+                if target_imp == 0 && !in_builtin {
+                    return core::ptr::null_mut();
+                }
                 let sig_cls = objc_look_up_class(c"NSMethodSignature".as_ptr());
                 let cls_ptr = if sig_cls.is_null() {
                     (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void
@@ -753,6 +1120,35 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 };
                 objc_alloc(cls_ptr)
             }
+        }
+        "selector" => NS_INVOCATIONS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|st| st.selector as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "invokeWithTarget:" => {
+            let st_opt = NS_INVOCATIONS.lock().get(&(self_obj as usize)).copied();
+            if let Some(st) = st_opt {
+                if !a1.is_null() && st.selector != 0 {
+                    let sel_ptr = st.selector as *const c_char;
+                    let imp = resolve_macho_imp(a1, sel_ptr);
+                    if imp != 0 {
+                        let f: extern "C" fn(
+                            *mut c_void,
+                            *const c_char,
+                            usize,
+                            usize,
+                            usize,
+                            usize,
+                        ) -> *mut c_void = unsafe { core::mem::transmute(imp) };
+                        let ret = f(a1, sel_ptr, st.args[0], st.args[1], st.args[2], st.args[3]);
+                        if let Some(entry) = NS_INVOCATIONS.lock().get_mut(&(self_obj as usize)) {
+                            entry.ret = ret as usize;
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
         }
         "version" => {
             crate::objc_runtime_ext::darwin_class_get_version(self_obj) as isize as usize as *mut c_void
@@ -956,11 +1352,174 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let req = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
             if !req.is_null() {
                 let id = cf::read_cf_string(a1).unwrap_or_default();
+                VIEW_IDENTIFIERS.lock().insert(req as usize, id.clone());
                 USER_NOTIFICATION_REQUESTS
                     .lock()
                     .insert(req as usize, (id, a2));
             }
             req
+        }
+        "setBadge:" => {
+            USER_NOTIFICATION_BADGES.lock().insert(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "badge" => {
+            USER_NOTIFICATION_BADGES
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(0) as *mut c_void
+        }
+        "typeWithFilenameExtension:" => {
+            let ext = cf::read_cf_string(a1).unwrap_or_default();
+            let uti = crate::frameworks::net_sec_real::uti_for_extension_or_mime(&ext);
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                VIEW_IDENTIFIERS.lock().insert(obj as usize, uti);
+            }
+            obj
+        }
+        "typeWithIdentifier:" => {
+            let uti = cf::read_cf_string(a1).unwrap_or_default();
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                VIEW_IDENTIFIERS.lock().insert(obj as usize, uti);
+            }
+            obj
+        }
+        "conformsToType:" => {
+            let my_id = VIEW_IDENTIFIERS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .or_else(|| cf::read_cf_string(self_obj))
+                .unwrap_or_default();
+            let other_id = VIEW_IDENTIFIERS
+                .lock()
+                .get(&(a1 as usize))
+                .cloned()
+                .or_else(|| cf::read_cf_string(a1))
+                .unwrap_or_else(|| {
+                    // Check well-known UTType singleton pointers (e.g. UTTypeImage)
+                    if a1 == (&raw const crate::objc_extra::UTTYPE_APPLICATION_CELL) as *mut c_void {
+                        "com.apple.application".to_string()
+                    } else {
+                        "public.image".to_string()
+                    }
+                });
+            let ok = crate::frameworks::net_sec_real::uti_conforms_to(&my_id, &other_id);
+            (if ok { 1usize } else { 0usize }) as *mut c_void
+        }
+        // --- AVFAudio: AVAudioFormat / AVAudioPCMBuffer / AVAudioEngine offline rendering ---
+        "channelCount" => {
+            let ch = crate::objc::AVAUDIO_FORMATS
+                .lock()
+                .unwrap()
+                .get(&(self_obj as usize))
+                .map(|&(_, c)| c as usize)
+                .unwrap_or(2);
+            ch as *mut c_void
+        }
+        "initWithPCMFormat:frameCapacity:" => {
+            let fmt_ptr = a1 as usize;
+            let cap = (a2 as usize).max(1);
+            let channels = crate::objc::AVAUDIO_FORMATS
+                .lock()
+                .unwrap()
+                .get(&fmt_ptr)
+                .map(|&(_, c)| c as usize)
+                .unwrap_or(2);
+            let mut ch_vecs: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0f32; cap]).collect();
+            let ptrs: Vec<*mut f32> = ch_vecs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let ptrs_box = ptrs.into_boxed_slice();
+            let ptrs_raw = Box::into_raw(ptrs_box) as *mut *mut f32;
+            AV_PCM_BUFFERS.lock().unwrap().insert(
+                self_obj as usize,
+                AvPcmBufferState {
+                    channels: ch_vecs,
+                    ptrs_raw: ptrs_raw as usize,
+                    frame_length: 0,
+                    frame_capacity: cap,
+                },
+            );
+            self_obj
+        }
+        "frameLength" => {
+            AV_PCM_BUFFERS
+                .lock()
+                .unwrap()
+                .get(&(self_obj as usize))
+                .map(|b| b.frame_length)
+                .unwrap_or(0) as *mut c_void
+        }
+        "setFrameLength:" => {
+            if let Some(b) = AV_PCM_BUFFERS.lock().unwrap().get_mut(&(self_obj as usize)) {
+                b.frame_length = (a1 as usize).min(b.frame_capacity);
+            }
+            core::ptr::null_mut()
+        }
+        "floatChannelData" => {
+            AV_PCM_BUFFERS
+                .lock()
+                .unwrap()
+                .get(&(self_obj as usize))
+                .map(|b| b.ptrs_raw)
+                .unwrap_or(0) as *mut c_void
+        }
+        "attachNode:" | "connect:to:format:" | "prepare" => core::ptr::null_mut(),
+        "mainMixerNode" | "outputNode" => {
+            // Return a valid non-null node handle scoped to the engine
+            let h = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            h
+        }
+        "enableManualRenderingMode:format:maximumFrameCount:error:" => {
+            if a4 != 0 && is_valid_ptr(a4) {
+                unsafe { *(a4 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            AV_ENGINE_FORMATS.lock().unwrap().insert(self_obj as usize, a2 as usize);
+            1usize as *mut c_void
+        }
+        "manualRenderingFormat" => {
+            AV_ENGINE_FORMATS
+                .lock()
+                .unwrap()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(0) as *mut c_void
+        }
+        "startAndReturnError:" => {
+            if !a1.is_null() && is_valid_ptr(a1 as usize) {
+                unsafe { *(a1 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            1usize as *mut c_void
+        }
+        "scheduleBuffer:atTime:options:completionHandler:" => {
+            AV_LAST_SCHEDULED_BUF.store(a1 as usize, std::sync::atomic::Ordering::Release);
+            core::ptr::null_mut()
+        }
+        "renderOffline:toBuffer:error:" => {
+            if a3 != 0 && is_valid_ptr(a3) {
+                unsafe { *(a3 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let req_frames = a1 as usize;
+            let dst_ptr = a2 as usize;
+            let src_ptr = AV_LAST_SCHEDULED_BUF.load(std::sync::atomic::Ordering::Acquire);
+            let mut map = AV_PCM_BUFFERS.lock().unwrap();
+            let src_copy = map.get(&src_ptr).map(|s| {
+                let n = req_frames.min(s.frame_length);
+                let chs: Vec<Vec<f32>> = s.channels.iter().map(|c| c[..n].to_vec()).collect();
+                (n, chs)
+            });
+            if let (Some((n, chs)), Some(dst)) = (src_copy, map.get_mut(&dst_ptr)) {
+                let copy_n = n.min(dst.frame_capacity);
+                for (ci, src_ch) in chs.iter().enumerate() {
+                    if let Some(dst_ch) = dst.channels.get_mut(ci) {
+                        dst_ch[..copy_n].copy_from_slice(&src_ch[..copy_n]);
+                    }
+                }
+                dst.frame_length = copy_n;
+            }
+            0usize as *mut c_void // AVAudioEngineManualRenderingStatusSuccess = 0
         }
         "addNotificationRequest:withCompletionHandler:" => {
             if let Some((_id, content_ptr)) = USER_NOTIFICATION_REQUESTS.lock().get(&(a1 as usize)).cloned() {
@@ -1029,6 +1588,24 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "startAccessingSecurityScopedResource" => 1usize as *mut c_void,
         "stopAccessingSecurityScopedResource" => core::ptr::null_mut(),
+        "isFilePackageAtPath:" => {
+            let is_pkg = cf::read_cf_string(a1).is_some_and(|p| {
+                let hp = darwin_sys::vfs::translate_path_str(&p);
+                let path = std::path::Path::new(&hp);
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                path.is_dir()
+                    && matches!(
+                        ext.as_str(),
+                        "app" | "bundle" | "framework" | "plugin" | "pkg" | "kext"
+                            | "xpc" | "appex" | "rtfd" | "xcodeproj" | "xcworkspace"
+                    )
+            });
+            (if is_pkg { 1usize } else { 0usize }) as *mut c_void
+        }
         "openURL:" | "launchApplication:" | "openFile:" => {
             let raw_path = if sname == "openURL:" {
                 let fs_str = cf::cf_url_copy_file_system_path(a1, 0);
@@ -1085,9 +1662,11 @@ pub(super) const SELECTORS: &[&str] = &[
     "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
     "bitmapData",
     "pixelsWide",
+    "imageRepWithData:",
     "pixelsHigh",
     "bytesPerRow",
     "UUID",
+    "initWithUUIDString:",
     "UUIDString",
     "makeFirstResponder:",
     "firstResponder",
@@ -1140,6 +1719,24 @@ pub(super) const SELECTORS: &[&str] = &[
     "mainQueue",
     "blockOperationWithBlock:",
     "addExecutionBlock:",
+    "addDependency:",
+    "addOperations:waitUntilFinished:",
+    "pipe",
+    "fileHandleForReading",
+    "readDataToEndOfFile",
+    "setExecutableURL:",
+    "setArguments:",
+    "setStandardOutput:",
+    "launchAndReturnError:",
+    "waitUntilExit",
+    "terminationStatus",
+    "copyItemAtPath:toPath:error:",
+    "createSymbolicLinkAtPath:withDestinationPath:error:",
+    "contentsEqualAtPath:andPath:",
+    "destinationOfSymbolicLinkAtPath:error:",
+    "contentsOfDirectoryAtPath:error:",
+    "physicalMemory",
+    "processorCount",
     "addOperationWithBlock:",
     "addOperation:",
     "cancelAllOperations",
@@ -1179,6 +1776,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "instancesRespondToSelector:",
     "instanceMethodForSelector:",
     "methodSignatureForSelector:",
+    "selector",
+    "invokeWithTarget:",
     "instanceMethodSignatureForSelector:",
     "version",
     "setVersion:",
@@ -1219,6 +1818,26 @@ pub(super) const SELECTORS: &[&str] = &[
     "setBody:",
     "body",
     "requestWithIdentifier:content:trigger:",
+    "setBadge:",
+    "badge",
+    "typeWithFilenameExtension:",
+    "typeWithIdentifier:",
+    "conformsToType:",
+    "channelCount",
+    "initWithPCMFormat:frameCapacity:",
+    "frameLength",
+    "setFrameLength:",
+    "floatChannelData",
+    "attachNode:",
+    "connect:to:format:",
+    "prepare",
+    "mainMixerNode",
+    "outputNode",
+    "enableManualRenderingMode:format:maximumFrameCount:error:",
+    "manualRenderingFormat",
+    "startAndReturnError:",
+    "scheduleBuffer:atTime:options:completionHandler:",
+    "renderOffline:toBuffer:error:",
     "addNotificationRequest:withCompletionHandler:",
     "fileURLWithPath:",
     "initFileURLWithPath:",
@@ -1226,6 +1845,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:",
     "startAccessingSecurityScopedResource",
     "stopAccessingSecurityScopedResource",
+    "isFilePackageAtPath:",
     "openURL:",
     "launchApplication:",
     "openFile:",

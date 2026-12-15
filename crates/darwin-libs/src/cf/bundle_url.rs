@@ -201,6 +201,9 @@ pub extern "C" fn cf_bundle_get_value_for_info_key(
 pub extern "C" fn cf_url_copy_file_system_path(url: *const c_void, _style: isize) -> *mut c_void {
     if let Some(obj) = unsafe { as_cf_obj(url) } {
         if let CfPayload::Url(ref path) = obj.payload {
+            if path.contains("://") {
+                return create_cf_string_from_str(&super::parse_url_parts(path).3);
+            }
             return create_cf_string_from_str(path);
         }
     }
@@ -347,14 +350,99 @@ pub extern "C" fn cf_equal(a: *const c_void, b: *const c_void) -> u8 {
     if let (Some(ua), Some(ub)) = (read_cf_url_path(a), read_cf_url_path(b)) {
         return u8::from(ua == ub);
     }
-    if cf_get_type_id(a) == cf_number_get_type_id() && cf_get_type_id(b) == cf_number_get_type_id() {
-        let mut fa: f64 = 0.0;
-        let mut fb: f64 = 0.0;
-        if cf_number_get_value(a, 6, (&raw mut fa) as *mut c_void) != 0
-            && cf_number_get_value(b, 6, (&raw mut fb) as *mut c_void) != 0
-        {
-            return u8::from(fa == fb);
+    let mut fa: f64 = 0.0;
+    let mut fb: f64 = 0.0;
+    if cf_number_get_value(a, 6, (&raw mut fa) as *mut c_void) != 0
+        && cf_number_get_value(b, 6, (&raw mut fb) as *mut c_void) != 0
+    {
+        return u8::from(fa == fb);
+    }
+    if let (Some(oa), Some(ob)) = (unsafe { as_cf_obj(a) }, unsafe { as_cf_obj(b) }) {
+        match (&oa.payload, &ob.payload) {
+            (CfPayload::Dictionary(ma), CfPayload::Dictionary(mb)) => {
+                if ma.len() != mb.len() {
+                    return 0;
+                }
+                for (&ka, &va) in ma {
+                    let Some(vb) = super::collections::dict_find_value(mb, ka as *const c_void) else {
+                        return 0;
+                    };
+                    if cf_equal(va as *const c_void, vb as *const c_void) == 0 {
+                        return 0;
+                    }
+                }
+                return 1;
+            }
+            (CfPayload::Array(va), CfPayload::Array(vb)) => {
+                if oa.kind != ob.kind || va.len() != vb.len() {
+                    return 0;
+                }
+                if oa.kind == CfKind::Set {
+                    for &xa in va {
+                        if !vb.iter().any(|&xb| cf_equal(xa as *const c_void, xb as *const c_void) != 0) {
+                            return 0;
+                        }
+                    }
+                    return 1;
+                }
+                for (xa, xb) in va.iter().zip(vb.iter()) {
+                    if cf_equal(*xa as *const c_void, *xb as *const c_void) == 0 {
+                        return 0;
+                    }
+                }
+                return 1;
+            }
+            _ => {}
         }
+    }
+    // Compare dictionary (CFDictionary or NSConstantDictionary) against dictionary
+    let dict_entries = |p: *const c_void| -> Option<Vec<(*const c_void, *const c_void)>> {
+        if let Some(o) = unsafe { as_cf_obj(p) } {
+            if let CfPayload::Dictionary(ref m) = o.payload {
+                return Some(m.iter().map(|(&k, &v)| (k as *const c_void, v as *const c_void)).collect());
+            }
+        }
+        if let Some((ks, vs)) = unsafe { super::collections::as_constant_dict(p) } {
+            return Some(ks.iter().copied().zip(vs.iter().copied()).collect());
+        }
+        None
+    };
+    if let (Some(da), Some(db)) = (dict_entries(a), dict_entries(b)) {
+        if da.len() != db.len() {
+            return 0;
+        }
+        for (ka, va) in da {
+            let vb = cf_dictionary_get_value(b, ka);
+            if cf_equal(va, vb) == 0 {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    // Compare array (CFArray or NSConstantArray) against array
+    let arr_entries = |p: *const c_void| -> Option<Vec<*const c_void>> {
+        if let Some(o) = unsafe { as_cf_obj(p) } {
+            if o.kind == CfKind::Array {
+                if let CfPayload::Array(ref v) = o.payload {
+                    return Some(v.iter().map(|&x| x as *const c_void).collect());
+                }
+            }
+        }
+        if let Some(items) = unsafe { super::collections::as_constant_array(p) } {
+            return Some(items.to_vec());
+        }
+        None
+    };
+    if let (Some(aa), Some(ab)) = (arr_entries(a), arr_entries(b)) {
+        if aa.len() != ab.len() {
+            return 0;
+        }
+        for (xa, xb) in aa.iter().zip(ab.iter()) {
+            if cf_equal(*xa, *xb) == 0 {
+                return 0;
+            }
+        }
+        return 1;
     }
     0
 }

@@ -462,7 +462,12 @@ pub(super) fn face_vertical_metrics(font: *const c_void) -> (f64, f64, f64) {
                             let ht_26_6 = *(size_ptr.add(FT_SIZE_OFF_HEIGHT) as *const i64);
                             let asc = (asc_26_6 as f64) / 64.0;
                             let desc = (-desc_26_6 as f64) / 64.0;
-                            let lead = ((ht_26_6 - (asc_26_6 - desc_26_6)) as f64 / 64.0).max(0.0);
+                            let is_helv = f.family.to_ascii_lowercase().contains("helvetica");
+                            let lead = if is_helv {
+                                0.0
+                            } else {
+                                ((ht_26_6 - (asc_26_6 - desc_26_6)) as f64 / 64.0).max(0.0)
+                            };
                             if asc > 0.0 && desc >= 0.0 {
                                 return (asc, desc, lead);
                             }

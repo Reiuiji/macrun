@@ -202,6 +202,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             cf::cf_array_create(core::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, core::ptr::null())
         }
         "numberOfItems" => {
+            if let Some(items) = POPUP_ITEMS.lock().get(&(self_obj as usize)) {
+                return items.len() as *mut c_void;
+            }
             let m = if is_ns_menu(self_obj) { self_obj as usize } else { VIEW_MENUS.lock().get(&(self_obj as usize)).copied().unwrap_or(self_obj as usize) };
             menubar::menu_number_of_items(m) as *mut c_void
         }
@@ -587,7 +590,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if let Some(d) = METAL_DRAWABLES.lock().get(&(self_obj as usize)) {
                 return d.layer as *mut c_void;
             }
-            ensure_view_layer(self_obj)
+            VIEW_LAYERS
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(0) as *mut c_void
         }
         "makeBackingLayer" => {
             let layer = objc_alloc((&raw const OBJC_CLASS_CALAYER) as *mut c_void);
@@ -934,9 +941,254 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if !list.contains(&(a1 as usize)) {
                     list.push(a1 as usize);
                 }
+                VC_PARENT.lock().insert(a1 as usize, self_obj as usize);
             }
             core::ptr::null_mut()
         }
+        "parentViewController" => VC_PARENT
+            .lock()
+            .get(&(self_obj as usize))
+            .copied()
+            .unwrap_or(0) as *mut c_void,
+        "removeFromParentViewController" => {
+            if let Some(parent) = VC_PARENT.lock().remove(&(self_obj as usize)) {
+                if let Some(list) = VC_CHILDREN.lock().get_mut(&parent) {
+                    list.retain(|&p| p != self_obj as usize);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "tryToPerform:with:" => {
+            let mut cur = self_obj as usize;
+            for _ in 0..64 {
+                if !is_valid_ptr(cur) || a1.is_null() {
+                    break;
+                }
+                let imp = resolve_macho_imp(cur as *mut c_void, a1 as *const c_char);
+                if imp != 0 {
+                    let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+                        unsafe { core::mem::transmute(imp) };
+                    let _ = f(cur as *mut c_void, a1 as *const c_char, a2 as *mut c_void);
+                    return 1usize as *mut c_void;
+                }
+                cur = RESPONDER_NEXT.lock().get(&cur).copied().unwrap_or(0);
+            }
+            core::ptr::null_mut()
+        }
+        "getRed:green:blue:alpha:" => {
+            let rgba = color_rgba_for_obj(self_obj);
+            unsafe {
+                if !a1.is_null() { *(a1 as *mut f64) = rgba[0]; }
+                if a2 != 0 { *(a2 as *mut f64) = rgba[1]; }
+                if a3 != 0 { *(a3 as *mut f64) = rgba[2]; }
+                if a4 != 0 { *(a4 as *mut f64) = rgba[3]; }
+            }
+            core::ptr::null_mut()
+        }
+        "colorWithHue:saturation:brightness:alpha:" => {
+            let h = (xmm0.rem_euclid(1.0)) * 6.0;
+            let s = xmm1.clamp(0.0, 1.0);
+            let v = xmm2.clamp(0.0, 1.0);
+            let a = xmm3.clamp(0.0, 1.0);
+            let c = v * s;
+            let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+            let m = v - c;
+            let (r1, g1, b1) = match h.floor() as i32 {
+                0 => (c, x, 0.0),
+                1 => (x, c, 0.0),
+                2 => (0.0, c, x),
+                3 => (0.0, x, c),
+                4 => (x, 0.0, c),
+                _ => (c, 0.0, x),
+            };
+            let out = objc_alloc((&raw const OBJC_CLASS_NSCOLOR) as *mut c_void);
+            if !out.is_null() {
+                NSCOLOR_RGBA.lock().insert(out as usize, [r1 + m, g1 + m, b1 + m, a]);
+            }
+            out
+        }
+        "interpolatedColorAtLocation:" => {
+            let t = xmm0.clamp(0.0, 1.0);
+            let stops = NS_GRADIENTS
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
+                .unwrap_or_else(|| vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])]);
+            let mixed = if stops.is_empty() {
+                [0.0, 0.0, 0.0, 1.0]
+            } else if t <= stops[0].0 || stops.len() == 1 {
+                stops[0].1
+            } else if t >= stops[stops.len() - 1].0 {
+                stops[stops.len() - 1].1
+            } else {
+                let mut res = stops[0].1;
+                for w in stops.windows(2) {
+                    let (l0, c0) = w[0];
+                    let (l1, c1) = w[1];
+                    if t >= l0 && t <= l1 {
+                        let f = if (l1 - l0).abs() > 1e-12 { (t - l0) / (l1 - l0) } else { 0.0 };
+                        res = [
+                            c0[0] + (c1[0] - c0[0]) * f,
+                            c0[1] + (c1[1] - c0[1]) * f,
+                            c0[2] + (c1[2] - c0[2]) * f,
+                            c0[3] + (c1[3] - c0[3]) * f,
+                        ];
+                        break;
+                    }
+                }
+                res
+            };
+            let out = objc_alloc((&raw const OBJC_CLASS_NSCOLOR) as *mut c_void);
+            if !out.is_null() {
+                NSCOLOR_RGBA.lock().insert(out as usize, mixed);
+            }
+            out
+        }
+        "transform" => {
+            let obj = objc_alloc(if is_objc_class(self_obj) {
+                self_obj
+            } else {
+                (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void
+            });
+            if !obj.is_null() {
+                AFFINE_TRANSFORMS.lock().insert(obj as usize, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            }
+            obj
+        }
+        "translateXBy:yBy:" => {
+            let mut g = AFFINE_TRANSFORMS.lock();
+            let m = g.entry(self_obj as usize).or_insert([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            m[4] += m[0] * xmm0 + m[2] * xmm1;
+            m[5] += m[1] * xmm0 + m[3] * xmm1;
+            core::ptr::null_mut()
+        }
+        "scaleBy:" => {
+            let mut g = AFFINE_TRANSFORMS.lock();
+            let m = g.entry(self_obj as usize).or_insert([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            m[0] *= xmm0;
+            m[1] *= xmm0;
+            m[2] *= xmm0;
+            m[3] *= xmm0;
+            core::ptr::null_mut()
+        }
+        "scaleXBy:yBy:" => {
+            let mut g = AFFINE_TRANSFORMS.lock();
+            let m = g.entry(self_obj as usize).or_insert([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            m[0] *= xmm0;
+            m[1] *= xmm0;
+            m[2] *= xmm1;
+            m[3] *= xmm1;
+            core::ptr::null_mut()
+        }
+        "invert" => {
+            let mut g = AFFINE_TRANSFORMS.lock();
+            let m = g.entry(self_obj as usize).or_insert([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            let det = m[0] * m[3] - m[1] * m[2];
+            if det.abs() > 1e-12 {
+                let [m11, m12, m21, m22, tx, ty] = *m;
+                *m = [
+                    m22 / det,
+                    -m12 / det,
+                    -m21 / det,
+                    m11 / det,
+                    (m21 * ty - m22 * tx) / det,
+                    (m12 * tx - m11 * ty) / det,
+                ];
+            }
+            core::ptr::null_mut()
+        }
+        "setShadowBlurRadius:" => {
+            SHADOW_BLUR_RADIUS.lock().insert(self_obj as usize, xmm0);
+            core::ptr::null_mut()
+        }
+        "setShadowOffset:" => core::ptr::null_mut(),
+        "shadowColor" => SHADOW_COLOR
+            .lock()
+            .get(&(self_obj as usize))
+            .copied()
+            .unwrap_or(0) as *mut c_void,
+        "setAlignment:" => {
+            PARAGRAPH_ALIGNMENT.lock().insert(self_obj as usize, a1 as isize);
+            core::ptr::null_mut()
+        }
+        "alignment" => PARAGRAPH_ALIGNMENT
+            .lock()
+            .get(&(self_obj as usize))
+            .copied()
+            .unwrap_or(0) as usize as *mut c_void,
+        "setLineSpacing:" => {
+            PARAGRAPH_LINE_SPACING.lock().insert(self_obj as usize, xmm0);
+            core::ptr::null_mut()
+        }
+        "segmentedControlWithLabels:trackingMode:target:action:" => {
+            let obj = objc_alloc(if is_objc_class(self_obj) {
+                self_obj
+            } else {
+                (&raw const crate::objc_extra::OBJC_CLASS_NSCONTROL) as *mut c_void
+            });
+            if !obj.is_null() {
+                let count = if !a1.is_null() {
+                    cf::cf_array_get_count(a1)
+                } else {
+                    0
+                };
+                SEGMENTED_COUNTS.lock().insert(obj as usize, count);
+                SEGMENTED_SELECTED.lock().insert(obj as usize, 0);
+            }
+            obj
+        }
+        "segmentCount" => SEGMENTED_COUNTS
+            .lock()
+            .get(&(self_obj as usize))
+            .copied()
+            .unwrap_or(0) as usize as *mut c_void,
+        "setSegmentCount:" => {
+            SEGMENTED_COUNTS.lock().insert(self_obj as usize, a1 as isize);
+            core::ptr::null_mut()
+        }
+        "addItemsWithObjectValues:" => {
+            if !a1.is_null() {
+                let n = cf::cf_array_get_count(a1);
+                let mut g = POPUP_ITEMS.lock();
+                let list = g.entry(self_obj as usize).or_default();
+                for i in 0..n {
+                    let v = cf::cf_array_get_value_at_index(a1, i) as *mut c_void;
+                    let s = cf::read_cf_string(v).unwrap_or_default();
+                    list.push((s, i));
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "stackViewWithViews:" => {
+            let obj = objc_alloc(if is_objc_class(self_obj) {
+                self_obj
+            } else {
+                (&raw const OBJC_CLASS_NSVIEW) as *mut c_void
+            });
+            if !obj.is_null() && !a1.is_null() {
+                let n = cf::cf_array_get_count(a1);
+                let mut subs = Vec::with_capacity(n.max(0) as usize);
+                for i in 0..n {
+                    let v = cf::cf_array_get_value_at_index(a1, i) as usize;
+                    if v != 0 {
+                        subs.push(v);
+                        VIEW_TO_SUPER.lock().insert(v, obj as usize);
+                    }
+                }
+                VIEW_SUBVIEWS.lock().insert(obj as usize, subs);
+            }
+            obj
+        }
+        "setOrientation:" | "setSpacing:" => core::ptr::null_mut(),
+        "setColor:" => {
+            COLOR_WELL_COLORS.lock().insert(self_obj as usize, a1 as usize);
+            core::ptr::null_mut()
+        }
+        "color" => COLOR_WELL_COLORS
+            .lock()
+            .get(&(self_obj as usize))
+            .copied()
+            .unwrap_or(0) as *mut c_void,
         "childViewControllers" => {
             let kids = VC_CHILDREN
                 .lock()
@@ -1062,6 +1314,32 @@ pub(super) const SELECTORS: &[&str] = &[
     "becomeFirstResponder",
     "resignFirstResponder",
     "addChildViewController:",
+    "parentViewController",
+    "removeFromParentViewController",
+    "tryToPerform:with:",
+    "getRed:green:blue:alpha:",
+    "colorWithHue:saturation:brightness:alpha:",
+    "interpolatedColorAtLocation:",
+    "transform",
+    "translateXBy:yBy:",
+    "scaleBy:",
+    "scaleXBy:yBy:",
+    "invert",
+    "setShadowBlurRadius:",
+    "setShadowOffset:",
+    "shadowColor",
+    "setAlignment:",
+    "alignment",
+    "setLineSpacing:",
+    "segmentedControlWithLabels:trackingMode:target:action:",
+    "segmentCount",
+    "setSegmentCount:",
+    "addItemsWithObjectValues:",
+    "stackViewWithViews:",
+    "setOrientation:",
+    "setSpacing:",
+    "setColor:",
+    "color",
     "childViewControllers",
     "isSubviewCollapsed:",
 ];

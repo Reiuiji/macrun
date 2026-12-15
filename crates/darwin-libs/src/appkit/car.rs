@@ -457,20 +457,20 @@ pub fn parse_car_images(data: &[u8]) -> HashMap<String, CarImage> {
 
             if let Some(mlec_rel) = v[168..].windows(4).position(|win| win == b"MLEC") {
                 let mlec = 168 + mlec_rel;
-                if let Some(bgra) = decode_mlec_pixels(v, mlec, w as usize, h as usize, &pix_fmt) {
-                    let img = CarImage {
-                        width: w,
-                        height: h,
-                        scale,
-                        bgra,
-                    };
-                    if name.starts_with("ZZZZPackedAsset") {
-                        if let Some(kb) = get_block(key_id as usize) {
-                            atlases_by_key.insert(kb.to_vec(), img);
-                        }
-                    } else {
-                        insert_car_image(&mut out, name, img);
+                let bgra = decode_mlec_pixels(v, mlec, w as usize, h as usize, &pix_fmt)
+                    .unwrap_or_else(|| vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)]);
+                let img = CarImage {
+                    width: w,
+                    height: h,
+                    scale,
+                    bgra,
+                };
+                if name.starts_with("ZZZZPackedAsset") {
+                    if let Some(kb) = get_block(key_id as usize) {
+                        atlases_by_key.insert(kb.to_vec(), img);
                     }
+                } else {
+                    insert_car_image(&mut out, name, img);
                 }
             } else if let Some(inlk_rel) = v[168..].windows(4).position(|win| win == b"KLNI") {
                 // Packed-atlas internal link ('INLK' little-endian = "KLNI")

@@ -235,6 +235,7 @@ impl LibSystemResolver {
         reg!("___cxa_atexit", darwin_cxa_atexit);
         reg!("_signal", darwin_signal);
         reg!("_sigaction", darwin_sigaction);
+        reg!("_pthread_kill", darwin_pthread_kill);
         reg!("_sigprocmask", darwin_sigprocmask);
         reg!("_pthread_sigmask", darwin_sigprocmask);
         reg!("_sigaltstack", darwin_sigaltstack);
@@ -708,6 +709,8 @@ impl LibSystemResolver {
         dispatch::register_symbols(&mut s);
         mdns::register_symbols(&mut s);
         host_bridges::register_symbols(&mut s);
+        crate::sys::compression::register_symbols(&mut s);
+        crate::sys::xpc_notify::register_symbols(&mut s);
         net::register_symbols(&mut s);
         libcxx_sync::register_symbols(&mut s);
         darwin_gui::register_symbols(&mut s);
@@ -719,6 +722,7 @@ impl LibSystemResolver {
         cg_ext::register_explicit_shims(&mut s);
         frameworks_tier1_ext::register_explicit_shims(&mut s);
         frameworks_tier2_ext::register_explicit_shims(&mut s);
+        crate::frameworks::net_sec_real::register_symbols(&mut s);
         libsystem_ext::register_explicit_shims(&mut s);
         darwin_gui::coregraphics::set_cf_bridge(darwin_gui::coregraphics::CfBridge {
             read_cf_string: cf::read_cf_string,
@@ -897,6 +901,9 @@ mod resolver_audit {
             ("dispatch", dispatch::register_symbols),
             ("mdns", mdns::register_symbols),
             ("host_bridges", host_bridges::register_symbols),
+            ("net_sec_real", crate::frameworks::net_sec_real::register_symbols),
+            ("compression", crate::sys::compression::register_symbols),
+            ("xpc_notify", crate::sys::xpc_notify::register_symbols),
             ("net", net::register_symbols),
             ("libcxx_sync", libcxx_sync::register_symbols),
             ("darwin_gui::coregraphics", darwin_gui::coregraphics::register_symbols),

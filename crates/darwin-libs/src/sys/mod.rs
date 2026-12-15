@@ -1,6 +1,7 @@
 mod abi_io;
 mod abi_pthread;
 mod asl;
+pub mod compression;
 pub mod kqueue;
 pub mod launchd;
 pub mod libcxx_sync;
@@ -10,6 +11,7 @@ pub mod lzfse;
 mod posix_spawn;
 mod runtime_shims;
 mod vfs_stat;
+pub mod xpc_notify;
 
 pub(crate) use abi_io::*;
 pub(crate) use abi_pthread::*;

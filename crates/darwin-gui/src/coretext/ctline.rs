@@ -360,7 +360,8 @@ pub extern "C" fn ct_framesetter_suggest_frame_size(
     };
     let slice = slice_cf_range(&fs.text, range);
     let wrapped = wrap_paragraphs(slice, fs.font, constraints.width);
-    let line_h = (fs.ascent + fs.descent + fs.leading).max(14.0);
+    let font_sz = ct_font_get_size(fs.font);
+    let line_h = (fs.ascent + fs.descent + fs.leading).max(font_sz * 1.2).max(14.0);
     let mut max_w = 0.0f64;
     let mut used_lines = 0usize;
     let max_h = if constraints.height > 0.0 && constraints.height.is_finite() {
@@ -424,10 +425,11 @@ pub extern "C" fn ct_framesetter_create_frame(
     });
     let slice = slice_cf_range(&fs.text, range);
     let wrapped = wrap_paragraphs(slice, fs.font, bounds.size.width);
-    let line_h = (fs.ascent + fs.descent + fs.leading).max(14.0);
+    let font_sz = ct_font_get_size(fs.font);
+    let line_h = (fs.ascent + fs.descent + fs.leading).max(font_sz * 1.2).max(14.0);
     let mut lines = Vec::new();
     let mut origins = Vec::new();
-    let mut y = bounds.size.height - fs.ascent;
+    let mut y = bounds.size.height - (fs.ascent + (line_h - (fs.ascent + fs.descent)) * 0.5);
     for ln in wrapped {
         if y < -fs.descent && !lines.is_empty() {
             break;

@@ -1,6 +1,21 @@
 use crate::objc::*;
 use super::MsgArgs;
 
+static USER_DEFAULTS_SUITES: crate::StateMap<usize, usize> = crate::StateMap::new();
+static COUNTED_SETS: crate::StateMap<usize, Vec<usize>> = crate::StateMap::new();
+static CACHE_STORAGE: crate::StateMap<usize, HashMap<String, usize>> = crate::StateMap::new();
+
+pub(in crate::objc) fn user_defaults_app_id(self_obj: *mut c_void) -> Option<*const c_void> {
+    if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
+        return Some(core::ptr::null());
+    }
+    USER_DEFAULTS_SUITES
+        .lock()
+        .get(&(self_obj as usize))
+        .copied()
+        .map(|p| p as *const c_void)
+}
+
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
     let MsgArgs {
@@ -54,7 +69,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             p as *mut c_void
         }
-        "scannerWithString:" => objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void),
+        "scannerWithString:" => super::foundation_ext_real::create_scanner_with_string(a1),
         "isAtEnd" => 1usize as *mut c_void,
         "removeAllObjects" => {
             if let Some(items) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize))
@@ -355,9 +370,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             .unwrap_or(0) as *mut c_void,
         "initWithString:" | "initWithString:attributes:" => {
             let s = cf::read_cf_string(a1).unwrap_or_default();
+            let attrs = if sname == "initWithString:attributes:" {
+                a2 as *const c_void
+            } else {
+                core::ptr::null()
+            };
+            let cf_as = cf::cf_attributed_string_create(core::ptr::null(), a1, attrs);
+            if !cf_as.is_null() {
+                ATTRIBUTED_STRINGS.lock().insert(cf_as as usize, s);
+                return cf_as;
+            }
             if !self_obj.is_null() {
-                ATTRIBUTED_STRINGS.lock()
-                    .insert(self_obj as usize, s);
+                ATTRIBUTED_STRINGS.lock().insert(self_obj as usize, s);
             }
             self_obj
         }
@@ -392,6 +416,22 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "replaceCharactersInRange:withString:" | "replaceCharactersInRange:withAttributedString:" => {
             // NSRange passed in (a1, a2) as 16-byte struct, string/attrString in a3
+            if cf::cf_get_type_id(self_obj) == cf::cf_attributed_string_get_type_id() {
+                let repl_cf = if cf::cf_get_type_id(a3 as *const c_void) == cf::cf_attributed_string_get_type_id() {
+                    cf::cf_attributed_string_get_string(a3 as *const c_void)
+                } else {
+                    a3 as *mut c_void
+                };
+                cf::cf_attributed_string_replace_string(
+                    self_obj,
+                    cf::CfRange {
+                        location: a1 as isize,
+                        length: a2 as isize,
+                    },
+                    repl_cf,
+                );
+                return core::ptr::null_mut();
+            }
             let s = ATTRIBUTED_STRINGS.lock().get(&(a3 as usize)).cloned()
                 .or_else(|| cf::read_cf_string(a3 as *mut c_void))
                 .unwrap_or_default();
@@ -406,6 +446,21 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 {
                     mark_window_dirty(win);
                 }
+            }
+            core::ptr::null_mut()
+        }
+        "attributesAtIndex:effectiveRange:" => {
+            let (dict, loc, len) = cf::cf_attributed_string_attributes_at_index(self_obj, a1 as usize);
+            if a2 != 0 && is_valid_ptr(a2) {
+                unsafe {
+                    *(a2 as *mut NsRange) = NsRange { location: loc, length: len };
+                }
+            }
+            dict
+        }
+        "appendString:" => {
+            if let Some(extra) = cf::read_cf_string(a1) {
+                cf::cf_string_append_str(self_obj, &extra);
             }
             core::ptr::null_mut()
         }
@@ -457,7 +512,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             cf::create_cf_string_from_str(&out)
         }
         "string" => {
-            if let Some(s) = ATTRIBUTED_STRINGS.lock().get(&(self_obj as usize)).cloned()
+            if cf::cf_get_type_id(self_obj) == cf::cf_attributed_string_get_type_id() {
+                cf::cf_attributed_string_get_string(self_obj)
+            } else if let Some(s) = ATTRIBUTED_STRINGS.lock().get(&(self_obj as usize)).cloned()
             {
                 cf::create_cf_string_from_str(&s)
             } else if cf::read_cf_string(self_obj).is_some() {
@@ -488,6 +545,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let fargs = [xmm0, xmm1, xmm2, xmm3];
             let formatted = format!("{base}{}", format_ns_string(&fmt, &args, &fargs));
             cf::create_cf_string_from_str(&formatted)
+        }
+        "initWithBytes:length:encoding:" | "initWithBytesNoCopy:length:encoding:freeWhenDone:" => {
+            if a1.is_null() || a2 == 0 {
+                return cf::create_cf_string_from_str("");
+            }
+            let slice = unsafe { core::slice::from_raw_parts(a1 as *const u8, a2) };
+            let s = String::from_utf8_lossy(slice);
+            cf::create_cf_string_from_str(&s)
         }
         "stringWithCharacters:length:" | "initWithCharacters:length:" => {
             cf::cf_string_create_with_characters(core::ptr::null(), a1 as *const u16, a2 as isize)
@@ -570,34 +635,75 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null(),
         ),
         "objectForKey:" | "objectForKeyedSubscript:" => {
-            if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
-                cf::cf_preferences_copy_app_value(a1, core::ptr::null())
+            if let Some(app_id) = user_defaults_app_id(self_obj) {
+                cf::cf_preferences_copy_app_value(a1, app_id)
             } else {
-                cf::cf_dictionary_get_value(self_obj, a1) as *mut c_void
+                let v = cf::cf_dictionary_get_value(self_obj, a1) as *mut c_void;
+                if !v.is_null() {
+                    v
+                } else if let Some(k) = cf::read_cf_string(a1) {
+                    CACHE_STORAGE
+                        .lock()
+                        .get(&(self_obj as usize))
+                        .and_then(|m| m.get(&k).copied())
+                        .unwrap_or(0) as *mut c_void
+                } else {
+                    core::ptr::null_mut()
+                }
             }
         }
         "valueForKey:" => kvc_value_for_key(self_obj, a1),
         "setObject:forKey:" | "setObject:forKeyedSubscript:" => {
-            if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
+            if let Some(app_id) = user_defaults_app_id(self_obj) {
                 cf::cf_preferences_set_value(
                     a2 as *const c_void,
                     a1,
-                    core::ptr::null(),
+                    app_id,
                     core::ptr::null(),
                     core::ptr::null(),
                 );
                 let _ = cf::cf_preferences_synchronize(
-                    core::ptr::null(),
+                    app_id,
                     core::ptr::null(),
                     core::ptr::null(),
                 );
-            } else {
+            } else if cf::cf_get_type_id(self_obj) == cf::cf_dictionary_get_type_id() {
                 cf::cf_dictionary_set_value(self_obj, a2 as *const c_void, a1 as *const c_void);
+            } else if let Some(k) = cf::read_cf_string(a2 as *const c_void) {
+                CACHE_STORAGE
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .insert(k, a1 as usize);
             }
             core::ptr::null_mut()
         }
+        "initWithSuiteName:" => {
+            let suite = if !a1.is_null() {
+                let s = cf::read_cf_string(a1).unwrap_or_default();
+                cf::create_cf_string_from_str(&s) as usize
+            } else {
+                0
+            };
+            USER_DEFAULTS_SUITES.lock().insert(self_obj as usize, suite);
+            self_obj
+        }
+        "removePersistentDomainForName:" => {
+            cf::cf_preferences_remove_domain(a1);
+            core::ptr::null_mut()
+        }
+        "stringArrayForKey:" => {
+            let app_id = user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
+            let v = cf::cf_preferences_copy_app_value(a1, app_id);
+            if !v.is_null() && cf::cf_array_get_count(v) >= 0 {
+                v
+            } else {
+                core::ptr::null_mut()
+            }
+        }
         "stringForKey:" => {
-            let v = cf::cf_preferences_copy_app_value(a1, core::ptr::null());
+            let app_id = user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
+            let v = cf::cf_preferences_copy_app_value(a1, app_id);
             if !v.is_null() && cf::read_cf_string(v).is_some() {
                 v
             } else {
@@ -605,7 +711,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "boolForKey:" => {
-            let v = cf::cf_preferences_copy_app_value(a1, core::ptr::null());
+            let app_id = user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
+            let v = cf::cf_preferences_copy_app_value(a1, app_id);
             let b = if v.is_null() {
                 false
             } else if cf::cf_get_type_id(v) == cf::cf_boolean_get_type_id() {
@@ -619,6 +726,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             (if b { 1usize } else { 0usize }) as *mut c_void
         }
         "setBool:forKey:" => {
+            let app_id = user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
             let bval = if (a1 as usize & 0xff) != 0 {
                 cf::K_CF_BOOLEAN_TRUE.0
             } else {
@@ -627,19 +735,20 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             cf::cf_preferences_set_value(
                 a2 as *const c_void,
                 bval,
-                core::ptr::null(),
+                app_id,
                 core::ptr::null(),
                 core::ptr::null(),
             );
             let _ = cf::cf_preferences_synchronize(
-                core::ptr::null(),
+                app_id,
                 core::ptr::null(),
                 core::ptr::null(),
             );
             core::ptr::null_mut()
         }
         "integerForKey:" => {
-            let v = cf::cf_preferences_copy_app_value(a1, core::ptr::null());
+            let app_id = user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
+            let v = cf::cf_preferences_copy_app_value(a1, app_id);
             let mut n: i64 = 0;
             if !v.is_null() {
                 if cf::cf_number_get_value(v, 4, (&raw mut n) as *mut c_void) == 0 {
@@ -651,17 +760,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             (n as isize as usize) as *mut c_void
         }
         "setInteger:forKey:" => {
+            let app_id = user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
             let n = (a1 as isize) as i64;
             let num = cf::cf_number_create(core::ptr::null(), 4, (&raw const n) as *const c_void);
             cf::cf_preferences_set_value(
                 a2 as *const c_void,
                 num,
-                core::ptr::null(),
+                app_id,
                 core::ptr::null(),
                 core::ptr::null(),
             );
             let _ = cf::cf_preferences_synchronize(
-                core::ptr::null(),
+                app_id,
                 core::ptr::null(),
                 core::ptr::null(),
             );
@@ -735,16 +845,16 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             dict
         }
         "removeObjectForKey:" => {
-            if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
+            if let Some(app_id) = user_defaults_app_id(self_obj) {
                 cf::cf_preferences_set_value(
                     a1,
                     core::ptr::null(),
-                    core::ptr::null(),
+                    app_id,
                     core::ptr::null(),
                     core::ptr::null(),
                 );
                 let _ = cf::cf_preferences_synchronize(
-                    core::ptr::null(),
+                    app_id,
                     core::ptr::null(),
                     core::ptr::null(),
                 );
@@ -754,13 +864,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "registerDefaults:" => {
-            if self_obj == (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void {
+            if user_defaults_app_id(self_obj).is_some() {
                 cf::register_user_defaults(a1);
             }
             core::ptr::null_mut()
         }
         "synchronize" => {
-            (cf::cf_preferences_synchronize(core::ptr::null(), core::ptr::null(), core::ptr::null())
+            let app_id = user_defaults_app_id(self_obj).unwrap_or(core::ptr::null());
+            (cf::cf_preferences_synchronize(app_id, core::ptr::null(), core::ptr::null())
                 as usize) as *mut c_void
         }
         "arrayWithObjects:" => {
@@ -805,6 +916,21 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "arrayWithArray:" | "initWithArray:" | "initWithArray:copyItems:" => {
+            let cls_label = obj_class_label(self_obj);
+            if cls_label == "NSCountedSet" {
+                let mut items = Vec::new();
+                if !a1.is_null() {
+                    let n = cf::cf_array_get_count(a1 as *const c_void);
+                    for i in 0..n {
+                        let v = cf::cf_array_get_value_at_index(a1 as *const c_void, i) as usize;
+                        if v != 0 {
+                            items.push(v);
+                        }
+                    }
+                }
+                COUNTED_SETS.lock().insert(self_obj as usize, items);
+                return self_obj;
+            }
             let is_set_cls = self_obj as usize == (&raw const crate::objc_extra::OBJC_CLASS_NSSET) as usize
                 || self_obj as usize == (&raw const OBJC_CLASS_NSMUTABLESET) as usize;
             let is_set = is_set_cls
@@ -820,7 +946,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     let n = cf::cf_array_get_count(a1 as *const c_void);
                     for i in 0..n {
                         let v = cf::cf_array_get_value_at_index(a1 as *const c_void, i) as usize;
-                        if v != 0 && !items.contains(&v) {
+                        if v != 0 && !items.iter().any(|&x| x == v || cf::cf_equal(x as *const c_void, v as *const c_void) != 0) {
                             items.push(v);
                         }
                     }
@@ -833,6 +959,37 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             } else {
                 cf::cf_array_create_mutable_copy(core::ptr::null(), 0, a1 as *const c_void)
             }
+        }
+        "countForObject:" => {
+            let cnt = COUNTED_SETS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|&&x| x == a1 as usize || cf::cf_equal(x as *const c_void, a1) != 0)
+                        .count()
+                })
+                .unwrap_or(0);
+            cnt as *mut c_void
+        }
+        "dataWithPropertyList:format:options:error:" => {
+            cf::cf_property_list_create_data(
+                core::ptr::null(),
+                a1,
+                a2 as isize,
+                a3,
+                a4 as *mut *mut c_void,
+            )
+        }
+        "propertyListWithData:options:format:error:" => {
+            cf::cf_property_list_create_with_data(
+                core::ptr::null(),
+                a1,
+                a2,
+                a3 as *mut isize,
+                a4 as *mut *mut c_void,
+            )
         }
         "setWithArray:" | "setWithSet:" | "setWithObject:" => {
             let obj = objc_alloc((&raw const OBJC_CLASS_NSMUTABLESET) as *mut c_void);
@@ -928,16 +1085,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             cf::cf_number_create(core::ptr::null(), 13, (&raw const v) as *const c_void)
         }
         "stringFromNumber:" => {
-            if let Some(v) = read_ns_number_f64(a1) {
-                let txt = if v.fract().abs() < 1e-9 {
-                    format!("{}", v.round() as i64)
-                } else {
-                    format!("{v}")
-                };
-                cf::create_cf_string_from_str(&txt)
-            } else {
-                empty_cf_string()
-            }
+            super::foundation_ext_real::format_number_for_formatter(self_obj, a1)
         }
         "numberFromString:" => {
             if let Some(st) = cf::read_cf_string(a1) {
@@ -977,7 +1125,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "numberWithBool:" => {
             let v: i64 = if (a1 as usize & 0xff) != 0 { 1 } else { 0 };
-            cf::cf_number_create(core::ptr::null(), 4, (&raw const v) as *const c_void)
+            let n = cf::cf_number_create(core::ptr::null(), 4, (&raw const v) as *const c_void);
+            super::foundation_io::mark_bool_number(n as usize);
+            n
         }
         "intValue"
         | "integerValue"
@@ -1060,7 +1210,20 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
-        "description" => cf::create_cf_string_from_str("<ObjCObject>"),
+        "description" => {
+            if cf::read_cf_string(self_obj).is_some() {
+                return self_obj;
+            }
+            if let Some(n) = read_ns_number_f64(self_obj) {
+                let s = if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{}", n as i64)
+                } else {
+                    format!("{n}")
+                };
+                return cf::create_cf_string_from_str(&s);
+            }
+            cf::create_cf_string_from_str("<ObjCObject>")
+        }
         "beginActivityWithOptions:reason:" => (&raw const NSPROCESSINFO_SINGLETON) as *mut c_void,
         "sharedApplication" => shared_application(self_obj),
         "mainScreen" | "screen" => {
@@ -1190,6 +1353,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "setAttributedString:",
     "setString:",
     "replaceCharactersInRange:withString:",
+    "attributesAtIndex:effectiveRange:",
+    "appendString:",
     "replaceCharactersInRange:withAttributedString:",
     "appendAttributedString:",
     "stringWithString:",
@@ -1203,6 +1368,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "initWithFormat:",
     "stringByAppendingFormat:",
     "stringWithCharacters:length:",
+    "initWithBytes:length:encoding:",
+    "initWithBytesNoCopy:length:encoding:freeWhenDone:",
     "initWithCharacters:length:",
     "characterAtIndex:",
     "isEqualToString:",
@@ -1219,6 +1386,9 @@ pub(super) const SELECTORS: &[&str] = &[
     "valueForKey:",
     "setObject:forKey:",
     "setObject:forKeyedSubscript:",
+    "initWithSuiteName:",
+    "removePersistentDomainForName:",
+    "stringArrayForKey:",
     "stringForKey:",
     "boolForKey:",
     "setBool:forKey:",
@@ -1239,6 +1409,9 @@ pub(super) const SELECTORS: &[&str] = &[
     "arrayWithArray:",
     "initWithArray:",
     "initWithArray:copyItems:",
+    "countForObject:",
+    "dataWithPropertyList:format:options:error:",
+    "propertyListWithData:options:format:error:",
     "setWithArray:",
     "setWithSet:",
     "setWithObject:",

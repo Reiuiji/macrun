@@ -623,6 +623,96 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             obj
         }
+        "bezierPathWithOvalInRect:" => {
+            let obj = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSBEZIERPATH) as *mut c_void);
+            if !obj.is_null() {
+                let mut st = BezierPathState::default();
+                st.ops.push(BezierOp::Oval(stack_rect));
+                BEZIER_PATHS.lock().insert(obj as usize, st);
+            }
+            obj
+        }
+        "elementCount" => {
+            let n = BEZIER_PATHS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.ops.len())
+                .or_else(|| {
+                    BEZIER_PATH_RECTS
+                        .lock()
+                        .get(&(self_obj as usize))
+                        .map(|_| 5usize)
+                })
+                .unwrap_or(0);
+            n as *mut c_void
+        }
+        "containsPoint:" => {
+            let px = xmm0;
+            let py = xmm1;
+            if let Some(info) = BEZIER_PATH_RECTS.lock().get(&(self_obj as usize)).copied() {
+                let inside = px >= info.rect.origin.x
+                    && px <= info.rect.origin.x + info.rect.size.width
+                    && py >= info.rect.origin.y
+                    && py <= info.rect.origin.y + info.rect.size.height;
+                return (if inside { 1usize } else { 0usize }) as *mut c_void;
+            }
+            if let Some(st) = BEZIER_PATHS.lock().get(&(self_obj as usize)).cloned() {
+                let mut pts: Vec<(f64, f64)> = Vec::new();
+                let mut cur = (0.0f64, 0.0f64);
+                for op in st.ops {
+                    match op {
+                        BezierOp::MoveTo(x, y) => {
+                            cur = (x, y);
+                            pts.push(cur);
+                        }
+                        BezierOp::LineTo(x, y) => {
+                            cur = (x, y);
+                            pts.push(cur);
+                        }
+                        BezierOp::CurveTo(x1, y1, x2, y2, x3, y3) => {
+                            let (x0, y0) = cur;
+                            for i in 1..=16 {
+                                let t = i as f64 / 16.0;
+                                let mt = 1.0 - t;
+                                let x = mt*mt*mt*x0 + 3.0*mt*mt*t*x1 + 3.0*mt*t*t*x2 + t*t*t*x3;
+                                let y = mt*mt*mt*y0 + 3.0*mt*mt*t*y1 + 3.0*mt*t*t*y2 + t*t*t*y3;
+                                pts.push((x, y));
+                            }
+                            cur = (x3, y3);
+                        }
+                        BezierOp::Oval(r) => {
+                            let cx = r.origin.x + r.size.width * 0.5;
+                            let cy = r.origin.y + r.size.height * 0.5;
+                            let rx = (r.size.width * 0.5).abs();
+                            let ry = (r.size.height * 0.5).abs();
+                            if rx > 0.0 && ry > 0.0 {
+                                let dx = (px - cx) / rx;
+                                let dy = (py - cy) / ry;
+                                if dx * dx + dy * dy <= 1.0 {
+                                    return 1usize as *mut c_void;
+                                }
+                            }
+                        }
+                        BezierOp::ClosePath | BezierOp::Arc { .. } => {}
+                    }
+                }
+                if pts.len() >= 3 {
+                    let mut inside = false;
+                    let n = pts.len();
+                    for i in 0..n {
+                        let (ax, ay) = pts[i];
+                        let (bx, by) = pts[(i + 1) % n];
+                        if ((ay > py) != (by > py))
+                            && (px < (bx - ax) * (py - ay) / (by - ay) + ax)
+                        {
+                            inside = !inside;
+                        }
+                    }
+                    return (if inside { 1usize } else { 0usize }) as *mut c_void;
+                }
+            }
+            core::ptr::null_mut()
+        }
         "closePath" => {
             BEZIER_PATHS
                 .lock()
@@ -649,6 +739,139 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "unlockFocus" => {
             ns_image_unlock_focus();
+            core::ptr::null_mut()
+        }
+        "displayRectIgnoringOpacity:inContext:" => {
+            fn display_view_in_ctx(view: usize, cg: *mut c_void, is_root: bool) {
+                if view == 0 || !is_valid_ptr(view) {
+                    return;
+                }
+                if VIEW_HIDDEN.lock().get(&view).copied().unwrap_or(false) {
+                    return;
+                }
+                let frame = WINDOW_FRAMES
+                    .lock()
+                    .get(&view)
+                    .copied()
+                    .unwrap_or(darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                        size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+                    });
+                darwin_gui::coregraphics::cg_context_save_gstate(cg);
+                if !is_root {
+                    darwin_gui::coregraphics::cg_context_translate_ctm(
+                        cg,
+                        frame.origin.x,
+                        frame.origin.y,
+                    );
+                }
+                let dr_sel = sel_register_name(c"drawRect:".as_ptr());
+                let imp = resolve_macho_imp(view as *mut c_void, dr_sel);
+                if imp != 0 {
+                    let bounds = darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                        size: frame.size,
+                    };
+                    let f: extern "C" fn(
+                        *mut c_void,
+                        *const c_char,
+                        darwin_gui::coregraphics::CGRect,
+                    ) = unsafe { core::mem::transmute(imp) };
+                    f(view as *mut c_void, dr_sel, bounds);
+                } else if frame.size.width > 1.0 && frame.size.height > 1.0 {
+                    // Built-in AppKit control rendering when no custom drawRect: is overridden.
+                    let cname = obj_class_label(view as *mut c_void);
+                    let w = frame.size.width;
+                    let h = frame.size.height;
+                    if cname == "NSProgressIndicator" {
+                        let val = CONTROL_NUMERIC_VALUES.lock().get(&view).copied().unwrap_or(0.0);
+                        let (min_opt, max_opt) = CONTROL_MIN_MAX.lock().get(&view).copied().unwrap_or((None, None));
+                        let min_v = min_opt.unwrap_or(0.0);
+                        let max_v = max_opt.unwrap_or(100.0);
+                        let frac = if max_v > min_v {
+                            ((val - min_v) / (max_v - min_v)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let th = 6.0;
+                        let ty = (h - th) * 0.5;
+                        darwin_gui::coregraphics::cg_context_set_rgb_fill_color(cg, 0.16, 0.21, 0.29, 0.85);
+                        darwin_gui::coregraphics::cg_context_fill_rect(
+                            cg,
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: ty },
+                                size: darwin_gui::coregraphics::CGSize { width: w, height: th },
+                            },
+                        );
+                        darwin_gui::coregraphics::cg_context_set_rgb_fill_color(cg, 0.04, 0.40, 0.80, 1.0);
+                        darwin_gui::coregraphics::cg_context_fill_rect(
+                            cg,
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: ty },
+                                size: darwin_gui::coregraphics::CGSize { width: w * frac, height: th },
+                            },
+                        );
+                    } else if cname == "NSTextField" {
+                        let text = NIB_VIEW_META
+                            .lock()
+                            .get(&view)
+                            .map(|m| m.title.clone())
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            let cf_s = cf::create_cf_string_from_str(&text);
+                            let font = darwin_gui::coretext::ct_font_create_with_name(
+                                cf::create_cf_string_from_str("Helvetica-Bold"),
+                                16.0,
+                                core::ptr::null(),
+                            );
+                            if !cf_s.is_null() && !font.is_null() {
+                                let k_font = cf::create_cf_string_from_str("NSFont");
+                                let k_col = cf::create_cf_string_from_str("CTForegroundColor");
+                                let col = darwin_gui::coregraphics::cg_color_create_generic_rgb(
+                                    0.80, 0.80, 0.82, 1.0,
+                                );
+                                let keys = [k_font as *const c_void, k_col as *const c_void];
+                                let vals = [font as *const c_void, col as *const c_void];
+                                let dict = cf::cf_dictionary_create(
+                                    core::ptr::null(),
+                                    keys.as_ptr(),
+                                    vals.as_ptr(),
+                                    2,
+                                    core::ptr::null(),
+                                    core::ptr::null(),
+                                );
+                                let astr = cf::cf_attributed_string_create(core::ptr::null(), cf_s, dict);
+                                let line = darwin_gui::coretext::ct_line_create_with_attributed_string(astr);
+                                if !line.is_null() {
+                                    darwin_gui::coregraphics::cg_context_set_text_position(cg, 2.0, 6.0);
+                                    darwin_gui::coretext::ct_line_draw(line, cg);
+                                }
+                            }
+                        }
+                    }
+                }
+                let subs = VIEW_SUBVIEWS
+                    .lock()
+                    .get(&view)
+                    .cloned()
+                    .unwrap_or_default();
+                for sub in subs {
+                    display_view_in_ctx(sub, cg, false);
+                }
+                darwin_gui::coregraphics::cg_context_restore_gstate(cg);
+            }
+            let prev = CURRENT_NS_GRAPHICS_CTX.with(|c| {
+                let p = c.get();
+                if !a1.is_null() {
+                    c.set(a1 as usize);
+                }
+                p
+            });
+            let cg = current_cg_context();
+            if !cg.is_null() {
+                display_view_in_ctx(self_obj as usize, cg, true);
+            }
+            CURRENT_NS_GRAPHICS_CTX.with(|c| c.set(prev));
             core::ptr::null_mut()
         }
         "TIFFRepresentation" => ns_image_tiff_representation(self_obj),
@@ -1250,10 +1473,14 @@ pub(super) const SELECTORS: &[&str] = &[
     "fillRect:",
     "strokeRect:",
     "bezierPath",
+    "bezierPathWithOvalInRect:",
+    "elementCount",
+    "containsPoint:",
     "closePath",
     "addClip",
     "lockFocus",
     "unlockFocus",
+    "displayRectIgnoringOpacity:inContext:",
     "TIFFRepresentation",
     "imageWithSystemSymbolName:accessibilityDescription:",
     "bezierPathWithRect:",

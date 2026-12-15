@@ -101,6 +101,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             self_obj
         }
         "content" => {
+            if let Some((_, content_ptr)) = USER_NOTIFICATION_REQUESTS.lock().get(&(self_obj as usize)).cloned() {
+                return content_ptr as *mut c_void;
+            }
             let Some(st) = ensure_controller_state(self_obj) else {
                 return core::ptr::null_mut();
             };

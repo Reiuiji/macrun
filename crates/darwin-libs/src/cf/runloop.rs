@@ -114,23 +114,27 @@ unsafe extern "C" {
     pub(super) fn poll(fds: *mut c_void, nfds: c_ulong, timeout: c_int) -> c_int;
 }
 
+static RUNLOOP_SOURCE_CBS: crate::StateMap<usize, (usize, usize)> = crate::StateMap::new();
+
 pub extern "C" fn cf_run_loop_source_create(
     _alloc: *const c_void,
     order: isize,
     ctx: *const CfRunLoopSourceContext,
 ) -> *mut c_void {
-    let (info, perform) = if !ctx.is_null() {
+    let (info, perform, schedule, cancel) = if !ctx.is_null() {
         let c = unsafe { &*ctx };
         if c.version == 0 {
             (
                 c.info as usize,
                 c.perform.map(|f| f as usize).unwrap_or(0),
+                c.schedule as usize,
+                c.cancel as usize,
             )
         } else {
-            (0, 0)
+            (0, 0, 0, 0)
         }
     } else {
-        (0, 0)
+        (0, 0, 0, 0)
     };
     let ptr = alloc_cf(
         CfKind::RunLoop,
@@ -143,22 +147,31 @@ pub extern "C" fn cf_run_loop_source_create(
             valid: AtomicBool::new(true),
         },
     );
+    if schedule != 0 || cancel != 0 {
+        RUNLOOP_SOURCE_CBS.lock().insert(ptr as usize, (schedule, cancel));
+    }
     if perform != 0 {
         RUNLOOP_SOURCES.lock().unwrap().push(ptr as usize);
     }
     ptr
 }
 
-pub extern "C" fn cf_run_loop_add_source(rl: *mut c_void, src: *mut c_void, _mode: *const c_void) {
+pub extern "C" fn cf_run_loop_add_source(rl: *mut c_void, src: *mut c_void, mode: *const c_void) {
     if rl.is_null() {
         return;
     }
     let mut should_wake = false;
+    let mut sched_call: Option<(usize, usize)> = None;
     if let Some(obj) = unsafe { as_cf_obj(src) } {
         match obj.payload {
-            CfPayload::RunLoopSource { ref owner_rl, .. } => {
+            CfPayload::RunLoopSource { info, ref owner_rl, .. } => {
                 owner_rl.store(rl as usize, Ordering::Release);
                 should_wake = true;
+                if let Some((sched, _)) = RUNLOOP_SOURCE_CBS.lock().get(&(src as usize)).copied() {
+                    if sched != 0 {
+                        sched_call = Some((sched, info));
+                    }
+                }
             }
             CfPayload::SocketSource { socket } => {
                 if let Some(sobj) = unsafe { as_cf_obj(socket as *const c_void) } {
@@ -171,21 +184,32 @@ pub extern "C" fn cf_run_loop_add_source(rl: *mut c_void, src: *mut c_void, _mod
             _ => {}
         }
     }
+    if let Some((sched, info)) = sched_call {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+            unsafe { core::mem::transmute(sched) };
+        f(info as *mut c_void, rl, mode);
+    }
     if should_wake {
         cf_run_loop_wake_up(rl);
     }
 }
 
-pub extern "C" fn cf_run_loop_remove_source(rl: *mut c_void, src: *mut c_void, _mode: *const c_void) {
+pub extern "C" fn cf_run_loop_remove_source(rl: *mut c_void, src: *mut c_void, mode: *const c_void) {
+    let mut cancel_call: Option<(usize, usize)> = None;
     if let Some(obj) = unsafe { as_cf_obj(src) } {
         match obj.payload {
-            CfPayload::RunLoopSource { ref owner_rl, .. } => {
+            CfPayload::RunLoopSource { info, ref owner_rl, .. } => {
                 let _ = owner_rl.compare_exchange(
                     rl as usize,
                     0,
                     Ordering::AcqRel,
                     Ordering::Relaxed,
                 );
+                if let Some((_, cancel)) = RUNLOOP_SOURCE_CBS.lock().get(&(src as usize)).copied() {
+                    if cancel != 0 {
+                        cancel_call = Some((cancel, info));
+                    }
+                }
             }
             CfPayload::SocketSource { socket } => {
                 if let Some(sobj) = unsafe { as_cf_obj(socket as *const c_void) } {
@@ -201,6 +225,11 @@ pub extern "C" fn cf_run_loop_remove_source(rl: *mut c_void, src: *mut c_void, _
             }
             _ => {}
         }
+    }
+    if let Some((cancel, info)) = cancel_call {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+            unsafe { core::mem::transmute(cancel) };
+        f(info as *mut c_void, rl, mode);
     }
 }
 
@@ -263,6 +292,48 @@ pub extern "C" fn cf_run_loop_timer_create(
     ptr
 }
 
+extern "C" fn cf_run_loop_timer_block_trampoline(timer: *mut c_void, info: *mut c_void) {
+    if info.is_null() {
+        return;
+    }
+    let invoke = unsafe { *((info as usize + 16) as *const usize) };
+    if invoke != 0 {
+        let f: extern "C" fn(*mut c_void, *mut c_void) = unsafe { core::mem::transmute(invoke) };
+        f(info, timer);
+    }
+}
+
+pub extern "C" fn cf_run_loop_timer_create_with_handler(
+    alloc: *const c_void,
+    fire_date: f64,
+    interval: f64,
+    flags: usize,
+    order: isize,
+    block: *mut c_void,
+) -> *mut c_void {
+    let copied = if !block.is_null() {
+        crate::dispatch::block_copy(block)
+    } else {
+        core::ptr::null_mut()
+    };
+    let ctx = CfRunLoopTimerContext {
+        version: 0,
+        info: copied,
+        retain: core::ptr::null(),
+        release: core::ptr::null(),
+        copy_description: core::ptr::null(),
+    };
+    cf_run_loop_timer_create(
+        alloc,
+        fire_date,
+        interval,
+        flags,
+        order,
+        Some(cf_run_loop_timer_block_trampoline),
+        &raw const ctx,
+    )
+}
+
 pub extern "C" fn cf_run_loop_add_timer(rl: *mut c_void, timer: *mut c_void, _mode: *const c_void) {
     if rl.is_null() {
         return;
@@ -315,6 +386,51 @@ pub extern "C" fn cf_run_loop_timer_get_interval(timer: *const c_void) -> f64 {
         }
     }
     0.016
+}
+
+extern "C" fn cf_run_loop_observer_block_trampoline(
+    observer: *mut c_void,
+    activity: usize,
+    info: *mut c_void,
+) {
+    if info.is_null() {
+        return;
+    }
+    let invoke = unsafe { *((info as usize + 16) as *const usize) };
+    if invoke != 0 {
+        let f: extern "C" fn(*mut c_void, *mut c_void, usize) =
+            unsafe { core::mem::transmute(invoke) };
+        f(info, observer, activity);
+    }
+}
+
+pub extern "C" fn cf_run_loop_observer_create_with_handler(
+    alloc: *const c_void,
+    activities: usize,
+    repeats: u8,
+    order: isize,
+    block: *mut c_void,
+) -> *mut c_void {
+    let copied = if !block.is_null() {
+        crate::dispatch::block_copy(block)
+    } else {
+        core::ptr::null_mut()
+    };
+    let ctx = CfRunLoopObserverContext {
+        version: 0,
+        info: copied,
+        retain: core::ptr::null(),
+        release: core::ptr::null(),
+        copy_description: core::ptr::null(),
+    };
+    cf_run_loop_observer_create(
+        alloc,
+        activities,
+        repeats,
+        order,
+        cf_run_loop_observer_block_trampoline as *const () as usize,
+        &raw const ctx,
+    )
 }
 
 pub extern "C" fn cf_run_loop_observer_create(

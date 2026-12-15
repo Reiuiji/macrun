@@ -179,8 +179,7 @@ pub(crate) fn register_explicit_shims(reg: &mut HashMap<&'static str, usize>) {
     reg!("_CFBagGetTypeID", darwin_cf_ret_one);
     reg!("_CFBinaryHeapGetTypeID", darwin_cf_ret_one);
     reg!("_CFBitVectorGetTypeID", darwin_cf_ret_one);
-    reg!("_CFErrorCopyDescription", darwin_cf_empty_string);
-    reg!("_CFErrorGetDomain", darwin_cf_empty_string);
+    // `_CFErrorCopyDescription` and `_CFErrorGetDomain` are provided by `cf::collections`.
     reg!("_CFGregorianDateGetAbsoluteTime", darwin_cf_gregorian_to_abs);
     reg!("_CFGregorianDateIsValid", darwin_cf_ret_true);
     reg!("_CFMessagePortInvalidate", darwin_cf_noop1);

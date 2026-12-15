@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use darwin_macho::{
-    BIND_TYPE_POINTER, DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_64_OFFSET, EntryPoint,
-    INDIRECT_SYMBOL_ABS, INDIRECT_SYMBOL_LOCAL, MachO, N_EXT, N_SECT, N_STAB, N_TYPE,
+    BIND_TYPE_POINTER, DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_64_OFFSET,
+    EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE, EXPORT_SYMBOL_FLAGS_KIND_MASK, EntryPoint,
+    INDIRECT_SYMBOL_ABS, INDIRECT_SYMBOL_LOCAL, MachO, N_ABS, N_EXT, N_SECT, N_STAB, N_TYPE,
     REBASE_TYPE_POINTER, S_INIT_FUNC_OFFSETS, S_LAZY_SYMBOL_POINTERS, S_MOD_INIT_FUNC_POINTERS,
     S_NON_LAZY_SYMBOL_POINTERS, S_THREAD_LOCAL_REGULAR, S_THREAD_LOCAL_VARIABLES,
     S_THREAD_LOCAL_ZEROFILL, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE,
@@ -978,16 +979,28 @@ fn map_segments_rw(path: &Path, macho: &MachO<'_>) -> Result<MappedImage, String
     let mut exports = HashMap::new();
     for exp in &macho.exports {
         if exp.reexport_dylib_ordinal.is_none() {
-            exports.insert(exp.name.clone(), base_addr + exp.address as usize);
+            let is_abs = (exp.flags & EXPORT_SYMBOL_FLAGS_KIND_MASK)
+                == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE;
+            let addr = if is_abs {
+                exp.address as usize
+            } else {
+                base_addr.wrapping_add(exp.address as usize)
+            };
+            exports.insert(exp.name.clone(), addr);
         }
     }
     for sym in &macho.symbols {
+        let sym_kind = sym.n_type & N_TYPE;
         if (sym.n_type & N_STAB) == 0
-            && (sym.n_type & N_TYPE) == N_SECT
+            && (sym_kind == N_SECT || sym_kind == N_ABS)
             && (sym.n_type & N_EXT) != 0
             && !sym.name.is_empty()
         {
-            let addr = sym.n_value.wrapping_add(slide as u64) as usize;
+            let addr = if sym_kind == N_ABS {
+                sym.n_value as usize
+            } else {
+                sym.n_value.wrapping_add(slide as u64) as usize
+            };
             exports.entry(sym.name.clone()).or_insert(addr);
         }
     }

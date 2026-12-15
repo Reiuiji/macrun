@@ -32,7 +32,7 @@ pub(in crate::objc) fn cleanup_appkit_core_ext(ptr: usize) {
 // NSColor component getters & blending (x86_64 SysV float ABI)
 // ============================================================================
 
-fn color_rgba_for_obj(self_obj: *mut c_void) -> [f64; 4] {
+pub(in crate::objc) fn color_rgba_for_obj(self_obj: *mut c_void) -> [f64; 4] {
     NSCOLOR_RGBA
         .lock()
         .get(&(self_obj as usize))
@@ -299,4 +299,64 @@ pub(in crate::objc) extern "C" fn objc_outline_indentation_per_level(
     _sel: *const c_char,
 ) -> f64 {
     16.0
+}
+
+// ============================================================================
+// NSAffineTransform, NSGradient, NSShadow, NSParagraphStyle, AppKit extended
+// ============================================================================
+
+/// `[m11, m12, m21, m22, tX, tY]`
+pub(in crate::objc) static AFFINE_TRANSFORMS: crate::StateMap<usize, [f64; 6]> =
+    crate::StateMap::new();
+pub(in crate::objc) static SHADOW_BLUR_RADIUS: crate::StateMap<usize, f64> =
+    crate::StateMap::new();
+pub(in crate::objc) static SHADOW_COLOR: crate::StateMap<usize, usize> =
+    crate::StateMap::new();
+pub(in crate::objc) static PARAGRAPH_ALIGNMENT: crate::StateMap<usize, isize> =
+    crate::StateMap::new();
+pub(in crate::objc) static PARAGRAPH_LINE_SPACING: crate::StateMap<usize, f64> =
+    crate::StateMap::new();
+pub(in crate::objc) static SEGMENTED_COUNTS: crate::StateMap<usize, isize> =
+    crate::StateMap::new();
+pub(in crate::objc) static COLOR_WELL_COLORS: crate::StateMap<usize, usize> =
+    crate::StateMap::new();
+pub(in crate::objc) static VC_PARENT: crate::StateMap<usize, usize> =
+    crate::StateMap::new();
+
+pub(in crate::objc) extern "C" fn objc_affine_transform_point(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    pt: darwin_gui::coregraphics::CGPoint,
+) -> darwin_gui::coregraphics::CGPoint {
+    let m = AFFINE_TRANSFORMS
+        .lock()
+        .get(&(self_obj as usize))
+        .copied()
+        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    darwin_gui::coregraphics::CGPoint {
+        x: m[0] * pt.x + m[2] * pt.y + m[4],
+        y: m[1] * pt.x + m[3] * pt.y + m[5],
+    }
+}
+
+pub(in crate::objc) extern "C" fn objc_shadow_blur_radius(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> f64 {
+    SHADOW_BLUR_RADIUS
+        .lock()
+        .get(&(self_obj as usize))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+pub(in crate::objc) extern "C" fn objc_paragraph_line_spacing(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> f64 {
+    PARAGRAPH_LINE_SPACING
+        .lock()
+        .get(&(self_obj as usize))
+        .copied()
+        .unwrap_or(0.0)
 }

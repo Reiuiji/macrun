@@ -112,7 +112,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_MusicSequenceFileLoadData", audio_return_ok);
     reg!("_MusicSequenceGetBeatsForSeconds", music_seq_get_beats_for_seconds);
     reg!("_MusicSequenceGetSecondsForBeats", music_seq_get_seconds_for_beats);
-    reg!("_MusicSequenceGetTrackCount", music_seq_get_track_count);
+    reg!("_MusicSequenceNewTrack", music_seq_new_track);
+    reg!("_MusicSequenceGetTrackCount", music_seq_get_track_count_real);
     reg!("_MusicSequenceGetIndTrack", music_seq_get_ind_track);
     reg!("_MusicSequenceGetTempoTrack", music_seq_get_tempo_track);
     reg!("_MusicSequenceGetTrackIndex", music_seq_get_track_index);
@@ -124,7 +125,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_MusicTrackNewExtendedNoteEvent", audio_return_ok);
     reg!("_MusicTrackNewExtendedTempoEvent", audio_return_ok);
     reg!("_MusicTrackNewMIDIChannelEvent", audio_return_ok);
-    reg!("_MusicTrackNewMIDINoteEvent", audio_return_ok);
+    reg!("_MusicTrackNewMIDINoteEvent", music_track_new_midi_note_event);
     reg!("_MusicTrackNewMIDIRawDataEvent", audio_return_ok);
     reg!("_MusicTrackNewParameterEvent", audio_return_ok);
     reg!("_MusicTrackNewUserEvent", audio_return_ok);

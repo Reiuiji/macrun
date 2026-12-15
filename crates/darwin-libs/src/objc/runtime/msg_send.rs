@@ -16,6 +16,8 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "floatValue" => objc_number_float_value as *const () as usize,
         "setDoubleValue:" => objc_control_set_double_value as *const () as usize,
         "setFloatValue:" => objc_control_set_float_value as *const () as usize,
+        "setMinValue:" => objc_control_set_min_value as *const () as usize,
+        "setMaxValue:" => objc_control_set_max_value as *const () as usize,
         "doubleForKey:" => objc_defaults_double_for_key as *const () as usize,
         "floatForKey:" => objc_defaults_float_for_key as *const () as usize,
         "setDouble:forKey:" => objc_defaults_set_double_for_key as *const () as usize,
@@ -29,6 +31,10 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "contentSize" | "fittingSize" => objc_view_content_size as *const () as usize,
         "naturalSize" | "presentationSize" => crate::avfoundation::av_track_natural_size as *const () as usize,
         "nominalFrameRate" => crate::avfoundation::av_track_nominal_frame_rate as *const () as usize,
+        "initStandardFormatWithSampleRate:channels:" => objc_avaudio_format_init_standard as *const () as usize,
+        "sampleRate" => objc_avaudio_format_sample_rate as *const () as usize,
+        "rangeAtIndex:" => crate::objc::dispatch::foundation_ext_real::objc_text_checking_range_at_index as *const () as usize,
+        "initWithDoubleValue:unit:" => crate::objc::dispatch::foundation_ext_real::objc_measurement_init as *const () as usize,
         "setTimeRange:" => objc_set_time_range_imp as *const () as usize,
         "intrinsicContentSize" => objc_intrinsic_content_size as *const () as usize,
         "decodeDoubleForKey:" => objc_decode_double_for_key as *const () as usize,
@@ -63,6 +69,7 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "anchorPoint" => objc_calayer_anchor_point as *const () as usize,
         "setAnchorPoint:" => objc_calayer_set_anchor_point as *const () as usize,
         "setDuration:" => objc_ca_anim_set_duration as *const () as usize,
+        "duration" => objc_ca_anim_duration as *const () as usize,
         "opacity" => objc_calayer_opacity as *const () as usize,
         "drawableSize" => objc_metal_drawable_size as *const () as usize,
         "setDrawableSize:" => objc_metal_set_drawable_size as *const () as usize,
@@ -81,6 +88,9 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "rowAtPoint:" => objc_table_row_at_point as *const () as usize,
         "columnAtPoint:" => objc_table_column_at_point as *const () as usize,
         "indentationPerLevel" => objc_outline_indentation_per_level as *const () as usize,
+        "transformPoint:" => objc_affine_transform_point as *const () as usize,
+        "shadowBlurRadius" => objc_shadow_blur_radius as *const () as usize,
+        "lineSpacing" => objc_paragraph_line_spacing as *const () as usize,
         "setFrameSize:" => objc_set_frame_size as *const () as usize,
         "setFrameOrigin:" => objc_set_frame_origin as *const () as usize,
         "resizeSubviewsWithOldSize:" => objc_resize_subviews_with_old_size as *const () as usize,
@@ -146,6 +156,65 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
     }
 }
 
+pub(in crate::objc) static AVAUDIO_FORMATS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<usize, (f64, u32)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub(in crate::objc) extern "C" fn objc_avaudio_format_init_standard(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+    channels: u32,
+    sample_rate: f64,
+) -> *mut c_void {
+    if !self_obj.is_null() {
+        AVAUDIO_FORMATS
+            .lock()
+            .unwrap()
+            .insert(self_obj as usize, (sample_rate, channels.max(1)));
+    }
+    self_obj
+}
+
+pub(in crate::objc) extern "C" fn objc_avaudio_format_sample_rate(
+    self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> f64 {
+    AVAUDIO_FORMATS
+        .lock()
+        .unwrap()
+        .get(&(self_obj as usize))
+        .map(|&(sr, _)| sr)
+        .unwrap_or(44100.0)
+}
+
+extern "C" fn objc_kvo_setter_trampoline(
+    self_obj: *mut c_void,
+    sel: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> *mut c_void {
+    let sname = sel_str(sel);
+    let cls = unsafe { *(self_obj as *const *const MachOObjcClass) };
+    let imp = lookup_imp_from_class(cls, sname);
+    let ret = if imp != 0 {
+        let f: extern "C" fn(*mut c_void, *const c_char, usize, usize, usize, usize) -> *mut c_void =
+            unsafe { core::mem::transmute(imp) };
+        f(self_obj, sel, a1, a2, a3, a4)
+    } else {
+        core::ptr::null_mut()
+    };
+    if let Some(stem) = sname.strip_prefix("set").and_then(|s| s.strip_suffix(':')) {
+        let mut chars = stem.chars();
+        if let Some(first) = chars.next() {
+            let key = format!("{}{}", first.to_lowercase(), chars.as_str());
+            notify_kvo_and_bindings(self_obj, &key);
+        }
+    }
+    ret
+}
+
 pub(in crate::objc) extern "C" fn resolve_macho_imp(self_obj: *mut c_void, sel: *const c_char) -> usize {
     let saddr = self_obj as usize;
     if !is_valid_ptr(saddr) || sel.is_null() {
@@ -167,6 +236,15 @@ pub(in crate::objc) extern "C" fn resolve_macho_imp(self_obj: *mut c_void, sel: 
         }
     }
     if imp != 0 {
+        if sname.len() > 4
+            && sname.starts_with("set")
+            && sname.ends_with(':')
+            && sname.bytes().filter(|&b| b == b':').count() == 1
+            && (KVO_OBSERVERS.with(|m| m.contains_key(&saddr))
+                || bindings::is_object_observed_by_bindings(saddr))
+        {
+            return objc_kvo_setter_trampoline as *const () as usize;
+        }
         return imp;
     }
     builtin_float_imp(sname)
@@ -316,13 +394,38 @@ pub extern "C" fn objc_autorelease_pool_push() -> *mut c_void {
 
 pub extern "C" fn objc_autorelease_pool_pop(_pool: *mut c_void) {}
 
+static OBJC_REFCOUNTS: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 pub extern "C" fn objc_retain(obj: *mut c_void) -> *mut c_void {
     let _ = retain_nsgl_object(obj);
+    if !obj.is_null() {
+        if let Some(rc) = OBJC_REFCOUNTS.lock().unwrap().get_mut(&(obj as usize)) {
+            *rc = rc.saturating_add(1);
+        }
+    }
     obj
 }
 
 pub extern "C" fn objc_release(obj: *mut c_void) {
     let _ = release_nsgl_object(obj);
+    if !obj.is_null() {
+        let mut zeroed = false;
+        {
+            let mut map = OBJC_REFCOUNTS.lock().unwrap();
+            if let Some(rc) = map.get_mut(&(obj as usize)) {
+                if *rc <= 1 {
+                    map.remove(&(obj as usize));
+                    zeroed = true;
+                } else {
+                    *rc -= 1;
+                }
+            }
+        }
+        if zeroed {
+            crate::objc_extra::zero_weak_refs_for(obj as usize);
+        }
+    }
 }
 
 pub extern "C" fn objc_autorelease(obj: *mut c_void) -> *mut c_void {
@@ -365,6 +468,7 @@ pub fn objc_alloc_extra(cls: *mut c_void, extra_bytes: usize) -> *mut c_void {
     let mem = unsafe { calloc(1, sz) };
     if !mem.is_null() {
         unsafe { *(mem as *mut *const ObjcClass) = cls as *const ObjcClass };
+        OBJC_REFCOUNTS.lock().unwrap().insert(mem as usize, 1);
     }
     mem
 }
@@ -425,7 +529,43 @@ pub(in crate::objc) fn trace_sel_filter() -> &'static Option<Vec<String>> {
 }
 
 /// System V AMD64 hidden `sret` return for struct-returning ObjC methods (> 16 bytes),
-/// such as `-[NSProcessInfo operatingSystemVersion]` (24-byte `NSOperatingSystemVersion`).
+/// dispatching guest Mach-O `stret` methods first and falling back to built-in framework handlers.
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn objc_msg_send_stret_abi(
+    sret: *mut c_void,
+    self_obj: *mut c_void,
+    sel: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    xmm0: f64,
+    xmm1: f64,
+    xmm2: f64,
+    xmm3: f64,
+    stack_rect: darwin_gui::coregraphics::CGRect,
+) -> *mut c_void {
+    if !self_obj.is_null() && !sel.is_null() {
+        let imp = resolve_macho_imp(self_obj, sel);
+        if imp != 0 {
+            let f: extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+                usize,
+                usize,
+                usize,
+                f64,
+                f64,
+                f64,
+                f64,
+                darwin_gui::coregraphics::CGRect,
+            ) -> *mut c_void = unsafe { core::mem::transmute(imp) };
+            return f(sret, self_obj, sel, a1, a2, a3, xmm0, xmm1, xmm2, xmm3, stack_rect);
+        }
+    }
+    objc_msg_send_stret(sret, self_obj, sel, a1, a2, a3, stack_rect)
+}
+
 pub extern "C" fn objc_msg_send_stret(
     sret: *mut c_void,
     self_obj: *mut c_void,
@@ -448,6 +588,14 @@ pub extern "C" fn objc_msg_send_stret(
                     unsafe { core::ptr::write_bytes(sret as *mut u8, 0, 24) };
                 }
             }
+            "currentTime" => unsafe {
+                *(sret as *mut crate::media::CMTime) = crate::media::CMTime {
+                    value: 0,
+                    timescale: 600,
+                    flags: 1,
+                    epoch: 0,
+                };
+            },
             "timeRange" => {
                 if let Some(r) = crate::avfoundation::av_time_range(self_obj as usize) {
                     unsafe { *(sret as *mut crate::media::CMTimeRange) = r };
@@ -465,6 +613,11 @@ pub extern "C" fn objc_msg_send_stret(
             "boundingRectForFont" => unsafe {
                 *(sret as *mut darwin_gui::coregraphics::CGRect) =
                     darwin_gui::coretext::ct_font_get_bbox(self_obj);
+            },
+            "rectValue" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) =
+                    crate::objc::dispatch::foundation_io::nsvalue_read_rect(self_obj as usize)
+                        .unwrap_or_default();
             },
             "convertRectToBacking:"
             | "convertRectFromBacking:"
@@ -649,14 +802,24 @@ pub extern "C" fn objc_set_associated_object(
     obj: *mut c_void,
     key: *const c_void,
     value: *mut c_void,
-    _policy: usize,
+    policy: usize,
 ) {
+    let store_val = if !value.is_null() && (policy & 0x3) == 3 {
+        if let Some(s) = cf::read_cf_string(value) {
+            cf::create_cf_string_from_str(&s)
+        } else {
+            let copied = msg_send0(value, c"copy");
+            if copied.is_null() { value } else { copied }
+        }
+    } else {
+        value
+    };
     let mut guard = ASSOC_OBJECTS.lock();
     let map = &mut *guard;
-    if value.is_null() {
+    if store_val.is_null() {
         map.remove(&(obj as usize, key as usize));
     } else {
-        map.insert((obj as usize, key as usize), value as usize);
+        map.insert((obj as usize, key as usize), store_val as usize);
     }
 }
 
@@ -1000,7 +1163,12 @@ pub extern "C" fn objc_opt_is_kind_of_class(obj: *const c_void, target_cls: *con
     if !is_valid_ptr(obj as usize) || !is_valid_ptr(target_cls as usize) {
         return 0;
     }
-    let mut cur = unsafe { *(obj as *const *const MachOObjcClass) };
+    let raw_isa = unsafe { *(obj as *const *const MachOObjcClass) };
+    let mut cur = if is_valid_ptr(raw_isa as usize) {
+        raw_isa
+    } else {
+        objc_class_of(obj as *mut c_void) as *const MachOObjcClass
+    };
     for _ in 0..16 {
         if !is_valid_ptr(cur as usize) {
             break;
@@ -1075,19 +1243,68 @@ pub extern "C" fn objc_class_add_method(
     1
 }
 
+struct ObjcMethodHandle {
+    cls: usize,
+    sel: String,
+    original_imp: usize,
+}
+
+static OBJC_METHOD_HANDLES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(usize, String), usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 pub extern "C" fn objc_class_get_instance_method(
-    _cls: *const c_void,
-    _sel: *const c_char,
+    cls: *const c_void,
+    sel: *const c_char,
 ) -> *mut c_void {
-    core::ptr::null_mut()
+    if cls.is_null() || sel.is_null() {
+        return core::ptr::null_mut();
+    }
+    let sname = sel_str(sel);
+    if sname.is_empty() {
+        return core::ptr::null_mut();
+    }
+    let imp = lookup_imp_from_class(cls as *const MachOObjcClass, sname);
+    if imp == 0 {
+        return core::ptr::null_mut();
+    }
+    let key = (cls as usize, sname.to_string());
+    let mut map = OBJC_METHOD_HANDLES.lock().unwrap();
+    if let Some(&ptr) = map.get(&key) {
+        return ptr as *mut c_void;
+    }
+    let boxed = Box::into_raw(Box::new(ObjcMethodHandle {
+        cls: cls as usize,
+        sel: sname.to_string(),
+        original_imp: imp,
+    })) as usize;
+    map.insert(key, boxed);
+    boxed as *mut c_void
 }
 
-pub extern "C" fn objc_method_get_imp(_m: *const c_void) -> *const c_void {
-    objc_msg_send as *const c_void
+pub extern "C" fn objc_method_get_imp(m: *const c_void) -> *const c_void {
+    if m.is_null() {
+        return core::ptr::null();
+    }
+    let h = unsafe { &*(m as *const ObjcMethodHandle) };
+    let imp = DYNAMIC_METHODS
+        .lock()
+        .get(&(h.cls, h.sel.clone()))
+        .copied()
+        .unwrap_or(h.original_imp);
+    imp as *const c_void
 }
 
-pub extern "C" fn objc_method_set_imp(_m: *mut c_void, imp: *const c_void) -> *const c_void {
-    imp
+pub extern "C" fn objc_method_set_imp(m: *mut c_void, imp: *const c_void) -> *const c_void {
+    if m.is_null() {
+        return core::ptr::null();
+    }
+    let h = unsafe { &*(m as *const ObjcMethodHandle) };
+    let prev = objc_method_get_imp(m);
+    DYNAMIC_METHODS
+        .lock()
+        .insert((h.cls, h.sel.clone()), imp as usize);
+    prev
 }
 
 pub extern "C" fn objc_method_get_type_encoding(_m: *const c_void) -> *const c_char {

@@ -776,7 +776,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_SetApplicationIsDaemon", iokit_return_zero);
     reg!("_UAZoomEnabled", iokit_return_zero);
     reg!("_DADiskCopyIOMedia", iokit_return_zero);
-    reg!("_DASessionCreate", iokit_return_null);
+    // `_DASessionCreate` is provided by `darwin_libs::frameworks::net_sec_real`.
     reg!("_DADiskCreateFromBSDName", iokit_return_null);
 
     // libpmenergy / libpmsample

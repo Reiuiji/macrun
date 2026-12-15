@@ -320,7 +320,7 @@ pub(in crate::objc) fn lookup_method_with_ret_type_in_list(list_ptr: *const c_vo
                 continue;
             }
             let types_ptr = (entry + 4).wrapping_add(types_off as isize as usize) as *const u8;
-            let ret_ch = if is_valid_ptr(types_ptr as usize) {
+            let ret_ch = if (0x10000..0x0000_7fff_ffff_ffff).contains(&(types_ptr as usize)) {
                 unsafe { *types_ptr }
             } else {
                 b'@'
@@ -342,7 +342,7 @@ pub(in crate::objc) fn lookup_method_with_ret_type_in_list(list_ptr: *const c_vo
             if !(0x10000..0x0000_7fff_ffff_ffff).contains(&imp) {
                 continue;
             }
-            let ret_ch = if is_valid_ptr(types_ptr as usize) {
+            let ret_ch = if (0x10000..0x0000_7fff_ffff_ffff).contains(&(types_ptr as usize)) {
                 unsafe { *types_ptr }
             } else {
                 b'@'

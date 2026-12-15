@@ -294,6 +294,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGColorGetComponents", cg_color_get_components);
     reg!("_CGColorGetConstantColor", cg_color_get_constant_color);
     reg!("_CGColorSpaceGetModel", cg_color_space_get_model);
+    reg!("_CGColorSpaceGetNumberOfComponents", cg_color_space_get_number_of_components);
     reg!("_CGDataProviderCreateWithCFData", cg_data_provider_create_with_cfdata);
     reg!("_CGDataProviderCreateWithData", cg_data_provider_create_with_data);
     reg!("_CGDataProviderCopyData", cg_data_provider_copy_data);
@@ -330,11 +331,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGImageGetBytesPerRow", cg_image_get_bytes_per_row);
     reg!("_CGImageGetBitmapInfo", cg_image_get_bitmap_info);
     reg!("_CGImageGetAlphaInfo", cg_image_get_alpha_info);
-    reg!("_CGImageDestinationAddImage", cg_noop_void);
-    reg!("_CGImageDestinationAddImageFromSource", cg_noop_void);
-    reg!("_CGImageDestinationCreateWithData", cg_return_null);
-    reg!("_CGImageDestinationCreateWithURL", cg_return_null);
-    reg!("_CGImageDestinationFinalize", cg_return_one_u8);
+    // `_CGImageDestination*` are provided by `darwin_libs::frameworks::net_sec_real` (real PNG encoder).
     // Keep real ImageIO decoders registered earlier by `host_bridges::register_symbols`.
     s.entry("_CGImageSourceCreateImageAtIndex").or_insert(cg_return_null as *const () as usize);
     s.entry("_CGImageSourceCreateWithData").or_insert(cg_return_null as *const () as usize);
@@ -351,6 +348,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGWarpMouseCursorPosition", cg_warp_mouse_cursor_position);
     reg!("_CGDirectDisplayCopyCurrentMetalDevice", cg_return_null);
     reg!("_CGGradientCreateWithColorComponents", cg_gradient_create_with_color_components);
+    reg!("_CGColorSpaceCreatePattern", cg_color_space_create_pattern);
+    reg!("_CGPatternCreate", cg_pattern_create);
+    reg!("_CGPatternRelease", cg_pattern_release);
+    reg!("_CGContextSetFillPattern", cg_context_set_fill_pattern);
     reg!("_CGGradientRelease", cg_gradient_release);
     reg!("_CGContextAddArc", cg_context_add_arc);
     reg!("_CGContextAddArcToPoint", cg_context_add_arc_to_point);
@@ -394,7 +395,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGPathMoveToPoint", cg_path_move_to_point);
     reg!("_CGPathAddLineToPoint", cg_path_add_line_to_point);
     reg!("_CGPathAddCurveToPoint", cg_path_add_curve_to_point);
+    reg!("_CGPathAddQuadCurveToPoint", cg_path_add_quad_curve_to_point);
+    reg!("_CGPathGetBoundingBox", cg_path_get_bounding_box);
+    reg!("_CGPathGetPathBoundingBox", cg_path_get_bounding_box);
     reg!("_CGPathAddEllipseInRect", cg_path_add_ellipse_in_rect);
+    reg!("_CGContextAddEllipseInRect", cg_context_add_ellipse_in_rect);
     reg!("_CGPathAddRoundedRect", cg_path_add_rounded_rect);
     reg!("_CGPathAddRect", cg_path_add_rect);
     reg!("_CGPathCloseSubpath", cg_path_close_subpath);

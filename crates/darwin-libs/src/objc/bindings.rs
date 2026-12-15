@@ -719,14 +719,15 @@ fn lookup_method_type_encoding_in_list(list_ptr: *const c_void, target_sel: &str
             } else {
                 continue;
             };
-            if !is_valid_ptr(sel_ptr as usize) {
+            let valid_cstr = |p: usize| (0x10000..0x0000_7fff_ffff_ffff).contains(&p);
+            if !valid_cstr(sel_ptr as usize) {
                 continue;
             }
             if unsafe { CStr::from_ptr(sel_ptr) }.to_str().ok() != Some(target_sel) {
                 continue;
             }
             let types_ptr = (entry + 4).wrapping_add(types_off as isize as usize) as *const c_char;
-            if is_valid_ptr(types_ptr as usize) {
+            if valid_cstr(types_ptr as usize) {
                 return unsafe { CStr::from_ptr(types_ptr) }
                     .to_str()
                     .ok()
@@ -734,17 +735,18 @@ fn lookup_method_type_encoding_in_list(list_ptr: *const c_void, target_sel: &str
             }
         }
     } else if !is_small && entsize >= 24 {
+        let valid_cstr = |p: usize| (0x10000..0x0000_7fff_ffff_ffff).contains(&p);
         for i in 0..count {
             let entry = entries_base + i * entsize;
             let sel_ptr = unsafe { *(entry as *const *const c_char) };
-            if !is_valid_ptr(sel_ptr as usize) {
+            if !valid_cstr(sel_ptr as usize) {
                 continue;
             }
             if unsafe { CStr::from_ptr(sel_ptr) }.to_str().ok() != Some(target_sel) {
                 continue;
             }
             let types_ptr = unsafe { *((entry + 8) as *const *const c_char) };
-            if is_valid_ptr(types_ptr as usize) {
+            if valid_cstr(types_ptr as usize) {
                 return unsafe { CStr::from_ptr(types_ptr) }
                     .to_str()
                     .ok()
@@ -1200,21 +1202,67 @@ pub(in crate::objc) fn notify_kvo_and_bindings(target: *mut c_void, key: &str) {
         return;
     }
     let ptr = target as usize;
-    let matching: Vec<KvoObserver> = KVO_OBSERVERS
+    let all_obs: Vec<KvoObserver> = KVO_OBSERVERS
         .lock()
         .get(&ptr)
-        .map(|list| {
-            list.iter()
-                .filter(|o| {
-                    o.key_path == key
-                        || o.key_path
-                            .strip_prefix(key)
-                            .is_some_and(|rest| rest.starts_with('.'))
-                })
-                .cloned()
-                .collect()
-        })
+        .cloned()
         .unwrap_or_default();
+    let mut matching: Vec<KvoObserver> = Vec::new();
+    let mut dependent_keys: Vec<(String, Vec<KvoObserver>)> = Vec::new();
+    let cls_ptr = if is_valid_ptr(ptr) {
+        unsafe { *(target as *const *mut c_void) }
+    } else {
+        core::ptr::null_mut()
+    };
+    for o in all_obs {
+        if o.key_path == key
+            || o.key_path
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('.'))
+        {
+            matching.push(o);
+        } else if !cls_ptr.is_null() && !o.key_path.is_empty() && !o.key_path.contains('.') {
+            let mut chars = o.key_path.chars();
+            if let Some(first) = chars.next() {
+                let dep_sel_name = format!(
+                    "keyPathsForValuesAffecting{}{}",
+                    first.to_uppercase(),
+                    chars.as_str()
+                );
+                if let Ok(cs) = std::ffi::CString::new(dep_sel_name.as_str()) {
+                    let meta_cls = unsafe { *(cls_ptr as *const *const MachOObjcClass) };
+                    let imp = lookup_imp_from_class(meta_cls, &dep_sel_name);
+                    if imp != 0 {
+                        let f: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+                            unsafe { core::mem::transmute(imp) };
+                        let set_obj = f(cls_ptr, sel_register_name(cs.as_ptr()));
+                        if !set_obj.is_null() {
+                            let key_cf = cf::create_cf_string_from_str(key);
+                            let contains = (msg_send1(
+                                set_obj,
+                                sel_register_name(c"containsObject:".as_ptr()),
+                                key_cf,
+                            ) as usize
+                                & 0xff)
+                                != 0;
+                            cf::cf_release(key_cf);
+                            if contains {
+                                let kp = o.key_path.clone();
+                                if let Some((_, list)) = dependent_keys.iter_mut().find(|(k, _)| k == &kp) {
+                                    list.push(o);
+                                } else {
+                                    dependent_keys.push((kp, vec![o]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (dep_kp, list) in dependent_keys {
+        dispatch_kvo_notify(target, &dep_kp, &list);
+    }
     if !matching.is_empty() {
         dispatch_kvo_notify(target, key, &matching);
     }
@@ -1263,6 +1311,17 @@ pub(in crate::objc) fn notify_bindings_for_object(observed_ptr: usize, _changed_
             sync_single_binding(bound_ptr as *mut c_void, &entry);
         }
     }
+}
+
+pub(in crate::objc) fn is_object_observed_by_bindings(ptr: usize) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    if OBSERVED_TO_BOUND.lock().contains_key(&ptr) {
+        return true;
+    }
+    let ctrls = OBJECT_CONTROLLERS.lock();
+    ctrls.values().any(|st| st.content == ptr || st.items.contains(&ptr))
 }
 
 pub(in crate::objc) fn cleanup_bindings_for_object(ptr: usize) {

@@ -240,38 +240,171 @@ pub extern "C" fn music_seq_get_track_index(
     NO_ERR
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MidiNoteMessage {
+    pub channel: u8,
+    pub note: u8,
+    pub velocity: u8,
+    pub release_velocity: u8,
+    pub duration: f32,
+}
+
+struct MusicTrackState {
+    seq: usize,
+    notes: Vec<(f64, MidiNoteMessage)>,
+}
+
+struct MusicSequenceState {
+    tracks: Vec<usize>,
+}
+
+static MUSIC_SEQUENCES: std::sync::LazyLock<Mutex<HashMap<usize, MusicSequenceState>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static MUSIC_TRACKS: std::sync::LazyLock<Mutex<HashMap<usize, MusicTrackState>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub extern "C" fn music_seq_new_track(seq: *mut c_void, out_track: *mut *mut c_void) -> i32 {
+    if seq.is_null() || out_track.is_null() {
+        return PARAM_ERR;
+    }
+    let track = Box::into_raw(Box::new(0x4D54_524Bu64)) as *mut c_void;
+    MUSIC_TRACKS.lock().unwrap().insert(
+        track as usize,
+        MusicTrackState {
+            seq: seq as usize,
+            notes: Vec::new(),
+        },
+    );
+    MUSIC_SEQUENCES
+        .lock()
+        .unwrap()
+        .entry(seq as usize)
+        .or_insert(MusicSequenceState { tracks: Vec::new() })
+        .tracks
+        .push(track as usize);
+    unsafe { *out_track = track };
+    NO_ERR
+}
+
+pub extern "C" fn music_seq_get_track_count_real(seq: *const c_void, out_count: *mut u32) -> i32 {
+    if !out_count.is_null() {
+        let count = MUSIC_SEQUENCES
+            .lock()
+            .unwrap()
+            .get(&(seq as usize))
+            .map(|s| s.tracks.len() as u32)
+            .unwrap_or(0);
+        unsafe { *out_count = count };
+    }
+    NO_ERR
+}
+
+pub extern "C" fn music_track_new_midi_note_event(
+    track: *mut c_void,
+    timestamp: f64,
+    note_msg: *const MidiNoteMessage,
+) -> i32 {
+    if track.is_null() || note_msg.is_null() {
+        return PARAM_ERR;
+    }
+    let msg = unsafe { *note_msg };
+    if let Some(t) = MUSIC_TRACKS.lock().unwrap().get_mut(&(track as usize)) {
+        t.notes.push((timestamp, msg));
+    }
+    NO_ERR
+}
+
 pub extern "C" fn music_seq_file_create_data(
-    _seq: *const c_void,
+    seq: *const c_void,
     _file_type: u32,
     _flags: u32,
-    _res: i16,
+    res: i16,
     out_data: *mut *mut c_void,
 ) -> i32 {
     if !out_data.is_null() {
-        unsafe { *out_data = crate::cf::cf_data_create(core::ptr::null(), core::ptr::null(), 0) };
+        let ppq = if res > 0 { res as u16 } else { 480u16 };
+        let tracks = MUSIC_SEQUENCES
+            .lock()
+            .unwrap()
+            .get(&(seq as usize))
+            .map(|s| s.tracks.clone())
+            .unwrap_or_default();
+        let ntracks = tracks.len().max(1) as u16;
+        // Standard MIDI File (SMF) Format 1: MThd (14 bytes) + MTrk chunks
+        let mut smf = Vec::with_capacity(64);
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&1u16.to_be_bytes());
+        smf.extend_from_slice(&ntracks.to_be_bytes());
+        smf.extend_from_slice(&ppq.to_be_bytes());
+        let track_map = MUSIC_TRACKS.lock().unwrap();
+        for tptr in &tracks {
+            let mut trk = Vec::new();
+            if let Some(ts) = track_map.get(tptr) {
+                for &(_beat, note) in &ts.notes {
+                    // Delta=0 Note-On + Delta=0 Note-Off
+                    trk.extend_from_slice(&[0x00, 0x90 | (note.channel & 0x0f), note.note & 0x7f, note.velocity & 0x7f]);
+                    trk.extend_from_slice(&[0x00, 0x80 | (note.channel & 0x0f), note.note & 0x7f, note.release_velocity & 0x7f]);
+                }
+            }
+            // End-of-Track meta event
+            trk.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+            smf.extend_from_slice(b"MTrk");
+            smf.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+            smf.extend_from_slice(&trk);
+        }
+        unsafe {
+            *out_data = crate::cf::cf_data_create(core::ptr::null(), smf.as_ptr(), smf.len() as isize)
+        };
     }
     NO_ERR
 }
 
 pub extern "C" fn music_track_get_property(
-    _track: *const c_void,
-    _prop_id: u32,
+    track: *const c_void,
+    prop_id: u32,
     out_data: *mut c_void,
     io_len: *mut u32,
 ) -> i32 {
     if !out_data.is_null() && !io_len.is_null() {
         let n = unsafe { *io_len } as usize;
+        // kSequenceTrackProperty_TrackLength = 5
+        if prop_id == 5 && n >= 8 {
+            let max_end = MUSIC_TRACKS
+                .lock()
+                .unwrap()
+                .get(&(track as usize))
+                .map(|t| {
+                    t.notes
+                        .iter()
+                        .map(|(ts, m)| ts + m.duration as f64)
+                        .fold(0.0f64, f64::max)
+                })
+                .unwrap_or(0.0);
+            unsafe {
+                *(out_data as *mut f64) = max_end;
+                *io_len = 8;
+            }
+            return NO_ERR;
+        }
         unsafe { core::ptr::write_bytes(out_data as *mut u8, 0, n.min(4096)) };
     }
     NO_ERR
 }
 
 pub extern "C" fn music_track_get_sequence(
-    _track: *const c_void,
+    track: *const c_void,
     out_seq: *mut *mut c_void,
 ) -> i32 {
     if !out_seq.is_null() {
-        unsafe { *out_seq = core::ptr::null_mut() };
+        let seq = MUSIC_TRACKS
+            .lock()
+            .unwrap()
+            .get(&(track as usize))
+            .map(|t| t.seq as *mut c_void)
+            .unwrap_or(core::ptr::null_mut());
+        unsafe { *out_seq = seq };
     }
     NO_ERR
 }
@@ -285,6 +418,7 @@ pub(super) struct AudioFileRecord {
     pub(super) total_frames: i64,
     pub(super) file_asbd: crate::media::AudioStreamBasicDesc,
     pub(super) client_asbd: crate::media::AudioStreamBasicDesc,
+    pub(super) raw_pcm_bytes: Option<Vec<u8>>,
     pub(super) pcm_f32: Option<Vec<f32>>,
     pub(super) cursor_frame: usize,
 }
@@ -314,7 +448,77 @@ pub(super) fn resolve_url_host_path(url: *const c_void) -> Option<String> {
     }
 }
 
+fn parse_wav_pcm_file(path: &str) -> Option<(f64, u32, u16, u16, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut audio_fmt = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(sz).min(bytes.len());
+        if tag == b"fmt " && body_end - body_start >= 16 {
+            audio_fmt = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
+            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+            sample_rate = u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().ok()?);
+            bits_per_sample = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+        } else if tag == b"data" {
+            data_slice = Some(&bytes[body_start..body_end]);
+        }
+        pos = body_start.saturating_add(sz + (sz & 1));
+    }
+    if (audio_fmt == 1 || audio_fmt == 3) && channels >= 1 && sample_rate >= 8000 && bits_per_sample >= 8 {
+        if let Some(data) = data_slice {
+            return Some((sample_rate as f64, channels as u32, audio_fmt, bits_per_sample, data.to_vec()));
+        }
+    }
+    None
+}
+
 pub(super) fn build_audio_file_record(path: String) -> Option<AudioFileRecord> {
+    if let Some((sr, ch, audio_fmt, bits, raw_data)) = parse_wav_pcm_file(&path) {
+        let bytes_per_sample = ((bits as u32) / 8).max(1);
+        let bytes_per_frame = bytes_per_sample * ch;
+        let total_frames = (raw_data.len() / bytes_per_frame.max(1) as usize) as i64;
+        let dur = total_frames as f64 / sr;
+        let format_flags = if audio_fmt == 3 {
+            (1 << 0) | (1 << 3) // kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+        } else if bits == 8 {
+            1 << 3 // unsigned 8-bit packed
+        } else {
+            (1 << 2) | (1 << 3) // kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
+        };
+        let file_asbd = crate::media::AudioStreamBasicDesc {
+            sample_rate: sr,
+            format_id: u32::from_be_bytes(*b"lpcm"),
+            format_flags,
+            bytes_per_packet: bytes_per_frame,
+            frames_per_packet: 1,
+            bytes_per_frame,
+            channels_per_frame: ch,
+            bits_per_channel: bits as u32,
+            reserved: 0,
+        };
+        return Some(AudioFileRecord {
+            path,
+            duration_secs: dur,
+            sample_rate: sr,
+            channels: ch,
+            total_frames,
+            file_asbd,
+            client_asbd: file_asbd,
+            raw_pcm_bytes: Some(raw_data),
+            pcm_f32: None,
+            cursor_frame: 0,
+        });
+    }
     let detail = crate::host_bridges::probe_media_streams(&path)?;
     let astream = detail.streams.iter().find(|s| s.codec_type == "audio")?;
     let sr = (astream.sample_rate.max(8000)) as f64;
@@ -344,6 +548,7 @@ pub(super) fn build_audio_file_record(path: String) -> Option<AudioFileRecord> {
         total_frames,
         file_asbd,
         client_asbd: file_asbd,
+        raw_pcm_bytes: None,
         pcm_f32: None,
         cursor_frame: 0,
     })
@@ -447,7 +652,11 @@ pub extern "C" fn audio_file_get_property(
             if avail < 8 {
                 return PARAM_ERR;
             }
-            let bytes = (rec.total_frames.max(0) as u64) * (rec.channels as u64) * 4;
+            let bytes = if let Some(ref raw) = rec.raw_pcm_bytes {
+                raw.len() as u64
+            } else {
+                (rec.total_frames.max(0) as u64) * (rec.file_asbd.bytes_per_packet.max(1) as u64)
+            };
             unsafe {
                 *(out_data as *mut u64) = bytes;
                 *io_size = 8;
@@ -716,6 +925,38 @@ pub extern "C" fn audio_file_read_packet_data(
     }
     let req_packets = unsafe { *io_num_packets } as usize;
     let max_bytes = unsafe { *io_num_bytes } as usize;
+    // Fast path: if we have exact raw PCM bytes from the file (e.g. WAV PCM16), serve them directly
+    {
+        let guard = AUDIO_FILES.lock();
+        if let Some(rec) = guard.get(&(af as usize)) {
+            if let Some(ref raw) = rec.raw_pcm_bytes {
+                let frame_bytes = rec.file_asbd.bytes_per_packet.max(1) as usize;
+                let total_frames = raw.len() / frame_bytes;
+                let start = in_starting_packet.max(0) as usize;
+                if start >= total_frames || req_packets == 0 || max_bytes < frame_bytes {
+                    unsafe {
+                        *io_num_bytes = 0;
+                        *io_num_packets = 0;
+                    }
+                    return NO_ERR;
+                }
+                let avail = (total_frames - start)
+                    .min(req_packets)
+                    .min(max_bytes / frame_bytes);
+                let byte_count = avail * frame_bytes;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        raw[start * frame_bytes..].as_ptr(),
+                        out_buffer as *mut u8,
+                        byte_count,
+                    );
+                    *io_num_bytes = byte_count as u32;
+                    *io_num_packets = avail as u32;
+                }
+                return NO_ERR;
+            }
+        }
+    }
     let (path, sr, ch, need_decode) = {
         let guard = AUDIO_FILES.lock();
         let Some(rec) = guard.get(&(af as usize)) else {

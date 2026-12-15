@@ -12,6 +12,14 @@ pub struct DSPSplitComplex {
     pub imagp: *mut f32,
 }
 
+/// Apple `DSPDoubleSplitComplex` split real/imaginary f64 buffer pair.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct DSPDoubleSplitComplex {
+    pub realp: *mut f64,
+    pub imagp: *mut f64,
+}
+
 struct FftSetup {
     #[allow(dead_code)]
     log2n: usize,
@@ -565,6 +573,265 @@ pub extern "C" fn vdsp_vlint(
     }
 }
 
+/// Double-precision vector add (`vDSP_vaddD`): `c[k*ic] = a[k*ia] + b[k*ib]`.
+pub extern "C" fn vdsp_vadd_d(
+    a: *const f64,
+    ia: isize,
+    b: *const f64,
+    ib: isize,
+    c: *mut f64,
+    ic: isize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() || b.is_null() || c.is_null() {
+        return;
+    }
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe {
+            *c.offset(ki * ic) = *a.offset(ki * ia) + *b.offset(ki * ib);
+        }
+    }
+}
+
+/// Double-precision dot product (`vDSP_dotprD`): `*c = sum_k a[k*ia] * b[k*ib]`.
+pub extern "C" fn vdsp_dotpr_d(
+    a: *const f64,
+    ia: isize,
+    b: *const f64,
+    ib: isize,
+    c: *mut f64,
+    n: usize,
+) {
+    if c.is_null() {
+        return;
+    }
+    if n == 0 || a.is_null() || b.is_null() {
+        unsafe { *c = 0.0 };
+        return;
+    }
+    let mut acc = 0.0f64;
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe {
+            acc += (*a.offset(ki * ia)) * (*b.offset(ki * ib));
+        }
+    }
+    unsafe { *c = acc };
+}
+
+/// Double-precision in-place 1D real-to-complex / complex-to-real FFT (`vDSP_fft_zripD`).
+pub extern "C" fn vdsp_fft_zrip_d(
+    _setup: *const c_void,
+    c: *const DSPDoubleSplitComplex,
+    ic: isize,
+    log2n: usize,
+    direction: i32,
+) {
+    if log2n == 0 || c.is_null() {
+        return;
+    }
+    let Some(n) = 1usize.checked_shl(log2n as u32) else {
+        return;
+    };
+    let c_ref = unsafe { &*c };
+    if c_ref.realp.is_null() || c_ref.imagp.is_null() {
+        return;
+    }
+    let half = n / 2;
+
+    if direction == FFT_FORWARD {
+        let mut buf = vec![(0.0f64, 0.0f64); n];
+        for k in 0..half {
+            let ki = k as isize * ic;
+            unsafe {
+                buf[2 * k] = (*c_ref.realp.offset(ki), 0.0);
+                buf[2 * k + 1] = (*c_ref.imagp.offset(ki), 0.0);
+            }
+        }
+        fft_complex(&mut buf, false);
+        unsafe {
+            *c_ref.realp.offset(0) = 2.0 * buf[0].0;
+            *c_ref.imagp.offset(0) = 2.0 * buf[half].0;
+            for k in 1..half {
+                let ki = k as isize * ic;
+                *c_ref.realp.offset(ki) = 2.0 * buf[k].0;
+                *c_ref.imagp.offset(ki) = 2.0 * buf[k].1;
+            }
+        }
+    } else if direction == FFT_INVERSE {
+        let mut buf = vec![(0.0f64, 0.0f64); n];
+        unsafe {
+            buf[0] = (*c_ref.realp.offset(0), 0.0);
+            buf[half] = (*c_ref.imagp.offset(0), 0.0);
+            for k in 1..half {
+                let ki = k as isize * ic;
+                let re = *c_ref.realp.offset(ki);
+                let im = *c_ref.imagp.offset(ki);
+                buf[k] = (re, im);
+                buf[n - k] = (re, -im);
+            }
+        }
+        fft_complex(&mut buf, true);
+        for k in 0..half {
+            let ki = k as isize * ic;
+            unsafe {
+                *c_ref.realp.offset(ki) = buf[2 * k].0;
+                *c_ref.imagp.offset(ki) = buf[2 * k + 1].0;
+            }
+        }
+    }
+}
+
+/// Single-precision dot product: `*c = sum_i a[i*ia] * b[i*ib]`.
+pub extern "C" fn vdsp_dotpr(
+    a: *const f32,
+    ia: isize,
+    b: *const f32,
+    ib: isize,
+    c: *mut f32,
+    n: usize,
+) {
+    if c.is_null() {
+        return;
+    }
+    if n == 0 || a.is_null() || b.is_null() {
+        unsafe { *c = 0.0 };
+        return;
+    }
+    let mut acc = 0.0f64;
+    for i in 0..n {
+        let ii = i as isize;
+        unsafe {
+            acc += (*a.offset(ii * ia) as f64) * (*b.offset(ii * ib) as f64);
+        }
+    }
+    unsafe { *c = acc as f32 };
+}
+
+/// Single-precision vector sum: `*c = sum_i a[i*ia]`.
+pub extern "C" fn vdsp_sve(a: *const f32, ia: isize, c: *mut f32, n: usize) {
+    if c.is_null() {
+        return;
+    }
+    if n == 0 || a.is_null() {
+        unsafe { *c = 0.0 };
+        return;
+    }
+    let mut acc = 0.0f64;
+    for i in 0..n {
+        unsafe { acc += *a.offset((i as isize) * ia) as f64 };
+    }
+    unsafe { *c = acc as f32 };
+}
+
+/// Double-precision vector sum: `*c = sum_i a[i*ia]`.
+pub extern "C" fn vdsp_sve_d(a: *const f64, ia: isize, c: *mut f64, n: usize) {
+    if c.is_null() {
+        return;
+    }
+    if n == 0 || a.is_null() {
+        unsafe { *c = 0.0 };
+        return;
+    }
+    let mut acc = 0.0f64;
+    for i in 0..n {
+        unsafe { acc += *a.offset((i as isize) * ia) };
+    }
+    unsafe { *c = acc };
+}
+
+/// vForce transcendental vector operations (`vvsinf`, `vvcosf`, `vvexpf`, `vvlogf`, `vvsin`, `vvcos`).
+pub extern "C" fn vforce_sinf(out: *mut f32, inp: *const f32, n: *const i32) {
+    if out.is_null() || inp.is_null() || n.is_null() { return; }
+    let count = unsafe { (*n).max(0) as usize };
+    for i in 0..count { unsafe { *out.add(i) = (*inp.add(i)).sin(); } }
+}
+pub extern "C" fn vforce_cosf(out: *mut f32, inp: *const f32, n: *const i32) {
+    if out.is_null() || inp.is_null() || n.is_null() { return; }
+    let count = unsafe { (*n).max(0) as usize };
+    for i in 0..count { unsafe { *out.add(i) = (*inp.add(i)).cos(); } }
+}
+pub extern "C" fn vforce_expf(out: *mut f32, inp: *const f32, n: *const i32) {
+    if out.is_null() || inp.is_null() || n.is_null() { return; }
+    let count = unsafe { (*n).max(0) as usize };
+    for i in 0..count { unsafe { *out.add(i) = (*inp.add(i)).exp(); } }
+}
+pub extern "C" fn vforce_logf(out: *mut f32, inp: *const f32, n: *const i32) {
+    if out.is_null() || inp.is_null() || n.is_null() { return; }
+    let count = unsafe { (*n).max(0) as usize };
+    for i in 0..count { unsafe { *out.add(i) = (*inp.add(i)).ln(); } }
+}
+pub extern "C" fn vforce_sin(out: *mut f64, inp: *const f64, n: *const i32) {
+    if out.is_null() || inp.is_null() || n.is_null() { return; }
+    let count = unsafe { (*n).max(0) as usize };
+    for i in 0..count { unsafe { *out.add(i) = (*inp.add(i)).sin(); } }
+}
+pub extern "C" fn vforce_cos(out: *mut f64, inp: *const f64, n: *const i32) {
+    if out.is_null() || inp.is_null() || n.is_null() { return; }
+    let count = unsafe { (*n).max(0) as usize };
+    for i in 0..count { unsafe { *out.add(i) = (*inp.add(i)).cos(); } }
+}
+
+#[repr(C)]
+pub struct VImageBuffer {
+    pub data: *mut u8,
+    pub height: usize,
+    pub width: usize,
+    pub row_bytes: usize,
+}
+
+/// Real `vImageHorizontalReflect_ARGB8888`.
+pub extern "C" fn vimage_horizontal_reflect_argb8888(
+    src: *const VImageBuffer,
+    dst: *const VImageBuffer,
+    _flags: u32,
+) -> isize {
+    if src.is_null() || dst.is_null() {
+        return -21776; // kvImageNullPointerArgument
+    }
+    let (s, d) = unsafe { (&*src, &*dst) };
+    if s.data.is_null() || d.data.is_null() {
+        return -21776;
+    }
+    let h = s.height.min(d.height);
+    let w = s.width.min(d.width);
+    for y in 0..h {
+        let srow = unsafe { s.data.add(y * s.row_bytes) };
+        let drow = unsafe { d.data.add(y * d.row_bytes) };
+        for x in 0..w {
+            let sx = w - 1 - x;
+            unsafe {
+                core::ptr::copy_nonoverlapping(srow.add(sx * 4), drow.add(x * 4), 4);
+            }
+        }
+    }
+    0 // kvImageNoError
+}
+
+/// Real `vImageVerticalReflect_ARGB8888`.
+pub extern "C" fn vimage_vertical_reflect_argb8888(
+    src: *const VImageBuffer,
+    dst: *const VImageBuffer,
+    _flags: u32,
+) -> isize {
+    if src.is_null() || dst.is_null() {
+        return -21776;
+    }
+    let (s, d) = unsafe { (&*src, &*dst) };
+    if s.data.is_null() || d.data.is_null() {
+        return -21776;
+    }
+    let h = s.height.min(d.height);
+    let row_len = s.width.min(d.width) * 4;
+    for y in 0..h {
+        let srow = unsafe { s.data.add((h - 1 - y) * s.row_bytes) };
+        let drow = unsafe { d.data.add(y * d.row_bytes) };
+        unsafe { core::ptr::copy_nonoverlapping(srow, drow, row_len) };
+    }
+    0
+}
+
 // `_cblas_dgemm` and `_dgesv_` are canonically implemented & registered by `host_bridges`.
 pub use crate::host_bridges::{darwin_cblas_dgemm as cblas_dgemm, darwin_dgesv as lapack_dgesv};
 
@@ -577,6 +844,19 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     }
 
     reg!("_vDSP_vadd", vdsp_vadd);
+    reg!("_vDSP_vaddD", vdsp_vadd_d);
+    reg!("_vDSP_dotpr", vdsp_dotpr);
+    reg!("_vDSP_dotprD", vdsp_dotpr_d);
+    reg!("_vDSP_sve", vdsp_sve);
+    reg!("_vDSP_sveD", vdsp_sve_d);
+    reg!("_vvsinf", vforce_sinf);
+    reg!("_vvcosf", vforce_cosf);
+    reg!("_vvexpf", vforce_expf);
+    reg!("_vvlogf", vforce_logf);
+    reg!("_vvsin", vforce_sin);
+    reg!("_vvcos", vforce_cos);
+    reg!("_vImageHorizontalReflect_ARGB8888", vimage_horizontal_reflect_argb8888);
+    reg!("_vImageVerticalReflect_ARGB8888", vimage_vertical_reflect_argb8888);
     reg!("_vDSP_vsub", vdsp_vsub);
     reg!("_vDSP_vmul", vdsp_vmul);
     reg!("_vDSP_vsmul", vdsp_vsmul);
@@ -593,6 +873,9 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_vDSP_create_fftsetup", vdsp_create_fftsetup);
     reg!("_vDSP_destroy_fftsetup", vdsp_destroy_fftsetup);
     reg!("_vDSP_fft_zrip", vdsp_fft_zrip);
+    reg!("_vDSP_create_fftsetupD", vdsp_create_fftsetup);
+    reg!("_vDSP_destroy_fftsetupD", vdsp_destroy_fftsetup);
+    reg!("_vDSP_fft_zripD", vdsp_fft_zrip_d);
     reg!("_vDSP_vclr", vdsp_vclr);
     reg!("_vDSP_maxv", vdsp_maxv);
     reg!("_vDSP_rmsqv", vdsp_rmsqv);
