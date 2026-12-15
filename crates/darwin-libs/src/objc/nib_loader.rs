@@ -889,7 +889,10 @@ fn instantiate_nib_archive_bytes_named(
                 eprintln!("[macrun-menus] awakeFromNib START on {} ({:#x})", cname, obj as usize);
             }
             msg_send0(obj, c"awakeFromNib");
-            if std::env::var_os("MACRUN_TRACE_MENUS").is_some() && cname == "ToolboxController" {
+            if (std::env::var_os("MACRUN_TRACE_MENUS").is_some()
+                || std::env::var_os("MACRUN_TRACE_OUTLINE").is_some())
+                && cname == "ToolboxController"
+            {
                 let kc = msg_send0(obj, c"keyCommands");
                 let cnt = if kc.is_null() { -1 } else { cf::cf_array_get_count(kc) };
                 let first_type = if cnt > 0 {

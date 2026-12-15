@@ -398,6 +398,7 @@ pub fn create_window_ex(
             top_inset,
             title: title.to_string(),
             fullscreen_display_id: None,
+            popup_parent: None,
             canvas: Vec::new(),
             canvas_w: 0,
             canvas_h: 0,
@@ -491,6 +492,16 @@ pub fn set_transient_for(win_id: u64, parent_win_id: u64) {
             let mut args = [WlArgument::obj(parent_tl)];
             st.marshal(child_tl, XDG_TOPLEVEL_SET_PARENT, core::ptr::null(), 0, &mut args);
             (st.wl_display_flush)(st.display);
+        }
+    });
+}
+
+/// Anchor an `override_redirect` popup window directly to `parent_win_id` at
+/// parent-surface-relative coordinates `(rel_x, rel_y)` before `show_window`.
+pub fn set_popup_parent(win_id: u64, parent_win_id: u64, rel_x: i32, rel_y: i32) {
+    let _ = with_wayland(|st| {
+        if let Some(win) = st.windows.get_mut(&win_id) {
+            win.popup_parent = Some((parent_win_id, rel_x, rel_y));
         }
     });
 }

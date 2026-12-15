@@ -259,12 +259,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                         if !is_valid_ptr(cls as usize) {
                             break;
                         }
-                        let ro_ptr = unsafe { (((*cls).data as usize) & !7usize) as *const MachOClassRo };
-                        if is_valid_ptr(ro_ptr as usize) {
-                            let protos = unsafe { (*ro_ptr).base_protocols as usize };
-                            if protos != 0 && proto_list_matches(protos, pname, 0) {
-                                matched = true;
-                                break;
+                        if unsafe { (*cls).vtable as usize } != OBJC_CLASS_MAGIC {
+                            let ro_ptr = unsafe { (((*cls).data as usize) & !7usize) as *const MachOClassRo };
+                            if is_valid_ptr(ro_ptr as usize) {
+                                let protos = unsafe { (*ro_ptr).base_protocols as usize };
+                                if protos != 0 && proto_list_matches(protos, pname, 0) {
+                                    matched = true;
+                                    break;
+                                }
                             }
                         }
                         let sup = unsafe { (*cls).superclass };

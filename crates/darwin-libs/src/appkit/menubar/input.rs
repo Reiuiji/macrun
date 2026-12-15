@@ -54,6 +54,7 @@ pub fn open_dropdown(
         rows,
     };
     *ACTIVE_DROPDOWNS.lock().unwrap() = vec![dd.clone()];
+    x11_backend::set_popup_parent(popup_win_id, owner_win_id, slot.x0, MENU_BAR_HEIGHT as i32);
     x11_backend::show_window(popup_win_id);
     draw_dropdown(&dd);
     if let Some((w, _)) = x11_backend::window_content_size(owner_win_id) {
@@ -120,6 +121,7 @@ pub fn open_context_menu(
         rows,
     };
     *ACTIVE_DROPDOWNS.lock().unwrap() = vec![dd.clone()];
+    x11_backend::set_popup_parent(popup_win_id, owner_win_id, win_x, top_inset + win_y);
     x11_backend::show_window(popup_win_id);
     draw_dropdown(&dd);
 }
@@ -192,6 +194,12 @@ pub(super) fn open_submenu_for_level(
         }
         g.push(dd.clone());
     }
+    x11_backend::set_popup_parent(
+        popup_win_id,
+        parent.popup_win_id,
+        parent.popup_w as i32 - 2,
+        row.y_top - 5,
+    );
     x11_backend::show_window(popup_win_id);
     draw_dropdown(&dd);
 }

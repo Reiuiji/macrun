@@ -932,6 +932,29 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let Ok(bytes) = std::fs::read(&host) else {
                 return core::ptr::null_mut();
             };
+            if sname == "initWithContentsOfURL:" {
+                let cname = obj_class_label(self_obj);
+                if matches!(
+                    cname.as_str(),
+                    "NSDictionary" | "NSMutableDictionary" | "NSArray" | "NSMutableArray"
+                ) {
+                    let data = cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+                    let plist = cf::cf_property_list_create_with_data(
+                        core::ptr::null(),
+                        data,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    );
+                    if !data.is_null() {
+                        cf::cf_release(data);
+                    }
+                    return plist;
+                }
+                if matches!(cname.as_str(), "NSString" | "NSMutableString") {
+                    return cf::create_cf_string_from_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
             cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
         }
         "stringWithContentsOfFile:encoding:error:" | "stringWithContentsOfURL:encoding:error:" => {

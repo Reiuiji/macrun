@@ -920,7 +920,7 @@ impl WaylandState {
         if self.xdg_wm_base.is_null() {
             return;
         }
-        let (wl_surface, override_redirect, pos, content_size, top_inset, title, fullscreen_did) = {
+        let (wl_surface, override_redirect, pos, content_size, top_inset, title, fullscreen_did, popup_parent) = {
             let Some(win) = self.windows.get(&win_id) else {
                 return;
             };
@@ -935,6 +935,7 @@ impl WaylandState {
                 win.top_inset,
                 win.title.clone(),
                 win.fullscreen_display_id,
+                win.popup_parent,
             )
         };
         if wl_surface.is_null() {
@@ -965,15 +966,30 @@ impl WaylandState {
         let mut decoration = core::ptr::null_mut();
 
         let parent_xdg = if override_redirect {
-            self.last_active_toplevel
-                .and_then(|pid| self.windows.get(&pid))
-                .filter(|pw| !pw.xdg_surface.is_null() && pw.visible)
-                .map(|pw| (pw.xdg_surface, pw.pos))
+            popup_parent
+                .and_then(|(pid, rx, ry)| {
+                    self.windows
+                        .get(&pid)
+                        .filter(|pw| !pw.xdg_surface.is_null() && pw.visible)
+                        .map(|pw| (pw.xdg_surface, rx, ry))
+                })
+                .or_else(|| {
+                    self.last_active_toplevel
+                        .and_then(|pid| self.windows.get(&pid))
+                        .filter(|pw| !pw.xdg_surface.is_null() && pw.visible)
+                        .map(|pw| {
+                            (
+                                pw.xdg_surface,
+                                pos.0.saturating_sub(pw.pos.0),
+                                pos.1.saturating_sub(pw.pos.1),
+                            )
+                        })
+                })
         } else {
             None
         };
 
-        if let Some((parent_xdg_surface, parent_pos)) = parent_xdg {
+        if let Some((parent_xdg_surface, rel_x, rel_y)) = parent_xdg {
             let mut pargs = [WlArgument::new_id()];
             let positioner = unsafe {
                 self.marshal(
@@ -985,8 +1001,6 @@ impl WaylandState {
                 )
             };
             if !positioner.is_null() {
-                let rel_x = pos.0.saturating_sub(parent_pos.0);
-                let rel_y = pos.1.saturating_sub(parent_pos.1);
                 unsafe {
                     let mut sz = [WlArgument::int(total_w), WlArgument::int(total_h)];
                     self.marshal(positioner, XDG_POSITIONER_SET_SIZE, core::ptr::null(), 0, &mut sz);

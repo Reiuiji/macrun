@@ -40,6 +40,8 @@ pub(super) struct WlWindow {
     pub(super) top_inset: u32,
     pub(super) title: String,
     pub(super) fullscreen_display_id: Option<u32>,
+    /// Explicit `(parent_win_id, rel_x, rel_y)` anchor for Wayland `xdg_popup` menus.
+    pub(super) popup_parent: Option<(u64, i32, i32)>,
     /// Persistent full-surface BGRA backing store (`width * (content_h + top_inset) * 4`).
     pub(super) canvas: Vec<u8>,
     pub(super) canvas_w: u32,

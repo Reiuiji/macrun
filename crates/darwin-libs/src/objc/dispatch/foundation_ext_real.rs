@@ -292,27 +292,140 @@ static URL_QUERY_ITEMS: crate::StateMap<usize, (String, String)> = crate::StateM
 static URL_COMPONENTS: crate::StateMap<usize, (String, Vec<(String, String)>)> =
     crate::StateMap::new();
 
-pub(super) fn eval_format_predicate(pred_obj: *mut c_void, target: *mut c_void) -> Option<bool> {
-    let expr = FORMAT_PREDICATES.lock().get(&(pred_obj as usize)).cloned()?;
-    let trimmed = expr.trim();
+fn eval_single_predicate(expr: &str, target: *mut c_void) -> bool {
+    let trimmed = expr.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("NOT ")
+        .or_else(|| trimmed.strip_prefix("not "))
+        .or_else(|| trimmed.strip_prefix('!'))
+    {
+        return !eval_single_predicate(rest, target);
+    }
+    if trimmed.eq_ignore_ascii_case("TRUEPREDICATE") || trimmed.eq_ignore_ascii_case("YES") || trimmed.eq_ignore_ascii_case("TRUE") {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("FALSEPREDICATE") || trimmed.eq_ignore_ascii_case("NO") || trimmed.eq_ignore_ascii_case("FALSE") {
+        return false;
+    }
+
+    let lookup_lhs = |key: &str| -> *mut c_void {
+        if key.eq_ignore_ascii_case("SELF") {
+            return target;
+        }
+        let mut cur = target;
+        for part in key.split('.') {
+            if cur.is_null() {
+                break;
+            }
+            if part.eq_ignore_ascii_case("SELF") {
+                continue;
+            }
+            let kcf = cf::create_cf_string_from_str(part);
+            cur = kvc_value_for_key(cur, kcf);
+            cf::cf_release(kcf);
+        }
+        cur
+    };
+
+    // String keyword operators: CONTAINS, BEGINSWITH, ENDSWITH, MATCHES, LIKE
+    for (kw, mode) in [
+        (" CONTAINS[cd] ", 10),
+        (" CONTAINS[c] ", 10),
+        (" CONTAINS ", 11),
+        (" BEGINSWITH[cd] ", 12),
+        (" BEGINSWITH[c] ", 12),
+        (" BEGINSWITH ", 13),
+        (" ENDSWITH[cd] ", 14),
+        (" ENDSWITH[c] ", 14),
+        (" ENDSWITH ", 15),
+        (" MATCHES[cd] ", 16),
+        (" MATCHES[c] ", 16),
+        (" MATCHES ", 17),
+        (" LIKE[cd] ", 18),
+        (" LIKE[c] ", 18),
+        (" LIKE ", 19),
+    ] {
+        if let Some((lhs_raw, rhs_raw)) = trimmed.split_once(kw) {
+            let val_obj = lookup_lhs(lhs_raw.trim());
+            let lhs_s = cf::read_cf_string(val_obj).unwrap_or_default();
+            let rhs_s = rhs_raw.trim().trim_matches('\'').trim_matches('"');
+            return match mode {
+                10 => lhs_s.to_lowercase().contains(&rhs_s.to_lowercase()),
+                11 => lhs_s.contains(rhs_s),
+                12 => lhs_s.to_lowercase().starts_with(&rhs_s.to_lowercase()),
+                13 => lhs_s.starts_with(rhs_s),
+                14 => lhs_s.to_lowercase().ends_with(&rhs_s.to_lowercase()),
+                15 => lhs_s.ends_with(rhs_s),
+                16 | 17 => {
+                    let pat = format!("^({rhs_s})$");
+                    let Ok(cpat) = std::ffi::CString::new(pat) else { return false; };
+                    let Ok(cstr) = std::ffi::CString::new(lhs_s) else { return false; };
+                    let cflags = if mode == 16 { REG_EXTENDED | REG_ICASE } else { REG_EXTENDED };
+                    unsafe {
+                        let mut re = GlibcRegexT { _opaque: [0u8; 64] };
+                        if regcomp(&raw mut re, cpat.as_ptr(), cflags) != 0 {
+                            return false;
+                        }
+                        let matched = regexec(&raw const re, cstr.as_ptr(), 0, core::ptr::null_mut(), 0) == 0;
+                        regfree(&raw mut re);
+                        matched
+                    }
+                }
+                18 | 19 => {
+                    let (a, b) = if mode == 18 {
+                        (lhs_s.to_lowercase(), rhs_s.to_lowercase())
+                    } else {
+                        (lhs_s, rhs_s.to_string())
+                    };
+                    if b == "*" { true } else { a.contains(b.trim_matches('*')) }
+                }
+                _ => false,
+            };
+        }
+    }
+
     for (op, kind) in [
         (">=", 0),
         ("<=", 1),
         ("!=", 2),
+        ("<>", 2),
         ("==", 3),
         ("=", 3),
         (">", 4),
         ("<", 5),
     ] {
         if let Some((lhs_raw, rhs_raw)) = trimmed.split_once(op) {
-            let key = lhs_raw.trim();
+            let val_obj = lookup_lhs(lhs_raw.trim());
             let rhs_s = rhs_raw.trim().trim_matches('\'').trim_matches('"');
-            let key_cf = cf::create_cf_string_from_str(key);
-            let val_obj = kvc_value_for_key(target, key_cf);
-            cf::cf_release(key_cf);
+            if rhs_s.eq_ignore_ascii_case("nil") || rhs_s.eq_ignore_ascii_case("NULL") {
+                let is_nil = val_obj.is_null();
+                return match kind {
+                    2 => !is_nil,
+                    3 => is_nil,
+                    _ => false,
+                };
+            }
+            if rhs_s.eq_ignore_ascii_case("YES") || rhs_s.eq_ignore_ascii_case("TRUE") {
+                let lhs_b = bool_from_objc_val(val_obj);
+                return match kind {
+                    2 => !lhs_b,
+                    3 => lhs_b,
+                    _ => false,
+                };
+            }
+            if rhs_s.eq_ignore_ascii_case("NO") || rhs_s.eq_ignore_ascii_case("FALSE") {
+                let lhs_b = bool_from_objc_val(val_obj);
+                return match kind {
+                    2 => lhs_b,
+                    3 => !lhs_b,
+                    _ => false,
+                };
+            }
             if let Ok(rhs_num) = rhs_s.parse::<f64>() {
-                let lhs_num = read_ns_number_f64(val_obj).unwrap_or(0.0);
-                let ok = match kind {
+                let lhs_num = read_ns_number_f64(val_obj).unwrap_or_else(|| {
+                    if bool_from_objc_val(val_obj) { 1.0 } else { 0.0 }
+                });
+                return match kind {
                     0 => lhs_num >= rhs_num,
                     1 => lhs_num <= rhs_num,
                     2 => (lhs_num - rhs_num).abs() > 1e-12,
@@ -321,19 +434,39 @@ pub(super) fn eval_format_predicate(pred_obj: *mut c_void, target: *mut c_void) 
                     5 => lhs_num < rhs_num,
                     _ => false,
                 };
-                return Some(ok);
             } else {
                 let lhs_s = cf::read_cf_string(val_obj).unwrap_or_default();
-                let ok = match kind {
+                return match kind {
                     2 => lhs_s != rhs_s,
                     3 => lhs_s == rhs_s,
                     _ => false,
                 };
-                return Some(ok);
             }
         }
     }
-    Some(false)
+    false
+}
+
+pub(super) fn eval_format_predicate(pred_obj: *mut c_void, target: *mut c_void) -> Option<bool> {
+    let expr = FORMAT_PREDICATES.lock().get(&(pred_obj as usize)).cloned()?;
+    let trimmed = expr.trim();
+    if trimmed.contains(" OR ") || trimmed.contains(" || ") {
+        let parts: Vec<&str> = if trimmed.contains(" OR ") {
+            trimmed.split(" OR ").collect()
+        } else {
+            trimmed.split(" || ").collect()
+        };
+        return Some(parts.into_iter().any(|p| eval_single_predicate(p, target)));
+    }
+    if trimmed.contains(" AND ") || trimmed.contains(" && ") {
+        let parts: Vec<&str> = if trimmed.contains(" AND ") {
+            trimmed.split(" AND ").collect()
+        } else {
+            trimmed.split(" && ").collect()
+        };
+        return Some(parts.into_iter().all(|p| eval_single_predicate(p, target)));
+    }
+    Some(eval_single_predicate(trimmed, target))
 }
 
 pub(super) fn url_from_components(self_obj: *mut c_void) -> Option<*mut c_void> {
@@ -421,7 +554,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
 
         // --- NSPredicate / NSSortDescriptor / NSURLComponents ---
         "predicateWithFormat:" => {
-            let fmt = cf::read_cf_string(a1).unwrap_or_default();
+            // Normalize NSPredicate `%K` (keypath specifier) to `%@` before formatting.
+            let fmt = cf::read_cf_string(a1).unwrap_or_default().replace("%K", "%@");
             let sw: [usize; 4] = unsafe { core::mem::transmute(stack_rect) };
             let args = [a2, a3, a4, sw[0], sw[1], sw[2], sw[3]];
             let formatted = format_ns_string(&fmt, &args, &[xmm0, xmm1, xmm2, xmm3]);

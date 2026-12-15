@@ -269,6 +269,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if doc.is_null() { raw } else { doc }
         }
         "openUntitledDocumentAndDisplay:error:" => {
+            if std::env::var_os("MACRUN_TRACE_OUTLINE").is_some() {
+                eprintln!("[macrun-outline] openUntitledDocumentAndDisplay self=0x{:x} display={}", self_obj as usize, !a1.is_null());
+            }
             let default_ty = msg_send0(self_obj, c"defaultType");
             let doc = msg_send2(
                 self_obj,
@@ -278,8 +281,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             );
             if !doc.is_null() {
                 msg_send1(self_obj, sel_register_name(c"addDocument:".as_ptr()), doc);
-                msg_send0(doc, c"makeWindowControllers");
                 if !a1.is_null() {
+                    msg_send0(doc, c"makeWindowControllers");
                     msg_send0(doc, c"showWindows");
                 }
             }

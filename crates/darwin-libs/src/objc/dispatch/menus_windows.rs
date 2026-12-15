@@ -112,7 +112,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             0usize
         }) as *mut c_void,
         "addItem:" => {
-            if std::env::var_os("MACRUN_TRACE_MENUS").is_some() {
+            if std::env::var_os("MACRUN_TRACE_MENUS").is_some()
+                || std::env::var_os("MACRUN_TRACE_OUTLINE").is_some()
+            {
                 let mt = menubar::menu_title(self_obj as usize);
                 if mt == "Cues" {
                     eprintln!("[macrun-menus] addItem on Cues(0x{:x}): item={:?}", self_obj as usize, menubar::item_title(a1 as usize));
@@ -186,7 +188,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 VIEW_MENUS.lock().get(&(self_obj as usize)).copied()
                     .unwrap_or(self_obj as usize)
             };
-            if std::env::var_os("MACRUN_TRACE_MENUS").is_some() {
+            if std::env::var_os("MACRUN_TRACE_MENUS").is_some()
+                || std::env::var_os("MACRUN_TRACE_OUTLINE").is_some()
+            {
                 let mt = menubar::menu_title(m);
                 if mt == "Cues" {
                     eprintln!("[macrun-menus] removeAllItems on Cues(0x{:x})", m);

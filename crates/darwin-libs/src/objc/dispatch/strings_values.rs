@@ -370,15 +370,33 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             .unwrap_or(0) as *mut c_void,
         "initWithString:" | "initWithString:attributes:" => {
             let s = cf::read_cf_string(a1).unwrap_or_default();
-            let attrs = if sname == "initWithString:attributes:" {
-                a2 as *const c_void
-            } else {
-                core::ptr::null()
-            };
-            let cf_as = cf::cf_attributed_string_create(core::ptr::null(), a1, attrs);
-            if !cf_as.is_null() {
-                ATTRIBUTED_STRINGS.lock().insert(cf_as as usize, s);
-                return cf_as;
+            let cname = obj_class_label(self_obj);
+            if sname == "initWithString:" {
+                if cname == "NSURL" {
+                    let cf_url = cf::cf_url_create_with_string(core::ptr::null(), a1, core::ptr::null());
+                    if !cf_url.is_null() {
+                        return cf_url;
+                    }
+                } else if cname == "NSString" || cname == "NSMutableString" {
+                    return cf::create_cf_string_from_str(&s);
+                } else if cname == "NSScanner" {
+                    return super::foundation_ext_real::create_scanner_with_string(a1);
+                }
+            }
+            if sname == "initWithString:attributes:"
+                || cname == "NSAttributedString"
+                || cname == "NSMutableAttributedString"
+            {
+                let attrs = if sname == "initWithString:attributes:" {
+                    a2 as *const c_void
+                } else {
+                    core::ptr::null()
+                };
+                let cf_as = cf::cf_attributed_string_create(core::ptr::null(), a1, attrs);
+                if !cf_as.is_null() {
+                    ATTRIBUTED_STRINGS.lock().insert(cf_as as usize, s);
+                    return cf_as;
+                }
             }
             if !self_obj.is_null() {
                 ATTRIBUTED_STRINGS.lock().insert(self_obj as usize, s);

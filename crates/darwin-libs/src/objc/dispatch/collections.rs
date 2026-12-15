@@ -125,9 +125,51 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "isEqualToDictionary:" => {
             (cf::cf_equal(self_obj, a1) as usize) as *mut c_void
         }
-        "bytes" => cf::cf_data_get_byte_ptr(self_obj) as *mut c_void,
+        "bytes" | "mutableBytes" => cf::cf_data_get_byte_ptr(self_obj) as *mut c_void,
         "dataWithBytes:length:" | "initWithBytes:length:" => {
             cf::cf_data_create(core::ptr::null(), a1 as *const u8, a2 as isize)
+        }
+        "subdataWithRange:" => {
+            // NSRange { location: usize, length: usize } passed in (a1, a2) on x86_64 SysV ABI.
+            let loc = a1 as usize;
+            let len = a2;
+            let total = cf::cf_data_get_length(self_obj).max(0) as usize;
+            let ptr = cf::cf_data_get_byte_ptr(self_obj);
+            if ptr.is_null() || loc >= total || len == 0 {
+                cf::cf_data_create(core::ptr::null(), core::ptr::null(), 0)
+            } else {
+                let take = len.min(total - loc);
+                cf::cf_data_create(core::ptr::null(), unsafe { ptr.add(loc) }, take as isize)
+            }
+        }
+        "getBytes:" => {
+            let total = cf::cf_data_get_length(self_obj).max(0) as usize;
+            let ptr = cf::cf_data_get_byte_ptr(self_obj);
+            if !a1.is_null() && !ptr.is_null() && total > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(ptr, a1 as *mut u8, total) };
+            }
+            core::ptr::null_mut()
+        }
+        "getBytes:length:" => {
+            let total = cf::cf_data_get_length(self_obj).max(0) as usize;
+            let ptr = cf::cf_data_get_byte_ptr(self_obj);
+            let take = a2.min(total);
+            if !a1.is_null() && !ptr.is_null() && take > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(ptr, a1 as *mut u8, take) };
+            }
+            core::ptr::null_mut()
+        }
+        "getBytes:range:" => {
+            // a1 = buffer, a2 = range.location, a3 = range.length
+            let total = cf::cf_data_get_length(self_obj).max(0) as usize;
+            let ptr = cf::cf_data_get_byte_ptr(self_obj);
+            let loc = a2;
+            let len = a3;
+            if !a1.is_null() && !ptr.is_null() && loc < total && len > 0 {
+                let take = len.min(total - loc);
+                unsafe { core::ptr::copy_nonoverlapping(ptr.add(loc), a1 as *mut u8, take) };
+            }
+            core::ptr::null_mut()
         }
         "countByEnumeratingWithState:objects:count:" => {
             // NSFastEnumerationState: { state: usize, itemsPtr: *const *const c_void, mutationsPtr: *const usize, extra: [usize; 5] }
@@ -1183,8 +1225,13 @@ pub(super) const SELECTORS: &[&str] = &[
     "appendBytes:length:",
     "isEqualToDictionary:",
     "bytes",
+    "mutableBytes",
     "dataWithBytes:length:",
     "initWithBytes:length:",
+    "subdataWithRange:",
+    "getBytes:",
+    "getBytes:length:",
+    "getBytes:range:",
     "countByEnumeratingWithState:objects:count:",
     "count",
     "indexOfObjectWithOptions:passingTest:",
