@@ -498,7 +498,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "initWithContentRect:styleMask:backing:defer:"
         | "initWithContentRect:styleMask:backing:defer:screen:" => {
-            let r = sanitize_rect(stack_rect);
+            let mut r = sanitize_rect(stack_rect);
+            if sname == "initWithContentRect:styleMask:backing:defer:screen:" && a4 != 0 {
+                let _ = ensure_nsscreens();
+                if let Some(sf) = WINDOW_FRAMES.lock().get(&a4).copied() {
+                    r.origin.x += sf.origin.x;
+                    r.origin.y += sf.origin.y;
+                }
+            }
             let style_mask = a1 as usize;
             WINDOW_STYLE_MASKS.lock()
                 .insert(self_obj as usize, style_mask);
@@ -519,6 +526,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if win_id != 0 {
                 WINDOW_IDS.lock()
                     .insert(self_obj as usize, win_id);
+                if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                    darwin_gui::x11_backend::set_window_fullscreen_on_display(win_id, did);
+                }
             }
             self_obj
         }
@@ -571,6 +581,21 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                         r.size.width as u32,
                         r.size.height as u32,
                     );
+                    let style_mask = window_style_mask(self_obj as usize);
+                    if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                        let visible = WINDOW_VISIBLE
+                            .lock()
+                            .get(&(self_obj as usize))
+                            .copied()
+                            .unwrap_or(false);
+                        if visible {
+                            darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
+                        } else {
+                            darwin_gui::x11_backend::set_window_fullscreen_on_display(wid, did);
+                        }
+                    } else {
+                        darwin_gui::x11_backend::unset_window_fullscreen(wid);
+                    }
                 }
                 if let Some(v) = view {
                     sync_view_subtree_gl_rects(v);
@@ -766,7 +791,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             if let Some(wid) = win_id_for_window(self_obj as usize) {
                 if show {
-                    darwin_gui::x11_backend::show_window(wid);
+                    let r = window_frame_or_default(self_obj as usize);
+                    let style_mask = window_style_mask(self_obj as usize);
+                    if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                        darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
+                    } else {
+                        darwin_gui::x11_backend::show_window(wid);
+                    }
                 } else {
                     darwin_gui::x11_backend::hide_window(wid);
                 }
@@ -795,7 +826,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .insert(self_obj as usize, true);
             sync_primary_menubar_on_show(self_obj as usize);
             if let Some(wid) = win_id_for_window(self_obj as usize) {
-                darwin_gui::x11_backend::show_window(wid);
+                let r = window_frame_or_default(self_obj as usize);
+                let style_mask = window_style_mask(self_obj as usize);
+                if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                    darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
+                } else {
+                    darwin_gui::x11_backend::show_window(wid);
+                }
             }
             if window_can_become_key(self_obj as usize) {
                 set_key_window(self_obj as usize);
@@ -809,7 +846,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .insert(self_obj as usize, true);
             sync_primary_menubar_on_show(self_obj as usize);
             if let Some(wid) = win_id_for_window(self_obj as usize) {
-                darwin_gui::x11_backend::show_window(wid);
+                let r = window_frame_or_default(self_obj as usize);
+                let style_mask = window_style_mask(self_obj as usize);
+                if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                    darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
+                } else {
+                    darwin_gui::x11_backend::show_window(wid);
+                }
             }
             if KEY_WINDOW.load(Ordering::Acquire) == 0 && window_can_become_key(self_obj as usize)
             {

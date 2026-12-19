@@ -223,7 +223,8 @@ impl WaylandState {
                     if refresh_mhz > 0 {
                         rec.info.refresh_hz = (refresh_mhz as f64) / 1000.0;
                     }
-                    if rec.info.is_main || self.screen_width == 1920 && self.screen_height == 1080 {
+                    let is_main = rec.info.is_main;
+                    if is_main || (self.screen_width == 1920 && self.screen_height == 1080) {
                         self.screen_width = w;
                         self.screen_height = h;
                     }
@@ -1024,7 +1025,7 @@ impl WaylandState {
         let mut xdg_popup = core::ptr::null_mut();
         let mut decoration = core::ptr::null_mut();
 
-        let parent_xdg = if override_redirect {
+        let parent_xdg = if override_redirect && fullscreen_did.is_none() {
             popup_parent
                 .and_then(|(pid, rx, ry)| {
                     self.windows
@@ -1106,6 +1107,15 @@ impl WaylandState {
                     );
                 }
                 if !xdg_popup.is_null() {
+                    if {
+                        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+                    } {
+                        eprintln!(
+                            "[macrun-gui] Wayland attach_xdg_popup(id={win_id}, pos=({},{}) rel=({rel_x},{rel_y}), {total_w}x{total_h})",
+                            pos.0, pos.1
+                        );
+                    }
                     unsafe { self.add_dispatcher(xdg_popup, dispatch_xdg_popup) };
                     self.xdg_popup_to_id.insert(xdg_popup as usize, win_id);
                 }

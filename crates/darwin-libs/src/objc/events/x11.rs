@@ -347,8 +347,10 @@ pub fn pump_x11_events() -> usize {
                                 height: height as f64,
                             },
                         });
+                        let old_h = entry.size.height;
                         entry.size.width = width as f64;
                         entry.size.height = height as f64;
+                        entry.origin.y += old_h - entry.size.height;
                         if let Some(v) = view {
                             map.insert(
                                 v,

@@ -1417,6 +1417,48 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "sharedApplication" => shared_application(self_obj),
         "mainScreen" | "screen" => {
             let screens = ensure_nsscreens();
+            if sname == "screen" && !self_obj.is_null() && !is_objc_class(self_obj) {
+                let ptr = self_obj as usize;
+                let is_screen = screens.iter().any(|(sp, _, _)| *sp == ptr);
+                if !is_screen {
+                    if let Some(wf) = WINDOW_FRAMES.lock().get(&ptr).copied() {
+                        let main_h = screens
+                            .first()
+                            .map(|(_, d, _)| d.height as f64)
+                            .unwrap_or(1080.0);
+                        let cx = wf.origin.x + wf.size.width * 0.5;
+                        let cy = wf.origin.y + wf.size.height * 0.5;
+                        let wx0 = wf.origin.x;
+                        let wy0 = wf.origin.y;
+                        let wx1 = wx0 + wf.size.width;
+                        let wy1 = wy0 + wf.size.height;
+                        let mut best: Option<(f64, usize)> = None;
+                        let mut containing: Option<usize> = None;
+                        for (sp, d, _) in &screens {
+                            let sf = display_to_cocoa_frame(d, main_h);
+                            let sx0 = sf.origin.x;
+                            let sy0 = sf.origin.y;
+                            let sx1 = sx0 + sf.size.width;
+                            let sy1 = sy0 + sf.size.height;
+                            if cx >= sx0 && cx < sx1 && cy >= sy0 && cy < sy1 {
+                                containing = Some(*sp);
+                            }
+                            let ix = (wx1.min(sx1) - wx0.max(sx0)).max(0.0);
+                            let iy = (wy1.min(sy1) - wy0.max(sy0)).max(0.0);
+                            let area = ix * iy;
+                            if area > 0.0 && best.is_none_or(|(ba, _)| area > ba) {
+                                best = Some((area, *sp));
+                            }
+                        }
+                        if let Some((_, sp)) = best {
+                            return sp as *mut c_void;
+                        }
+                        if let Some(sp) = containing {
+                            return sp as *mut c_void;
+                        }
+                    }
+                }
+            }
             screens
                 .first()
                 .map(|(p, _, _)| *p as *mut c_void)

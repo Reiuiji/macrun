@@ -2284,3 +2284,58 @@ fn nsstring_file_system_representation_returns_utf8_path() {
     let text = unsafe { core::ffi::CStr::from_ptr(cptr) }.to_str().unwrap();
     assert_eq!(text, "/Users/user/Documents");
 }
+
+#[test]
+fn display_cocoa_frame_roundtrip_and_fullscreen_matching() {
+    let mk = |id, name: &str, x, y, w, h, main| darwin_gui::x11_backend::HostDisplayInfo {
+        display_id: id,
+        name: name.to_string(),
+        make: String::new(),
+        model: String::new(),
+        x,
+        y,
+        width: w,
+        height: h,
+        refresh_hz: 60.0,
+        phys_w_mm: 500,
+        phys_h_mm: 300,
+        scale: 1.0,
+        is_main: main,
+    };
+    let displays = vec![
+        mk(1, "DP-2", 0, 0, 3440, 1440, true),
+        mk(2, "DP-1", 0, -1440, 3440, 1440, false),
+        mk(3, "HDMI-A-1", 3440, 0, 1920, 1080, false),
+    ];
+    let main_h = 1440.0;
+    for d in &displays {
+        let cf_rect = display_to_cocoa_frame(d, main_h);
+        let top_x = cf_rect.origin.x.round() as i32;
+        let top_y = (main_h - (cf_rect.origin.y + cf_rect.size.height)).round() as i32;
+        assert_eq!((top_x, top_y), (d.x, d.y), "roundtrip origin for {}", d.name);
+        // Borderless fullscreen window matches exact display_id
+        assert_eq!(
+            matching_fullscreen_display_id_in(cf_rect, 0, &displays, main_h),
+            Some(d.display_id)
+        );
+        // Titled window does not trigger fullscreen display capture
+        assert_eq!(
+            matching_fullscreen_display_id_in(
+                cf_rect,
+                menubar::NS_WINDOW_STYLE_MASK_TITLED,
+                &displays,
+                main_h,
+            ),
+            None
+        );
+    }
+    // Non-display-sized borderless window (e.g. popup menu) does not match
+    let popup = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 100.0, y: 200.0 },
+        size: darwin_gui::coregraphics::CGSize {
+            width: 300.0,
+            height: 400.0,
+        },
+    };
+    assert_eq!(matching_fullscreen_display_id_in(popup, 0, &displays, main_h), None);
+}

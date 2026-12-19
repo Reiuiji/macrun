@@ -167,3 +167,42 @@ fn shm_slot_damage_accumulates_independently_across_slots() {
     slot1.union_rect((1, 1, 2, 2)); // Full stays Full
     assert_eq!(slot1, SlotDamage::Full);
 }
+
+#[test]
+fn normalize_displays_shifts_main_to_origin_and_deduplicates_collisions() {
+    let mk = |id, name: &str, x, y, w, h| HostDisplayInfo {
+        display_id: id,
+        name: name.to_string(),
+        make: String::new(),
+        model: String::new(),
+        x,
+        y,
+        width: w,
+        height: h,
+        refresh_hz: 60.0,
+        phys_w_mm: 500,
+        phys_h_mm: 300,
+        scale: 1.0,
+        is_main: false,
+    };
+
+    // Match user's KDE triple-monitor layout: DP-2 (primary) at (0,1440), DP-1 at (0,0), HDMI-A-1 at (3440,1440)
+    let norm = super::window::normalize_displays(vec![
+        mk(1, "DP-2", 0, 1440, 3440, 1440),
+        mk(2, "DP-1", 0, 0, 3440, 1440),
+        mk(3, "HDMI-A-1", 3440, 1440, 1920, 1080),
+    ]);
+    assert_eq!((norm[0].display_id, norm[0].is_main, norm[0].x, norm[0].y), (1, true, 0, 0));
+    assert_eq!((norm[1].display_id, norm[1].is_main, norm[1].x, norm[1].y), (2, false, 0, -1440));
+    assert_eq!((norm[2].display_id, norm[2].is_main, norm[2].x, norm[2].y), (3, false, 3440, 0));
+
+    // Identical origins get placed side-by-side instead of colliding at (0, 0)
+    let dedup = super::window::normalize_displays(vec![
+        mk(1, "A", 0, 0, 1920, 1080),
+        mk(2, "B", 0, 0, 1920, 1080),
+        mk(3, "C", 0, 0, 1280, 720),
+    ]);
+    assert_eq!((dedup[0].x, dedup[0].y), (0, 0));
+    assert_eq!((dedup[1].x, dedup[1].y), (1920, 0));
+    assert_eq!((dedup[2].x, dedup[2].y), (3840, 0));
+}

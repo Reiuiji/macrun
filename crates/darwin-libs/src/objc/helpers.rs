@@ -735,6 +735,61 @@ pub(super) static CUE_TARGET_PATHS: crate::StateMap<usize, String> = crate::Stat
 pub(super) static NSSCREEN_REGISTRY: Mutex<Option<Vec<(usize, darwin_gui::x11_backend::HostDisplayInfo, usize)>>> =
     Mutex::new(None);
 
+pub(in crate::objc) fn display_to_cocoa_frame(
+    d: &darwin_gui::x11_backend::HostDisplayInfo,
+    main_h: f64,
+) -> darwin_gui::coregraphics::CGRect {
+    darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint {
+            x: d.x as f64,
+            y: main_h - (d.y as f64 + d.height as f64),
+        },
+        size: darwin_gui::coregraphics::CGSize {
+            width: d.width as f64,
+            height: d.height as f64,
+        },
+    }
+}
+
+pub(in crate::objc) fn matching_fullscreen_display_id_in(
+    r: darwin_gui::coregraphics::CGRect,
+    style_mask: usize,
+    displays: &[darwin_gui::x11_backend::HostDisplayInfo],
+    main_h: f64,
+) -> Option<u32> {
+    let is_borderless = (style_mask & menubar::NS_WINDOW_STYLE_MASK_TITLED) == 0;
+    let is_fullscreen_mask = (style_mask & (1 << 14)) != 0;
+    if !is_borderless && !is_fullscreen_mask {
+        return None;
+    }
+    let tx = r.origin.x.round() as i32;
+    let ty = (main_h - (r.origin.y + r.size.height)).round() as i32;
+    let tw = r.size.width.round() as i32;
+    let th = r.size.height.round() as i32;
+    for d in displays {
+        if (tx - d.x).abs() <= 4
+            && (ty - d.y).abs() <= 4
+            && (tw - d.width as i32).abs() <= 4
+            && (th - d.height as i32).abs() <= 4
+        {
+            return Some(d.display_id);
+        }
+    }
+    None
+}
+
+pub(in crate::objc) fn matching_fullscreen_display_id(
+    r: darwin_gui::coregraphics::CGRect,
+    style_mask: usize,
+) -> Option<u32> {
+    let displays = darwin_gui::x11_backend::list_displays();
+    let main_h = displays
+        .first()
+        .map(|d| d.height as f64)
+        .unwrap_or_else(|| darwin_gui::x11_backend::screen_dimensions().1);
+    matching_fullscreen_display_id_in(r, style_mask, &displays, main_h)
+}
+
 pub(super) fn ensure_nsscreens() -> Vec<(usize, darwin_gui::x11_backend::HostDisplayInfo, usize)> {
     let mut g = NSSCREEN_REGISTRY.lock().unwrap();
     if let Some(ref list) = *g {
@@ -743,6 +798,7 @@ pub(super) fn ensure_nsscreens() -> Vec<(usize, darwin_gui::x11_backend::HostDis
         }
     }
     let displays = darwin_gui::x11_backend::list_displays();
+    let main_h = displays.first().map(|d| d.height as f64).unwrap_or(1080.0);
     let mut out = Vec::with_capacity(displays.len());
     for (idx, d) in displays.into_iter().enumerate() {
         let scr_ptr = if idx == 0 {
@@ -753,20 +809,9 @@ pub(super) fn ensure_nsscreens() -> Vec<(usize, darwin_gui::x11_backend::HostDis
         if scr_ptr == 0 {
             continue;
         }
-        WINDOW_FRAMES.lock()
-            .insert(
-                scr_ptr,
-                darwin_gui::coregraphics::CGRect {
-                    origin: darwin_gui::coregraphics::CGPoint {
-                        x: d.x as f64,
-                        y: d.y as f64,
-                    },
-                    size: darwin_gui::coregraphics::CGSize {
-                        width: d.width as f64,
-                        height: d.height as f64,
-                    },
-                },
-            );
+        WINDOW_FRAMES
+            .lock()
+            .insert(scr_ptr, display_to_cocoa_frame(&d, main_h));
         let k = cf::create_cf_string_from_str("NSScreenNumber") as *const c_void;
         let v_num: i64 = d.display_id as i64;
         let v = cf::cf_number_create(core::ptr::null(), 4, (&raw const v_num) as *const c_void)

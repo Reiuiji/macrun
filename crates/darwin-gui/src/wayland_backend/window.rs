@@ -230,6 +230,42 @@ pub fn screen_dimensions() -> (f64, f64) {
     with_wayland(|st| (st.screen_width as f64, st.screen_height as f64)).unwrap_or((1920.0, 1080.0))
 }
 
+pub(super) fn normalize_displays(mut infos: Vec<HostDisplayInfo>) -> Vec<HostDisplayInfo> {
+    if infos.is_empty() {
+        return infos;
+    }
+    let origin_x = infos[0].x;
+    let origin_y = infos[0].y;
+    for (i, info) in infos.iter_mut().enumerate() {
+        info.display_id = (i as u32) + 1;
+        info.is_main = i == 0;
+        info.x = info.x.saturating_sub(origin_x);
+        info.y = info.y.saturating_sub(origin_y);
+        if !info.model.is_empty() && !info.name.contains(&info.model) {
+            let clean_model = info
+                .model
+                .strip_prefix(&format!("{}-", info.name))
+                .unwrap_or(&info.model);
+            info.name = format!("{} ({})", info.name, clean_model);
+        }
+    }
+    for i in 1..infos.len() {
+        let collides = infos[..i]
+            .iter()
+            .any(|prev| prev.x == infos[i].x && prev.y == infos[i].y);
+        if collides {
+            let max_right = infos[..i]
+                .iter()
+                .map(|prev| prev.x.saturating_add(prev.width as i32))
+                .max()
+                .unwrap_or(0);
+            infos[i].x = max_right;
+            infos[i].y = 0;
+        }
+    }
+    infos
+}
+
 /// Enumerate all connected Wayland `wl_output` displays with geometry, refresh rate, and names.
 pub fn list_displays() -> Vec<HostDisplayInfo> {
     with_wayland(|st| {
@@ -250,23 +286,8 @@ pub fn list_displays() -> Vec<HostDisplayInfo> {
                 is_main: true,
             }];
         }
-        st.output_infos
-            .iter()
-            .enumerate()
-            .map(|(i, rec)| {
-                let mut info = rec.info.clone();
-                info.display_id = (i as u32) + 1;
-                info.is_main = i == 0;
-                if !info.model.is_empty() && !info.name.contains(&info.model) {
-                    let clean_model = info
-                        .model
-                        .strip_prefix(&format!("{}-", info.name))
-                        .unwrap_or(&info.model);
-                    info.name = format!("{} ({})", info.name, clean_model);
-                }
-                info
-            })
-            .collect()
+        let raw: Vec<HostDisplayInfo> = st.output_infos.iter().map(|rec| rec.info.clone()).collect();
+        normalize_displays(raw)
     })
     .unwrap_or_default()
 }
@@ -311,7 +332,7 @@ pub fn show_window_fullscreen_on_display(win_id: u64, display_id: u32) {
             let prev = win.fullscreen_display_id;
             win.fullscreen_display_id = Some(display_id);
             win.visible = true;
-            !win.xdg_surface.is_null() && prev != Some(display_id)
+            !win.xdg_surface.is_null() && (prev != Some(display_id) || !win.xdg_popup.is_null())
         } else {
             return;
         };
@@ -341,6 +362,9 @@ pub fn show_window_fullscreen_on_display(win_id: u64, display_id: u32) {
 pub fn unset_window_fullscreen(win_id: u64) {
     let _ = with_wayland(|st| unsafe {
         let (xdg_toplevel, wl_surface) = if let Some(win) = st.windows.get_mut(&win_id) {
+            if win.fullscreen_display_id.is_none() {
+                return;
+            }
             win.fullscreen_display_id = None;
             (win.xdg_toplevel, win.wl_surface)
         } else {
@@ -479,18 +503,24 @@ pub fn resize_window(win_id: u64, w: u32, h: u32) {
 
 pub fn set_window_frame(win_id: u64, x: i32, y: i32, content_w: u32, content_h: u32) {
     let _ = with_wayland(|st| unsafe {
-        let should_commit = if let Some(win) = st.windows.get_mut(&win_id) {
+        let (should_commit, reattach_popup) = if let Some(win) = st.windows.get_mut(&win_id) {
             let cw = content_w.max(1);
             let ch = content_h.max(1);
+            let changed = win.pos != (x, y) || win.content_size != (cw, ch);
             win.pos = (x, y);
             win.content_size = (cw, ch);
             WaylandState::ensure_canvas(win);
             win.dirty = true;
-            win.visible && win.configured
+            let reattach = win.visible && !win.xdg_popup.is_null() && changed;
+            (win.visible && win.configured, reattach)
         } else {
-            false
+            (false, false)
         };
-        if should_commit {
+        if reattach_popup {
+            st.detach_xdg_role(win_id);
+            st.attach_xdg_role(win_id);
+            st.commit_window_canvas(win_id);
+        } else if should_commit {
             st.commit_window_canvas(win_id);
         }
     });
@@ -528,6 +558,7 @@ pub fn set_window_top_inset(win_id: u64, top_inset: u32) {
             let old = win.top_inset;
             win.top_inset = top_inset;
             if old != top_inset {
+                win.pos.1 = win.pos.1.saturating_add(old as i32).saturating_sub(top_inset as i32);
                 WaylandState::ensure_canvas(win);
                 win.dirty = true;
                 (win.visible && win.configured, win.wl_surface)
