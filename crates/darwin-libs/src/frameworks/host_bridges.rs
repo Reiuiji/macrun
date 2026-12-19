@@ -927,6 +927,86 @@ pub fn decode_video_frame_bgra(path: &str, time_secs: f64, width: u32, height: u
     Some(out.stdout[..expected].to_vec())
 }
 
+/// Persistent streaming `ffmpeg` rawvideo BGRA decoder for sequential video playback.
+pub struct StreamingVideoDecoder {
+    path: String,
+    width: u32,
+    height: u32,
+    next_frame_idx: i64,
+    child: std::process::Child,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    scratch: Vec<u8>,
+}
+
+impl StreamingVideoDecoder {
+    pub fn open(
+        path: &str,
+        start_secs: f64,
+        start_frame_idx: i64,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let mut child = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                &format!("{:.6}", start_secs.max(0.0)),
+                "-i",
+                path,
+                "-vf",
+                &format!("scale={width}:{height}"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgra",
+                "pipe:1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let reader = std::io::BufReader::with_capacity(expected.min(1024 * 1024), stdout);
+        Some(Self {
+            path: path.to_string(),
+            width,
+            height,
+            next_frame_idx: start_frame_idx,
+            child,
+            stdout: reader,
+            scratch: vec![0u8; expected],
+        })
+    }
+
+    pub fn matches(&self, path: &str, width: u32, height: u32) -> bool {
+        self.width == width && self.height == height && self.path == path
+    }
+
+    pub fn read_frame(&mut self, target_idx: i64) -> Option<&[u8]> {
+        if target_idx < self.next_frame_idx || target_idx > self.next_frame_idx + 12 {
+            return None;
+        }
+        while self.next_frame_idx <= target_idx {
+            std::io::Read::read_exact(&mut self.stdout, &mut self.scratch).ok()?;
+            self.next_frame_idx += 1;
+        }
+        Some(&self.scratch)
+    }
+}
+
+impl Drop for StreamingVideoDecoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Decode a video frame directly into a `CGImageRef` for `AVAssetImageGenerator` / video cue thumbnails.
 pub fn decode_video_frame_to_cgimage(path: &str, time_secs: f64, width: u32, height: u32) -> *mut c_void {
     let Some(bgra) = decode_video_frame_bgra(path, time_secs, width, height) else {

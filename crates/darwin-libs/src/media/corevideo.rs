@@ -568,14 +568,39 @@ unsafe fn as_gl_tex<'a>(ptr: *const c_void) -> Option<&'a CvOpenGLTextureObj> {
     }
 }
 
+static PENDING_GL_TEXTURE_DELETES: std::sync::LazyLock<Mutex<Vec<u32>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn drain_pending_gl_texture_deletes() {
+    if !darwin_gui::opengl::has_current_egl_context() {
+        return;
+    }
+    let pending: Vec<u32> = {
+        let mut q = PENDING_GL_TEXTURE_DELETES.lock().unwrap();
+        if q.is_empty() {
+            return;
+        }
+        core::mem::take(&mut *q)
+    };
+    if let Some(addr) = darwin_gui::opengl::resolve_gl_proc("glDeleteTextures") {
+        let gl_delete: extern "C" fn(i32, *const u32) = unsafe { core::mem::transmute(addr) };
+        gl_delete(pending.len() as i32, pending.as_ptr());
+    }
+}
+
 pub(super) fn delete_gl_texture_if_current(tex_name: u32) {
-    if tex_name == 0 || !darwin_gui::opengl::has_current_egl_context() {
+    if tex_name == 0 {
+        return;
+    }
+    if !darwin_gui::opengl::has_current_egl_context() {
+        PENDING_GL_TEXTURE_DELETES.lock().unwrap().push(tex_name);
         return;
     }
     if let Some(addr) = darwin_gui::opengl::resolve_gl_proc("glDeleteTextures") {
         let gl_delete: extern "C" fn(i32, *const u32) = unsafe { core::mem::transmute(addr) };
         gl_delete(1, &raw const tex_name);
     }
+    drain_pending_gl_texture_deletes();
 }
 
 fn upload_pixel_buffer_to_gl_texture(pb: &CvPixelBufferObj) -> (u32, bool) {
@@ -583,6 +608,7 @@ fn upload_pixel_buffer_to_gl_texture(pb: &CvPixelBufferObj) -> (u32, bool) {
         let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
         return (syn.max(1), false);
     }
+    drain_pending_gl_texture_deletes();
     let (
         Some(gen_addr),
         Some(bind_addr),
@@ -738,6 +764,7 @@ pub extern "C" fn cv_opengl_texture_cache_flush(texture_cache: *mut c_void, _opt
     if let Some(cache) = unsafe { as_gl_tex_cache(texture_cache) } {
         cache.created_count.store(0, Ordering::Relaxed);
     }
+    drain_pending_gl_texture_deletes();
 }
 
 pub extern "C" fn cv_opengl_texture_cache_release(texture_cache: *mut c_void) {

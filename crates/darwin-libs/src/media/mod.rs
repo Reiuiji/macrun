@@ -751,6 +751,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     );
     reg!("_CVPixelBufferRetain", cv_pixel_buffer_retain);
     reg!("_CVPixelBufferRelease", cv_pixel_buffer_release);
+    reg!("_CVBufferRetain", cv_pixel_buffer_retain);
+    reg!("_CVBufferRelease", cv_pixel_buffer_release);
+    reg!("_CVPixelBufferPoolRetain", cv_pixel_buffer_retain);
+    reg!("_CVOpenGLTextureCacheRetain", cv_pixel_buffer_retain);
+    reg!("_CVOpenGLTextureRetain", cv_pixel_buffer_retain);
     reg!(
         "_CVImageBufferGetEncodedSize",
         cv_image_buffer_get_encoded_size

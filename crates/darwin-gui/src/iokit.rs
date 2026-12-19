@@ -395,12 +395,6 @@ pub extern "C" fn cv_get_host_clock_min_delta() -> u32 {
     1
 }
 
-pub extern "C" fn cv_buffer_retain(buf: *mut c_void) -> *mut c_void {
-    buf
-}
-
-pub extern "C" fn cv_buffer_release(_buf: *mut c_void) {}
-
 pub extern "C" fn audio_identity_u64(v: u64) -> u64 {
     v
 }
@@ -674,8 +668,6 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CVGetCurrentHostTime", cv_get_current_host_time);
     reg!("_CVGetHostClockFrequency", cv_get_host_clock_frequency);
     reg!("_CVGetHostClockMinimumTimeDelta", cv_get_host_clock_min_delta);
-    reg!("_CVBufferRetain", cv_buffer_retain);
-    reg!("_CVBufferRelease", cv_buffer_release);
     reg!("_AudioGetCurrentHostTime", cv_get_current_host_time);
     reg!("_AudioGetHostClockFrequency", cv_get_host_clock_frequency);
     reg!("_AudioConvertNanosToHostTime", audio_identity_u64);

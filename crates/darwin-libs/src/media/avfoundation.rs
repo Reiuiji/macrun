@@ -135,6 +135,10 @@ static AV_IMAGE_GENS: crate::StateMap<usize, usize> = crate::StateMap::new();
 static AV_PLAYER_ITEMS: crate::StateMap<usize, AvPlayerItemRecord> = crate::StateMap::new();
 static AV_PLAYERS: crate::StateMap<usize, AvPlayerRecord> = crate::StateMap::new();
 static AV_VIDEO_OUTPUTS: crate::StateMap<usize, AvVideoOutputRecord> = crate::StateMap::new();
+static AV_VIDEO_DECODERS: crate::StateMap<
+    usize,
+    std::sync::Arc<std::sync::Mutex<Option<host_bridges::StreamingVideoDecoder>>>,
+> = crate::StateMap::new();
 static NEXT_TRACK_ID: AtomicI32 = AtomicI32::new(1);
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -820,9 +824,12 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
     let w = if vo.width > 0 { vo.width } else { trk_w };
     let h = if vo.height > 0 { vo.height } else { trk_h };
 
-    let Some(bgra) = host_bridges::decode_video_frame_bgra(&path, clamped, w, h) else {
-        return core::ptr::null_mut();
-    };
+    let decoder_arc = AV_VIDEO_DECODERS
+        .lock()
+        .entry(self_u)
+        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None)))
+        .clone();
+
     let mut pb: *mut c_void = core::ptr::null_mut();
     if cv_pixel_buffer_create(
         core::ptr::null(),
@@ -836,14 +843,50 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
     {
         return core::ptr::null_mut();
     }
-    cv_pixel_buffer_lock_base_address(pb, 0);
-    let dst = cv_pixel_buffer_get_base_address(pb) as *mut u8;
-    let dst_sz = cv_pixel_buffer_get_data_size(pb);
-    if !dst.is_null() && dst_sz > 0 {
-        let copy_len = dst_sz.min(bgra.len());
-        unsafe { core::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, copy_len) };
+
+    let mut decoded_ok = false;
+    {
+        let mut slot = decoder_arc.lock().unwrap();
+        let reuse_hit = slot
+            .as_mut()
+            .filter(|d| d.matches(&path, w, h))
+            .and_then(|d| d.read_frame(frame_idx));
+        let streamed = if let Some(bytes) = reuse_hit {
+            Some(bytes)
+        } else {
+            *slot = None;
+            let opened = host_bridges::StreamingVideoDecoder::open(&path, clamped, frame_idx, w, h);
+            *slot = opened;
+            slot.as_mut().and_then(|d| d.read_frame(frame_idx))
+        };
+        if let Some(bgra) = streamed {
+            cv_pixel_buffer_lock_base_address(pb, 0);
+            let dst = cv_pixel_buffer_get_base_address(pb) as *mut u8;
+            let dst_sz = cv_pixel_buffer_get_data_size(pb);
+            if !dst.is_null() && dst_sz > 0 {
+                let copy_len = dst_sz.min(bgra.len());
+                unsafe { core::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, copy_len) };
+                decoded_ok = true;
+            }
+            cv_pixel_buffer_unlock_base_address(pb, 0);
+        }
     }
-    cv_pixel_buffer_unlock_base_address(pb, 0);
+
+    if !decoded_ok {
+        let Some(bgra) = host_bridges::decode_video_frame_bgra(&path, clamped, w, h) else {
+            cf::cf_release(pb);
+            return core::ptr::null_mut();
+        };
+        cv_pixel_buffer_lock_base_address(pb, 0);
+        let dst = cv_pixel_buffer_get_base_address(pb) as *mut u8;
+        let dst_sz = cv_pixel_buffer_get_data_size(pb);
+        if !dst.is_null() && dst_sz > 0 {
+            let copy_len = dst_sz.min(bgra.len());
+            unsafe { core::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, copy_len) };
+        }
+        cv_pixel_buffer_unlock_base_address(pb, 0);
+    }
+
     if !out_item_time.is_null() {
         unsafe { *out_item_time = item_time };
     }
@@ -1459,6 +1502,7 @@ pub fn try_dispatch_selector(
                     vo.item_ptr = 0;
                 }
             }
+            AV_VIDEO_DECODERS.lock().remove(&out_u);
             Some(core::ptr::null_mut())
         }
         "canPlayReverse" | "canStepForward" | "canPlayFastForward"
@@ -1759,6 +1803,7 @@ pub fn cleanup_objc_object(obj: usize) {
     AV_PLAYER_ITEMS.lock().remove(&obj);
     AV_PLAYERS.lock().remove(&obj);
     AV_VIDEO_OUTPUTS.lock().remove(&obj);
+    AV_VIDEO_DECODERS.lock().remove(&obj);
 }
 
 #[cfg(test)]
@@ -2141,6 +2186,35 @@ mod tests {
             ),
             1,
             "expected hasNewPixelBufferForItemTime: == 1 after seek"
+        );
+
+        // Decode 3 sequential frames via streaming decoder + backward seek + release via cv_pixel_buffer_release
+        for t_s in [0.04, 0.08, 0.12] {
+            let t_seq = cm_time_make_with_seconds(t_s, 600);
+            let pb_seq = copy_pb(
+                vo,
+                sel_register_name(c"copyPixelBufferForItemTime:itemTimeForDisplay:".as_ptr()),
+                &raw mut display_time,
+                t_seq,
+            );
+            assert!(!pb_seq.is_null(), "expected sequential CVPixelBuffer at {t_s}s");
+            assert_eq!(media::cv_pixel_buffer_get_width(pb_seq), 320);
+            assert_eq!(media::cv_pixel_buffer_get_height(pb_seq), 180);
+            media::cv_pixel_buffer_release(pb_seq);
+        }
+        let pb_back = copy_pb(
+            vo,
+            sel_register_name(c"copyPixelBufferForItemTime:itemTimeForDisplay:".as_ptr()),
+            &raw mut display_time,
+            cm_time_make_with_seconds(0.0, 600),
+        );
+        assert!(!pb_back.is_null(), "expected backward-seek CVPixelBuffer at 0.0s");
+        media::cv_pixel_buffer_release(pb_back);
+        assert!(AV_VIDEO_DECODERS.lock().contains_key(&(vo as usize)));
+        cleanup_objc_object(vo as usize);
+        assert!(
+            !AV_VIDEO_DECODERS.lock().contains_key(&(vo as usize)),
+            "cleanup_objc_object should remove streaming video decoder"
         );
 
         // Verify cleanup_objc_object removes the temp file created by resourceLoader
