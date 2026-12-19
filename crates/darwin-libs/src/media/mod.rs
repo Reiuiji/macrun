@@ -82,8 +82,13 @@ pub(crate) fn try_cf_release(ptr: *mut c_void) -> bool {
         return false;
     }
     let magic = hdr.magic;
-    if hdr.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+    if hdr
+        .refcount
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1))
+        == Ok(1)
+    {
         unsafe {
+            core::ptr::write_volatile(&raw mut (*(ptr as *mut MediaObjHeader)).magic, 0);
             match magic {
                 K_CM_BLOCK_BUFFER_MAGIC => drop(Box::from_raw(ptr as *mut CmBlockBufferObj)),
                 K_CM_FORMAT_DESC_MAGIC => drop(Box::from_raw(ptr as *mut CmFormatDescObj)),

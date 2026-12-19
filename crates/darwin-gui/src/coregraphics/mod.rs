@@ -160,6 +160,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGDisplayModeGetPixelWidth", cg_display_mode_get_width);
     reg!("_CGDisplayModeGetPixelHeight", cg_display_mode_get_height);
     reg!("_CGDisplayModeGetRefreshRate", cg_display_mode_get_refresh_rate);
+    reg!("_CGDisplayModeRetain", cg_display_mode_retain);
     reg!("_CGDisplayModeRelease", cg_display_mode_release);
     reg!("_CGDisplayCopyColorSpace", cg_color_space_create_rgb);
     reg!("_CGDisplayRegisterReconfigurationCallback", cg_display_reconfig_noop);
@@ -243,7 +244,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGBitmapContextGetHeight", cg_bitmap_context_get_height);
     reg!("_CGBitmapContextGetBytesPerRow", cg_bitmap_context_get_bpr);
     reg!("_CGBitmapContextGetColorSpace", cg_color_space_create_rgb);
-    reg!("_CGContextRetain", cg_color_space_retain);
+    reg!("_CGContextRetain", cg_context_retain);
     reg!("_CGContextRelease", cg_context_release);
     reg!("_CGContextGetCTM", cg_context_get_ctm);
     reg!("_CGContextScaleCTM", cg_context_scale_ctm);
@@ -313,6 +314,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGDataProviderCreateWithCFData", cg_data_provider_create_with_cfdata);
     reg!("_CGDataProviderCreateWithData", cg_data_provider_create_with_data);
     reg!("_CGDataProviderCopyData", cg_data_provider_copy_data);
+    reg!("_CGDataProviderRetain", cg_data_provider_retain);
     reg!("_CGDataProviderRelease", cg_data_provider_release);
     reg!("_CGImageCreate", cg_image_create);
     reg!("_CGImageMaskCreate", cg_return_null);
@@ -365,6 +367,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGGradientCreateWithColorComponents", cg_gradient_create_with_color_components);
     reg!("_CGColorSpaceCreatePattern", cg_color_space_create_pattern);
     reg!("_CGPatternCreate", cg_pattern_create);
+    reg!("_CGPatternRetain", cg_pattern_retain);
     reg!("_CGPatternRelease", cg_pattern_release);
     reg!("_CGContextSetFillPattern", cg_context_set_fill_pattern);
     reg!("_CGGradientRelease", cg_gradient_release);

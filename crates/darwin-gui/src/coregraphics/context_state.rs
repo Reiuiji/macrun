@@ -78,11 +78,19 @@ pub extern "C" fn cg_gradient_retain(gradient: *mut c_void) -> *mut c_void {
     }
 }
 
+#[inline]
+pub(super) fn dec_ref_and_should_free(rc: &AtomicUsize) -> bool {
+    rc.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1)) == Ok(1)
+}
+
 pub extern "C" fn cg_gradient_release(gradient: *mut c_void) {
-    if let Some(obj) = unsafe { as_cg_gradient(gradient) } {
-        if obj.refcount.fetch_sub(1, Ordering::Release) == 1 {
-            core::sync::atomic::fence(Ordering::Acquire);
-            unsafe { drop(Box::from_raw(gradient as *mut CGGradientObj)) };
+    let should_free = unsafe { as_cg_gradient(gradient) }
+        .is_some_and(|obj| dec_ref_and_should_free(&obj.refcount));
+    if should_free {
+        unsafe {
+            let ptr = gradient as *mut CGGradientObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            drop(Box::from_raw(ptr));
         }
     }
 }
@@ -156,16 +164,17 @@ pub fn retain_cg_path_if_valid(p: *mut c_void) -> bool {
 }
 
 pub fn release_cg_path_if_valid(p: *mut c_void) -> bool {
-    match unsafe { as_cg_path(p) } {
-        Some(obj) => {
-            if obj.refcount.fetch_sub(1, Ordering::Release) == 1 {
-                core::sync::atomic::fence(Ordering::Acquire);
-                unsafe { drop(Box::from_raw(p as *mut CGPathObj)) };
-            }
-            true
+    let Some(obj) = (unsafe { as_cg_path(p) }) else {
+        return false;
+    };
+    if dec_ref_and_should_free(&obj.refcount) {
+        unsafe {
+            let ptr = p as *mut CGPathObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            drop(Box::from_raw(ptr));
         }
-        None => false,
     }
+    true
 }
 
 pub extern "C" fn cg_path_retain(path: *mut c_void) -> *mut c_void {
@@ -182,19 +191,25 @@ pub(super) const CG_DP_MAGIC: u64 = 0x4347_4450_524f_5631;
 #[repr(C)]
 pub(super) struct CGDataProviderObj {
     pub(super) magic: u64,
+    pub(super) refcount: AtomicUsize,
     pub(super) bytes: Vec<u8>,
 }
 
-pub fn data_provider_bytes(provider: *const c_void) -> Option<Vec<u8>> {
+#[inline]
+pub(super) unsafe fn as_cg_data_provider<'a>(provider: *const c_void) -> Option<&'a CGDataProviderObj> {
     if !is_valid_ptr_addr(provider) {
         return None;
     }
     let obj = unsafe { &*(provider as *const CGDataProviderObj) };
     if obj.magic == CG_DP_MAGIC {
-        Some(obj.bytes.clone())
+        Some(obj)
     } else {
         None
     }
+}
+
+pub fn data_provider_bytes(provider: *const c_void) -> Option<Vec<u8>> {
+    unsafe { as_cg_data_provider(provider) }.map(|obj| obj.bytes.clone())
 }
 
 pub extern "C" fn cg_data_provider_create_with_cfdata(data: *const c_void) -> *mut c_void {
@@ -203,6 +218,7 @@ pub extern "C" fn cg_data_provider_create_with_cfdata(data: *const c_void) -> *m
         .unwrap_or_default();
     Box::into_raw(Box::new(CGDataProviderObj {
         magic: CG_DP_MAGIC,
+        refcount: AtomicUsize::new(1),
         bytes,
     })) as *mut c_void
 }
@@ -225,6 +241,7 @@ pub extern "C" fn cg_data_provider_create_with_data(
     }
     Box::into_raw(Box::new(CGDataProviderObj {
         magic: CG_DP_MAGIC,
+        refcount: AtomicUsize::new(1),
         bytes,
     })) as *mut c_void
 }
@@ -236,11 +253,21 @@ pub extern "C" fn cg_data_provider_copy_data(provider: *const c_void) -> *mut c_
         .unwrap_or(core::ptr::null_mut())
 }
 
+pub extern "C" fn cg_data_provider_retain(provider: *mut c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cg_data_provider(provider) } {
+        obj.refcount.fetch_add(1, Ordering::Relaxed);
+    }
+    provider
+}
+
 pub extern "C" fn cg_data_provider_release(provider: *mut c_void) {
-    if is_valid_ptr_addr(provider) {
-        let obj = unsafe { &*(provider as *const CGDataProviderObj) };
-        if obj.magic == CG_DP_MAGIC {
-            unsafe { drop(Box::from_raw(provider as *mut CGDataProviderObj)) };
+    let should_free = unsafe { as_cg_data_provider(provider) }
+        .is_some_and(|obj| dec_ref_and_should_free(&obj.refcount));
+    if should_free {
+        unsafe {
+            let ptr = provider as *mut CGDataProviderObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            drop(Box::from_raw(ptr));
         }
     }
 }
@@ -331,19 +358,32 @@ pub extern "C" fn cg_pattern_create(
     })) as *mut c_void
 }
 
+pub extern "C" fn cg_pattern_retain(pattern: *mut c_void) -> *mut c_void {
+    if is_valid_ptr_addr(pattern) {
+        let obj = unsafe { &*(pattern as *const CGPatternObj) };
+        if obj.magic == CG_PATTERN_MAGIC {
+            obj.refcount.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pattern
+}
+
 pub extern "C" fn cg_pattern_release(pattern: *mut c_void) {
     if !is_valid_ptr_addr(pattern) {
         return;
     }
-    let obj = unsafe { &*(pattern as *const CGPatternObj) };
-    if obj.magic != CG_PATTERN_MAGIC {
-        return;
-    }
-    if obj.refcount.fetch_sub(1, Ordering::Release) == 1 {
-        core::sync::atomic::fence(Ordering::Acquire);
-        let boxed = unsafe { Box::from_raw(pattern as *mut CGPatternObj) };
-        if let Some(rel) = boxed.release_info {
-            rel(boxed.info);
+    let should_free = {
+        let obj = unsafe { &*(pattern as *const CGPatternObj) };
+        obj.magic == CG_PATTERN_MAGIC && dec_ref_and_should_free(&obj.refcount)
+    };
+    if should_free {
+        unsafe {
+            let ptr = pattern as *mut CGPatternObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            let boxed = Box::from_raw(ptr);
+            if let Some(rel) = boxed.release_info {
+                rel(boxed.info);
+            }
         }
     }
 }
@@ -400,6 +440,7 @@ pub(super) struct CGGState {
 #[repr(C)]
 pub(super) struct CGBitmapCtx {
     pub(super) magic: u64,
+    pub(super) refcount: AtomicUsize,
     pub(super) width: usize,
     pub(super) height: usize,
     pub(super) bytes_per_row: usize,
@@ -484,6 +525,7 @@ pub extern "C" fn cg_bitmap_context_create(
     };
     Box::into_raw(Box::new(CGBitmapCtx {
         magic: CG_CTX_MAGIC,
+        refcount: AtomicUsize::new(1),
         width,
         height,
         bytes_per_row: bpr,
@@ -541,9 +583,91 @@ pub extern "C" fn cg_bitmap_context_get_bpr(ctx: *const c_void) -> usize {
         .unwrap_or(0)
 }
 
+pub extern "C" fn cg_context_retain(ctx: *mut c_void) -> *mut c_void {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.refcount.fetch_add(1, Ordering::Relaxed);
+    }
+    ctx
+}
+
 pub extern "C" fn cg_context_release(ctx: *mut c_void) {
-    if unsafe { as_bitmap_ctx(ctx) }.is_some() {
-        unsafe { drop(Box::from_raw(ctx as *mut CGBitmapCtx)) };
+    let should_free = unsafe { as_bitmap_ctx(ctx) }
+        .is_some_and(|c| dec_ref_and_should_free(&c.refcount));
+    if should_free {
+        unsafe {
+            let ptr = ctx as *mut CGBitmapCtx;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+/// Toll-free `CFRetain` dispatch for any heap-allocated CoreGraphics/IOSurface object.
+pub fn retain_cg_object_if_valid(ptr: *mut c_void) -> bool {
+    if !is_valid_ptr_addr(ptr) {
+        return false;
+    }
+    // IoSurfaceObj stores `isa` at offset 0 and `magic` at offset 8, so check it first.
+    if retain_iosurface_if_valid(ptr) {
+        return true;
+    }
+    let magic = unsafe { *(ptr as *const u64) };
+    match magic {
+        CG_CTX_MAGIC => {
+            let _ = cg_context_retain(ptr);
+            true
+        }
+        CG_IMG_MAGIC => retain_cg_image_if_valid(ptr),
+        CG_GRADIENT_MAGIC => {
+            let _ = cg_gradient_retain(ptr);
+            true
+        }
+        CG_PATH_MAGIC => retain_cg_path_if_valid(ptr),
+        CG_DP_MAGIC => {
+            let _ = cg_data_provider_retain(ptr);
+            true
+        }
+        CG_PATTERN_MAGIC => {
+            let _ = cg_pattern_retain(ptr);
+            true
+        }
+        CG_LAYER_MAGIC => retain_cg_layer_if_valid(ptr),
+        CG_DISPLAY_MODE_MAGIC => retain_cg_display_mode_if_valid(ptr),
+        _ => false,
+    }
+}
+
+/// Toll-free `CFRelease` dispatch for any heap-allocated CoreGraphics/IOSurface object.
+pub fn release_cg_object_if_valid(ptr: *mut c_void) -> bool {
+    if !is_valid_ptr_addr(ptr) {
+        return false;
+    }
+    if release_iosurface_if_valid(ptr) {
+        return true;
+    }
+    let magic = unsafe { *(ptr as *const u64) };
+    match magic {
+        CG_CTX_MAGIC => {
+            cg_context_release(ptr);
+            true
+        }
+        CG_IMG_MAGIC => release_cg_image_if_valid(ptr),
+        CG_GRADIENT_MAGIC => {
+            cg_gradient_release(ptr);
+            true
+        }
+        CG_PATH_MAGIC => release_cg_path_if_valid(ptr),
+        CG_DP_MAGIC => {
+            cg_data_provider_release(ptr);
+            true
+        }
+        CG_PATTERN_MAGIC => {
+            cg_pattern_release(ptr);
+            true
+        }
+        CG_LAYER_MAGIC => release_cg_layer_if_valid(ptr),
+        CG_DISPLAY_MODE_MAGIC => release_cg_display_mode_if_valid(ptr),
+        _ => false,
     }
 }
 

@@ -474,3 +474,52 @@ fn cg_unpack_pixel_premul_supports_24bit_rgb() {
     assert!((c_lit[2] - 30.0 / 255.0).abs() < 1e-6);
     assert_eq!(c_lit[3], 1.0);
 }
+
+#[test]
+fn cg_objects_refcount_and_invalidate_magic_safely() {
+    // CGContext retain/release
+    let mut buf = vec![0u8; 4 * 4 * 4];
+    let ctx = cg_bitmap_context_create(buf.as_mut_ptr() as *mut c_void, 4, 4, 8, 16, core::ptr::null(), 0x2002);
+    assert!(!ctx.is_null());
+    assert_eq!(cg_context_retain(ctx), ctx);
+    cg_context_release(ctx);
+    // Context must still be alive after first release.
+    assert_eq!(cg_bitmap_context_get_width(ctx), 4);
+    assert_eq!(cg_bitmap_context_get_height(ctx), 4);
+    cg_context_release(ctx);
+
+    // CGDataProvider retain/release
+    let bytes = [1u8, 2, 3, 4];
+    let dp = cg_data_provider_create_with_data(core::ptr::null_mut(), bytes.as_ptr(), bytes.len(), core::ptr::null());
+    assert!(!dp.is_null());
+    assert_eq!(cg_data_provider_retain(dp), dp);
+    cg_data_provider_release(dp);
+    assert_eq!(data_provider_bytes(dp), Some(bytes.to_vec()));
+    cg_data_provider_release(dp);
+
+    // CGPattern retain/release
+    let cbs = CGPatternCallbacks { version: 0, draw_pattern: None, release_info: None };
+    let pat = cg_pattern_create(
+        core::ptr::null_mut(),
+        CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 4.0, height: 4.0 } },
+        CG_AFFINE_TRANSFORM_IDENTITY,
+        4.0,
+        4.0,
+        0,
+        true,
+        &raw const cbs,
+    );
+    assert!(!pat.is_null());
+    assert_eq!(cg_pattern_retain(pat), pat);
+    cg_pattern_release(pat);
+    cg_pattern_release(pat);
+
+    // CGDisplayMode retain/release
+    let mode = cg_display_copy_display_mode(1);
+    assert!(!mode.is_null());
+    let w = cg_display_mode_get_width(mode);
+    assert_eq!(cg_display_mode_retain(mode), mode);
+    cg_display_mode_release(mode);
+    assert_eq!(cg_display_mode_get_width(mode), w);
+    cg_display_mode_release(mode);
+}

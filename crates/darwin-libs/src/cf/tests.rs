@@ -988,3 +988,41 @@ fn cf_bundle_reads_info_plist_name_and_identifier() {
     cf_release(url_str);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cf_retain_and_release_bridge_cg_context_and_cg_image() {
+    let mut buf = vec![0u8; 4 * 4 * 4];
+    let ctx = darwin_gui::coregraphics::cg_bitmap_context_create(
+        buf.as_mut_ptr() as *mut c_void,
+        4,
+        4,
+        8,
+        16,
+        core::ptr::null(),
+        0x2002,
+    );
+    assert!(!ctx.is_null());
+    assert_eq!(cf_retain(ctx), ctx);
+    cf_release(ctx);
+    assert_eq!(darwin_gui::coregraphics::cg_bitmap_context_get_width(ctx), 4);
+    cf_release(ctx);
+
+    let img = darwin_gui::coregraphics::cg_image_create(
+        2,
+        2,
+        8,
+        32,
+        8,
+        core::ptr::null(),
+        0x2002,
+        core::ptr::null(),
+        core::ptr::null(),
+        false,
+        0,
+    );
+    assert!(!img.is_null());
+    assert_eq!(cf_retain(img), img);
+    cf_release(img);
+    assert_eq!(darwin_gui::coregraphics::cg_image_get_width(img), 2);
+    cf_release(img);
+}

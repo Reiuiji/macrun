@@ -414,8 +414,9 @@ pub extern "C" fn cg_context_draw_radial_gradient(
     }
 }
 
-const CG_LAYER_MAGIC: u64 = 0x4347_4c41_5952_3031;
+pub(super) const CG_LAYER_MAGIC: u64 = 0x4347_4c41_5952_3031;
 
+#[repr(C)]
 struct CgLayerObj {
     magic: u64,
     refs: std::sync::atomic::AtomicUsize,
@@ -477,23 +478,38 @@ pub extern "C" fn cg_layer_get_context(layer: *const c_void) -> *mut c_void {
         .unwrap_or(core::ptr::null_mut())
 }
 
-pub extern "C" fn cg_layer_retain(layer: *mut c_void) -> *mut c_void {
+pub(super) fn retain_cg_layer_if_valid(layer: *mut c_void) -> bool {
     if let Some(l) = unsafe { as_cg_layer(layer) } {
         l.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
     }
+}
+
+pub(super) fn release_cg_layer_if_valid(layer: *mut c_void) -> bool {
+    let Some(l) = (unsafe { as_cg_layer(layer) }) else {
+        return false;
+    };
+    if dec_ref_and_should_free(&l.refs) {
+        let ctx = l.ctx;
+        unsafe {
+            let ptr = layer as *mut CgLayerObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            let _ = Box::from_raw(ptr);
+        }
+        cg_context_release(ctx);
+    }
+    true
+}
+
+pub extern "C" fn cg_layer_retain(layer: *mut c_void) -> *mut c_void {
+    let _ = retain_cg_layer_if_valid(layer);
     layer
 }
 
 pub extern "C" fn cg_layer_release(layer: *mut c_void) {
-    if let Some(l) = unsafe { as_cg_layer(layer) } {
-        if l.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-            let ctx = l.ctx;
-            unsafe {
-                let _ = Box::from_raw(layer as *mut CgLayerObj);
-            }
-            cg_context_release(ctx);
-        }
-    }
+    let _ = release_cg_layer_if_valid(layer);
 }
 
 pub extern "C" fn cg_context_draw_layer_in_rect(
@@ -1295,20 +1311,36 @@ pub extern "C" fn cg_bitmap_context_create_image(ctx: *const c_void) -> *mut c_v
     })) as *mut c_void
 }
 
-pub extern "C" fn cg_image_retain(image: *mut c_void) -> *mut c_void {
+pub(super) fn retain_cg_image_if_valid(image: *mut c_void) -> bool {
     if let Some(img) = unsafe { as_cg_image(image) } {
         img.refcount.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
     }
+}
+
+pub(super) fn release_cg_image_if_valid(image: *mut c_void) -> bool {
+    let Some(img) = (unsafe { as_cg_image(image) }) else {
+        return false;
+    };
+    if dec_ref_and_should_free(&img.refcount) {
+        unsafe {
+            let ptr = image as *mut CGImageObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            drop(Box::from_raw(ptr));
+        }
+    }
+    true
+}
+
+pub extern "C" fn cg_image_retain(image: *mut c_void) -> *mut c_void {
+    let _ = retain_cg_image_if_valid(image);
     image
 }
 
 pub extern "C" fn cg_image_release(image: *mut c_void) {
-    if let Some(img) = unsafe { as_cg_image(image) } {
-        if img.refcount.fetch_sub(1, Ordering::Release) == 1 {
-            core::sync::atomic::fence(Ordering::Acquire);
-            unsafe { drop(Box::from_raw(image as *mut CGImageObj)) };
-        }
-    }
+    let _ = release_cg_image_if_valid(image);
 }
 
 pub extern "C" fn cg_image_get_width(img: *const c_void) -> usize {

@@ -507,16 +507,17 @@ pub extern "C" fn cf_retain(cf: *mut c_void) -> *mut c_void {
     if crate::media::try_cf_retain(cf) {
         return cf;
     }
-    if darwin_gui::coregraphics::retain_cg_path_if_valid(cf) {
-        return cf;
-    }
-    let _ = darwin_gui::coregraphics::retain_iosurface_if_valid(cf);
+    let _ = darwin_gui::coregraphics::retain_cg_object_if_valid(cf);
     cf
 }
 
 pub extern "C" fn cf_release(cf: *mut c_void) {
     if let Some(obj) = unsafe { as_cf_obj(cf) } {
-        if obj.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if obj
+            .refcount
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1))
+            == Ok(1)
+        {
             match obj.payload {
                 CfPayload::RunLoop => {
                     remove_runloop_state(cf as usize);
@@ -554,7 +555,9 @@ pub extern "C" fn cf_release(cf: *mut c_void) {
                 _ => {}
             }
             unsafe {
-                drop(Box::from_raw(cf as *mut CfObject));
+                let ptr = cf as *mut CfObject;
+                core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+                drop(Box::from_raw(ptr));
             }
         }
         return;
@@ -562,10 +565,7 @@ pub extern "C" fn cf_release(cf: *mut c_void) {
     if crate::media::try_cf_release(cf) {
         return;
     }
-    if darwin_gui::coregraphics::release_cg_path_if_valid(cf) {
-        return;
-    }
-    let _ = darwin_gui::coregraphics::release_iosurface_if_valid(cf);
+    let _ = darwin_gui::coregraphics::release_cg_object_if_valid(cf);
 }
 
 pub extern "C" fn cf_get_retain_count(cf: *const c_void) -> isize {

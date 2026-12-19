@@ -68,14 +68,17 @@ pub fn retain_iosurface_if_valid(s: *mut c_void) -> bool {
 }
 
 pub fn release_iosurface_if_valid(s: *mut c_void) -> bool {
-    if let Some(obj) = unsafe { as_iosurface(s) } {
-        if obj.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
-            unsafe { drop(Box::from_raw(s as *mut IoSurfaceObj)) };
+    let Some(obj) = (unsafe { as_iosurface(s) }) else {
+        return false;
+    };
+    if dec_ref_and_should_free(&obj.refcount) {
+        unsafe {
+            let ptr = s as *mut IoSurfaceObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            drop(Box::from_raw(ptr));
         }
-        true
-    } else {
-        false
     }
+    true
 }
 
 pub extern "C" fn io_surface_create(props: *const c_void) -> *mut c_void {

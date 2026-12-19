@@ -212,15 +212,58 @@ pub extern "C" fn cg_display_primary_display(display: u32) -> u32 {
     if display == 0 { cg_main_display_id() } else { display }
 }
 
+pub(super) const CG_DISPLAY_MODE_MAGIC: u64 = 0x4347_444d_4f44_4531;
+
+#[repr(C)]
 pub(super) struct CGDisplayModeObj {
+    pub(super) magic: u64,
+    pub(super) refcount: AtomicUsize,
     pub(super) width: usize,
     pub(super) height: usize,
     pub(super) refresh_rate: f64,
 }
 
+#[inline]
+pub(super) unsafe fn as_cg_display_mode<'a>(mode: *const c_void) -> Option<&'a CGDisplayModeObj> {
+    if !is_valid_ptr_addr(mode) {
+        return None;
+    }
+    let obj = unsafe { &*(mode as *const CGDisplayModeObj) };
+    if obj.magic == CG_DISPLAY_MODE_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+pub(super) fn retain_cg_display_mode_if_valid(mode: *mut c_void) -> bool {
+    if let Some(obj) = unsafe { as_cg_display_mode(mode) } {
+        obj.refcount.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn release_cg_display_mode_if_valid(mode: *mut c_void) -> bool {
+    let Some(obj) = (unsafe { as_cg_display_mode(mode) }) else {
+        return false;
+    };
+    if dec_ref_and_should_free(&obj.refcount) {
+        unsafe {
+            let ptr = mode as *mut CGDisplayModeObj;
+            core::ptr::write_volatile(&raw mut (*ptr).magic, 0);
+            drop(Box::from_raw(ptr));
+        }
+    }
+    true
+}
+
 pub extern "C" fn cg_display_copy_display_mode(display: u32) -> *mut c_void {
     let d = lookup_display(display);
     Box::into_raw(Box::new(CGDisplayModeObj {
+        magic: CG_DISPLAY_MODE_MAGIC,
+        refcount: AtomicUsize::new(1),
         width: d.width as usize,
         height: d.height as usize,
         refresh_rate: if d.refresh_hz > 0.0 { d.refresh_hz } else { 60.0 },
@@ -228,30 +271,30 @@ pub extern "C" fn cg_display_copy_display_mode(display: u32) -> *mut c_void {
 }
 
 pub extern "C" fn cg_display_mode_get_width(mode: *const c_void) -> usize {
-    if mode.is_null() {
-        return 1920;
-    }
-    unsafe { (*(mode as *const CGDisplayModeObj)).width }
+    unsafe { as_cg_display_mode(mode) }
+        .map(|m| m.width)
+        .unwrap_or(1920)
 }
 
 pub extern "C" fn cg_display_mode_get_height(mode: *const c_void) -> usize {
-    if mode.is_null() {
-        return 1080;
-    }
-    unsafe { (*(mode as *const CGDisplayModeObj)).height }
+    unsafe { as_cg_display_mode(mode) }
+        .map(|m| m.height)
+        .unwrap_or(1080)
 }
 
 pub extern "C" fn cg_display_mode_get_refresh_rate(mode: *const c_void) -> f64 {
-    if mode.is_null() {
-        return 60.0;
-    }
-    unsafe { (*(mode as *const CGDisplayModeObj)).refresh_rate }
+    unsafe { as_cg_display_mode(mode) }
+        .map(|m| m.refresh_rate)
+        .unwrap_or(60.0)
+}
+
+pub extern "C" fn cg_display_mode_retain(mode: *mut c_void) -> *mut c_void {
+    let _ = retain_cg_display_mode_if_valid(mode);
+    mode
 }
 
 pub extern "C" fn cg_display_mode_release(mode: *mut c_void) {
-    if !mode.is_null() {
-        unsafe { drop(Box::from_raw(mode as *mut CGDisplayModeObj)) };
-    }
+    let _ = release_cg_display_mode_if_valid(mode);
 }
 
 pub extern "C" fn cg_display_reconfig_noop() -> c_int {
