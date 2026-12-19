@@ -404,6 +404,13 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                 if imp == 0 {
                     return false;
                 }
+                let vwd_sel = sel_register_name(c"viewWillDraw".as_ptr());
+                let vwd_imp = resolve_macho_imp(view as *mut c_void, vwd_sel);
+                if vwd_imp != 0 {
+                    let vwd_fn: extern "C" fn(*mut c_void, *const c_char) =
+                        unsafe { core::mem::transmute(vwd_imp) };
+                    vwd_fn(view as *mut c_void, vwd_sel);
+                }
                 let is_flipped = {
                     let fimp = resolve_macho_imp(view as *mut c_void, flipped_sel);
                     if fimp != 0 {
@@ -432,19 +439,24 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                 } else {
                     darwin_gui::coregraphics::cg_context_translate_ctm(cg_ctx, x, y);
                 }
+                let draw_rect = darwin_gui::coregraphics::CGRect {
+                    origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                    size: darwin_gui::coregraphics::CGSize { width: cw, height: ch },
+                };
+                let prev_draw_rect = CURRENT_DRAW_RECT.with(|cell| unsafe {
+                    let prev = *cell.get();
+                    *cell.get() = draw_rect;
+                    prev
+                });
                 let f: extern "C" fn(
                     *mut c_void,
                     *const c_char,
                     darwin_gui::coregraphics::CGRect,
                 ) = unsafe { core::mem::transmute(imp) };
-                f(
-                    view as *mut c_void,
-                    draw_sel,
-                    darwin_gui::coregraphics::CGRect {
-                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
-                        size: darwin_gui::coregraphics::CGSize { width: cw, height: ch },
-                    },
-                );
+                f(view as *mut c_void, draw_sel, draw_rect);
+                CURRENT_DRAW_RECT.with(|cell| unsafe {
+                    *cell.get() = prev_draw_rect;
+                });
                 darwin_gui::coregraphics::cg_context_restore_gstate(cg_ctx);
                 true
             };

@@ -448,7 +448,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }) as *mut c_void,
         "update" => {
             if is_ns_menu(self_obj) {
-                notify_menu_will_open(self_obj as usize);
+                notify_menu_needs_update(self_obj as usize);
             } else {
                 let gl_info = OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).copied();
                 if let Some(st) = gl_info {
@@ -662,10 +662,21 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "wantsLayer" => 1usize as *mut c_void,
         "setNeedsDisplay:" | "setNeedsDisplay" | "setNeedsDisplayInRect:" => {
+            if sname == "setNeedsDisplay:" && a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            let display_layer_sel = sel_register_name(c"displayLayer:".as_ptr());
             let is_layer = LAYER_TO_VIEW.with(|m| m.contains_key(&(self_obj as usize)))
                 || LAYER_DELEGATES.with(|m| m.contains_key(&(self_obj as usize)));
             if is_layer {
                 mark_layer_dirty(self_obj as usize);
+                if let Some(view) = LAYER_TO_VIEW.lock().get(&(self_obj as usize)).copied() {
+                    if resolve_macho_imp(view as *mut c_void, display_layer_sel) == 0 {
+                        if let Some(win) = VIEW_TO_WINDOW.lock().get(&view).copied() {
+                            NIB_WINDOWS_DIRTY.lock().insert(win);
+                        }
+                    }
+                }
             } else if !is_objc_class(self_obj) {
                 let is_view = VIEW_TO_WINDOW.with(|m| m.contains_key(&(self_obj as usize)))
                     || VIEW_LAYERS.with(|m| m.contains_key(&(self_obj as usize)));
@@ -673,6 +684,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     let layer = ensure_view_layer(self_obj);
                     if !layer.is_null() {
                         mark_layer_dirty(layer as usize);
+                    }
+                    if resolve_macho_imp(self_obj, display_layer_sel) == 0 {
+                        if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied() {
+                            NIB_WINDOWS_DIRTY.lock().insert(win);
+                        }
                     }
                 }
             }
@@ -693,8 +709,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     let layer = ensure_view_layer(self_obj);
                     if !layer.is_null() {
                         mark_layer_dirty(layer as usize);
-                        flush_dirty_layers();
                     }
+                    let display_layer_sel = sel_register_name(c"displayLayer:".as_ptr());
+                    if resolve_macho_imp(self_obj, display_layer_sel) == 0 {
+                        if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied() {
+                            NIB_WINDOWS_DIRTY.lock().insert(win);
+                        }
+                    }
+                    flush_dirty_layers();
                 }
             }
             core::ptr::null_mut()

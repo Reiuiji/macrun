@@ -1424,6 +1424,29 @@ pub extern "C" fn darwin_cg_image_source_create_with_data(
     id as *mut c_void
 }
 
+pub extern "C" fn darwin_cg_image_source_create_with_data_provider(
+    provider: *const c_void,
+    _options: *const c_void,
+) -> *mut c_void {
+    if provider.is_null() {
+        return core::ptr::null_mut();
+    }
+    let Some(bytes) = darwin_gui::coregraphics::data_provider_bytes(provider) else {
+        return core::ptr::null_mut();
+    };
+    if bytes.is_empty() {
+        return core::ptr::null_mut();
+    }
+    let Some((w, h, bgra)) = decode_image_bytes(&bytes) else {
+        return core::ptr::null_mut();
+    };
+    let id = Box::into_raw(Box::new([0u64; 4])) as usize;
+    IMAGE_SOURCES
+        .lock()
+        .insert(id, ImageSourceObj { width: w, height: h, bgra });
+    id as *mut c_void
+}
+
 pub extern "C" fn darwin_cg_image_source_create_with_url(
     url: *const c_void,
     _options: *const c_void,
@@ -1604,6 +1627,7 @@ pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
     reg.insert("_cblas_dgemm", darwin_cblas_dgemm as *const () as usize);
     reg.insert("_dgesv_", darwin_dgesv as *const () as usize);
     reg.insert("_CGImageSourceCreateWithData", darwin_cg_image_source_create_with_data as *const () as usize);
+    reg.insert("_CGImageSourceCreateWithDataProvider", darwin_cg_image_source_create_with_data_provider as *const () as usize);
     reg.insert("_CGImageSourceCreateWithURL", darwin_cg_image_source_create_with_url as *const () as usize);
     reg.insert("_CGImageSourceGetCount", darwin_cg_image_source_get_count as *const () as usize);
     reg.insert("_CGImageSourceCreateImageAtIndex", darwin_cg_image_source_create_image_at_index as *const () as usize);
@@ -1896,6 +1920,23 @@ mod tests {
         assert_eq!(darwin_gui::coregraphics::cg_image_get_height(cg_img), 1);
         let props = darwin_cg_image_source_copy_properties_at_index(src, 0, core::ptr::null());
         assert!(!props.is_null());
+
+        let dp = darwin_gui::coregraphics::cg_data_provider_create_with_data(
+            core::ptr::null_mut(),
+            PNG_1X1.as_ptr(),
+            PNG_1X1.len(),
+            core::ptr::null(),
+        );
+        assert!(!dp.is_null());
+        let src_dp = darwin_cg_image_source_create_with_data_provider(dp, core::ptr::null());
+        assert!(!src_dp.is_null(), "CGImageSourceCreateWithDataProvider should decode valid PNG");
+        assert_eq!(darwin_cg_image_source_get_count(src_dp), 1);
+        let img_dp = darwin_cg_image_source_create_image_at_index(src_dp, 0, core::ptr::null());
+        assert!(!img_dp.is_null(), "CGImageSourceCreateImageAtIndex from data provider should return CGImageRef");
+        assert_eq!(darwin_gui::coregraphics::cg_image_get_width(img_dp), 1);
+        assert_eq!(darwin_gui::coregraphics::cg_image_get_height(img_dp), 1);
+        darwin_gui::coregraphics::cg_image_release(img_dp);
+        darwin_gui::coregraphics::cg_data_provider_release(dp);
     }
 
     #[test]

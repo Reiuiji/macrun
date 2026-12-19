@@ -686,3 +686,34 @@ pub extern "C" fn ct_font_copy_table(
     }
     (b.create_cf_data)(&buf)
 }
+
+static CT_PARAGRAPH_STYLE_SENTINEL: u64 = 0x4354_5053_5459_4c45;
+
+pub extern "C" fn ct_font_manager_register_graphics_font(
+    _font: *const c_void,
+    _err: *mut *mut c_void,
+) -> bool {
+    true
+}
+
+pub extern "C" fn ct_font_manager_unregister_graphics_font(
+    _font: *const c_void,
+    _err: *mut *mut c_void,
+) -> bool {
+    true
+}
+
+pub extern "C" fn ct_font_manager_register_fonts_for_url(
+    _url: *const c_void,
+    _scope: u32,
+    _err: *mut *mut c_void,
+) -> bool {
+    true
+}
+
+pub extern "C" fn ct_paragraph_style_create(
+    _settings: *const c_void,
+    _count: usize,
+) -> *mut c_void {
+    (&raw const CT_PARAGRAPH_STYLE_SENTINEL) as *mut c_void
+}

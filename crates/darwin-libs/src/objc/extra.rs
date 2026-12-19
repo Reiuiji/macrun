@@ -491,9 +491,13 @@ pub extern "C" fn class_get_name(cls: *const ObjcClass) -> *const c_char {
     }
 }
 
-/// Return a default instance size of 16 bytes for stubbed classes.
-pub extern "C" fn class_get_instance_size(_cls: *const c_void) -> usize {
-    16
+/// Return the instance size for a class, including dynamic ivars.
+pub extern "C" fn class_get_instance_size(cls: *const c_void) -> usize {
+    if cls.is_null() {
+        0
+    } else {
+        crate::objc::macho_instance_size(cls)
+    }
 }
 
 /// Look up a method implementation registered in `DYNAMIC_METHODS`, falling back to `objc_msgSend`.
@@ -1424,7 +1428,7 @@ mod tests {
         let ptr = 0x2000_0000usize as *mut c_void;
         assert_eq!(objc_begin_catch(ptr), ptr);
         objc_end_catch();
-        assert_eq!(class_get_instance_size(core::ptr::null()), 16);
+        assert_eq!(class_get_instance_size(core::ptr::null()), 0);
         assert!(class_get_property(core::ptr::null(), core::ptr::null()).is_null());
         assert_eq!(
             class_get_method_implementation(core::ptr::null(), core::ptr::null()),

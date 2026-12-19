@@ -231,6 +231,32 @@ pub extern "C" fn ct_font_get_bounding_rects_for_glyphs(
     }
 }
 
+pub(crate) fn ct_font_draw_glyphs_from_cg(
+    cg_font: *mut c_void,
+    size: f64,
+    glyphs: *const u16,
+    positions: *const CGPoint,
+    count: usize,
+    context: *mut c_void,
+) {
+    let eff_size = if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        12.0
+    };
+    let tmp_font = if let Some(gf) = unsafe { as_cg_font(cg_font) } {
+        alloc_font_for(&gf.family, eff_size, false, false, gf.face_idx)
+    } else if let Some(cf) = unsafe { as_ct_font(cg_font) } {
+        alloc_font_for(&cf.family, eff_size, cf.bold, cf.italic, cf.face_idx)
+    } else {
+        alloc_font_for("Helvetica", eff_size, false, false, None)
+    };
+    if !tmp_font.is_null() {
+        ct_font_draw_glyphs(tmp_font, glyphs, positions, count, context);
+        unsafe { drop(Box::from_raw(tmp_font as *mut CtFontObj)) };
+    }
+}
+
 pub extern "C" fn ct_font_draw_glyphs(
     font: *const c_void,
     glyphs: *const u16,

@@ -223,3 +223,80 @@ fn cg_path_stroke_fill_and_linear_gradient() {
 
     cg_context_release(ctx);
 }
+
+#[test]
+fn juce_cg_device_space_fill_rects_quad_curve_mask_and_gradient_retain() {
+    let mut buf = vec![0u8; 32 * 32 * 4];
+    let ctx = cg_bitmap_context_create(buf.as_mut_ptr() as *mut c_void, 32, 32, 8, 32 * 4, core::ptr::null(), 0x2002);
+    assert!(!ctx.is_null());
+
+    // Identity device-space conversion
+    let sz0 = cg_context_convert_size_to_device_space(ctx, CGSize { width: 1.0, height: 1.0 });
+    assert_eq!(sz0.width, 1.0);
+    assert_eq!(sz0.height, 1.0);
+
+    // Flipped + translated CTM
+    cg_context_save_gstate(ctx);
+    cg_context_translate_ctm(ctx, 4.0, 32.0);
+    cg_context_scale_ctm(ctx, 1.0, -1.0);
+    let sz1 = cg_context_convert_size_to_device_space(ctx, CGSize { width: 1.0, height: 1.0 });
+    assert!((sz1.width - 1.0).abs() < 1e-6);
+    assert!((sz1.height - (-1.0)).abs() < 1e-6);
+    let t = cg_context_get_user_space_to_device_space_transform(ctx);
+    assert!((t.tx - 4.0).abs() < 1e-6);
+    assert!((t.ty - 32.0).abs() < 1e-6);
+    assert!((t.d - (-1.0)).abs() < 1e-6);
+
+    // Clip bbox transforms back to user space
+    let bb = cg_context_get_clip_bounding_box(ctx);
+    assert!((bb.origin.x - (-4.0)).abs() < 1e-6);
+    assert!((bb.size.width - 32.0).abs() < 1e-6);
+    assert!((bb.size.height - 32.0).abs() < 1e-6);
+    cg_context_restore_gstate(ctx);
+
+    // CGContextFillRects
+    cg_context_set_rgb_fill_color(ctx, 1.0, 0.0, 0.0, 1.0);
+    let rects = [
+        CGRect { origin: CGPoint { x: 2.0, y: 2.0 }, size: CGSize { width: 4.0, height: 4.0 } },
+        CGRect { origin: CGPoint { x: 10.0, y: 10.0 }, size: CGSize { width: 4.0, height: 4.0 } },
+    ];
+    cg_context_fill_rects(ctx, rects.as_ptr(), rects.len());
+    // Pixel (3, 3) in CG coords -> mem y = 31 - 3 = 28, x = 3
+    let idx = (28 * 32 + 3) * 4;
+    assert_eq!(buf[idx + 2], 255); // R in BGRA
+    assert_eq!(buf[idx + 3], 255); // A
+
+    // Quad curve converts cleanly to cubic and fills
+    cg_context_begin_path(ctx);
+    cg_context_move_to_point(ctx, 16.0, 16.0);
+    cg_context_add_quad_curve_to_point(ctx, 20.0, 28.0, 28.0, 16.0);
+    cg_context_close_path(ctx);
+    cg_context_fill_path(ctx);
+
+    // CGGradientRetain keeps gradient alive across extra release
+    let comps: [f64; 8] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let grad = cg_gradient_create_with_color_components(core::ptr::null(), comps.as_ptr(), core::ptr::null(), 2);
+    assert_eq!(cg_gradient_retain(grad), grad);
+    cg_gradient_release(grad);
+    cg_gradient_release(grad);
+
+    // CGContextClipToMask modulates fill alpha
+    let mask_bytes = [0u8, 255u8];
+    let dp = cg_data_provider_create_with_data(core::ptr::null_mut(), mask_bytes.as_ptr(), mask_bytes.len(), core::ptr::null());
+    let mask_img = cg_image_create(2, 1, 8, 8, 2, core::ptr::null(), 0, dp, core::ptr::null(), false, 0);
+    cg_data_provider_release(dp);
+    cg_context_save_gstate(ctx);
+    let mut masked_buf = vec![0u8; 4 * 4 * 4];
+    let mctx = cg_bitmap_context_create(masked_buf.as_mut_ptr() as *mut c_void, 4, 4, 8, 16, core::ptr::null(), 0x2002);
+    cg_context_clip_to_mask(mctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 4.0, height: 4.0 } }, mask_img);
+    cg_context_set_rgb_fill_color(mctx, 0.0, 1.0, 0.0, 1.0);
+    cg_context_fill_rect(mctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 4.0, height: 4.0 } });
+    // Left half masked out, right half painted green
+    assert_eq!(masked_buf[3], 0);
+    assert_eq!(masked_buf[3 * 4 + 1], 255);
+    cg_context_release(mctx);
+    cg_image_release(mask_img);
+    cg_context_restore_gstate(ctx);
+
+    cg_context_release(ctx);
+}

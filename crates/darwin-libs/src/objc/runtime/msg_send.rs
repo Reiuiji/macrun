@@ -740,48 +740,64 @@ pub extern "C" fn objc_msg_send_stret(
                 if sname == "frame" {
                     sync_window_origin_from_x11(self_obj as usize);
                 }
-                let stored = {
-                    let map = WINDOW_FRAMES.lock();
-                    let self_frame = map.get(&(self_obj as usize)).copied();
-                    self_frame.or_else(|| {
-                        if sname == "bounds" || sname == "documentVisibleRect" {
-                            VIEW_TO_WINDOW
+                let frame_view_win = FRAME_VIEW_TO_WINDOW
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .copied();
+                let rect_val = if let Some(w) = frame_view_win {
+                    let wf = WINDOW_FRAMES
+                        .lock()
+                        .get(&w)
+                        .copied()
+                        .unwrap_or_else(|| window_frame_or_default(w));
+                    darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                        size: wf.size,
+                    }
+                } else {
+                    let stored = {
+                        let map = WINDOW_FRAMES.lock();
+                        let self_frame = map.get(&(self_obj as usize)).copied();
+                        self_frame.or_else(|| {
+                            if sname == "bounds" || sname == "documentVisibleRect" {
+                                VIEW_TO_WINDOW
+                                    .lock()
+                                    .get(&(self_obj as usize))
+                                    .copied()
+                                    .and_then(|w| map.get(&w).copied())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(r) = stored {
+                        if sname == "documentVisibleRect" {
+                            let (ox, oy) = SCROLL_ORIGINS
                                 .lock()
                                 .get(&(self_obj as usize))
                                 .copied()
-                                .and_then(|w| map.get(&w).copied())
+                                .unwrap_or((0.0, 0.0));
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: ox, y: oy },
+                                size: r.size,
+                            }
+                        } else if sname == "bounds" {
+                            darwin_gui::coregraphics::CGRect {
+                                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                                size: r.size,
+                            }
                         } else {
-                            None
-                        }
-                    })
-                };
-                let rect_val = if let Some(r) = stored {
-                    if sname == "documentVisibleRect" {
-                        let (ox, oy) = SCROLL_ORIGINS
-                            .lock()
-                            .get(&(self_obj as usize))
-                            .copied()
-                            .unwrap_or((0.0, 0.0));
-                        darwin_gui::coregraphics::CGRect {
-                            origin: darwin_gui::coregraphics::CGPoint { x: ox, y: oy },
-                            size: r.size,
-                        }
-                    } else if sname == "bounds" {
-                        darwin_gui::coregraphics::CGRect {
-                            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
-                            size: r.size,
+                            r
                         }
                     } else {
-                        r
-                    }
-                } else {
-                    let (w, h) = darwin_gui::x11_backend::screen_dimensions();
-                    darwin_gui::coregraphics::CGRect {
-                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
-                        size: darwin_gui::coregraphics::CGSize {
-                            width: w,
-                            height: h,
-                        },
+                        let (w, h) = darwin_gui::x11_backend::screen_dimensions();
+                        darwin_gui::coregraphics::CGRect {
+                            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                            size: darwin_gui::coregraphics::CGSize {
+                                width: w,
+                                height: h,
+                            },
+                        }
                     }
                 };
                 unsafe {

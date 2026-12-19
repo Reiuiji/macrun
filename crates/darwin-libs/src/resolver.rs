@@ -492,6 +492,31 @@ impl LibSystemResolver {
         reg!("_localeconv", darwin_localeconv);
         reg!("_mktime", mktime);
         reg!("_strftime", strftime);
+        reg!("_strftime_l", darwin_strftime_l);
+        reg!("_wcsftime", wcsftime);
+        reg!("_wcsftime_l", darwin_wcsftime_l);
+        reg!("_vswprintf", vswprintf);
+        reg!("_asprintf", asprintf);
+        reg!("_vasprintf", vasprintf);
+        reg!("_dprintf", dprintf);
+        reg!("_getline", getline);
+        reg!("_mbrtowc", mbrtowc);
+        reg!("_iswprint", iswprint);
+        reg!("_isascii", isascii);
+        reg!("_memmem", memmem);
+        reg!("_strcasestr", strcasestr);
+        reg!("_asctime_r", asctime_r);
+        reg!("_ctime_r", ctime_r);
+        reg!("_random", random);
+        reg!("_umask", umask);
+        reg!("_putenv", putenv);
+        reg!("_shmdt", shmdt);
+        reg!("_utimes", darwin_utimes);
+        reg!("_futimes", futimes);
+        reg!("_fchown", fchown);
+        reg!("_strerror_r", darwin_strerror_r);
+        reg!("_ilogb", ilogb);
+        reg!("_ilogbf", ilogbf);
         reg!("_strcspn", strcspn);
         reg!("_strspn", strspn);
         reg!("_strpbrk", strpbrk);
@@ -691,6 +716,7 @@ impl LibSystemResolver {
         reg!("_fstatfs$INODE64", darwin_fstatfs_inode64);
         reg!("_fstatfs", darwin_fstatfs_inode64);
         reg!("_getpwuid_r", darwin_getpwuid_r);
+        reg!("_getpwnam", darwin_getpwnam);
         reg!("_getpwnam_r", darwin_getpwnam_r);
         reg!("_getgrgid_r", darwin_getgrgid_r);
         reg!("_getrlimit", darwin_getrlimit);
@@ -837,7 +863,19 @@ impl LibSystemResolver {
         // Load libc++abi globally FIRST so libc++.so.1 resolves its dependency automatically.
         let host_libcxxabi = try_dlopen_bundled_or_system("libc++abi.so.1", true);
         let host_libcxx = try_dlopen_bundled_or_system("libc++.so.1", true);
+        libcxx_sync::init_host_libcxx_locale(host_libcxx);
         let host_libgcc_s = try_dlopen(c"libgcc_s.so.1");
+        let host_libc = try_dlopen(c"libc.so.6");
+        // Forward x87 long double routines directly to host libm/libc to preserve exact 80-bit ABI.
+        if let Some(addr) = try_dlsym(host_libm, "_floorl") {
+            s.insert("_floorl", addr);
+        }
+        if let Some(addr) = try_dlsym(host_libm, "_fmodl") {
+            s.insert("_fmodl", addr);
+        }
+        if let Some(addr) = try_dlsym(host_libc, "_strtold") {
+            s.insert("_strtold", addr);
+        }
 
         Self {
             symbols: s,

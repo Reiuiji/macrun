@@ -255,18 +255,25 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGContextFlush", cg_noop_void);
     reg!("_CGContextSynchronize", cg_noop_void);
     reg!("_CGContextFillRect", cg_context_fill_rect);
+    reg!("_CGContextFillRects", cg_context_fill_rects);
     reg!("_CGContextClearRect", cg_context_clear_rect);
     reg!("_CGContextDrawImage", cg_context_draw_image);
+    reg!("_CGContextDrawTiledImage", cg_context_draw_tiled_image);
     reg!("_CGBitmapContextCreateImage", cg_bitmap_context_create_image);
     reg!("_CGContextAddRect", cg_context_add_rect);
     reg!("_CGContextAddPath", cg_context_add_path);
     reg!("_CGContextBeginPath", cg_context_begin_path);
     reg!("_CGContextFillPath", cg_context_fill_path);
     reg!("_CGContextClip", cg_context_clip);
+    reg!("_CGContextEOClip", cg_context_clip);
+    reg!("_CGContextClipToMask", cg_context_clip_to_mask);
     reg!("_CGContextClipToRect", cg_context_clip_to_rect);
     reg!("_CGContextClipToRects", cg_context_clip_to_rects);
+    reg!("_CGContextBeginTransparencyLayer", cg_context_begin_transparency_layer);
     reg!("_CGContextBeginTransparencyLayerWithRect", cg_context_begin_transparency_layer_with_rect);
     reg!("_CGContextEndTransparencyLayer", cg_noop_void);
+    reg!("_CGContextConvertSizeToDeviceSpace", cg_context_convert_size_to_device_space);
+    reg!("_CGContextGetUserSpaceToDeviceSpaceTransform", cg_context_get_user_space_to_device_space_transform);
     reg!("_CGContextSetAlpha", cg_context_set_alpha);
     reg!("_CGContextSetAllowsFontSubpixelPositioning", cg_context_set_bool_opt);
     reg!("_CGContextSetAllowsFontSubpixelQuantization", cg_context_set_bool_opt);
@@ -276,7 +283,13 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGContextSetTextMatrix", cg_context_set_text_matrix);
     reg!("_CGContextSetTextPosition", cg_context_set_text_position);
     reg!("_CGContextSetTextDrawingMode", cg_noop_void);
-    reg!("_CGContextSetFontSize", cg_noop_void);
+    reg!("_CGContextSetFont", cg_context_set_font);
+    reg!("_CGContextSetFontSize", cg_context_set_font_size);
+    reg!("_CGContextShowGlyphsAtPositions", cg_context_show_glyphs_at_positions);
+    reg!("_CGContextSetAllowsFontSmoothing", cg_context_set_bool_opt);
+    reg!("_CGFontRelease", cg_noop_void);
+    reg!("_CGShieldingWindowLevel", cg_shielding_window_level);
+    reg!("_CGGradientRetain", cg_gradient_retain);
     reg!("_CGContextSetFillColorWithColor", cg_context_set_fill_color_with_color);
     reg!("_CGContextSetGrayFillColor", cg_context_set_gray_fill_color);
     reg!("_CGContextSetRGBFillColor", cg_context_set_rgb_fill_color);
@@ -357,6 +370,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGContextAddArc", cg_context_add_arc);
     reg!("_CGContextAddArcToPoint", cg_context_add_arc_to_point);
     reg!("_CGContextAddCurveToPoint", cg_context_add_curve_to_point);
+    reg!("_CGContextAddQuadCurveToPoint", cg_context_add_quad_curve_to_point);
     reg!("_CGContextAddLineToPoint", cg_context_add_line_to_point);
     reg!("_CGContextAddLines", cg_context_add_lines);
     reg!("_CGContextClosePath", cg_context_close_path);
@@ -692,6 +706,10 @@ pub extern "C" fn cg_rect_union(a: CGRect, b: CGRect) -> CGRect {
     }
 }
 
+pub extern "C" fn cg_shielding_window_level() -> i32 {
+    1000
+}
+
 pub extern "C" fn cg_context_get_clip_bounding_box(ctx: *const c_void) -> CGRect {
     let Some(c) = (unsafe { as_bitmap_ctx(ctx as *mut c_void) }) else {
         return CGRect {
@@ -699,21 +717,28 @@ pub extern "C" fn cg_context_get_clip_bounding_box(ctx: *const c_void) -> CGRect
             size: CGSize { width: 1024.0, height: 768.0 },
         };
     };
-    if let Some([x0, y0, x1, y1]) = c.clip_mem_rect {
+    let dev_rect = if let Some([x0, y0, x1, y1]) = c.clip_mem_rect {
         let w = x1.saturating_sub(x0) as f64;
         let h = y1.saturating_sub(y0) as f64;
         let y_cg = (c.height.saturating_sub(y1)) as f64;
-        return CGRect {
+        CGRect {
             origin: CGPoint { x: x0 as f64, y: y_cg },
             size: CGSize { width: w, height: h },
-        };
-    }
-    CGRect {
-        origin: CGPoint { x: 0.0, y: 0.0 },
-        size: CGSize {
-            width: if c.width > 0 { c.width as f64 } else { 1024.0 },
-            height: if c.height > 0 { c.height as f64 } else { 768.0 },
-        },
+        }
+    } else {
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: if c.width > 0 { c.width as f64 } else { 1024.0 },
+                height: if c.height > 0 { c.height as f64 } else { 768.0 },
+            },
+        }
+    };
+    let det = c.ctm.a * c.ctm.d - c.ctm.b * c.ctm.c;
+    if det.abs() > 1e-12 {
+        cg_rect_apply_affine_transform(dev_rect, cg_affine_invert(c.ctm))
+    } else {
+        dev_rect
     }
 }
 

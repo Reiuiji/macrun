@@ -139,8 +139,82 @@ pub const DARWIN_F_GETFD: i32 = 1;
 pub const DARWIN_F_SETFD: i32 = 2;
 pub const DARWIN_F_GETFL: i32 = 3;
 pub const DARWIN_F_SETFL: i32 = 4;
+pub const DARWIN_F_GETLK: i32 = 7;
+pub const DARWIN_F_SETLK: i32 = 8;
+pub const DARWIN_F_SETLKW: i32 = 9;
+pub const DARWIN_F_RDADVISE: i32 = 44;
+pub const DARWIN_F_RDAHEAD: i32 = 45;
+pub const DARWIN_F_NOCACHE: i32 = 48;
 pub const DARWIN_F_GETPATH: i32 = 50;
+pub const DARWIN_F_FULLFSYNC: i32 = 51;
+pub const DARWIN_F_GLOBAL_NOCACHE: i32 = 55;
 pub const DARWIN_F_DUPFD_CLOEXEC: i32 = 67;
+pub const DARWIN_F_OFD_SETLK: i32 = 90;
+pub const DARWIN_F_OFD_SETLKW: i32 = 91;
+pub const DARWIN_F_OFD_GETLK: i32 = 92;
+
+// Darwin / Linux flock lock types
+pub const DARWIN_F_RDLCK: i16 = 1;
+pub const DARWIN_F_UNLCK: i16 = 2;
+pub const DARWIN_F_WRLCK: i16 = 3;
+pub const LINUX_F_RDLCK: i16 = 0;
+pub const LINUX_F_WRLCK: i16 = 1;
+pub const LINUX_F_UNLCK: i16 = 2;
+
+pub fn darwin_to_linux_flock_type(t: i16) -> Option<i16> {
+    match t {
+        DARWIN_F_RDLCK => Some(LINUX_F_RDLCK),
+        DARWIN_F_UNLCK => Some(LINUX_F_UNLCK),
+        DARWIN_F_WRLCK => Some(LINUX_F_WRLCK),
+        _ => None,
+    }
+}
+
+pub fn linux_to_darwin_flock_type(t: i16) -> i16 {
+    match t {
+        LINUX_F_RDLCK => DARWIN_F_RDLCK,
+        LINUX_F_WRLCK => DARWIN_F_WRLCK,
+        LINUX_F_UNLCK => DARWIN_F_UNLCK,
+        other => other,
+    }
+}
+
+/// Darwin `struct flock` (24 bytes on x86_64/arm64).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DarwinFlock {
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
+    pub l_type: i16,
+    pub l_whence: i16,
+}
+
+/// Linux x86_64 `struct flock` (32 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinuxFlock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DarwinFlock>() == 24);
+    assert!(core::mem::size_of::<LinuxFlock>() == 32);
+    assert!(core::mem::offset_of!(DarwinFlock, l_start) == 0);
+    assert!(core::mem::offset_of!(DarwinFlock, l_len) == 8);
+    assert!(core::mem::offset_of!(DarwinFlock, l_pid) == 16);
+    assert!(core::mem::offset_of!(DarwinFlock, l_type) == 20);
+    assert!(core::mem::offset_of!(DarwinFlock, l_whence) == 22);
+    assert!(core::mem::offset_of!(LinuxFlock, l_type) == 0);
+    assert!(core::mem::offset_of!(LinuxFlock, l_whence) == 2);
+    assert!(core::mem::offset_of!(LinuxFlock, l_start) == 8);
+    assert!(core::mem::offset_of!(LinuxFlock, l_len) == 16);
+    assert!(core::mem::offset_of!(LinuxFlock, l_pid) == 24);
+};
 
 // Darwin signals -> Linux signals
 pub fn darwin_to_linux_signal(dsig: i32) -> i32 {

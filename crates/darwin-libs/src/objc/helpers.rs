@@ -942,6 +942,13 @@ pub(super) struct NsGraphicsContextObj {
 
 thread_local! {
     pub(super) static CURRENT_NS_GRAPHICS_CTX: Cell<usize> = const { Cell::new(0) };
+    pub(super) static CURRENT_DRAW_RECT: core::cell::UnsafeCell<darwin_gui::coregraphics::CGRect> =
+        const {
+            core::cell::UnsafeCell::new(darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+            })
+        };
 }
 
 pub fn current_cg_context() -> *mut c_void {

@@ -202,14 +202,14 @@ pub(super) fn app_should_terminate() -> bool {
     true
 }
 
-/// Blocking `-[NSApplication run]` used once `NSApplicationMain` owns the process.
+/// Blocking `-[NSApplication run]` loop until `-stop:` or `-terminate:`.
 pub(super) fn run_app_main_loop(app: *mut c_void) {
+    APP_STOPPED.store(false, Ordering::Release);
     if !APP_LAUNCHED.load(Ordering::Acquire) {
         // Dispatch through objc_msgSend so guest `-finishLaunching` overrides run (they call super).
         msg_send0(app, c"finishLaunching");
         app_finish_launching();
     }
-    APP_STOPPED.store(false, Ordering::Release);
     APP_IS_RUNNING.store(true, Ordering::Release);
     while !APP_STOPPED.load(Ordering::Acquire) {
         let xcnt = pump_x11_events();

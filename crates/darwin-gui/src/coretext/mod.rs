@@ -310,7 +310,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CTLineDraw", ct_line_draw);
     reg!("_CTLineGetTypographicBounds", ct_line_get_typographic_bounds);
     reg!("_CTLineGetBoundsWithOptions", ct_line_get_bounds_with_options);
-    reg!("_CTLineGetGlyphRuns", ct_frame_get_lines);
+    reg!("_CTLineGetGlyphRuns", ct_line_get_glyph_runs);
+    reg!("_CTLineGetStringRange", ct_line_get_string_range);
     reg!("_CTLineGetImageBounds", ct_line_get_image_bounds);
     reg!("_CTFramesetterCreateWithAttributedString", ct_framesetter_create_with_attr_str);
     reg!("_CTFramesetterCreateFrame", ct_framesetter_create_frame);
@@ -319,9 +320,20 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CTFrameGetLineOrigins", ct_frame_get_line_origins);
     reg!("_CTFrameDraw", ct_frame_draw);
     reg!("_CTRunDraw", ct_run_draw);
-    reg!("_CTRunGetAttributes", ct_return_null);
+    reg!("_CTRunGetAttributes", ct_run_get_attributes);
     reg!("_CTRunGetStringRange", ct_run_get_string_range);
     reg!("_CTRunGetTypographicBounds", ct_run_get_typographic_bounds);
+    reg!("_CTRunGetGlyphCount", ct_run_get_glyph_count);
+    reg!("_CTRunGetGlyphs", ct_run_get_glyphs);
+    reg!("_CTRunGetGlyphsPtr", ct_run_get_glyphs_ptr);
+    reg!("_CTRunGetPositions", ct_run_get_positions);
+    reg!("_CTRunGetPositionsPtr", ct_run_get_positions_ptr);
+    reg!("_CTRunGetAdvances", ct_run_get_advances);
+    reg!("_CTRunGetAdvancesPtr", ct_run_get_advances_ptr);
+    reg!("_CTFontManagerRegisterGraphicsFont", ct_font_manager_register_graphics_font);
+    reg!("_CTFontManagerUnregisterGraphicsFont", ct_font_manager_unregister_graphics_font);
+    reg!("_CTFontManagerRegisterFontsForURL", ct_font_manager_register_fonts_for_url);
+    reg!("_CTParagraphStyleCreate", ct_paragraph_style_create);
 }
 
 #[repr(C)]
@@ -336,29 +348,4 @@ pub extern "C" fn ct_line_get_image_bounds(
     _ctx: *const c_void,
 ) -> CGRect {
     ct_line_get_bounds_with_options(line, 0)
-}
-
-pub extern "C" fn ct_run_draw(_run: *const c_void, _ctx: *mut c_void, _range: CFRangeCt) {}
-
-pub extern "C" fn ct_run_get_string_range(_run: *const c_void) -> CFRangeCt {
-    CFRangeCt { location: 0, length: 0 }
-}
-
-pub extern "C" fn ct_run_get_typographic_bounds(
-    _run: *const c_void,
-    _range: CFRangeCt,
-    ascent: *mut f64,
-    descent: *mut f64,
-    leading: *mut f64,
-) -> f64 {
-    if !ascent.is_null() {
-        unsafe { *ascent = 11.0 };
-    }
-    if !descent.is_null() {
-        unsafe { *descent = 3.0 };
-    }
-    if !leading.is_null() {
-        unsafe { *leading = 0.0 };
-    }
-    0.0
 }

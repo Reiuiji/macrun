@@ -1977,3 +1977,103 @@ fn cfrunloop_observer_lifecycle_and_source_order() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn direct_nsapp_run_pumps_runloop_until_stop() {
+    if std::env::var("MACRUN_NSAPP_RUN_CHILD").as_deref() != Ok("1") {
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(exe)
+            .arg("--exact")
+            .arg("direct_nsapp_run_pumps_runloop_until_stop")
+            .env("MACRUN_NSAPP_RUN_CHILD", "1")
+            .status()
+            .expect("spawn child test");
+        assert!(status.success(), "child test failed: {status}");
+        return;
+    }
+    use core::ffi::c_char;
+    let resolver = LibSystemResolver::new();
+    let msg_send: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_objc_msgSend").unwrap()) };
+    let sel_reg: extern "C" fn(*const c_char) -> *const c_char =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_sel_registerName").unwrap()) };
+    let cls_get: extern "C" fn(*const c_char) -> *mut c_void =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_objc_getClass").unwrap()) };
+    let rl_main: extern "C" fn() -> *mut c_void =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_CFRunLoopGetMain").unwrap()) };
+    let src_create: extern "C" fn(*const c_void, isize, *const RegCfRunLoopSourceContext) -> *mut c_void =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_CFRunLoopSourceCreate").unwrap()) };
+    let add_src: extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_CFRunLoopAddSource").unwrap()) };
+    let remove_src: extern "C" fn(*mut c_void, *mut c_void, *const c_void) =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_CFRunLoopRemoveSource").unwrap()) };
+    let src_signal: extern "C" fn(*mut c_void) =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_CFRunLoopSourceSignal").unwrap()) };
+    let rl_wake: extern "C" fn(*mut c_void) =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_CFRunLoopWakeUp").unwrap()) };
+    let src_invalidate: extern "C" fn(*mut c_void) =
+        unsafe { core::mem::transmute(resolver.resolve(None, "_CFRunLoopSourceInvalidate").unwrap()) };
+    let default_mode_ptr: *const *const c_void =
+        resolver.resolve(None, "_kCFRunLoopDefaultMode").unwrap() as *const *const c_void;
+    let default_mode = unsafe { *default_mode_ptr };
+
+    struct StopCtx {
+        app: usize,
+        msg_send: usize,
+        sel_stop: usize,
+        fired: std::sync::atomic::AtomicBool,
+    }
+    extern "C" fn stop_cb(info: *mut c_void) {
+        let ctx = unsafe { &*(info as *const StopCtx) };
+        ctx.fired.store(true, Ordering::Release);
+        let send: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+            unsafe { core::mem::transmute(ctx.msg_send) };
+        send(ctx.app as *mut c_void, ctx.sel_stop as *const c_char, core::ptr::null_mut());
+    }
+
+    let nsapp_cls = cls_get(c"NSApplication".as_ptr());
+    let app = msg_send(nsapp_cls, sel_reg(c"sharedApplication".as_ptr()), core::ptr::null_mut());
+    assert!(!app.is_null());
+
+    let ctx = Box::into_raw(Box::new(StopCtx {
+        app: app as usize,
+        msg_send: msg_send as *const () as usize,
+        sel_stop: sel_reg(c"stop:".as_ptr()) as usize,
+        fired: std::sync::atomic::AtomicBool::new(false),
+    }));
+    let src_ctx = RegCfRunLoopSourceContext {
+        version: 0,
+        info: ctx as *mut c_void,
+        retain: core::ptr::null(),
+        release: core::ptr::null(),
+        copy_description: core::ptr::null(),
+        equal: core::ptr::null(),
+        hash: core::ptr::null(),
+        schedule: core::ptr::null(),
+        cancel: core::ptr::null(),
+        perform: Some(stop_cb),
+    };
+    let rl = rl_main();
+    let src = src_create(core::ptr::null(), 0, &raw const src_ctx);
+    add_src(rl, src, default_mode);
+
+    let rl_addr = rl as usize;
+    let src_addr = src as usize;
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(45));
+        src_signal(src_addr as *mut c_void);
+        rl_wake(rl_addr as *mut c_void);
+    });
+
+    let t0 = Instant::now();
+    msg_send(app, sel_reg(c"run".as_ptr()), core::ptr::null_mut());
+    let elapsed = t0.elapsed();
+    trigger.join().unwrap();
+
+    assert!(unsafe { &*ctx }.fired.load(Ordering::Acquire), "run() returned before source fired");
+    assert!(elapsed >= Duration::from_millis(30), "run() returned too early: {elapsed:?}");
+
+    remove_src(rl, src, default_mode);
+    src_invalidate(src);
+    unsafe { drop(Box::from_raw(ctx)) };
+}

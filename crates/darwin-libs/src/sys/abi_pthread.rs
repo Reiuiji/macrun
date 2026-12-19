@@ -583,6 +583,45 @@ pub(crate) extern "C" fn darwin_strerror(errnum: c_int) -> *mut c_char {
     unsafe { strerror(lerr) }
 }
 
+pub(crate) extern "C" fn darwin_strerror_r(
+    errnum: c_int,
+    buf: *mut c_char,
+    buflen: usize,
+) -> c_int {
+    if buf.is_null() || buflen == 0 {
+        return darwin_abi::errno::DARWIN_EINVAL;
+    }
+    let lerr = darwin_abi::darwin_to_linux_errno(errnum);
+    let rc = unsafe { __xpg_strerror_r(lerr, buf, buflen) };
+    if rc == 0 {
+        0
+    } else if rc < 0 {
+        linux_to_darwin_errno(unsafe { *__errno_location() })
+    } else {
+        linux_to_darwin_errno(rc)
+    }
+}
+
+pub(crate) extern "C" fn darwin_strftime_l(
+    s: *mut c_char,
+    max: usize,
+    fmt: *const c_char,
+    tm: *const c_void,
+    _loc: *const c_void,
+) -> usize {
+    unsafe { strftime(s, max, fmt, tm) }
+}
+
+pub(crate) extern "C" fn darwin_wcsftime_l(
+    s: *mut c_int,
+    max: usize,
+    fmt: *const c_int,
+    tm: *const c_void,
+    _loc: *const c_void,
+) -> usize {
+    unsafe { wcsftime(s, max, fmt, tm) }
+}
+
 pub(crate) extern "C" fn darwin_perror(s: *const c_char) {
     let derr = DARWIN_ERRNO.with(|e| e.get());
     unsafe {

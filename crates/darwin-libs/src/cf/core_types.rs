@@ -568,6 +568,16 @@ pub extern "C" fn cf_release(cf: *mut c_void) {
     let _ = darwin_gui::coregraphics::release_iosurface_if_valid(cf);
 }
 
+pub extern "C" fn cf_get_retain_count(cf: *const c_void) -> isize {
+    if cf.is_null() {
+        return 0;
+    }
+    if let Some(obj) = unsafe { as_cf_obj(cf) } {
+        return obj.refcount.load(Ordering::Relaxed) as isize;
+    }
+    1
+}
+
 pub extern "C" fn cf_get_type_id(cf: *const c_void) -> u64 {
     if let Some(obj) = unsafe { as_cf_obj(cf) } {
         return obj.kind as u64;

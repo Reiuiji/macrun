@@ -737,6 +737,14 @@ MIDIUMPFunctionBlock
 MIDIUMPMutableCIProfile
 MIDIUMPMutableEndpoint
 MIDIUMPMutableFunctionBlock
+MLComputePlan
+MLDictionaryFeatureProvider
+MLFeatureValue
+MLModel
+MLModelConfiguration
+MLMultiArray
+MLOptimizationHints
+MLPredictionOptions
 MTKMesh
 MTKMeshBuffer
 MTKMeshBufferAllocator

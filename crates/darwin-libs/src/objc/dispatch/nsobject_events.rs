@@ -420,13 +420,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "finishLaunching" => {
-            if APP_MAIN_MODE.load(Ordering::Acquire) && is_nsapp(self_obj) {
+            if is_nsapp(self_obj) {
                 app_finish_launching();
             }
             core::ptr::null_mut()
         }
         "terminate:" => {
-            if APP_MAIN_MODE.load(Ordering::Acquire) && is_nsapp(self_obj) && !app_should_terminate() {
+            if is_nsapp(self_obj) && !app_should_terminate() {
                 return core::ptr::null_mut();
             }
             APP_STOPPED.store(true, Ordering::Release);
@@ -442,13 +442,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 crate::cf::cf_run_loop_run();
                 return core::ptr::null_mut();
             }
-            if APP_MAIN_MODE.load(Ordering::Acquire) && is_nsapp(self_obj) {
-                // `NSApplicationMain` owns the main thread: block in the AppKit event loop until `stop:`.
+            if is_nsapp(self_obj) {
+                // Block in the standard AppKit event loop until `stop:` / `terminate:`.
                 run_app_main_loop(self_obj);
                 return core::ptr::null_mut();
             }
             APP_IS_RUNNING.store(true, Ordering::Relaxed);
-            // Pump one pass so Qt's QCocoaEventDispatcher::processEvents returns cleanly to main/exec loops
+            // Pump one pass for non-NSApplication receivers.
             let xcnt = pump_x11_events();
             let fired = cf::pump_main_runloop();
             flush_dirty_layers();

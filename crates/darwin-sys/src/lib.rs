@@ -14,10 +14,13 @@ use darwin_abi::errno::{
     DARWIN_EFAULT, DARWIN_EINVAL, DARWIN_ENOSYS, DARWIN_EROFS, linux_to_darwin_errno,
 };
 use darwin_abi::flags::{
-    DARWIN_F_DUPFD, DARWIN_F_DUPFD_CLOEXEC, DARWIN_F_GETFD, DARWIN_F_GETFL, DARWIN_F_GETPATH,
-    DARWIN_F_SETFD, DARWIN_F_SETFL, darwin_to_linux_at_fd, darwin_to_linux_ioctl,
-    darwin_to_linux_mmap_flags, darwin_to_linux_open_flags, darwin_to_linux_signal,
-    linux_to_darwin_open_flags,
+    DARWIN_F_DUPFD, DARWIN_F_DUPFD_CLOEXEC, DARWIN_F_FULLFSYNC, DARWIN_F_GETFD, DARWIN_F_GETFL,
+    DARWIN_F_GETLK, DARWIN_F_GETPATH, DARWIN_F_GLOBAL_NOCACHE, DARWIN_F_NOCACHE,
+    DARWIN_F_OFD_GETLK, DARWIN_F_OFD_SETLK, DARWIN_F_OFD_SETLKW, DARWIN_F_RDADVISE,
+    DARWIN_F_RDAHEAD, DARWIN_F_SETFD, DARWIN_F_SETFL, DARWIN_F_SETLK, DARWIN_F_SETLKW,
+    DarwinFlock, LinuxFlock, darwin_to_linux_at_fd, darwin_to_linux_flock_type,
+    darwin_to_linux_ioctl, darwin_to_linux_mmap_flags, darwin_to_linux_open_flags,
+    darwin_to_linux_signal, linux_to_darwin_flock_type, linux_to_darwin_open_flags,
 };
 use darwin_abi::stat::{DarwinStat64, LinuxStatX86_64};
 use darwin_abi::syscalls::{DarwinSyscall, bsd, mdep};
@@ -350,6 +353,62 @@ fn dispatch_bsd(num: u32, args: [u64; 6]) -> SyscallResult {
                     // Linux F_DUPFD_CLOEXEC == 1030
                     from_linux(unsafe { raw_syscall3(NR_FCNTL, fd, 1030, arg) })
                 }
+                DARWIN_F_GETLK
+                | DARWIN_F_SETLK
+                | DARWIN_F_SETLKW
+                | DARWIN_F_OFD_GETLK
+                | DARWIN_F_OFD_SETLK
+                | DARWIN_F_OFD_SETLKW => {
+                    if arg == 0 {
+                        return SyscallResult::BsdErr(DARWIN_EFAULT);
+                    }
+                    let dfl = unsafe { *(arg as *const DarwinFlock) };
+                    let Some(l_type) = darwin_to_linux_flock_type(dfl.l_type) else {
+                        return SyscallResult::BsdErr(DARWIN_EINVAL);
+                    };
+                    let is_ofd = matches!(
+                        cmd,
+                        DARWIN_F_OFD_GETLK | DARWIN_F_OFD_SETLK | DARWIN_F_OFD_SETLKW
+                    );
+                    let mut lfl = LinuxFlock {
+                        l_type,
+                        l_whence: dfl.l_whence,
+                        l_start: dfl.l_start,
+                        l_len: dfl.l_len,
+                        l_pid: if is_ofd { 0 } else { dfl.l_pid },
+                    };
+                    let lcmd: u64 = match cmd {
+                        DARWIN_F_GETLK => 5,
+                        DARWIN_F_SETLK => 6,
+                        DARWIN_F_SETLKW => 7,
+                        DARWIN_F_OFD_GETLK => 36,
+                        DARWIN_F_OFD_SETLK => 37,
+                        DARWIN_F_OFD_SETLKW => 38,
+                        _ => unreachable!(),
+                    };
+                    let ret = unsafe { raw_syscall3(NR_FCNTL, fd, lcmd, (&raw mut lfl) as u64) };
+                    match decode_linux_ret(ret) {
+                        Ok(v) => {
+                            if cmd == DARWIN_F_GETLK || cmd == DARWIN_F_OFD_GETLK {
+                                unsafe {
+                                    *(arg as *mut DarwinFlock) = DarwinFlock {
+                                        l_start: lfl.l_start,
+                                        l_len: lfl.l_len,
+                                        l_pid: lfl.l_pid,
+                                        l_type: linux_to_darwin_flock_type(lfl.l_type),
+                                        l_whence: lfl.l_whence,
+                                    };
+                                }
+                            }
+                            SyscallResult::BsdOk { rax: v, rdx: None }
+                        }
+                        Err(e) => SyscallResult::BsdErr(linux_to_darwin_errno(e)),
+                    }
+                }
+                DARWIN_F_NOCACHE | DARWIN_F_GLOBAL_NOCACHE | DARWIN_F_RDAHEAD | DARWIN_F_RDADVISE => {
+                    SyscallResult::BsdOk { rax: 0, rdx: None }
+                }
+                DARWIN_F_FULLFSYNC => from_linux(unsafe { raw_syscall1(NR_FSYNC, fd) }),
                 DARWIN_F_GETPATH => {
                     // Read /proc/self/fd/<fd> into arg (MAXPATHLEN = 1024)
                     let dst = arg as *mut u8;
@@ -625,4 +684,66 @@ fn format_trace(buf: &mut [u8; 160], call: DarwinSyscall, _args: [u64; 6], res: 
         }
     }
     pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use darwin_abi::flags::{DARWIN_F_UNLCK, DARWIN_F_WRLCK};
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn fcntl_flock_and_advisory_cmds() {
+        let path = std::env::temp_dir().join(format!("macrun_flock_test_{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open temp lock file");
+        let fd = file.as_raw_fd() as u64;
+
+        let mut fl = DarwinFlock {
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+            l_type: DARWIN_F_WRLCK,
+            l_whence: 0, // SEEK_SET
+        };
+        let r = dispatch_bsd(
+            bsd::SYS_FCNTL,
+            [fd, DARWIN_F_SETLK as u64, (&raw mut fl) as u64, 0, 0, 0],
+        );
+        assert!(matches!(r, SyscallResult::BsdOk { rax: 0, .. }), "F_SETLK write failed: {r:?}");
+
+        let mut q = DarwinFlock {
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+            l_type: DARWIN_F_WRLCK,
+            l_whence: 0,
+        };
+        let r = dispatch_bsd(
+            bsd::SYS_FCNTL,
+            [fd, DARWIN_F_GETLK as u64, (&raw mut q) as u64, 0, 0, 0],
+        );
+        assert!(matches!(r, SyscallResult::BsdOk { rax: 0, .. }), "F_GETLK failed: {r:?}");
+        assert_eq!(q.l_type, DARWIN_F_UNLCK);
+
+        fl.l_type = DARWIN_F_UNLCK;
+        let r = dispatch_bsd(
+            bsd::SYS_FCNTL,
+            [fd, DARWIN_F_SETLK as u64, (&raw mut fl) as u64, 0, 0, 0],
+        );
+        assert!(matches!(r, SyscallResult::BsdOk { rax: 0, .. }), "F_SETLK unlock failed: {r:?}");
+
+        let r_nocache = dispatch_bsd(bsd::SYS_FCNTL, [fd, DARWIN_F_NOCACHE as u64, 1, 0, 0, 0]);
+        assert!(matches!(r_nocache, SyscallResult::BsdOk { rax: 0, .. }));
+        let r_fsync = dispatch_bsd(bsd::SYS_FCNTL, [fd, DARWIN_F_FULLFSYNC as u64, 0, 0, 0, 0]);
+        assert!(matches!(r_fsync, SyscallResult::BsdOk { rax: 0, .. }));
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
 }

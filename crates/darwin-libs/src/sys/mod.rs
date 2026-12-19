@@ -367,6 +367,27 @@ unsafe extern "C" {
     pub(crate) fn localtime_r(timep: *const i64, result: *mut c_void) -> *mut c_void;
     pub(crate) fn mktime(tm: *mut c_void) -> i64;
     pub(crate) fn strftime(s: *mut c_char, max: usize, fmt: *const c_char, tm: *const c_void) -> usize;
+    pub(crate) fn wcsftime(s: *mut c_int, max: usize, fmt: *const c_int, tm: *const c_void) -> usize;
+    pub(crate) fn vswprintf(s: *mut c_int, n: usize, fmt: *const c_int, ap: *mut c_void) -> c_int;
+    pub(crate) fn asprintf(strp: *mut *mut c_char, fmt: *const c_char, ...) -> c_int;
+    pub(crate) fn vasprintf(strp: *mut *mut c_char, fmt: *const c_char, ap: *mut c_void) -> c_int;
+    pub(crate) fn dprintf(fd: c_int, fmt: *const c_char, ...) -> c_int;
+    pub(crate) fn mbrtowc(pwc: *mut c_int, s: *const c_char, n: usize, ps: *mut c_void) -> usize;
+    pub(crate) fn iswprint(wc: c_uint) -> c_int;
+    pub(crate) fn isascii(c: c_int) -> c_int;
+    pub(crate) fn memmem(haystack: *const c_void, hlen: usize, needle: *const c_void, nlen: usize) -> *mut c_void;
+    pub(crate) fn strcasestr(haystack: *const c_char, needle: *const c_char) -> *mut c_char;
+    pub(crate) fn asctime_r(tm: *const c_void, buf: *mut c_char) -> *mut c_char;
+    pub(crate) fn ctime_r(timep: *const i64, buf: *mut c_char) -> *mut c_char;
+    pub(crate) fn random() -> c_long;
+    pub(crate) fn umask(mask: c_uint) -> c_uint;
+    pub(crate) fn putenv(string: *mut c_char) -> c_int;
+    pub(crate) fn shmdt(shmaddr: *const c_void) -> c_int;
+    pub(crate) fn utimes(filename: *const c_char, times: *const c_void) -> c_int;
+    pub(crate) fn futimes(fd: c_int, tv: *const c_void) -> c_int;
+    pub(crate) fn fchown(fd: c_int, owner: c_uint, group: c_uint) -> c_int;
+    pub(crate) fn __xpg_strerror_r(errnum: c_int, buf: *mut c_char, buflen: usize) -> c_int;
+    pub(crate) fn syscall(num: c_long, ...) -> c_long;
     pub(crate) fn strcspn(s: *const c_char, reject: *const c_char) -> usize;
     pub(crate) fn strspn(s: *const c_char, accept: *const c_char) -> usize;
     pub(crate) fn strpbrk(s: *const c_char, accept: *const c_char) -> *mut c_char;
@@ -466,6 +487,8 @@ unsafe extern "C" {
     pub(crate) fn fmod(x: f64, y: f64) -> f64;
     pub(crate) fn sinf(x: f32) -> f32;
     pub(crate) fn cosf(x: f32) -> f32;
+    pub(crate) fn ilogb(x: f64) -> c_int;
+    pub(crate) fn ilogbf(x: f32) -> c_int;
 
     // Filesystem / user / limits helpers for Darwin ABI translation
     pub(crate) fn statvfs(path: *const c_char, buf: *mut LinuxStatvfs) -> c_int;

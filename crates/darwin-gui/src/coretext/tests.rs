@@ -162,3 +162,67 @@ fn ct_line_metrics_and_draw_with_attr_bridge() {
     }
     cg_context_release(ctx);
 }
+
+#[test]
+fn ct_run_glyph_positions_advances_and_cg_show_glyphs() {
+    let font = ct_font_create_with_name(core::ptr::null(), 14.0, core::ptr::null());
+    let chars: [u16; 3] = [b'A' as u16, b'B' as u16, b'C' as u16];
+    let mut glyphs = [0u16; 3];
+    let _ = ct_font_get_glyphs_for_chars(font, chars.as_ptr(), glyphs.as_mut_ptr(), 3);
+    let mut advs = [CGSize::default(); 3];
+    let _ = ct_font_get_advances_for_glyphs(font, 0, glyphs.as_ptr(), advs.as_mut_ptr(), 3);
+    let positions = [
+        CGPoint { x: 0.0, y: 0.0 },
+        CGPoint { x: advs[0].width, y: 0.0 },
+        CGPoint { x: advs[0].width + advs[1].width, y: 0.0 },
+    ];
+
+    // Build a CtLineObj directly to verify CTRun* & CTLineGetStringRange
+    let line = Box::into_raw(Box::new(CtLineObj {
+        magic: CT_LINE_MAGIC,
+        text: "ABC".to_string(),
+        glyphs: glyphs.to_vec(),
+        positions: positions.to_vec(),
+        advances: advs.to_vec(),
+        font,
+        fg_rgba: None,
+        width: advs.iter().map(|a| a.width).sum(),
+        ascent: 11.0,
+        descent: 3.0,
+        leading: 0.0,
+    })) as *mut c_void;
+
+    let sr = ct_line_get_string_range(line);
+    assert_eq!(sr.location, 0);
+    assert_eq!(sr.length, 3);
+    assert_eq!(ct_run_get_glyph_count(line), 3);
+    assert!(!ct_run_get_glyphs_ptr(line).is_null());
+    assert!(!ct_run_get_positions_ptr(line).is_null());
+    assert!(!ct_run_get_advances_ptr(line).is_null());
+
+    let mut out_g = [0u16; 3];
+    ct_run_get_glyphs(line, CFRangeCt { location: 0, length: 0 }, out_g.as_mut_ptr());
+    assert_eq!(out_g, glyphs);
+    let mut out_p = [CGPoint::default(); 2];
+    ct_run_get_positions(line, CFRangeCt { location: 1, length: 2 }, out_p.as_mut_ptr());
+    assert!((out_p[0].x - positions[1].x).abs() < 1e-6);
+    let mut out_a = [CGSize::default(); 3];
+    ct_run_get_advances(line, CFRangeCt { location: 0, length: 3 }, out_a.as_mut_ptr());
+    assert!((out_a[2].width - advs[2].width).abs() < 1e-6);
+
+    // CGContextSetFont + CGContextSetFontSize + CGContextShowGlyphsAtPositions
+    let cg_font = ct_font_copy_graphics_font(font, core::ptr::null());
+    assert!(!cg_font.is_null());
+    let ctx = cg_bitmap_context_create(core::ptr::null_mut(), 64, 32, 8, 0, core::ptr::null(), 0);
+    crate::coregraphics::cg_context_set_font(ctx, cg_font);
+    crate::coregraphics::cg_context_set_font_size(ctx, 14.0);
+    cg_context_set_rgb_fill_color(ctx, 1.0, 1.0, 1.0, 1.0);
+    cg_context_set_text_position(ctx, 4.0, 10.0);
+    crate::coregraphics::cg_context_show_glyphs_at_positions(ctx, glyphs.as_ptr(), positions.as_ptr(), 3);
+    let data = cg_bitmap_context_get_data(ctx) as *const u8;
+    let slice = unsafe { core::slice::from_raw_parts(data, 64 * 32 * 4) };
+    if ft_api().is_some() {
+        assert!(slice.iter().filter(|&&b| b != 0).count() > 5);
+    }
+    cg_context_release(ctx);
+}

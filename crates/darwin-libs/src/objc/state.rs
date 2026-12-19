@@ -253,6 +253,8 @@ pub(super) fn dispatch_kvo_notify(target: *mut c_void, key_path: &str, observers
 
 
 pub(super) static WINDOW_VIEWS: crate::StateMap<usize, usize> = crate::StateMap::new();
+pub(super) static WINDOW_FRAME_VIEWS: crate::StateMap<usize, usize> = crate::StateMap::new();
+pub(super) static FRAME_VIEW_TO_WINDOW: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static VIEW_TO_WINDOW: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static VIEW_TO_SUPER: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static VIEW_SUBVIEWS: crate::StateMap<usize, Vec<usize>> = crate::StateMap::new();
@@ -801,6 +803,12 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     WINDOW_DELEGATES.lock().remove(&ptr);
     WINDOW_FIRST_RESPONDER.lock().remove(&ptr);
     WINDOW_VIEWS.lock().remove(&ptr);
+    if let Some(fv) = WINDOW_FRAME_VIEWS.lock().remove(&ptr) {
+        FRAME_VIEW_TO_WINDOW.lock().remove(&fv);
+        VIEW_TO_WINDOW.lock().remove(&fv);
+        WINDOW_FRAMES.lock().remove(&fv);
+    }
+    FRAME_VIEW_TO_WINDOW.lock().remove(&ptr);
     NIB_WINDOW_CONTROLS.lock().remove(&ptr);
     NIB_WINDOWS_DIRTY.lock().remove(&ptr);
 
@@ -821,6 +829,7 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     CELL_TEXT_FIELDS.lock().remove(&ptr);
     CELL_SMALL_LABELS.lock().remove(&ptr);
     CELL_IMAGE_VIEWS.lock().remove(&ptr);
+    crate::objc::runtime_ext::cleanup_dynamic_obj_ivars(ptr);
 
     TABLE_DATASOURCES.lock().remove(&ptr);
     TABLE_ROW_COUNT.lock().remove(&ptr);

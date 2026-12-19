@@ -33,6 +33,81 @@ pub extern "C" fn cg_context_add_curve_to_point(
     }
 }
 
+pub extern "C" fn cg_context_add_quad_curve_to_point(
+    ctx: *mut c_void,
+    cpx: f64,
+    cpy: f64,
+    x: f64,
+    y: f64,
+) {
+    let p0 = unsafe { as_bitmap_ctx(ctx) }
+        .and_then(|c| c.path_cur_pt)
+        .unwrap_or(CGPoint { x: cpx, y: cpy });
+    let cp1x = p0.x + (2.0 / 3.0) * (cpx - p0.x);
+    let cp1y = p0.y + (2.0 / 3.0) * (cpy - p0.y);
+    let cp2x = x + (2.0 / 3.0) * (cpx - x);
+    let cp2y = y + (2.0 / 3.0) * (cpy - y);
+    cg_context_add_curve_to_point(ctx, cp1x, cp1y, cp2x, cp2y, x, y);
+}
+
+pub extern "C" fn cg_context_fill_rects(ctx: *mut c_void, rects: *const CGRect, count: usize) {
+    if rects.is_null() || count == 0 {
+        return;
+    }
+    let n = count.min(65536);
+    for i in 0..n {
+        cg_context_fill_rect(ctx, unsafe { *rects.add(i) });
+    }
+}
+
+pub extern "C" fn cg_context_draw_tiled_image(ctx: *mut c_void, rect: CGRect, image: *const c_void) {
+    if rect.size.width <= 0.5 || rect.size.height <= 0.5 || image.is_null() {
+        return;
+    }
+    let clip = cg_context_get_clip_bounding_box(ctx);
+    let tw = rect.size.width;
+    let th = rect.size.height;
+    let start_x = rect.origin.x + ((clip.origin.x - rect.origin.x) / tw).floor() * tw;
+    let start_y = rect.origin.y + ((clip.origin.y - rect.origin.y) / th).floor() * th;
+    let end_x = clip.origin.x + clip.size.width;
+    let end_y = clip.origin.y + clip.size.height;
+    let mut drawn = 0usize;
+    let mut y = start_y;
+    while y < end_y && drawn < 256 {
+        let mut x = start_x;
+        while x < end_x && drawn < 256 {
+            cg_context_draw_image(
+                ctx,
+                CGRect {
+                    origin: CGPoint { x, y },
+                    size: CGSize { width: tw, height: th },
+                },
+                image,
+            );
+            drawn += 1;
+            x += tw;
+        }
+        y += th;
+    }
+}
+
+pub extern "C" fn cg_context_show_glyphs_at_positions(
+    ctx: *mut c_void,
+    glyphs: *const u16,
+    positions: *const CGPoint,
+    count: usize,
+) {
+    if glyphs.is_null() || positions.is_null() || count == 0 {
+        return;
+    }
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    let cg_font = c.cg_font;
+    let font_size = c.font_size;
+    crate::coretext::ct_font_draw_glyphs_from_cg(cg_font, font_size, glyphs, positions, count, ctx);
+}
+
 pub extern "C" fn cg_context_add_arc(
     ctx: *mut c_void,
     x: f64,
@@ -1235,10 +1310,17 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
                     continue;
                 }
             }
+            let mut mask_scale = 1.0f64;
             if let Some(ref mask) = c.clip_mask {
                 let idx = y * c.width + x;
-                if idx < mask.len() && mask[idx] == 0 {
-                    continue;
+                if idx < mask.len() {
+                    let m = mask[idx];
+                    if m == 0 {
+                        continue;
+                    }
+                    if m < 255 {
+                        mask_scale = m as f64 / 255.0;
+                    }
                 }
             }
             let (u, v) = if let Some(inv_t) = inv {
@@ -1268,11 +1350,12 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
             let sx = u * src_w_f - 0.5;
             let sy = v * src_h_f - 0.5;
             let mut src_rgba = sample_cg_image_bilinear(img, sx, sy);
-            if g_alpha < 0.9999 {
-                src_rgba[0] *= g_alpha;
-                src_rgba[1] *= g_alpha;
-                src_rgba[2] *= g_alpha;
-                src_rgba[3] *= g_alpha;
+            let eff_alpha = g_alpha * mask_scale;
+            if eff_alpha < 0.9999 {
+                src_rgba[0] *= eff_alpha;
+                src_rgba[1] *= eff_alpha;
+                src_rgba[2] *= eff_alpha;
+                src_rgba[3] *= eff_alpha;
             }
 
             let dst_off = row_off + x * c.bytes_per_pixel;

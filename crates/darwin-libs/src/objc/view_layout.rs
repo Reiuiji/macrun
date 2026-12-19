@@ -140,6 +140,29 @@ pub(super) fn view_has_superview(view: usize) -> bool {
         .is_some_and(|s| s != 0)
 }
 
+/// Returns the synthetic `NSThemeFrame`-equivalent root frame view for a window's `contentView`.
+/// Kept outside `VIEW_TO_SUPER`/`VIEW_SUBVIEWS` so internal layout/paint walks remain rooted at `contentView`.
+pub(super) fn window_frame_view_for_content_view(view: usize) -> Option<usize> {
+    if view == 0 {
+        return None;
+    }
+    let win = VIEW_TO_WINDOW.lock().get(&view).copied()?;
+    if WINDOW_VIEWS.lock().get(&win).copied() != Some(view) {
+        return None;
+    }
+    if let Some(fv) = WINDOW_FRAME_VIEWS.lock().get(&win).copied() {
+        return Some(fv);
+    }
+    let fv = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void) as usize;
+    if fv == 0 {
+        return None;
+    }
+    WINDOW_FRAME_VIEWS.lock().insert(win, fv);
+    FRAME_VIEW_TO_WINDOW.lock().insert(fv, win);
+    VIEW_TO_WINDOW.lock().insert(fv, win);
+    Some(fv)
+}
+
 pub(super) fn view_content_top_down_rect(view: usize) -> Option<(usize, f64, f64, f64, f64)> {
     let owning_win = view_owning_window(view)?;
     let content_view = view_for_window(owning_win);

@@ -189,6 +189,55 @@ pub(in crate::objc) fn collect_live_controls_for_window(nswin: usize, win_w: f64
                     target: meta.target,
                 });
             }
+        } else {
+            let has_custom_draw =
+                resolve_macho_imp(view as *mut c_void, sel_register_name(c"drawRect:".as_ptr()))
+                    != 0;
+            let has_display_layer = resolve_macho_imp(
+                view as *mut c_void,
+                sel_register_name(c"displayLayer:".as_ptr()),
+            ) != 0;
+            if has_custom_draw && !has_display_layer {
+                let has_gl = VIEW_GL_CONTEXTS
+                    .lock()
+                    .get(&view)
+                    .is_some_and(|v| !v.is_empty());
+                let is_metal = VIEW_LAYERS
+                    .lock()
+                    .get(&view)
+                    .copied()
+                    .is_some_and(|l| METAL_LAYERS.lock().contains_key(&l));
+                if !has_gl && !is_metal {
+                    let cls_ptr = object_get_class_name(view as *const *const ObjcClass);
+                    let class_name = if !cls_ptr.is_null() {
+                        unsafe { CStr::from_ptr(cls_ptr) }
+                            .to_str()
+                            .unwrap_or("NSView")
+                            .to_string()
+                    } else {
+                        "NSView".to_string()
+                    };
+                    out.push(NibControlEntry {
+                        view,
+                        kind: crate::nib::NibViewKind::Container,
+                        class_name,
+                        title: String::new(),
+                        image_name: String::new(),
+                        bordered: false,
+                        is_default: false,
+                        segments: Vec::new(),
+                        columns: Vec::new(),
+                        x: ax,
+                        y: ay,
+                        w: aw,
+                        h: ah,
+                        font_size: 13.0,
+                        alignment: 0,
+                        action: 0,
+                        target: 0,
+                    });
+                }
+            }
         }
 
         if let Some(children) = subviews_map.get(&view) {

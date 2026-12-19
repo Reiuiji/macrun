@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 
 /// Apple `DSPSplitComplex` split real/imaginary float buffer pair.
 #[repr(C)]
@@ -835,6 +835,295 @@ pub extern "C" fn vimage_vertical_reflect_argb8888(
 // `_cblas_dgemm` and `_dgesv_` are canonically implemented & registered by `host_bridges`.
 pub use crate::host_bridges::{darwin_cblas_dgemm as cblas_dgemm, darwin_dgesv as lapack_dgesv};
 
+/// Vector absolute value: `c[k*ic] = |a[k*ia]|`.
+pub extern "C" fn vdsp_vabs(a: *const f32, ia: isize, c: *mut f32, ic: isize, n: usize) {
+    if n == 0 || a.is_null() || c.is_null() {
+        return;
+    }
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe { *c.offset(ki * ic) = (*a.offset(ki * ia)).abs() };
+    }
+}
+
+/// Double-precision vector clear: `c[k*ic] = 0.0`.
+pub extern "C" fn vdsp_vclr_d(c: *mut f64, ic: isize, n: usize) {
+    if n == 0 || c.is_null() {
+        return;
+    }
+    for k in 0..n {
+        unsafe { *c.offset(k as isize * ic) = 0.0 };
+    }
+}
+
+/// Vector divide (Apple argument order): `c[k*ic] = a[k*ia] / b[k*ib]`.
+pub extern "C" fn vdsp_vdiv(
+    b: *const f32,
+    ib: isize,
+    a: *const f32,
+    ia: isize,
+    c: *mut f32,
+    ic: isize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() || b.is_null() || c.is_null() {
+        return;
+    }
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe { *c.offset(ki * ic) = *a.offset(ki * ia) / *b.offset(ki * ib) };
+    }
+}
+
+/// Vector multiply and add: `d[k*id] = a[k*ia] * b[k*ib] + c[k*ic]`.
+pub extern "C" fn vdsp_vma(
+    a: *const f32,
+    ia: isize,
+    b: *const f32,
+    ib: isize,
+    c: *const f32,
+    ic: isize,
+    d: *mut f32,
+    id: isize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() || b.is_null() || c.is_null() || d.is_null() {
+        return;
+    }
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe {
+            *d.offset(ki * id) = *a.offset(ki * ia) * *b.offset(ki * ib) + *c.offset(ki * ic);
+        }
+    }
+}
+
+/// Vector elementwise maximum: `c[k*ic] = max(a[k*ia], b[k*ib])`.
+pub extern "C" fn vdsp_vmax(
+    a: *const f32,
+    ia: isize,
+    b: *const f32,
+    ib: isize,
+    c: *mut f32,
+    ic: isize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() || b.is_null() || c.is_null() {
+        return;
+    }
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe { *c.offset(ki * ic) = (*a.offset(ki * ia)).max(*b.offset(ki * ib)) };
+    }
+}
+
+/// Vector mean: `*c = sum_k a[k*ia] / n`.
+pub extern "C" fn vdsp_meanv(a: *const f32, ia: isize, c: *mut f32, n: usize) {
+    if c.is_null() {
+        return;
+    }
+    if n == 0 || a.is_null() {
+        unsafe { *c = 0.0 };
+        return;
+    }
+    let mut sum = 0.0f64;
+    for k in 0..n {
+        sum += unsafe { *a.offset(k as isize * ia) } as f64;
+    }
+    unsafe { *c = (sum / (n as f64)) as f32 };
+}
+
+/// Vector maximum value and index (index returned in strided element units `best_k * ia`).
+pub extern "C" fn vdsp_maxvi(
+    a: *const f32,
+    ia: isize,
+    c: *mut f32,
+    i_out: *mut usize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() {
+        return;
+    }
+    let mut best = unsafe { *a };
+    let mut best_k = 0usize;
+    for k in 1..n {
+        let v = unsafe { *a.offset(k as isize * ia) };
+        if v > best {
+            best = v;
+            best_k = k;
+        }
+    }
+    if !c.is_null() {
+        unsafe { *c = best };
+    }
+    if !i_out.is_null() {
+        unsafe { *i_out = (best_k as isize * ia) as usize };
+    }
+}
+
+/// Vector minimum value and index (index returned in strided element units `best_k * ia`).
+pub extern "C" fn vdsp_minvi(
+    a: *const f32,
+    ia: isize,
+    c: *mut f32,
+    i_out: *mut usize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() {
+        return;
+    }
+    let mut best = unsafe { *a };
+    let mut best_k = 0usize;
+    for k in 1..n {
+        let v = unsafe { *a.offset(k as isize * ia) };
+        if v < best {
+            best = v;
+            best_k = k;
+        }
+    }
+    if !c.is_null() {
+        unsafe { *c = best };
+    }
+    if !i_out.is_null() {
+        unsafe { *i_out = (best_k as isize * ia) as usize };
+    }
+}
+
+/// Complex vector magnitude: `c[k*ic] = hypot(a.realp[k*ia], a.imagp[k*ia])`.
+pub extern "C" fn vdsp_zvabs(
+    a: *const DSPSplitComplex,
+    ia: isize,
+    c: *mut f32,
+    ic: isize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() || c.is_null() {
+        return;
+    }
+    let a_ref = unsafe { &*a };
+    if a_ref.realp.is_null() || a_ref.imagp.is_null() {
+        return;
+    }
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe {
+            let re = *a_ref.realp.offset(ki * ia);
+            let im = *a_ref.imagp.offset(ki * ia);
+            *c.offset(ki * ic) = re.hypot(im);
+        }
+    }
+}
+
+/// Complex vector phase: `c[k*ic] = atan2(a.imagp[k*ia], a.realp[k*ia])`.
+pub extern "C" fn vdsp_zvphas(
+    a: *const DSPSplitComplex,
+    ia: isize,
+    c: *mut f32,
+    ic: isize,
+    n: usize,
+) {
+    if n == 0 || a.is_null() || c.is_null() {
+        return;
+    }
+    let a_ref = unsafe { &*a };
+    if a_ref.realp.is_null() || a_ref.imagp.is_null() {
+        return;
+    }
+    for k in 0..n {
+        let ki = k as isize;
+        unsafe {
+            let re = *a_ref.realp.offset(ki * ia);
+            let im = *a_ref.imagp.offset(ki * ia);
+            *c.offset(ki * ic) = im.atan2(re);
+        }
+    }
+}
+
+/// Out-of-place 1D complex FFT matching Apple `vDSP_fft_zop` (unscaled; roundtrip scales by `N`).
+pub extern "C" fn vdsp_fft_zop(
+    _setup: *const c_void,
+    a: *const DSPSplitComplex,
+    ia: isize,
+    c: *const DSPSplitComplex,
+    ic: isize,
+    log2n: usize,
+    direction: i32,
+) {
+    if a.is_null() || c.is_null() {
+        return;
+    }
+    let Some(n) = 1usize.checked_shl(log2n as u32) else {
+        return;
+    };
+    let (a_ref, c_ref) = unsafe { (&*a, &*c) };
+    if a_ref.realp.is_null()
+        || a_ref.imagp.is_null()
+        || c_ref.realp.is_null()
+        || c_ref.imagp.is_null()
+    {
+        return;
+    }
+    let inverse = match direction {
+        FFT_FORWARD => false,
+        FFT_INVERSE => true,
+        _ => return,
+    };
+    let mut buf = vec![(0.0f64, 0.0f64); n];
+    for k in 0..n {
+        let ki = k as isize * ia;
+        unsafe {
+            buf[k] = (*a_ref.realp.offset(ki) as f64, *a_ref.imagp.offset(ki) as f64);
+        }
+    }
+    if n > 1 {
+        fft_complex(&mut buf, inverse);
+    }
+    for k in 0..n {
+        let ki = k as isize * ic;
+        unsafe {
+            *c_ref.realp.offset(ki) = buf[k].0 as f32;
+            *c_ref.imagp.offset(ki) = buf[k].1 as f32;
+        }
+    }
+}
+
+/// vForce elementwise square root: `z[k] = sqrt(x[k])`.
+pub extern "C" fn vforce_sqrtf(z: *mut f32, x: *const f32, n: *const c_int) {
+    if z.is_null() || x.is_null() || n.is_null() {
+        return;
+    }
+    let count = unsafe { *n };
+    if count <= 0 {
+        return;
+    }
+    for k in 0..(count as usize) {
+        unsafe { *z.add(k) = (*x.add(k)).sqrt() };
+    }
+}
+
+/// vForce simultaneous sine/cosine: `(z_sin[k], z_cos[k]) = sin_cos(x[k])`.
+pub extern "C" fn vforce_sincosf(
+    z_sin: *mut f32,
+    z_cos: *mut f32,
+    x: *const f32,
+    n: *const c_int,
+) {
+    if z_sin.is_null() || z_cos.is_null() || x.is_null() || n.is_null() {
+        return;
+    }
+    let count = unsafe { *n };
+    if count <= 0 {
+        return;
+    }
+    for k in 0..(count as usize) {
+        let (s, c) = unsafe { (*x.add(k)).sin_cos() };
+        unsafe {
+            *z_sin.add(k) = s;
+            *z_cos.add(k) = c;
+        }
+    }
+}
+
 /// Register all Accelerate/vDSP symbols into the dyld symbol table.
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
@@ -883,6 +1172,19 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_vDSP_vmaxmg", vdsp_vmaxmg);
     reg!("_vDSP_vmmsb", vdsp_vmmsb);
     reg!("_vDSP_vlint", vdsp_vlint);
+    reg!("_vDSP_vabs", vdsp_vabs);
+    reg!("_vDSP_vclrD", vdsp_vclr_d);
+    reg!("_vDSP_vdiv", vdsp_vdiv);
+    reg!("_vDSP_vma", vdsp_vma);
+    reg!("_vDSP_vmax", vdsp_vmax);
+    reg!("_vDSP_meanv", vdsp_meanv);
+    reg!("_vDSP_maxvi", vdsp_maxvi);
+    reg!("_vDSP_minvi", vdsp_minvi);
+    reg!("_vDSP_zvabs", vdsp_zvabs);
+    reg!("_vDSP_zvphas", vdsp_zvphas);
+    reg!("_vDSP_fft_zop", vdsp_fft_zop);
+    reg!("_vvsqrtf", vforce_sqrtf);
+    reg!("_vvsincosf", vforce_sincosf);
 }
 
 #[cfg(test)]
@@ -1041,5 +1343,84 @@ mod tests {
                 output[i]
             );
         }
+    }
+
+    #[test]
+    fn arena_vdsp_and_vforce_ops() {
+        let mut out = [0.0f32; 4];
+        vdsp_vabs([-1.0f32, 2.0, -3.5, 0.0].as_ptr(), 1, out.as_mut_ptr(), 1, 4);
+        assert_eq!(out, [1.0, 2.0, 3.5, 0.0]);
+
+        let mut d = [1.0f64, 2.0, 3.0];
+        vdsp_vclr_d(d.as_mut_ptr(), 1, 3);
+        assert_eq!(d, [0.0, 0.0, 0.0]);
+
+        // Apple vDSP_vdiv(B, IB, A, IA, C, IC, N) => C = A / B
+        let b = [2.0f32, 4.0, 5.0, 10.0];
+        let a = [10.0f32, 20.0, 25.0, 30.0];
+        vdsp_vdiv(b.as_ptr(), 1, a.as_ptr(), 1, out.as_mut_ptr(), 1, 4);
+        assert_eq!(out, [5.0, 5.0, 5.0, 3.0]);
+
+        let c_add = [1.0f32, -1.0, 2.0, 0.0];
+        vdsp_vma(a.as_ptr(), 1, b.as_ptr(), 1, c_add.as_ptr(), 1, out.as_mut_ptr(), 1, 4);
+        assert_eq!(out, [21.0, 79.0, 127.0, 300.0]);
+
+        vdsp_vmax(a.as_ptr(), 1, [15.0f32, 10.0, 30.0, 30.0].as_ptr(), 1, out.as_mut_ptr(), 1, 4);
+        assert_eq!(out, [15.0, 20.0, 30.0, 30.0]);
+
+        let mut mean = 0.0f32;
+        vdsp_meanv([1.0f32, 3.0, 5.0, 7.0].as_ptr(), 1, &raw mut mean, 4);
+        assert_eq!(mean, 4.0);
+
+        let vals = [2.0f32, 9.0, -4.0, 5.0];
+        let mut extremum = 0.0f32;
+        let mut idx = 99usize;
+        vdsp_maxvi(vals.as_ptr(), 1, &raw mut extremum, &raw mut idx, 4);
+        assert_eq!((extremum, idx), (9.0, 1));
+        vdsp_minvi(vals.as_ptr(), 1, &raw mut extremum, &raw mut idx, 4);
+        assert_eq!((extremum, idx), (-4.0, 2));
+
+        let mut re = [3.0f32, 0.0];
+        let mut im = [4.0f32, 2.0];
+        let sc = DSPSplitComplex { realp: re.as_mut_ptr(), imagp: im.as_mut_ptr() };
+        let mut mag = [0.0f32; 2];
+        let mut ph = [0.0f32; 2];
+        vdsp_zvabs(&raw const sc, 1, mag.as_mut_ptr(), 1, 2);
+        vdsp_zvphas(&raw const sc, 1, ph.as_mut_ptr(), 1, 2);
+        assert!((mag[0] - 5.0).abs() < 1e-5 && (mag[1] - 2.0).abs() < 1e-5);
+        assert!((ph[1] - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+
+        // vDSP_fft_zop roundtrip scales by N
+        let log2n = 3usize;
+        let n = 1usize << log2n;
+        let mut in_r: Vec<f32> = (0..n).map(|k| k as f32 * 0.5).collect();
+        let mut in_i: Vec<f32> = (0..n).map(|k| -((k % 3) as f32)).collect();
+        let mut mid_r = vec![0.0f32; n];
+        let mut mid_i = vec![0.0f32; n];
+        let mut rt_r = vec![0.0f32; n];
+        let mut rt_i = vec![0.0f32; n];
+        let z_in = DSPSplitComplex { realp: in_r.as_mut_ptr(), imagp: in_i.as_mut_ptr() };
+        let z_mid = DSPSplitComplex { realp: mid_r.as_mut_ptr(), imagp: mid_i.as_mut_ptr() };
+        let z_rt = DSPSplitComplex { realp: rt_r.as_mut_ptr(), imagp: rt_i.as_mut_ptr() };
+        let setup = vdsp_create_fftsetup(log2n, 2);
+        vdsp_fft_zop(setup, &raw const z_in, 1, &raw const z_mid, 1, log2n, FFT_FORWARD);
+        vdsp_fft_zop(setup, &raw const z_mid, 1, &raw const z_rt, 1, log2n, FFT_INVERSE);
+        vdsp_destroy_fftsetup(setup);
+        for k in 0..n {
+            assert!((rt_r[k] - in_r[k] * n as f32).abs() < 1e-3);
+            assert!((rt_i[k] - in_i[k] * n as f32).abs() < 1e-3);
+        }
+
+        let cnt: c_int = 3;
+        let mut sq = [0.0f32; 3];
+        vforce_sqrtf(sq.as_mut_ptr(), [4.0f32, 9.0, 16.0].as_ptr(), &raw const cnt);
+        assert_eq!(sq, [2.0, 3.0, 4.0]);
+
+        let mut s_out = [0.0f32; 3];
+        let mut c_out = [0.0f32; 3];
+        let xs = [0.0f32, std::f32::consts::FRAC_PI_2, std::f32::consts::PI];
+        vforce_sincosf(s_out.as_mut_ptr(), c_out.as_mut_ptr(), xs.as_ptr(), &raw const cnt);
+        assert!((s_out[1] - 1.0).abs() < 1e-5 && c_out[1].abs() < 1e-5);
+        assert!(s_out[2].abs() < 1e-5 && (c_out[2] + 1.0).abs() < 1e-5);
     }
 }

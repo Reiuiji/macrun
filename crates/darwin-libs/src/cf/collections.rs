@@ -484,6 +484,33 @@ pub extern "C" fn cf_dictionary_get_value(dict: *const c_void, key: *const c_voi
     core::ptr::null()
 }
 
+pub extern "C" fn cf_dictionary_apply_function(
+    dict: *const c_void,
+    applier: Option<extern "C" fn(*const c_void, *const c_void, *mut c_void)>,
+    context: *mut c_void,
+) {
+    let Some(applier) = applier else {
+        return;
+    };
+    let entries: Vec<(usize, usize)> = if let Some(obj) = unsafe { as_cf_obj(dict) } {
+        if let CfPayload::Dictionary(ref m) = obj.payload {
+            m.iter().map(|(&k, &v)| (k, v)).collect()
+        } else {
+            return;
+        }
+    } else if let Some((keys, vals)) = unsafe { as_constant_dict(dict) } {
+        keys.iter()
+            .zip(vals.iter())
+            .map(|(&k, &v)| (k as usize, v as usize))
+            .collect()
+    } else {
+        return;
+    };
+    for (k, v) in entries {
+        applier(k as *const c_void, v as *const c_void, context);
+    }
+}
+
 pub extern "C" fn cf_number_is_float_type(num: *const c_void) -> u8 {
     if let Some(obj) = unsafe { as_cf_obj(num) } {
         if matches!(obj.payload, CfPayload::NumberF64(_)) {

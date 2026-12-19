@@ -159,8 +159,16 @@ pub(in crate::objc) fn macho_instance_size(cls: *const c_void) -> usize {
             break;
         }
         let mc = unsafe { &*cur };
+        let dyn_sz = crate::objc::runtime_ext::dynamic_class_instance_size(addr);
+        if dyn_sz > 0 && dyn_sz <= 65536 {
+            max_sz = max_sz.max(dyn_sz);
+        }
         if mc.vtable as usize == OBJC_CLASS_MAGIC {
-            break;
+            if mc.superclass.is_null() || mc.superclass == cur {
+                break;
+            }
+            cur = mc.superclass;
+            continue;
         }
         // Swift class metadata (`(data & 3) != 0`) stores `instanceSize: u32` at offset 56.
         if (mc.data & 3) != 0 {
@@ -203,6 +211,51 @@ pub(in crate::objc) fn macho_instance_size(cls: *const c_void) -> usize {
         cur = mc.superclass;
     }
     max_sz.saturating_add(64).clamp(64, 65536)
+}
+
+/// Look up a Mach-O `ivar_t*` entry by name inside a single Mach-O class (non-recursive).
+pub(in crate::objc) fn macho_lookup_ivar_in_class(cls: *const c_void, name: &str) -> *mut c_void {
+    let addr = cls as usize;
+    if !is_valid_ptr(addr) {
+        return core::ptr::null_mut();
+    }
+    let mc = unsafe { &*(cls as *const MachOObjcClass) };
+    if mc.vtable as usize == OBJC_CLASS_MAGIC {
+        return core::ptr::null_mut();
+    }
+    let ro_addr = mc.data & !7usize;
+    if !is_valid_ptr(ro_addr) {
+        return core::ptr::null_mut();
+    }
+    let ivars = unsafe { *((ro_addr + CLASS_RO_IVARS_OFFSET) as *const usize) };
+    if !is_valid_ptr(ivars) {
+        return core::ptr::null_mut();
+    }
+    let entsize = (unsafe { *(ivars as *const u32) } & 0xffff) as usize;
+    let count = unsafe { *((ivars + 4) as *const u32) } as usize;
+    if entsize < 32 || count > 65536 {
+        return core::ptr::null_mut();
+    }
+    for i in 0..count {
+        let ent = ivars + 8 + i * entsize;
+        let name_ptr = unsafe { *((ent + 8) as *const *const c_char) };
+        if is_valid_ptr(name_ptr as usize) {
+            if let Ok(s) = unsafe { CStr::from_ptr(name_ptr) }.to_str() {
+                if s == name {
+                    return ent as *mut c_void;
+                }
+            }
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// Return the superclass pointer for either a dynamic (`ObjcClass`) or Mach-O class.
+pub(in crate::objc) fn class_superclass_ptr(cls: *const c_void) -> *const c_void {
+    if !is_valid_ptr(cls as usize) {
+        return core::ptr::null();
+    }
+    unsafe { (*(cls as *const MachOObjcClass)).superclass as *const c_void }
 }
 
 pub(in crate::objc) fn for_each_method_in_list(list_ptr: *const c_void, mut f: impl FnMut(&str, usize)) {

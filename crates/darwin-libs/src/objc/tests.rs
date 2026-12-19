@@ -1735,3 +1735,204 @@ fn dealloc_purges_per_instance_side_tables() {
     assert!(!BUTTON_STATES.lock().contains_key(&ptr));
     assert!(!ASSOC_OBJECTS.lock().contains_key(&(ptr, 0x9999)));
 }
+
+#[test]
+fn content_view_superview_returns_window_frame_view_for_convert_rect() {
+    let win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let view = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let initial = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 100.0, y: 200.0 },
+        size: darwin_gui::coregraphics::CGSize {
+            width: 735.0,
+            height: 245.0,
+        },
+    };
+    WINDOW_FRAMES.lock().insert(win as usize, initial);
+    let _ = msg_send1(win, c"setContentView:".as_ptr(), view);
+
+    let fv = msg_send0(view, c"superview");
+    assert!(!fv.is_null());
+    assert_eq!(msg_send0(fv, c"superview"), core::ptr::null_mut());
+    assert_eq!(msg_send0(fv, c"window"), win);
+
+    // `[fv subviews]` includes `contentView`
+    let subs = msg_send0(fv, c"subviews");
+    assert!(!subs.is_null());
+    assert_eq!(cf::cf_array_get_count(subs), 1);
+    assert_eq!(cf::cf_array_get_value_at_index(subs, 0) as *mut c_void, view);
+
+    let zero_rect = darwin_gui::coregraphics::CGRect::default();
+    let mut fv_frame = zero_rect;
+    objc_msg_send_stret(
+        (&raw mut fv_frame) as *mut c_void,
+        fv,
+        c"frame".as_ptr(),
+        0,
+        0,
+        0,
+        zero_rect,
+    );
+    assert_eq!(fv_frame.origin.x, 0.0);
+    assert_eq!(fv_frame.origin.y, 0.0);
+    assert_eq!(fv_frame.size.width, 735.0);
+    assert_eq!(fv_frame.size.height, 245.0);
+
+    let mut fv_bounds = zero_rect;
+    objc_msg_send_stret(
+        (&raw mut fv_bounds) as *mut c_void,
+        fv,
+        c"bounds".as_ptr(),
+        0,
+        0,
+        0,
+        zero_rect,
+    );
+    assert_eq!(fv_bounds.size.width, 735.0);
+    assert_eq!(fv_bounds.size.height, 245.0);
+
+    let mut view_frame = zero_rect;
+    objc_msg_send_stret(
+        (&raw mut view_frame) as *mut c_void,
+        view,
+        c"frame".as_ptr(),
+        0,
+        0,
+        0,
+        zero_rect,
+    );
+    let mut conv_rect = zero_rect;
+    objc_msg_send_stret(
+        (&raw mut conv_rect) as *mut c_void,
+        fv,
+        c"convertRect:toView:".as_ptr(),
+        0,
+        0,
+        0,
+        view_frame,
+    );
+    assert_eq!(conv_rect.origin.x, 0.0);
+    assert_eq!(conv_rect.origin.y, 0.0);
+    assert_eq!(conv_rect.size.width, 735.0);
+    assert_eq!(conv_rect.size.height, 245.0);
+
+    let mut scr_rect = zero_rect;
+    objc_msg_send_stret(
+        (&raw mut scr_rect) as *mut c_void,
+        win,
+        c"convertRectToScreen:".as_ptr(),
+        0,
+        0,
+        0,
+        conv_rect,
+    );
+    assert_eq!(scr_rect.size.width, 735.0);
+    assert_eq!(scr_rect.size.height, 245.0);
+
+    // Resizing the window keeps `[fv frame]` synced automatically.
+    let set_frame_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        usize,
+        usize,
+        usize,
+        f64,
+        f64,
+        f64,
+        f64,
+        darwin_gui::coregraphics::CGRect,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let resized = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 50.0, y: 60.0 },
+        size: darwin_gui::coregraphics::CGSize {
+            width: 1280.0,
+            height: 720.0,
+        },
+    };
+    set_frame_fn(
+        win,
+        c"setFrame:display:".as_ptr(),
+        1,
+        0,
+        0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        resized,
+    );
+    let mut fv_frame_after = zero_rect;
+    objc_msg_send_stret(
+        (&raw mut fv_frame_after) as *mut c_void,
+        fv,
+        c"frame".as_ptr(),
+        0,
+        0,
+        0,
+        zero_rect,
+    );
+    assert_eq!(fv_frame_after.origin.x, 0.0);
+    assert_eq!(fv_frame_after.origin.y, 0.0);
+    assert_eq!(fv_frame_after.size.width, 1280.0);
+    assert_eq!(fv_frame_after.size.height, 720.0);
+
+    let fv_ptr = fv as usize;
+    let win_ptr = win as usize;
+    let _ = msg_send0(win, c"dealloc");
+    assert!(!WINDOW_FRAME_VIEWS.lock().contains_key(&win_ptr));
+    assert!(!FRAME_VIEW_TO_WINDOW.lock().contains_key(&fv_ptr));
+}
+
+#[test]
+fn nsmenu_update_skips_menu_will_open_and_prevents_recursion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEEDS_UPDATE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static WILL_OPEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn menu_needs_update(_self: *mut c_void, _sel: *const c_char, menu: *mut c_void) {
+        NEEDS_UPDATE_COUNT.fetch_add(1, Ordering::SeqCst);
+        let _ = msg_send0(menu, c"update");
+    }
+    extern "C" fn menu_will_open(_self: *mut c_void, _sel: *const c_char, menu: *mut c_void) {
+        WILL_OPEN_COUNT.fetch_add(1, Ordering::SeqCst);
+        let _ = msg_send0(menu, c"update");
+    }
+
+    NEEDS_UPDATE_COUNT.store(0, Ordering::SeqCst);
+    WILL_OPEN_COUNT.store(0, Ordering::SeqCst);
+
+    let cls = objc_allocate_class_pair(
+        &raw const OBJC_CLASS_NSOBJECT,
+        c"Phase9TestMenuDelegate".as_ptr(),
+        0,
+    );
+    assert!(!cls.is_null());
+    objc_class_add_method(
+        cls,
+        c"menuNeedsUpdate:".as_ptr(),
+        menu_needs_update as *const c_void,
+        c"v@:@".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        c"menuWillOpen:".as_ptr(),
+        menu_will_open as *const c_void,
+        c"v@:@".as_ptr(),
+    );
+    objc_register_class_pair(cls);
+
+    let del = objc_alloc(cls);
+    let menu = msg_send1(
+        objc_alloc((&raw const OBJC_CLASS_NSMENU) as *mut c_void),
+        c"initWithTitle:".as_ptr(),
+        cf::create_cf_string_from_str("Phase9"),
+    );
+    let _ = msg_send1(menu, c"setDelegate:".as_ptr(), del);
+
+    let _ = msg_send0(menu, c"update");
+    assert_eq!(NEEDS_UPDATE_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(WILL_OPEN_COUNT.load(Ordering::SeqCst), 0);
+
+    notify_menu_will_open(menu as usize);
+    assert_eq!(NEEDS_UPDATE_COUNT.load(Ordering::SeqCst), 2);
+    assert_eq!(WILL_OPEN_COUNT.load(Ordering::SeqCst), 1);
+}

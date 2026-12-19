@@ -162,6 +162,46 @@ pub(crate) extern "C" fn darwin_getpwnam_r(
     0
 }
 
+pub(crate) extern "C" fn darwin_getpwnam(name: *const c_char) -> *mut DarwinPasswd {
+    thread_local! {
+        static PW_STATE: std::cell::RefCell<(DarwinPasswd, [u8; 512])> = std::cell::RefCell::new((
+            DarwinPasswd {
+                pw_name: core::ptr::null(),
+                pw_passwd: core::ptr::null(),
+                pw_uid: 0,
+                pw_gid: 0,
+                pw_change: 0,
+                pw_class: core::ptr::null(),
+                pw_gecos: core::ptr::null(),
+                pw_dir: core::ptr::null(),
+                pw_shell: core::ptr::null(),
+                pw_expire: 0,
+            },
+            [0u8; 512],
+        ));
+    }
+    if name.is_null() {
+        return core::ptr::null_mut();
+    }
+    PW_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let (pwd, buf) = &mut *st;
+        let mut res: *mut DarwinPasswd = core::ptr::null_mut();
+        let rc = darwin_getpwnam_r(
+            name,
+            pwd as *mut DarwinPasswd,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+            &raw mut res,
+        );
+        if rc == 0 && !res.is_null() {
+            res
+        } else {
+            core::ptr::null_mut()
+        }
+    })
+}
+
 pub(crate) extern "C" fn darwin_getgrgid_r(
     _gid: c_uint,
     _grp: *mut c_void,
@@ -227,6 +267,13 @@ pub(crate) extern "C" fn darwin_chown(path: *const c_char, owner: c_uint, group:
         return -1;
     }
     check_host_rc(with_vfs_path(path, |p| unsafe { chown(p, owner, group) }))
+}
+
+pub(crate) extern "C" fn darwin_utimes(path: *const c_char, times: *const c_void) -> c_int {
+    if reject_if_ro(path) {
+        return -1;
+    }
+    check_host_rc(with_vfs_path(path, |p| unsafe { utimes(p, times) }))
 }
 
 pub(crate) extern "C" fn darwin_utime(path: *const c_char, times: *const c_void) -> c_int {

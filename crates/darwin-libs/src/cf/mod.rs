@@ -58,6 +58,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
 
     reg!("_CFRetain", cf_retain);
     reg!("_CFRelease", cf_release);
+    reg!("_CFGetRetainCount", cf_get_retain_count);
     reg!("_CFEqual", cf_equal);
     reg!("_CFGetTypeID", cf_get_type_id);
     reg!("_CFStringGetTypeID", cf_string_get_type_id);
@@ -267,6 +268,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFDictionaryGetCount", cf_dictionary_get_count);
     reg!("_CFDictionaryRemoveValue", cf_dictionary_remove_value);
     reg!("_CFDictionaryGetValueIfPresent", cf_dictionary_get_value_if_present);
+    reg!("_CFDictionaryApplyFunction", cf_dictionary_apply_function);
     reg!("_kCFTypeDictionaryKeyCallBacks", &raw const K_CF_TYPE_DICT_KEY_CBS);
     reg!("_kCFTypeDictionaryValueCallBacks", &raw const K_CF_TYPE_DICT_VAL_CBS);
     reg!("_kCFTypeArrayCallBacks", &raw const K_CF_TYPE_ARRAY_CBS);

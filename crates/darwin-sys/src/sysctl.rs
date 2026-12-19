@@ -109,6 +109,32 @@ pub fn handle_sysctlbyname(
             let n = host_ncpu() as i32;
             write_out(oldp, oldlenp, &n.to_ne_bytes())
         }
+        "hw.packages" => write_out(oldp, oldlenp, &1i32.to_ne_bytes()),
+        "hw.cpufamily" => write_out(oldp, oldlenp, &0x37fc219fu32.to_ne_bytes()), // CPUFAMILY_INTEL_SKYLAKE
+        "hw.cacheconfig" => {
+            let n = host_ncpu() as u64;
+            let cfg: [u64; 4] = [n, 1, 1, n];
+            let bytes = unsafe {
+                core::slice::from_raw_parts(cfg.as_ptr() as *const u8, core::mem::size_of_val(&cfg))
+            };
+            write_out(oldp, oldlenp, bytes)
+        }
+        "hw.cachesize" => {
+            let sizes: [u64; 4] = [host_memsize(), 32 * 1024, 256 * 1024, 16 * 1024 * 1024];
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    sizes.as_ptr() as *const u8,
+                    core::mem::size_of_val(&sizes),
+                )
+            };
+            write_out(oldp, oldlenp, bytes)
+        }
+        "hw.cachelinesize" => write_out(oldp, oldlenp, &64u64.to_ne_bytes()),
+        "hw.l1icachesize" | "hw.l1dcachesize" => {
+            write_out(oldp, oldlenp, &(32u64 * 1024).to_ne_bytes())
+        }
+        "hw.l2cachesize" => write_out(oldp, oldlenp, &(256u64 * 1024).to_ne_bytes()),
+        "hw.l3cachesize" => write_out(oldp, oldlenp, &(16u64 * 1024 * 1024).to_ne_bytes()),
         "hw.pagesize" | "vm.pagesize" => write_out(oldp, oldlenp, &4096i32.to_ne_bytes()),
         "hw.byteorder" => write_out(oldp, oldlenp, &1234i32.to_ne_bytes()),
         "hw.memsize" => {
@@ -120,5 +146,44 @@ pub fn handle_sysctlbyname(
         }
         "sysctl.proc_translated" => write_out(oldp, oldlenp, &0i32.to_ne_bytes()),
         _ => Err(DARWIN_ENOENT),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysctlbyname_cpuinfo_and_cache_keys() {
+        let mut pkg = 0i32;
+        let mut len = core::mem::size_of_val(&pkg);
+        handle_sysctlbyname("hw.packages", (&raw mut pkg) as *mut u8, &raw mut len).unwrap();
+        assert_eq!(pkg, 1);
+
+        let mut family = 0u32;
+        len = core::mem::size_of_val(&family);
+        handle_sysctlbyname("hw.cpufamily", (&raw mut family) as *mut u8, &raw mut len).unwrap();
+        assert_eq!(family, 0x37fc219f);
+
+        // Size probe then read for hw.cacheconfig
+        let mut probe_len = 0usize;
+        handle_sysctlbyname("hw.cacheconfig", core::ptr::null_mut(), &raw mut probe_len).unwrap();
+        assert_eq!(probe_len, 32);
+        let mut cfg = [0u64; 4];
+        handle_sysctlbyname(
+            "hw.cacheconfig",
+            cfg.as_mut_ptr() as *mut u8,
+            &raw mut probe_len,
+        )
+        .unwrap();
+        assert_eq!(cfg[0], host_ncpu() as u64);
+        assert_eq!(cfg[1], 1);
+        assert_eq!(cfg[2], 1);
+        assert_eq!(cfg[3], host_ncpu() as u64);
+
+        let mut l1d = 0u64;
+        len = core::mem::size_of_val(&l1d);
+        handle_sysctlbyname("hw.l1dcachesize", (&raw mut l1d) as *mut u8, &raw mut len).unwrap();
+        assert_eq!(l1d, 32 * 1024);
     }
 }

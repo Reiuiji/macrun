@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::{coregraphics, x11_backend};
 
@@ -18,6 +18,7 @@ unsafe extern "C" {
 
 const K_CGL_PIXEL_FORMAT_MAGIC: u64 = 0x4347_4c50_4958_464d;
 const K_CGL_CONTEXT_MAGIC: u64 = 0x4347_4c43_4f4e_5458;
+const K_CGL_RENDERER_INFO_MAGIC: u64 = 0x4347_4c52_454e_4449;
 
 const K_CGL_BAD_CONTEXT: c_int = 10002;
 const K_CGL_BAD_ADDRESS: c_int = 10006;
@@ -296,6 +297,14 @@ struct CglContextObj {
     egl_config: usize,
     native_visual_id: u32,
     state: Mutex<CglContextState>,
+    lock_state: Mutex<(Option<std::thread::ThreadId>, usize)>,
+    lock_cv: Condvar,
+}
+
+#[repr(C)]
+struct CglRendererInfoObj {
+    magic: u64,
+    display_mask: u32,
 }
 
 thread_local! {
@@ -753,6 +762,8 @@ pub extern "C" fn cgl_create_context(
         pixel_format: retained_pix,
         egl_config,
         native_visual_id,
+        lock_state: Mutex::new((None, 0)),
+        lock_cv: Condvar::new(),
         state: Mutex::new(CglContextState {
             egl_ctx,
             offscreen_surface,
@@ -1447,6 +1458,127 @@ pub extern "C" fn cgl_destroy_pixel_format(pix: *mut c_void) -> c_int {
     0
 }
 
+pub extern "C" fn cgl_lock_context(ctx: *mut c_void) -> c_int {
+    let Some(obj) = (unsafe { as_cgl_ctx(ctx) }) else {
+        return K_CGL_BAD_CONTEXT;
+    };
+    let me = std::thread::current().id();
+    let mut guard = obj.lock_state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match *guard {
+            (None, _) => {
+                *guard = (Some(me), 1);
+                return 0;
+            }
+            (Some(owner), count) if owner == me => {
+                *guard = (Some(me), count + 1);
+                return 0;
+            }
+            _ => {
+                guard = obj.lock_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+pub extern "C" fn cgl_unlock_context(ctx: *mut c_void) -> c_int {
+    let Some(obj) = (unsafe { as_cgl_ctx(ctx) }) else {
+        return K_CGL_BAD_CONTEXT;
+    };
+    let me = std::thread::current().id();
+    let mut guard = obj.lock_state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 == Some(me) && guard.1 > 0 {
+        guard.1 -= 1;
+        if guard.1 == 0 {
+            guard.0 = None;
+            obj.lock_cv.notify_one();
+        }
+    }
+    0
+}
+
+unsafe fn as_cgl_renderer_info<'a>(ptr: *mut c_void) -> Option<&'a CglRendererInfoObj> {
+    if !is_valid_ptr(ptr) {
+        return None;
+    }
+    let obj = unsafe { &*(ptr as *const CglRendererInfoObj) };
+    if obj.magic == K_CGL_RENDERER_INFO_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+pub extern "C" fn cgl_query_renderer_info(
+    display_mask: u32,
+    rend: *mut *mut c_void,
+    nrend: *mut c_int,
+) -> c_int {
+    if rend.is_null() || nrend.is_null() {
+        return K_CGL_BAD_ADDRESS;
+    }
+    let info = Box::into_raw(Box::new(CglRendererInfoObj {
+        magic: K_CGL_RENDERER_INFO_MAGIC,
+        display_mask: if display_mask != 0 { display_mask } else { 1 },
+    }));
+    unsafe {
+        *rend = info as *mut c_void;
+        *nrend = 1;
+    }
+    0
+}
+
+pub extern "C" fn cgl_destroy_renderer_info(rend: *mut c_void) -> c_int {
+    if (unsafe { as_cgl_renderer_info(rend) }).is_none() {
+        return K_CGL_BAD_ADDRESS;
+    }
+    unsafe {
+        drop(Box::from_raw(rend as *mut CglRendererInfoObj));
+    }
+    0
+}
+
+pub extern "C" fn cgl_describe_renderer(
+    rend: *mut c_void,
+    _rend_num: c_int,
+    prop: c_int,
+    value: *mut c_int,
+) -> c_int {
+    if value.is_null() {
+        return K_CGL_BAD_ADDRESS;
+    }
+    let Some(obj) = (unsafe { as_cgl_renderer_info(rend) }) else {
+        return K_CGL_BAD_ADDRESS;
+    };
+    let v: c_int = match prop {
+        53 => 1,                        // kCGLRPOffScreen
+        70 => 0x0002_4400,              // kCGLRPRendererID
+        73 => 1,                        // kCGLRPAccelerated
+        76 => 1,                        // kCGLRPBackingStore
+        80 => 1,                        // kCGLRPWindow
+        83 => 1,                        // kCGLRPCompliant
+        84 => obj.display_mask as c_int,// kCGLRPDisplayMask
+        100 => 0x7,                     // kCGLRPBufferModes
+        103 => 0x0006_0000,             // kCGLRPColorModes
+        105 => 0x0000_0080,             // kCGLRPDepthModes
+        106 => 0x0000_0008,             // kCGLRPStencilModes
+        108 => 1,                       // kCGLRPMaxSampleBuffers
+        109 => 8,                       // kCGLRPMaxSamples
+        110 => 1,                       // kCGLRPSampleModes
+        111 => 1,                       // kCGLRPSampleAlpha
+        120 | 121 => 1024 * 1024 * 1024,// kCGLRPVideoMemory / kCGLRPTextureMemory
+        122 | 123 => 1,                 // kCGLRPGPUVertProcCapable / kCGLRPGPUFragProcCapable
+        128 => 1,                       // kCGLRPRendererCount
+        129 => 1,                       // kCGLRPOnline
+        130 => 1,                       // kCGLRPAcceleratedCompute
+        131 | 132 => 4096,              // kCGLRPVideoMemoryMegabytes / kCGLRPTextureMemoryMegabytes
+        133 => 4,                       // kCGLRPMajorGLVersion
+        _ => 0,
+    };
+    unsafe { *value = v };
+    0
+}
+
 pub extern "C" fn gl_noop_u32(_a: u32) {}
 pub extern "C" fn gl_noop_ptr(_p: *const f32) {}
 
@@ -1477,6 +1609,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGLTexImageIOSurface2D", cgl_tex_image_iosurface_2d);
     reg!("_CGLFlushDrawable", cgl_flush_drawable);
     reg!("_CGLUpdateContext", cgl_ok_ctx);
+    reg!("_CGLLockContext", cgl_lock_context);
+    reg!("_CGLUnlockContext", cgl_unlock_context);
+    reg!("_CGLQueryRendererInfo", cgl_query_renderer_info);
+    reg!("_CGLDescribeRenderer", cgl_describe_renderer);
+    reg!("_CGLDestroyRendererInfo", cgl_destroy_renderer_info);
 
     reg!("_glGetIntegerv", gl_get_integerv);
     reg!("_glGetString", gl_get_string);
@@ -1621,6 +1758,40 @@ mod tests {
         assert_eq!(cgl_destroy_context(ctx2), 0);
         assert_eq!(cgl_destroy_context(ctx1), 0);
         cgl_release_pixel_format(pix);
+        cgl_release_pixel_format(pix);
+    }
+
+    #[test]
+    fn cgl_renderer_info_and_recursive_context_lock() {
+        let mut rend = core::ptr::null_mut();
+        let mut nrend = 0i32;
+        assert_eq!(cgl_query_renderer_info(0x3, &raw mut rend, &raw mut nrend), 0);
+        assert!(!rend.is_null());
+        assert_eq!(nrend, 1);
+
+        let mut val = 0i32;
+        assert_eq!(cgl_describe_renderer(rend, 0, 133, &raw mut val), 0);
+        assert_eq!(val, 4); // kCGLRPMajorGLVersion
+        assert_eq!(cgl_describe_renderer(rend, 0, 73, &raw mut val), 0);
+        assert_eq!(val, 1); // kCGLRPAccelerated
+        assert_eq!(cgl_describe_renderer(rend, 0, 84, &raw mut val), 0);
+        assert_eq!(val, 0x3); // kCGLRPDisplayMask
+        assert_eq!(cgl_describe_renderer(rend, 0, 128, &raw mut val), 0);
+        assert_eq!(val, 1); // kCGLRPRendererCount
+        assert_eq!(cgl_destroy_renderer_info(rend), 0);
+
+        let attribs = [99, 0x4100, 0];
+        let mut pix = core::ptr::null_mut();
+        let mut npix = 0i32;
+        assert_eq!(cgl_choose_pixel_format(attribs.as_ptr(), &raw mut pix, &raw mut npix), 0);
+        let mut ctx = core::ptr::null_mut();
+        assert_eq!(cgl_create_context(pix, core::ptr::null_mut(), &raw mut ctx), 0);
+        // Same-thread recursive locking must not deadlock.
+        assert_eq!(cgl_lock_context(ctx), 0);
+        assert_eq!(cgl_lock_context(ctx), 0);
+        assert_eq!(cgl_unlock_context(ctx), 0);
+        assert_eq!(cgl_unlock_context(ctx), 0);
+        assert_eq!(cgl_destroy_context(ctx), 0);
         cgl_release_pixel_format(pix);
     }
 }

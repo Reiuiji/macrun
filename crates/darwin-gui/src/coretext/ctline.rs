@@ -11,6 +11,7 @@ pub(super) struct CtLineObj {
     pub(super) text: String,
     pub(super) glyphs: Vec<u16>,
     pub(super) positions: Vec<CGPoint>,
+    pub(super) advances: Vec<CGSize>,
     pub(super) font: *mut c_void,
     pub(super) fg_rgba: Option<[f64; 4]>,
     pub(super) width: f64,
@@ -53,6 +54,7 @@ pub extern "C" fn ct_line_create_with_attributed_string(attr_string: *const c_vo
     let chars: Vec<u16> = text.encode_utf16().collect();
     let mut glyphs = Vec::new();
     let mut positions = Vec::new();
+    let mut advances = Vec::new();
     let mut width = 0.0f64;
 
     if !chars.is_empty() {
@@ -63,7 +65,7 @@ pub extern "C" fn ct_line_create_with_attributed_string(attr_string: *const c_vo
             glyphs.as_mut_ptr(),
             chars.len() as isize,
         );
-        let mut advances = vec![CGSize::default(); chars.len()];
+        advances = vec![CGSize::default(); chars.len()];
         width = ct_font_get_advances_for_glyphs(
             font,
             0,
@@ -84,6 +86,7 @@ pub extern "C" fn ct_line_create_with_attributed_string(attr_string: *const c_vo
         text,
         glyphs,
         positions,
+        advances,
         font,
         fg_rgba,
         width,
@@ -228,6 +231,7 @@ fn build_ct_line_from_parts(
     let chars: Vec<u16> = text.encode_utf16().collect();
     let mut glyphs = Vec::new();
     let mut positions = Vec::new();
+    let mut advances = Vec::new();
     let mut width = 0.0f64;
     if !chars.is_empty() {
         glyphs.resize(chars.len(), 0);
@@ -237,7 +241,7 @@ fn build_ct_line_from_parts(
             glyphs.as_mut_ptr(),
             chars.len() as isize,
         );
-        let mut advances = vec![CGSize::default(); chars.len()];
+        advances = vec![CGSize::default(); chars.len()];
         width = ct_font_get_advances_for_glyphs(
             font,
             0,
@@ -257,6 +261,7 @@ fn build_ct_line_from_parts(
         text,
         glyphs,
         positions,
+        advances,
         font,
         fg_rgba,
         width,
@@ -507,4 +512,199 @@ pub extern "C" fn ct_frame_draw(frame: *const c_void, context: *mut c_void) {
         ct_line_draw(line, context);
     }
     cg_context_restore_gstate(context);
+}
+
+#[inline]
+fn resolve_run_range(total: usize, range: CFRangeCt) -> (usize, usize) {
+    let start = range.location.max(0) as usize;
+    if start >= total {
+        return (total, total);
+    }
+    let end = if range.length <= 0 {
+        total
+    } else {
+        start.saturating_add(range.length as usize).min(total)
+    };
+    (start, end)
+}
+
+pub extern "C" fn ct_line_get_glyph_runs(line: *const c_void) -> *mut c_void {
+    if let Some(l) = unsafe { as_ct_line(line) } {
+        let Some(b) = cf_bridge() else {
+            return core::ptr::null_mut();
+        };
+        if l.glyphs.is_empty() {
+            return (b.create_cf_array)(&[]);
+        }
+        return (b.create_cf_array)(&[line]);
+    }
+    ct_frame_get_lines(line)
+}
+
+pub extern "C" fn ct_line_get_string_range(line: *const c_void) -> CFRangeCt {
+    let Some(l) = (unsafe { as_ct_line(line) }) else {
+        return CFRangeCt { location: 0, length: 0 };
+    };
+    CFRangeCt {
+        location: 0,
+        length: l.text.encode_utf16().count() as isize,
+    }
+}
+
+pub extern "C" fn ct_run_get_glyph_count(run: *const c_void) -> isize {
+    unsafe { as_ct_line(run) }
+        .map(|l| l.glyphs.len() as isize)
+        .unwrap_or(0)
+}
+
+pub extern "C" fn ct_run_get_glyphs_ptr(run: *const c_void) -> *const u16 {
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return core::ptr::null();
+    };
+    if l.glyphs.is_empty() {
+        core::ptr::null()
+    } else {
+        l.glyphs.as_ptr()
+    }
+}
+
+pub extern "C" fn ct_run_get_glyphs(run: *const c_void, range: CFRangeCt, buffer: *mut u16) {
+    if buffer.is_null() {
+        return;
+    }
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return;
+    };
+    let (start, end) = resolve_run_range(l.glyphs.len(), range);
+    if end > start {
+        unsafe {
+            core::ptr::copy_nonoverlapping(l.glyphs[start..end].as_ptr(), buffer, end - start);
+        }
+    }
+}
+
+pub extern "C" fn ct_run_get_positions_ptr(run: *const c_void) -> *const CGPoint {
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return core::ptr::null();
+    };
+    if l.positions.is_empty() {
+        core::ptr::null()
+    } else {
+        l.positions.as_ptr()
+    }
+}
+
+pub extern "C" fn ct_run_get_positions(run: *const c_void, range: CFRangeCt, buffer: *mut CGPoint) {
+    if buffer.is_null() {
+        return;
+    }
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return;
+    };
+    let (start, end) = resolve_run_range(l.positions.len(), range);
+    if end > start {
+        unsafe {
+            core::ptr::copy_nonoverlapping(l.positions[start..end].as_ptr(), buffer, end - start);
+        }
+    }
+}
+
+pub extern "C" fn ct_run_get_advances_ptr(run: *const c_void) -> *const CGSize {
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return core::ptr::null();
+    };
+    if l.advances.is_empty() {
+        core::ptr::null()
+    } else {
+        l.advances.as_ptr()
+    }
+}
+
+pub extern "C" fn ct_run_get_advances(run: *const c_void, range: CFRangeCt, buffer: *mut CGSize) {
+    if buffer.is_null() {
+        return;
+    }
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return;
+    };
+    let (start, end) = resolve_run_range(l.advances.len(), range);
+    if end > start {
+        unsafe {
+            core::ptr::copy_nonoverlapping(l.advances[start..end].as_ptr(), buffer, end - start);
+        }
+    }
+}
+
+pub extern "C" fn ct_run_get_string_range(run: *const c_void) -> CFRangeCt {
+    ct_line_get_string_range(run)
+}
+
+pub extern "C" fn ct_run_get_typographic_bounds(
+    run: *const c_void,
+    range: CFRangeCt,
+    ascent: *mut f64,
+    descent: *mut f64,
+    leading: *mut f64,
+) -> f64 {
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        if !ascent.is_null() {
+            unsafe { *ascent = 11.0 };
+        }
+        if !descent.is_null() {
+            unsafe { *descent = 3.0 };
+        }
+        if !leading.is_null() {
+            unsafe { *leading = 0.0 };
+        }
+        return 0.0;
+    };
+    if !ascent.is_null() {
+        unsafe { *ascent = l.ascent };
+    }
+    if !descent.is_null() {
+        unsafe { *descent = l.descent };
+    }
+    if !leading.is_null() {
+        unsafe { *leading = l.leading };
+    }
+    let (start, end) = resolve_run_range(l.advances.len(), range);
+    l.advances[start..end].iter().map(|a| a.width).sum()
+}
+
+pub extern "C" fn ct_run_draw(run: *const c_void, ctx: *mut c_void, range: CFRangeCt) {
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return;
+    };
+    if ctx.is_null() || l.glyphs.is_empty() {
+        return;
+    }
+    let (start, end) = resolve_run_range(l.glyphs.len(), range);
+    if end <= start {
+        return;
+    }
+    if let Some([r, g, b, a]) = l.fg_rgba {
+        cg_context_save_gstate(ctx);
+        cg_context_set_rgb_fill_color(ctx, r, g, b, a);
+    }
+    ct_font_draw_glyphs(
+        l.font,
+        l.glyphs[start..end].as_ptr(),
+        l.positions[start..end].as_ptr(),
+        end - start,
+        ctx,
+    );
+    if l.fg_rgba.is_some() {
+        cg_context_restore_gstate(ctx);
+    }
+}
+
+pub extern "C" fn ct_run_get_attributes(run: *const c_void) -> *mut c_void {
+    let Some(l) = (unsafe { as_ct_line(run) }) else {
+        return core::ptr::null_mut();
+    };
+    let Some(b) = cf_bridge() else {
+        return core::ptr::null_mut();
+    };
+    let key = (b.create_cf_string)("NSFont");
+    (b.create_cf_dict)(&[(key as *const c_void, l.font as *const c_void)])
 }

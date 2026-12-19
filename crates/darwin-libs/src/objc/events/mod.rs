@@ -439,10 +439,36 @@ pub(in crate::objc) fn validate_menu_items(menu_ptr: usize) {
     }
 }
 
-pub(in crate::objc) fn notify_menu_will_open(menu_ptr: usize) {
+thread_local! {
+    static ACTIVE_MENU_UPDATES: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+struct MenuUpdateGuard(usize);
+
+impl Drop for MenuUpdateGuard {
+    fn drop(&mut self) {
+        ACTIVE_MENU_UPDATES.with(|s| {
+            s.borrow_mut().remove(&self.0);
+        });
+    }
+}
+
+fn notify_menu_update_impl(menu_ptr: usize, include_will_open: bool) -> bool {
+    let entered = ACTIVE_MENU_UPDATES.with(|s| s.borrow_mut().insert(menu_ptr));
+    if !entered {
+        return false;
+    }
+    let _guard = MenuUpdateGuard(menu_ptr);
+
     let del = menubar::menu_delegate(menu_ptr);
     if del != 0 {
-        for sel_name in [c"menuNeedsUpdate:", c"menuWillOpen:"] {
+        let sels: &[&std::ffi::CStr] = if include_will_open {
+            &[c"menuNeedsUpdate:", c"menuWillOpen:"]
+        } else {
+            &[c"menuNeedsUpdate:"]
+        };
+        for sel_name in sels {
             let sel = sel_register_name(sel_name.as_ptr());
             let imp = resolve_macho_imp(del as *mut c_void, sel);
             if imp != 0 {
@@ -479,6 +505,17 @@ pub(in crate::objc) fn notify_menu_will_open(menu_ptr: usize) {
         }
     }
     validate_menu_items(menu_ptr);
+    true
+}
+
+pub(in crate::objc) fn notify_menu_needs_update(menu_ptr: usize) {
+    let _ = notify_menu_update_impl(menu_ptr, false);
+}
+
+pub(in crate::objc) fn notify_menu_will_open(menu_ptr: usize) {
+    if !notify_menu_update_impl(menu_ptr, true) {
+        return;
+    }
     if std::env::var("MACRUN_TRACE_GUI").is_ok() {
         let mtitle = menubar::menu_title(menu_ptr);
         let items: Vec<String> = menubar::menu_items(menu_ptr)

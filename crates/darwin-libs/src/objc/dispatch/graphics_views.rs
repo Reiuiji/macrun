@@ -957,6 +957,40 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
+        "getRectsBeingDrawn:count:" => {
+            let rect_ptr = CURRENT_DRAW_RECT.with(|cell| cell.get());
+            unsafe {
+                if (*rect_ptr).size.width <= 0.0 || (*rect_ptr).size.height <= 0.0 {
+                    let fallback = WINDOW_FRAMES
+                        .lock()
+                        .get(&(self_obj as usize))
+                        .copied()
+                        .or_else(|| {
+                            VIEW_TO_WINDOW
+                                .lock()
+                                .get(&(self_obj as usize))
+                                .copied()
+                                .map(window_frame_or_default)
+                        })
+                        .unwrap_or(darwin_gui::coregraphics::CGRect {
+                            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                            size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+                        });
+                    *rect_ptr = darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                        size: fallback.size,
+                    };
+                }
+                if !a1.is_null() {
+                    *(a1 as *mut *const darwin_gui::coregraphics::CGRect) = rect_ptr;
+                }
+                if a2 != 0 {
+                    *(a2 as *mut isize) = 1;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "needsToDrawRect:" => 1usize as *mut c_void,
         "setValues:forParameter:" => {
             let cgl_ctx = OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).map(|st| st.cgl_ctx)
                 .unwrap_or(0);
@@ -1086,8 +1120,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
-        "superview" => VIEW_TO_SUPER.lock().get(&(self_obj as usize)).copied()
-            .unwrap_or(0) as *mut c_void,
+        "superview" => {
+            let direct = VIEW_TO_SUPER
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(0);
+            if direct != 0 {
+                direct as *mut c_void
+            } else {
+                window_frame_view_for_content_view(self_obj as usize).unwrap_or(0) as *mut c_void
+            }
+        }
         "enclosingScrollView" => {
             let guard = VIEW_TO_SUPER.lock();
             let mut cur = self_obj as usize;
@@ -1307,9 +1351,20 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "wantsUpdateLayer" => core::ptr::null_mut(),
         "updateLayer" => core::ptr::null_mut(),
         "subviews" | "arrangedSubviews" => {
-            let subs: Vec<*const c_void> = VIEW_SUBVIEWS.lock().get(&(self_obj as usize))
+            let mut subs: Vec<*const c_void> = VIEW_SUBVIEWS.lock().get(&(self_obj as usize))
                 .map(|v| v.iter().map(|&p| p as *const c_void).collect())
                 .unwrap_or_default();
+            if sname == "subviews" {
+                let frame_win = FRAME_VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied();
+                if let Some(win) = frame_win {
+                    if let Some(cv) = WINDOW_VIEWS.lock().get(&win).copied() {
+                        let cv_ptr = cv as *const c_void;
+                        if cv != 0 && !subs.contains(&cv_ptr) {
+                            subs.push(cv_ptr);
+                        }
+                    }
+                }
+            }
             cf::cf_array_create(
                 core::ptr::null(),
                 subs.as_ptr(),
@@ -1489,6 +1544,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "fill",
     "stroke",
     "flushBuffer",
+    "getRectsBeingDrawn:count:",
+    "needsToDrawRect:",
     "setValues:forParameter:",
     "getValues:forParameter:",
     "setSubviews:",
@@ -1531,3 +1588,71 @@ pub(super) const SELECTORS: &[&str] = &[
     "self",
     "autorelease",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_rects_being_drawn_and_needs_to_draw_rect() {
+        let sel_get = sel_register_name(c"getRectsBeingDrawn:count:".as_ptr());
+        let sel_needs = sel_register_name(c"needsToDrawRect:".as_ptr());
+        let mut handled = true;
+
+        let active = darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            size: darwin_gui::coregraphics::CGSize { width: 735.0, height: 245.0 },
+        };
+        let prev = CURRENT_DRAW_RECT.with(|cell| unsafe {
+            let p = *cell.get();
+            *cell.get() = active;
+            p
+        });
+
+        let mut list: *const darwin_gui::coregraphics::CGRect = core::ptr::null();
+        let mut count: isize = 0;
+        let args = MsgArgs {
+            self_obj: 0x1000 as *mut c_void,
+            sel: sel_get,
+            sname: "getRectsBeingDrawn:count:",
+            a1: (&raw mut list) as *mut c_void,
+            a2: (&raw mut count) as usize,
+            a3: 0,
+            a4: 0,
+            xmm0: 0.0,
+            xmm1: 0.0,
+            xmm2: 0.0,
+            xmm3: 0.0,
+            stack_rect: darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+                size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+            },
+        };
+        dispatch(&args, &mut handled);
+        assert!(handled);
+        assert_eq!(count, 1);
+        assert!(!list.is_null());
+        unsafe {
+            assert_eq!((*list).origin.x, 0.0);
+            assert_eq!((*list).origin.y, 0.0);
+            assert_eq!((*list).size.width, 735.0);
+            assert_eq!((*list).size.height, 245.0);
+        }
+
+        CURRENT_DRAW_RECT.with(|cell| unsafe {
+            *cell.get() = prev;
+        });
+
+        let mut handled2 = true;
+        let args2 = MsgArgs {
+            sel: sel_needs,
+            sname: "needsToDrawRect:",
+            a1: core::ptr::null_mut(),
+            a2: 0,
+            ..args
+        };
+        let ret = dispatch(&args2, &mut handled2);
+        assert!(handled2);
+        assert_eq!(ret as usize, 1);
+    }
+}

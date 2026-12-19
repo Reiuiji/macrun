@@ -47,6 +47,33 @@ static PROPERTY_STORAGE: crate::StateMap<usize, RuntimeProperty> = crate::StateM
 static PROTOCOL_STORAGE: crate::StateMap<usize, RuntimeProtocol> = crate::StateMap::new();
 static PROTOCOL_BY_NAME: crate::StateMap<String, usize> = crate::StateMap::new();
 static IMP_BLOCK_MAP: crate::StateMap<usize, usize> = crate::StateMap::new();
+static DYNAMIC_CLASS_IVARS: crate::StateMap<usize, Vec<(String, usize)>> = crate::StateMap::new();
+static DYNAMIC_CLASS_INSTANCE_SIZES: crate::StateMap<usize, usize> = crate::StateMap::new();
+static DYNAMIC_OBJ_IVAR_FALLBACK: crate::StateMap<(usize, String), usize> = crate::StateMap::new();
+
+#[repr(C)]
+pub struct RuntimeIvar {
+    pub offset: *const i32,
+    pub name: *const c_char,
+    pub types: *const c_char,
+    pub alignment_raw: u32,
+    pub size: u32,
+    pub offset_val: i32,
+}
+
+pub(in crate::objc) fn dynamic_class_instance_size(cls_addr: usize) -> usize {
+    DYNAMIC_CLASS_INSTANCE_SIZES
+        .lock()
+        .get(&cls_addr)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(in crate::objc) fn cleanup_dynamic_obj_ivars(obj_addr: usize) {
+    DYNAMIC_OBJ_IVAR_FALLBACK
+        .lock()
+        .retain(|&(o, _), _| o != obj_addr);
+}
 
 #[repr(C)]
 pub struct ObjcPropertyAttribute {
@@ -84,12 +111,72 @@ pub extern "C" fn darwin_objc_msg_send_super2_stret(
 // ============================================================================
 
 pub extern "C" fn darwin_class_add_ivar(
-    _cls: *mut c_void,
-    _name: *const c_char,
-    _size: usize,
-    _alignment: u8,
-    _types: *const c_char,
+    cls: *mut c_void,
+    name: *const c_char,
+    size: usize,
+    alignment: u8,
+    types: *const c_char,
 ) -> bool {
+    if cls.is_null() || name.is_null() {
+        return false;
+    }
+    let ivar_name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    let cls_addr = cls as usize;
+    if DYNAMIC_CLASS_IVARS
+        .lock()
+        .get(&cls_addr)
+        .is_some_and(|list| list.iter().any(|(n, _)| n == &ivar_name))
+    {
+        return false;
+    }
+    let current = dynamic_class_instance_size(cls_addr);
+    let base = if current > 0 {
+        current
+    } else {
+        let super_cls = crate::objc::class_superclass_ptr(cls);
+        if !super_cls.is_null() {
+            crate::objc::macho_instance_size(super_cls)
+        } else {
+            64
+        }
+    }
+    .max(64);
+    let align = 1usize << (alignment as u32).min(6);
+    let off = (base + align - 1) & !(align - 1);
+    let slot_size = size.max(1);
+    let end = off.saturating_add(slot_size);
+    if end > 65536 {
+        return false;
+    }
+
+    let name_ptr = CString::new(ivar_name.as_str())
+        .map(|c| c.into_raw() as *const c_char)
+        .unwrap_or(c"_ivar".as_ptr());
+    let types_ptr = if types.is_null() {
+        c"@".as_ptr()
+    } else {
+        let t = unsafe { CStr::from_ptr(types) }.to_string_lossy();
+        CString::new(t.as_ref())
+            .map(|c| c.into_raw() as *const c_char)
+            .unwrap_or(c"@".as_ptr())
+    };
+    let ivar_ptr = Box::into_raw(Box::new(RuntimeIvar {
+        offset: core::ptr::null(),
+        name: name_ptr,
+        types: types_ptr,
+        alignment_raw: alignment as u32,
+        size: slot_size as u32,
+        offset_val: off as i32,
+    }));
+    unsafe {
+        (*ivar_ptr).offset = &raw const (*ivar_ptr).offset_val;
+    }
+    DYNAMIC_CLASS_IVARS
+        .lock()
+        .entry(cls_addr)
+        .or_default()
+        .push((ivar_name, ivar_ptr as usize));
+    DYNAMIC_CLASS_INSTANCE_SIZES.lock().insert(cls_addr, end);
     true
 }
 
@@ -251,7 +338,37 @@ pub extern "C" fn darwin_class_get_class_variable(_cls: *const c_void, _name: *c
     core::ptr::null_mut()
 }
 
-pub extern "C" fn darwin_class_get_instance_variable(_cls: *const c_void, _name: *const c_char) -> *mut c_void {
+pub extern "C" fn darwin_class_get_instance_variable(
+    cls: *const c_void,
+    name: *const c_char,
+) -> *mut c_void {
+    if cls.is_null() || name.is_null() {
+        return core::ptr::null_mut();
+    }
+    let target = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let mut cur = cls;
+    for _ in 0..64 {
+        let addr = cur as usize;
+        if !crate::objc::is_valid_ptr(addr) {
+            break;
+        }
+        if let Some(ivar_ptr) = DYNAMIC_CLASS_IVARS
+            .lock()
+            .get(&addr)
+            .and_then(|list| list.iter().find(|(n, _)| n == target.as_ref()).map(|&(_, p)| p))
+        {
+            return ivar_ptr as *mut c_void;
+        }
+        let macho_ivar = crate::objc::macho_lookup_ivar_in_class(cur, target.as_ref());
+        if !macho_ivar.is_null() {
+            return macho_ivar;
+        }
+        let super_cls = crate::objc::class_superclass_ptr(cur);
+        if super_cls.is_null() || super_cls == cur {
+            break;
+        }
+        cur = super_cls;
+    }
     core::ptr::null_mut()
 }
 
@@ -380,8 +497,12 @@ pub extern "C" fn darwin_object_get_ivar(obj: *const c_void, ivar: *const c_void
     if obj.is_null() || ivar.is_null() {
         return core::ptr::null_mut();
     }
-    let off = ivar as usize;
-    if off < 4096 {
+    let off = if (ivar as usize) < 4096 {
+        ivar as usize
+    } else {
+        crate::objc::extra::ivar_get_offset(ivar) as usize
+    };
+    if off >= 8 && off < 65536 {
         unsafe { *((obj as *const u8).add(off) as *const *mut c_void) }
     } else {
         core::ptr::null_mut()
@@ -392,36 +513,89 @@ pub extern "C" fn darwin_object_set_ivar(obj: *mut c_void, ivar: *const c_void, 
     if obj.is_null() || ivar.is_null() {
         return;
     }
-    let off = ivar as usize;
-    if off < 4096 {
+    let off = if (ivar as usize) < 4096 {
+        ivar as usize
+    } else {
+        crate::objc::extra::ivar_get_offset(ivar) as usize
+    };
+    if off >= 8 && off < 65536 {
         unsafe { *((obj as *mut u8).add(off) as *mut *mut c_void) = val };
     }
 }
 
 pub extern "C" fn darwin_object_get_instance_variable(
-    _obj: *const c_void,
-    _name: *const c_char,
+    obj: *const c_void,
+    name: *const c_char,
     out_value: *mut *mut c_void,
 ) -> *mut c_void {
     if !out_value.is_null() {
         unsafe { *out_value = core::ptr::null_mut() };
     }
+    if obj.is_null() || name.is_null() {
+        return core::ptr::null_mut();
+    }
+    let cls = unsafe { *(obj as *const *const c_void) };
+    let ivar = darwin_class_get_instance_variable(cls, name);
+    if !ivar.is_null() {
+        let val = darwin_object_get_ivar(obj, ivar);
+        if !out_value.is_null() {
+            unsafe { *out_value = val };
+        }
+        return ivar;
+    }
+    let key = (
+        obj as usize,
+        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned(),
+    );
+    if let Some(val) = DYNAMIC_OBJ_IVAR_FALLBACK.lock().get(&key).copied() {
+        if !out_value.is_null() {
+            unsafe { *out_value = val as *mut c_void };
+        }
+    }
     core::ptr::null_mut()
 }
 
 pub extern "C" fn darwin_object_set_instance_variable(
-    _obj: *mut c_void,
-    _name: *const c_char,
-    _value: *mut c_void,
+    obj: *mut c_void,
+    name: *const c_char,
+    value: *mut c_void,
 ) -> *mut c_void {
+    if obj.is_null() || name.is_null() {
+        return core::ptr::null_mut();
+    }
+    let cls = unsafe { *(obj as *const *const c_void) };
+    let ivar = darwin_class_get_instance_variable(cls, name);
+    if !ivar.is_null() {
+        darwin_object_set_ivar(obj, ivar, value);
+        return ivar;
+    }
+    let key = (
+        obj as usize,
+        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned(),
+    );
+    DYNAMIC_OBJ_IVAR_FALLBACK
+        .lock()
+        .insert(key, value as usize);
     core::ptr::null_mut()
 }
 
-pub extern "C" fn darwin_ivar_get_name(_ivar: *const c_void) -> *const c_char {
+pub extern "C" fn darwin_ivar_get_name(ivar: *const c_void) -> *const c_char {
+    if crate::objc::is_valid_ptr(ivar as usize) {
+        let p = unsafe { (*(ivar as *const RuntimeIvar)).name };
+        if !p.is_null() {
+            return p;
+        }
+    }
     c"_ivar".as_ptr()
 }
 
-pub extern "C" fn darwin_ivar_get_type_encoding(_ivar: *const c_void) -> *const c_char {
+pub extern "C" fn darwin_ivar_get_type_encoding(ivar: *const c_void) -> *const c_char {
+    if crate::objc::is_valid_ptr(ivar as usize) {
+        let p = unsafe { (*(ivar as *const RuntimeIvar)).types };
+        if !p.is_null() {
+            return p;
+        }
+    }
     c"@".as_ptr()
 }
 
@@ -1830,5 +2004,75 @@ mod tests {
             }
             free(list as *mut c_void);
         }
+    }
+
+    #[test]
+    fn dynamic_class_ivars_roundtrip_and_inheritance() {
+        let nsobj = objc_look_up_class(c"NSObject".as_ptr());
+        assert!(!nsobj.is_null());
+        let cls = crate::objc::objc_allocate_class_pair(
+            nsobj as *const crate::objc::ObjcClass,
+            c"JuceTestOwnerClass".as_ptr(),
+            0,
+        );
+        assert!(!cls.is_null());
+        assert!(darwin_class_add_ivar(cls, c"owner".as_ptr(), 8, 3, c"^v".as_ptr()));
+        assert!(!darwin_class_add_ivar(cls, c"owner".as_ptr(), 8, 3, c"^v".as_ptr()));
+        assert!(darwin_class_add_ivar(cls, c"tag".as_ptr(), 8, 3, c"q".as_ptr()));
+        crate::objc::objc_register_class_pair(cls);
+
+        let owner_iv = darwin_class_get_instance_variable(cls, c"owner".as_ptr());
+        let tag_iv = darwin_class_get_instance_variable(cls, c"tag".as_ptr());
+        assert!(!owner_iv.is_null());
+        assert!(!tag_iv.is_null());
+        let owner_off = crate::objc::extra::ivar_get_offset(owner_iv);
+        let tag_off = crate::objc::extra::ivar_get_offset(tag_iv);
+        assert!(owner_off >= 64);
+        assert!(tag_off >= 64);
+        assert_ne!(owner_off, tag_off);
+        assert_eq!(unsafe { CStr::from_ptr(darwin_ivar_get_name(owner_iv)) }, c"owner");
+        assert_eq!(unsafe { CStr::from_ptr(darwin_ivar_get_type_encoding(owner_iv)) }, c"^v");
+
+        let obj = objc_alloc(cls);
+        assert!(!obj.is_null());
+        let sentinel = 0x1234_5678_9abc_def0usize as *mut c_void;
+        let set_iv = darwin_object_set_instance_variable(obj, c"owner".as_ptr(), sentinel);
+        assert_eq!(set_iv, owner_iv);
+
+        let mut out: *mut c_void = core::ptr::null_mut();
+        let got_iv = darwin_object_get_instance_variable(obj, c"owner".as_ptr(), &mut out);
+        assert_eq!(got_iv, owner_iv);
+        assert_eq!(out, sentinel);
+        assert_eq!(darwin_object_get_ivar(obj, owner_iv), sentinel);
+        unsafe {
+            assert_eq!(
+                *((obj as *const u8).add(owner_off as usize) as *const *mut c_void),
+                sentinel
+            );
+        }
+
+        // Subclass inheritance
+        let child = crate::objc::objc_allocate_class_pair(
+            cls as *const crate::objc::ObjcClass,
+            c"JuceTestOwnerSubclass".as_ptr(),
+            0,
+        );
+        assert!(!child.is_null());
+        assert!(darwin_class_add_ivar(child, c"extra".as_ptr(), 8, 3, c"q".as_ptr()));
+        crate::objc::objc_register_class_pair(child);
+        let child_owner_iv = darwin_class_get_instance_variable(child, c"owner".as_ptr());
+        assert_eq!(child_owner_iv, owner_iv);
+        let child_extra_iv = darwin_class_get_instance_variable(child, c"extra".as_ptr());
+        assert!(!child_extra_iv.is_null());
+        assert!(crate::objc::extra::ivar_get_offset(child_extra_iv) >= tag_off + 8);
+        let child_obj = objc_alloc(child);
+        assert!(!child_obj.is_null());
+        darwin_object_set_instance_variable(child_obj, c"owner".as_ptr(), sentinel);
+        darwin_object_set_instance_variable(child_obj, c"extra".as_ptr(), 0x42usize as *mut c_void);
+        let mut c_out: *mut c_void = core::ptr::null_mut();
+        darwin_object_get_instance_variable(child_obj, c"owner".as_ptr(), &mut c_out);
+        assert_eq!(c_out, sentinel);
+        darwin_object_get_instance_variable(child_obj, c"extra".as_ptr(), &mut c_out);
+        assert_eq!(c_out as usize, 0x42);
     }
 }

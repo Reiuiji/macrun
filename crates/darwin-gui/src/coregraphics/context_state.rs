@@ -69,6 +69,15 @@ pub extern "C" fn cg_gradient_create_with_color_components(
     })) as *mut c_void
 }
 
+pub extern "C" fn cg_gradient_retain(gradient: *mut c_void) -> *mut c_void {
+    if let Some(obj) = unsafe { as_cg_gradient(gradient) } {
+        obj.refcount.fetch_add(1, Ordering::Relaxed);
+        gradient
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
 pub extern "C" fn cg_gradient_release(gradient: *mut c_void) {
     if let Some(obj) = unsafe { as_cg_gradient(gradient) } {
         if obj.refcount.fetch_sub(1, Ordering::Release) == 1 {
@@ -176,7 +185,7 @@ pub(super) struct CGDataProviderObj {
     pub(super) bytes: Vec<u8>,
 }
 
-pub(crate) fn data_provider_bytes(provider: *const c_void) -> Option<Vec<u8>> {
+pub fn data_provider_bytes(provider: *const c_void) -> Option<Vec<u8>> {
     if !is_valid_ptr_addr(provider) {
         return None;
     }
@@ -384,6 +393,8 @@ pub(super) struct CGGState {
     pub(super) clip_mask: Option<Vec<u8>>,
     pub(super) global_alpha: f64,
     pub(super) fill_pattern: Option<CGPatternTile>,
+    pub(super) cg_font: *mut c_void,
+    pub(super) font_size: f64,
 }
 
 #[repr(C)]
@@ -412,6 +423,8 @@ pub(super) struct CGBitmapCtx {
     pub(super) clip_mask: Option<Vec<u8>>,
     pub(super) global_alpha: f64,
     pub(super) fill_pattern: Option<CGPatternTile>,
+    pub(super) cg_font: *mut c_void,
+    pub(super) font_size: f64,
     pub(super) path_elems: Vec<(i32, [CGPoint; 3])>,
     pub(super) path_cur_pt: Option<CGPoint>,
     pub(super) text_matrix: CGAffineTransform,
@@ -494,6 +507,8 @@ pub extern "C" fn cg_bitmap_context_create(
         clip_mask: None,
         global_alpha: 1.0,
         fill_pattern: None,
+        cg_font: core::ptr::null_mut(),
+        font_size: 12.0,
         path_elems: Vec::new(),
         path_cur_pt: None,
         text_matrix: CG_AFFINE_TRANSFORM_IDENTITY,
@@ -694,6 +709,109 @@ pub extern "C" fn cg_context_begin_transparency_layer_with_rect(
 ) {
 }
 
+pub extern "C" fn cg_context_begin_transparency_layer(
+    _ctx: *mut c_void,
+    _aux_info: *const c_void,
+) {
+}
+
+pub extern "C" fn cg_context_set_font(ctx: *mut c_void, font: *mut c_void) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        c.cg_font = font;
+    }
+}
+
+pub extern "C" fn cg_context_set_font_size(ctx: *mut c_void, size: f64) {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx) } {
+        if size.is_finite() && size > 0.0 {
+            c.font_size = size;
+        }
+    }
+}
+
+pub extern "C" fn cg_context_convert_size_to_device_space(
+    ctx: *const c_void,
+    size: CGSize,
+) -> CGSize {
+    if let Some(c) = unsafe { as_bitmap_ctx(ctx as *mut c_void) } {
+        CGSize {
+            width: size.width * c.ctm.a + size.height * c.ctm.c,
+            height: size.width * c.ctm.b + size.height * c.ctm.d,
+        }
+    } else {
+        size
+    }
+}
+
+pub extern "C" fn cg_context_get_user_space_to_device_space_transform(
+    ctx: *const c_void,
+) -> CGAffineTransform {
+    cg_context_get_ctm(ctx)
+}
+
+pub extern "C" fn cg_context_clip_to_mask(ctx: *mut c_void, rect: CGRect, mask: *const c_void) {
+    let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
+        return;
+    };
+    let Some(img) = (unsafe { as_cg_image(mask) }) else {
+        return;
+    };
+    if c.width == 0 || c.height == 0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let tr = cg_rect_apply_affine_transform(rect, c.ctm);
+    if tr.size.width <= 0.0 || tr.size.height <= 0.0 {
+        c.clip_mem_rect = Some([0, 0, 0, 0]);
+        return;
+    }
+    let dst_x0_f = tr.origin.x;
+    let dst_w_f = tr.size.width;
+    let dst_mem_y0_f = c.height as f64 - (tr.origin.y + tr.size.height);
+    let dst_h_f = tr.size.height;
+    let x0 = (dst_x0_f.floor() as isize).clamp(0, c.width as isize) as usize;
+    let x1 = ((dst_x0_f + dst_w_f).ceil() as isize).clamp(0, c.width as isize) as usize;
+    let y0 = (dst_mem_y0_f.floor() as isize).clamp(0, c.height as isize) as usize;
+    let y1 = ((dst_mem_y0_f + dst_h_f).ceil() as isize).clamp(0, c.height as isize) as usize;
+    let flip_x = c.ctm.a < 0.0;
+    let flip_y = c.ctm.d < 0.0;
+    let bpp = (img.bits_per_pixel / 8).max(1);
+    let mut new_mask = vec![0u8; c.width * c.height];
+    for y in y0..y1 {
+        let mut vv = ((y as f64 + 0.5) - dst_mem_y0_f) / dst_h_f;
+        vv = vv.clamp(0.0, 1.0 - f64::EPSILON);
+        if flip_y {
+            vv = 1.0 - vv;
+        }
+        let sy_f = vv * img.height as f64 - 0.5;
+        let sy = (sy_f.round() as isize).clamp(0, img.height.saturating_sub(1) as isize) as usize;
+        for x in x0..x1 {
+            let mut uu = ((x as f64 + 0.5) - dst_x0_f) / dst_w_f;
+            uu = uu.clamp(0.0, 1.0 - f64::EPSILON);
+            if flip_x {
+                uu = 1.0 - uu;
+            }
+            let sx_f = uu * img.width as f64 - 0.5;
+            let val = if bpp == 1 {
+                let sx = (sx_f.round() as isize).clamp(0, img.width.saturating_sub(1) as isize) as usize;
+                let off = sy * img.bytes_per_row + sx;
+                img.pixels.get(off).copied().unwrap_or(0)
+            } else {
+                let rgba = sample_cg_image_bilinear(img, sx_f, sy_f);
+                (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            new_mask[y * c.width + x] = val;
+        }
+    }
+    if let Some(ref mut prev) = c.clip_mask {
+        let n = prev.len().min(new_mask.len());
+        for i in 0..n {
+            prev[i] = ((prev[i] as u16 * new_mask[i] as u16) / 255) as u8;
+        }
+    } else {
+        c.clip_mask = Some(new_mask);
+    }
+}
+
 pub extern "C" fn cg_context_set_bool_opt(_ctx: *mut c_void, _v: u8) {}
 
 pub extern "C" fn cg_context_save_gstate(ctx: *mut c_void) {
@@ -715,6 +833,8 @@ pub extern "C" fn cg_context_save_gstate(ctx: *mut c_void) {
             clip_mask: c.clip_mask.clone(),
             global_alpha: c.global_alpha,
             fill_pattern: c.fill_pattern.clone(),
+            cg_font: c.cg_font,
+            font_size: c.font_size,
         });
     }
 }
@@ -738,6 +858,8 @@ pub extern "C" fn cg_context_restore_gstate(ctx: *mut c_void) {
             c.clip_mask = gs.clip_mask;
             c.global_alpha = gs.global_alpha;
             c.fill_pattern = gs.fill_pattern;
+            c.cg_font = gs.cg_font;
+            c.font_size = gs.font_size;
         }
     }
 }
@@ -871,14 +993,21 @@ pub(super) fn blend_ctx_pixel_rgba(c: &CGBitmapCtx, mx: usize, my: usize, rgba: 
             return;
         }
     }
+    let mut mask_scale = 1.0f64;
     if let Some(ref mask) = c.clip_mask {
         let idx = my * c.width + mx;
-        if idx < mask.len() && mask[idx] == 0 {
-            return;
+        if idx < mask.len() {
+            let m = mask[idx];
+            if m == 0 {
+                return;
+            }
+            if m < 255 {
+                mask_scale = m as f64 / 255.0;
+            }
         }
     }
     let off = my * c.bytes_per_row + mx * c.bytes_per_pixel;
-    let alpha = ((cov_u8 as f64 / 255.0) * rgba[3]).clamp(0.0, 1.0);
+    let alpha = ((cov_u8 as f64 / 255.0) * rgba[3] * mask_scale).clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
     }
