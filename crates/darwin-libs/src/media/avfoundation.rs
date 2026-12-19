@@ -23,6 +23,8 @@ use crate::media::{
 const MAX_RESOURCE_LOADER_BYTES: i64 = 256 * 1024 * 1024;
 const RESOURCE_LOADER_CHUNK_BYTES: isize = 4 * 1024 * 1024;
 
+type AvTempKey = (i64, &'static str, u64, u64);
+
 #[derive(Clone)]
 struct AvAssetRecord {
     path: String,
@@ -31,6 +33,7 @@ struct AvAssetRecord {
     tracks: Vec<usize>,
     loader_ptr: usize,
     temp_file: Option<PathBuf>,
+    temp_key: Option<AvTempKey>,
 }
 
 #[derive(Clone)]
@@ -141,6 +144,73 @@ static AV_VIDEO_DECODERS: crate::StateMap<
 > = crate::StateMap::new();
 static NEXT_TRACK_ID: AtomicI32 = AtomicI32::new(1);
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static AV_TEMP_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<AvTempKey, (PathBuf, usize)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static AV_LIVE_TEMP_FILES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static AV_PROBE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, u64), host_bridges::HostMediaDetail>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static ATEXIT_REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+}
+
+extern "C" fn cleanup_all_avf_temp_files() {
+    if let Ok(mut live) = AV_LIVE_TEMP_FILES.lock() {
+        for p in live.drain() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    if let Ok(mut cache) = AV_TEMP_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+fn register_avf_atexit() {
+    ATEXIT_REGISTERED.get_or_init(|| {
+        unsafe { atexit(cleanup_all_avf_temp_files) };
+    });
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn release_asset_temp_file(temp_key: Option<AvTempKey>, temp_file: Option<PathBuf>) {
+    if let Some(key) = temp_key {
+        let remove_path = {
+            let mut cache = AV_TEMP_CACHE.lock().unwrap();
+            if let Some((path, refs)) = cache.get_mut(&key) {
+                if *refs <= 1 {
+                    let p = path.clone();
+                    cache.remove(&key);
+                    Some(p)
+                } else {
+                    *refs -= 1;
+                    None
+                }
+            } else {
+                temp_file
+            }
+        };
+        if let Some(p) = remove_path {
+            AV_LIVE_TEMP_FILES.lock().unwrap().remove(&p);
+            let _ = std::fs::remove_file(p);
+        }
+    } else if let Some(p) = temp_file {
+        AV_LIVE_TEMP_FILES.lock().unwrap().remove(&p);
+        let _ = std::fs::remove_file(p);
+    }
+}
 
 fn alloc_class_or_nsobject(name: &CStr) -> *mut c_void {
     let cls = crate::objc::objc_look_up_class(name.as_ptr());
@@ -215,9 +285,24 @@ fn populate_asset_from_host_path(
     path: String,
     url: *const c_void,
     temp_file: Option<PathBuf>,
+    temp_key: Option<AvTempKey>,
 ) {
     let detail = if !path.is_empty() {
-        host_bridges::probe_media_streams(&path)
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let pkey = (path.clone(), file_len);
+        let cached = AV_PROBE_CACHE.lock().unwrap().get(&pkey).cloned();
+        if let Some(d) = cached {
+            Some(d)
+        } else if let Some(d) = host_bridges::probe_media_streams(&path) {
+            let mut pc = AV_PROBE_CACHE.lock().unwrap();
+            if pc.len() >= 64 {
+                pc.clear();
+            }
+            pc.insert(pkey, d.clone());
+            Some(d)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -292,15 +377,13 @@ fn populate_asset_from_host_path(
         }
     }
 
-    let (prev_loader, prev_url, prev_tmp) = AV_ASSETS
+    let (prev_loader, prev_url, prev_tmp, prev_key) = AV_ASSETS
         .lock()
         .get(&(obj as usize))
-        .map(|a| (a.loader_ptr, a.url_ptr, a.temp_file.clone()))
-        .unwrap_or((0, 0, None));
-    if let Some(old_tmp) = prev_tmp {
-        if temp_file.as_ref() != Some(&old_tmp) {
-            let _ = std::fs::remove_file(old_tmp);
-        }
+        .map(|a| (a.loader_ptr, a.url_ptr, a.temp_file.clone(), a.temp_key))
+        .unwrap_or((0, 0, None, None));
+    if prev_tmp != temp_file || prev_key != temp_key {
+        release_asset_temp_file(prev_key, prev_tmp);
     }
     let final_url = if !url.is_null() {
         if url as usize != prev_url {
@@ -319,13 +402,14 @@ fn populate_asset_from_host_path(
             tracks,
             loader_ptr: prev_loader,
             temp_file,
+            temp_key,
         },
     );
 }
 
 fn populate_asset_from_url(obj: *mut c_void, url: *const c_void) {
     let path = resolve_url_path(url).unwrap_or_default();
-    populate_asset_from_host_path(obj, path, url, None);
+    populate_asset_from_host_path(obj, path, url, None, None);
 }
 
 fn invoke_resource_loader_request(
@@ -438,6 +522,62 @@ fn ensure_asset_loaded(asset_u: usize) {
     }
 
     let ext = uti_to_ext(&ci.content_type);
+    const HEAD_FP_BYTES: i64 = 65_536;
+    const TAIL_FP_BYTES: i64 = 4_096;
+
+    // Build a cheap head+tail fingerprint before streaming the full resource.
+    let head_target = total_len.min(HEAD_FP_BYTES) as usize;
+    let mut head = Vec::with_capacity(head_target);
+    if !probe_bytes.is_empty() {
+        let take = probe_bytes.len().min(head_target);
+        head.extend_from_slice(&probe_bytes[..take]);
+    }
+    while head.len() < head_target {
+        let need = (head_target - head.len()) as isize;
+        let (_, chunk) =
+            invoke_resource_loader_request(loader_ptr, delegate, head.len() as i64, need, false);
+        if chunk.is_empty() {
+            break;
+        }
+        let take = chunk.len().min(head_target - head.len());
+        head.extend_from_slice(&chunk[..take]);
+    }
+    let tail = if ci.byte_range_supported && total_len > HEAD_FP_BYTES {
+        let tail_off = total_len - TAIL_FP_BYTES;
+        let (_, t) =
+            invoke_resource_loader_request(loader_ptr, delegate, tail_off, TAIL_FP_BYTES as isize, false);
+        t
+    } else {
+        Vec::new()
+    };
+    let temp_key: AvTempKey = (total_len, ext, fnv1a_64(&head), fnv1a_64(&tail));
+
+    let cached_hit = {
+        let mut cache = AV_TEMP_CACHE.lock().unwrap();
+        if let Some((path, refs)) = cache.get_mut(&temp_key) {
+            if path.exists() {
+                *refs += 1;
+                Some(path.clone())
+            } else {
+                cache.remove(&temp_key);
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(cached_path) = cached_hit {
+        let path_str = cached_path.to_string_lossy().into_owned();
+        populate_asset_from_host_path(
+            asset_u as *mut c_void,
+            path_str,
+            url_ptr as *const c_void,
+            Some(cached_path),
+            Some(temp_key),
+        );
+        return;
+    }
+
     let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!(
         "macrun_avf_{}_{}.{}",
@@ -451,9 +591,9 @@ fn ensure_asset_loaded(asset_u: usize) {
     };
     use std::io::Write;
     let mut offset: i64 = 0;
-    if !probe_bytes.is_empty() {
-        let take = (probe_bytes.len() as i64).min(total_len) as usize;
-        if file.write_all(&probe_bytes[..take]).is_err() {
+    if !head.is_empty() {
+        let take = (head.len() as i64).min(total_len) as usize;
+        if file.write_all(&head[..take]).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
             return;
         }
@@ -479,12 +619,19 @@ fn ensure_asset_loaded(asset_u: usize) {
         let _ = std::fs::remove_file(&tmp_path);
         return;
     }
+    register_avf_atexit();
+    AV_LIVE_TEMP_FILES.lock().unwrap().insert(tmp_path.clone());
+    AV_TEMP_CACHE
+        .lock()
+        .unwrap()
+        .insert(temp_key, (tmp_path.clone(), 1));
     let tmp_str = tmp_path.to_string_lossy().into_owned();
     populate_asset_from_host_path(
         asset_u as *mut c_void,
         tmp_str,
         url_ptr as *const c_void,
         Some(tmp_path),
+        Some(temp_key),
     );
 }
 
@@ -1071,10 +1218,12 @@ pub fn try_dispatch_selector(
             Some(usize::from(ok) as *mut c_void)
         }
         "cancelLoading" if is_av_asset(self_u) => {
-            if let Some(a) = AV_ASSETS.lock().get_mut(&self_u) {
-                if let Some(tmp) = a.temp_file.take() {
-                    let _ = std::fs::remove_file(tmp);
-                }
+            let released = AV_ASSETS
+                .lock()
+                .get_mut(&self_u)
+                .map(|a| (a.temp_key.take(), a.temp_file.take()));
+            if let Some((tk, tf)) = released {
+                release_asset_temp_file(tk, tf);
             }
             Some(core::ptr::null_mut())
         }
@@ -1788,9 +1937,7 @@ pub fn is_player_playing(player: usize) -> Option<bool> {
 
 pub fn cleanup_objc_object(obj: usize) {
     if let Some(asset) = AV_ASSETS.lock().remove(&obj) {
-        if let Some(tmp) = asset.temp_file {
-            let _ = std::fs::remove_file(tmp);
-        }
+        release_asset_temp_file(asset.temp_key, asset.temp_file);
     }
     AV_LOADERS.lock().remove(&obj);
     AV_LOADING_REQS.lock().remove(&obj);
@@ -2217,15 +2364,40 @@ mod tests {
             "cleanup_objc_object should remove streaming video decoder"
         );
 
-        // Verify cleanup_objc_object removes the temp file created by resourceLoader
+        // Verify resourceLoader deduplicates temp files across assets and refcounts cleanup
+        let asset2 = f1(av_cls, sel_register_name(c"assetWithURL:".as_ptr()), stream_url);
+        let loader2 = f0(asset2, sel_register_name(c"resourceLoader".as_ptr()));
+        f2(
+            loader2,
+            sel_register_name(c"setDelegate:queue:".as_ptr()),
+            delegate,
+            core::ptr::null_mut(),
+        );
+        let vtracks2 = f1(asset2, sel_register_name(c"tracksWithMediaType:".as_ptr()), vide);
+        assert_eq!(cf::cf_array_get_count(vtracks2), 1);
+
         let tmp_file = AV_ASSETS
             .lock()
             .get(&(asset as usize))
             .and_then(|a| a.temp_file.clone())
             .expect("resourceLoader should have created a temp file");
+        let tmp_file2 = AV_ASSETS
+            .lock()
+            .get(&(asset2 as usize))
+            .and_then(|a| a.temp_file.clone())
+            .expect("second asset should share temp file");
+        assert_eq!(tmp_file, tmp_file2, "expected deduplicated temp file path");
         assert!(tmp_file.exists());
         cleanup_objc_object(asset as usize);
-        assert!(!tmp_file.exists(), "cleanup_objc_object should remove temp file");
+        assert!(
+            tmp_file.exists(),
+            "shared temp file must remain alive while asset2 holds a ref"
+        );
+        cleanup_objc_object(asset2 as usize);
+        assert!(
+            !tmp_file.exists(),
+            "cleanup_objc_object on last asset should remove temp file"
+        );
         let _ = std::fs::remove_file(&mp4_path);
     }
 }

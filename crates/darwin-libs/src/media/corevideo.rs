@@ -528,6 +528,7 @@ pub(super) struct CvOpenGLTextureCacheObj {
     pub(super) cgl_context: usize,
     pub(super) cgl_pixel_format: usize,
     pub(super) created_count: AtomicUsize,
+    pub(super) recycled_textures: Mutex<Vec<(u32, usize, usize, i32)>>,
 }
 
 #[repr(C)]
@@ -540,6 +541,7 @@ pub(super) struct CvOpenGLTextureObj {
     pub(super) height: usize,
     pub(super) is_flipped: bool,
     pub(super) gl_owned: bool,
+    pub(super) internal_fmt: i32,
     pub(super) cache: *mut c_void,
     pub(super) source_image: *mut c_void,
 }
@@ -603,10 +605,47 @@ pub(super) fn delete_gl_texture_if_current(tex_name: u32) {
     drain_pending_gl_texture_deletes();
 }
 
-fn upload_pixel_buffer_to_gl_texture(pb: &CvPixelBufferObj) -> (u32, bool) {
+pub(super) fn recycle_or_delete_gl_texture(
+    cache_ptr: *mut c_void,
+    tex_name: u32,
+    width: usize,
+    height: usize,
+    internal_fmt: i32,
+) {
+    if tex_name == 0 {
+        return;
+    }
+    if let Some(cache) = unsafe { as_gl_tex_cache(cache_ptr) } {
+        let evicted = {
+            let mut pool = cache.recycled_textures.lock().unwrap();
+            let old = if pool.len() >= 4 {
+                Some(pool.remove(0).0)
+            } else {
+                None
+            };
+            pool.push((tex_name, width, height, internal_fmt));
+            old
+        };
+        if let Some(old_tex) = evicted {
+            delete_gl_texture_if_current(old_tex);
+        }
+        return;
+    }
+    delete_gl_texture_if_current(tex_name);
+}
+
+fn upload_pixel_buffer_to_gl_texture(
+    pb: &CvPixelBufferObj,
+    cache_opt: Option<&CvOpenGLTextureCacheObj>,
+) -> (u32, bool, i32) {
+    let (internal_fmt, fmt, bpp) = match pb.pixel_format {
+        0x5247_4241 => (GL_RGBA8, GL_RGBA, 4usize), // 'RGBA'
+        0x3432_3076 | 0x3432_3066 => (GL_R8, GL_RED, 1usize), // '420v' / '420f' luma plane
+        _ => (GL_RGBA8, GL_BGRA, 4usize), // 'BGRA' and default 32-bit packed formats
+    };
     if !darwin_gui::opengl::has_current_egl_context() {
         let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
-        return (syn.max(1), false);
+        return (syn.max(1), false, internal_fmt);
     }
     drain_pending_gl_texture_deletes();
     let (
@@ -626,8 +665,9 @@ fn upload_pixel_buffer_to_gl_texture(pb: &CvPixelBufferObj) -> (u32, bool) {
     )
     else {
         let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
-        return (syn.max(1), false);
+        return (syn.max(1), false, internal_fmt);
     };
+    let sub_img_addr = darwin_gui::opengl::resolve_gl_proc("glTexSubImage2D");
 
     let gl_gen_textures: extern "C" fn(i32, *mut u32) = unsafe { core::mem::transmute(gen_addr) };
     let gl_bind_texture: extern "C" fn(u32, u32) = unsafe { core::mem::transmute(bind_addr) };
@@ -639,26 +679,39 @@ fn upload_pixel_buffer_to_gl_texture(pb: &CvPixelBufferObj) -> (u32, bool) {
     let gl_get_integerv: extern "C" fn(u32, *mut i32) =
         unsafe { core::mem::transmute(get_int_addr) };
 
-    let mut tex_name: u32 = 0;
-    gl_gen_textures(1, &raw mut tex_name);
-    if tex_name == 0 {
-        let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
-        return (syn.max(1), false);
-    }
+    let recycled_tex = if sub_img_addr.is_some() {
+        cache_opt.and_then(|cache| {
+            let mut pool = cache.recycled_textures.lock().unwrap();
+            let pos = pool.iter().position(|&(_, w, h, f)| {
+                w == pb.width && h == pb.height && f == internal_fmt
+            })?;
+            Some(pool.remove(pos).0)
+        })
+    } else {
+        None
+    };
+
+    let (tex_name, reused) = if let Some(t) = recycled_tex {
+        (t, true)
+    } else {
+        let mut t: u32 = 0;
+        gl_gen_textures(1, &raw mut t);
+        if t == 0 {
+            let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
+            return (syn.max(1), false, internal_fmt);
+        }
+        (t, false)
+    };
 
     let mut prev_tex: i32 = 0;
     gl_get_integerv(GL_TEXTURE_BINDING_2D, &raw mut prev_tex);
     gl_bind_texture(GL_TEXTURE_2D, tex_name);
-    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    let (internal_fmt, fmt, bpp) = match pb.pixel_format {
-        0x5247_4241 => (GL_RGBA8, GL_RGBA, 4usize), // 'RGBA'
-        0x3432_3076 | 0x3432_3066 => (GL_R8, GL_RED, 1usize), // '420v' / '420f' luma plane
-        _ => (GL_RGBA8, GL_BGRA, 4usize), // 'BGRA' and default 32-bit packed formats
-    };
+    if !reused {
+        gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
 
     let data_ptr: *const u8 = if !pb.ext_base_addr.is_null() {
         pb.ext_base_addr as *const u8
@@ -681,23 +734,48 @@ fn upload_pixel_buffer_to_gl_texture(pb: &CvPixelBufferObj) -> (u32, bool) {
             0
         };
         gl_pixel_storei(GL_UNPACK_ROW_LENGTH, row_pixels);
-        gl_tex_image_2d(
-            GL_TEXTURE_2D,
-            0,
-            internal_fmt,
-            pb.width as i32,
-            pb.height as i32,
-            0,
-            fmt,
-            GL_UNSIGNED_BYTE,
-            data_ptr as *const c_void,
-        );
+        if reused {
+            let gl_tex_sub_image_2d: extern "C" fn(
+                u32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                u32,
+                u32,
+                *const c_void,
+            ) = unsafe { core::mem::transmute(sub_img_addr.unwrap()) };
+            gl_tex_sub_image_2d(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                pb.width as i32,
+                pb.height as i32,
+                fmt,
+                GL_UNSIGNED_BYTE,
+                data_ptr as *const c_void,
+            );
+        } else {
+            gl_tex_image_2d(
+                GL_TEXTURE_2D,
+                0,
+                internal_fmt,
+                pb.width as i32,
+                pb.height as i32,
+                0,
+                fmt,
+                GL_UNSIGNED_BYTE,
+                data_ptr as *const c_void,
+            );
+        }
         gl_pixel_storei(GL_UNPACK_ROW_LENGTH, 0);
         gl_pixel_storei(GL_UNPACK_ALIGNMENT, 4);
     }
 
     gl_bind_texture(GL_TEXTURE_2D, prev_tex as u32);
-    (tex_name, true)
+    (tex_name, true, internal_fmt)
 }
 
 pub extern "C" fn cv_opengl_texture_cache_create(
@@ -717,6 +795,7 @@ pub extern "C" fn cv_opengl_texture_cache_create(
         cgl_context: cgl_context as usize,
         cgl_pixel_format: cgl_pixel_format as usize,
         created_count: AtomicUsize::new(0),
+        recycled_textures: Mutex::new(Vec::new()),
     })) as *mut c_void;
     unsafe { *cache_out = ptr };
     0
@@ -735,8 +814,9 @@ pub extern "C" fn cv_opengl_texture_cache_create_texture_from_image(
     let Some(pb) = (unsafe { as_pixel_buf(source_image) }) else {
         return -6661;
     };
-    let (tex_name, gl_owned) = upload_pixel_buffer_to_gl_texture(pb);
-    let cache_ptr = if let Some(cache) = unsafe { as_gl_tex_cache(texture_cache) } {
+    let cache_opt = unsafe { as_gl_tex_cache(texture_cache) };
+    let (tex_name, gl_owned, internal_fmt) = upload_pixel_buffer_to_gl_texture(pb, cache_opt);
+    let cache_ptr = if let Some(cache) = cache_opt {
         cache.created_count.fetch_add(1, Ordering::Relaxed);
         cf::cf_retain(texture_cache);
         texture_cache
@@ -753,6 +833,7 @@ pub extern "C" fn cv_opengl_texture_cache_create_texture_from_image(
         height: pb.height,
         is_flipped: true,
         gl_owned,
+        internal_fmt,
         cache: cache_ptr,
         source_image,
     })) as *mut c_void;

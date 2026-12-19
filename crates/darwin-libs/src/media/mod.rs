@@ -115,12 +115,23 @@ pub(crate) fn try_cf_release(ptr: *mut c_void) -> bool {
                 }
                 K_CV_PIXEL_POOL_MAGIC => drop(Box::from_raw(ptr as *mut CvPixelBufferPoolObj)),
                 K_CV_GL_TEXTURE_CACHE_MAGIC => {
-                    drop(Box::from_raw(ptr as *mut CvOpenGLTextureCacheObj))
+                    let cache = Box::from_raw(ptr as *mut CvOpenGLTextureCacheObj);
+                    if let Ok(mut pool) = cache.recycled_textures.lock() {
+                        for (tex_name, _, _, _) in pool.drain(..) {
+                            delete_gl_texture_if_current(tex_name);
+                        }
+                    }
                 }
                 K_CV_GL_TEXTURE_MAGIC => {
                     let tex = Box::from_raw(ptr as *mut CvOpenGLTextureObj);
                     if tex.gl_owned && tex.tex_name != 0 {
-                        delete_gl_texture_if_current(tex.tex_name);
+                        corevideo::recycle_or_delete_gl_texture(
+                            tex.cache,
+                            tex.tex_name,
+                            tex.width,
+                            tex.height,
+                            tex.internal_fmt,
+                        );
                     }
                     if !tex.source_image.is_null() {
                         cf::cf_release(tex.source_image);
