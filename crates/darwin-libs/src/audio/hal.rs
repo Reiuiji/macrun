@@ -30,6 +30,16 @@ pub(super) struct IoProcEntry {
 
 pub(super) static IO_PROCS: crate::StateMap<usize, IoProcEntry> = crate::StateMap::new();
 pub(super) static NEXT_IO_PROC_ID: AtomicUsize = AtomicUsize::new(0x494F_0001);
+pub(super) static HAL_DEVICE_BUFFER_SIZES: crate::StateMap<u32, u32> = crate::StateMap::new();
+pub(super) static HAL_DEVICE_SAMPLE_RATES: crate::StateMap<u32, f64> = crate::StateMap::new();
+
+pub(super) fn hal_device_buffer_size(object_id: u32) -> u32 {
+    HAL_DEVICE_BUFFER_SIZES.lock().get(&object_id).copied().unwrap_or(512)
+}
+
+pub(super) fn hal_device_sample_rate(object_id: u32, fallback: f64) -> f64 {
+    HAL_DEVICE_SAMPLE_RATES.lock().get(&object_id).copied().unwrap_or(fallback)
+}
 
 pub(super) fn lookup_hal_device(object_id: u32) -> crate::host_bridges::HostAudioDevice {
     let devs = crate::host_bridges::enumerate_host_audio_devices();
@@ -66,7 +76,8 @@ pub extern "C" fn audio_object_has_property(
             1..,
             b"lnam" | b"uid " | b"muid" | b"lmak" | b"nsrt" | b"nsr#" | b"slay" | b"sfmt"
             | b"fsiz" | b"fsz#" | b"saft" | b"ltnc" | b"stms" | b"stm#" | b"livn" | b"hogm"
-            | b"jack" | b"tran",
+            | b"oink" | b"jack" | b"tran" | b"sdir" | b"schn" | b"pft " | b"pft#" | b"vfmt"
+            | b"cstm",
         ) => true,
         _ => false,
     };
@@ -96,8 +107,9 @@ pub extern "C" fn audio_object_get_property_data_size(
             let ch = if is_input { dev.input_channels } else { dev.output_channels };
             if ch > 0 { 24 } else { 8 }
         }
-        (_, b"sfmt") => core::mem::size_of::<crate::media::AudioStreamBasicDesc>() as u32,
-        (_, b"fsiz" | b"saft" | b"ltnc" | b"livn" | b"tran") => 4,
+        (_, b"sfmt" | b"pft " | b"vfmt") => core::mem::size_of::<crate::media::AudioStreamBasicDesc>() as u32,
+        (_, b"pft#") => (core::mem::size_of::<crate::media::AudioStreamBasicDesc>() + 16) as u32,
+        (_, b"fsiz" | b"saft" | b"ltnc" | b"livn" | b"tran" | b"sdir" | b"schn" | b"oink" | b"hogm") => 4,
         (_, b"stms" | b"stm#") => {
             let dev = lookup_hal_device(object_id);
             let ch = if is_input { dev.input_channels } else { dev.output_channels };
@@ -211,8 +223,9 @@ pub extern "C" fn audio_object_get_property_data(
         (_, b"nsrt") => {
             if avail < 8 { return PARAM_ERR; }
             let dev = lookup_hal_device(object_id);
+            let sr = hal_device_sample_rate(object_id, dev.sample_rate);
             unsafe {
-                *(out_data as *mut f64) = dev.sample_rate;
+                *(out_data as *mut f64) = sr;
                 *io_data_size = 8;
             }
             NO_ERR
@@ -274,13 +287,14 @@ pub extern "C" fn audio_object_get_property_data(
             }
             NO_ERR
         }
-        (_, b"sfmt") => {
+        (_, b"sfmt" | b"pft " | b"vfmt") => {
             let need = core::mem::size_of::<crate::media::AudioStreamBasicDesc>();
             if avail < need { return PARAM_ERR; }
             let dev = lookup_hal_device(object_id);
+            let sr = hal_device_sample_rate(object_id, dev.sample_rate);
             let ch = if is_input { dev.input_channels.max(1) } else { dev.output_channels.max(1) };
             let asbd = crate::media::AudioStreamBasicDesc {
-                sample_rate: dev.sample_rate,
+                sample_rate: sr,
                 format_id: u32::from_be_bytes(*b"lpcm"),
                 format_flags: (1 << 0) | (1 << 3), // float32 packed
                 bytes_per_packet: ch * 4,
@@ -296,10 +310,38 @@ pub extern "C" fn audio_object_get_property_data(
             }
             NO_ERR
         }
+        (_, b"pft#") => {
+            let asbd_sz = core::mem::size_of::<crate::media::AudioStreamBasicDesc>();
+            let need = asbd_sz + 16;
+            if avail < need { return PARAM_ERR; }
+            let dev = lookup_hal_device(object_id);
+            let sr = hal_device_sample_rate(object_id, dev.sample_rate);
+            let ch = if is_input { dev.input_channels.max(1) } else { dev.output_channels.max(1) };
+            let asbd = crate::media::AudioStreamBasicDesc {
+                sample_rate: sr,
+                format_id: u32::from_be_bytes(*b"lpcm"),
+                format_flags: (1 << 0) | (1 << 3), // float32 packed
+                bytes_per_packet: ch * 4,
+                frames_per_packet: 1,
+                bytes_per_frame: ch * 4,
+                channels_per_frame: ch,
+                bits_per_channel: 32,
+                reserved: 0,
+            };
+            unsafe {
+                *(out_data as *mut crate::media::AudioStreamBasicDesc) = asbd;
+                let range_ptr = (out_data as *mut u8).add(asbd_sz) as *mut f64;
+                *range_ptr = 44100.0;
+                *range_ptr.add(1) = 96000.0;
+                *io_data_size = need as u32;
+            }
+            NO_ERR
+        }
         (_, b"fsiz") => {
             if avail < 4 { return PARAM_ERR; }
+            let fsz = hal_device_buffer_size(object_id);
             unsafe {
-                *(out_data as *mut u32) = 512;
+                *(out_data as *mut u32) = fsz;
                 *io_data_size = 4;
             }
             NO_ERR
@@ -312,7 +354,7 @@ pub extern "C" fn audio_object_get_property_data(
             }
             NO_ERR
         }
-        (_, b"livn") => {
+        (_, b"livn" | b"schn") => {
             if avail < 4 { return PARAM_ERR; }
             unsafe {
                 *(out_data as *mut u32) = 1;
@@ -320,16 +362,85 @@ pub extern "C" fn audio_object_get_property_data(
             }
             NO_ERR
         }
-        (_, b"stms") => {
+        (_, b"sdir") => {
             if avail < 4 { return PARAM_ERR; }
             unsafe {
-                *(out_data as *mut u32) = if is_input { 0 } else { 1 };
+                *(out_data as *mut u32) = if is_input { 1 } else { 0 };
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        (_, b"oink" | b"hogm") => {
+            if avail < 4 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut i32) = -1;
+                *io_data_size = 4;
+            }
+            NO_ERR
+        }
+        (_, b"stms" | b"stm#") => {
+            let dev = lookup_hal_device(object_id);
+            let ch = if is_input { dev.input_channels } else { dev.output_channels };
+            if ch == 0 {
+                unsafe { *io_data_size = 0 };
+                return NO_ERR;
+            }
+            if avail < 4 { return PARAM_ERR; }
+            unsafe {
+                *(out_data as *mut u32) = if is_input { 2 } else { 1 };
                 *io_data_size = 4;
             }
             NO_ERR
         }
         _ => 0x7768_6f3f_u32 as i32,
     }
+}
+
+pub extern "C" fn audio_object_is_property_settable(
+    _object_id: u32,
+    address: *const AudioObjectPropertyAddress,
+    out_is_settable: *mut u8,
+) -> i32 {
+    if address.is_null() || out_is_settable.is_null() {
+        return PARAM_ERR;
+    }
+    let addr = unsafe { *address };
+    let settable = matches!(
+        &addr.m_selector.to_be_bytes(),
+        b"fsiz" | b"nsrt" | b"sfmt" | b"pft " | b"vfmt" | b"oink" | b"hogm"
+    );
+    unsafe { *out_is_settable = u8::from(settable) };
+    NO_ERR
+}
+
+pub extern "C" fn audio_object_set_property_data(
+    object_id: u32,
+    address: *const AudioObjectPropertyAddress,
+    _qual_size: u32,
+    _qual_data: *const c_void,
+    data_size: u32,
+    in_data: *const c_void,
+) -> i32 {
+    if address.is_null() {
+        return PARAM_ERR;
+    }
+    let addr = unsafe { *address };
+    if !in_data.is_null() {
+        match &addr.m_selector.to_be_bytes() {
+            b"fsiz" if data_size >= 4 => {
+                let v = unsafe { *(in_data as *const u32) }.clamp(64, 4096);
+                HAL_DEVICE_BUFFER_SIZES.lock().insert(object_id, v);
+            }
+            b"nsrt" if data_size >= 8 => {
+                let sr = unsafe { *(in_data as *const f64) };
+                if sr.is_finite() && (8000.0..=192000.0).contains(&sr) {
+                    HAL_DEVICE_SAMPLE_RATES.lock().insert(object_id, sr);
+                }
+            }
+            _ => {}
+        }
+    }
+    NO_ERR
 }
 
 pub extern "C" fn audio_device_create_io_proc_id(
@@ -373,13 +484,13 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
     }
     let _ = std::thread::Builder::new().name("coreaudio-hal".into()).spawn(move || {
         crate::init_thread_tsd();
-        const FRAMES: usize = 512;
+        let frames = hal_device_buffer_size(entry.dev) as usize;
         const CH: usize = 2;
-        const SR: u32 = 48000;
-        let mut sink = crate::host_bridges::spawn_host_audio_sink(SR, CH as u32);
-        let mut out_pcm = vec![0.0_f32; FRAMES * CH];
+        let sr = hal_device_sample_rate(entry.dev, 48000.0).round().clamp(8000.0, 192000.0) as u32;
+        let mut sink = crate::host_bridges::spawn_host_audio_sink(sr, CH as u32);
+        let mut out_pcm = vec![0.0_f32; frames * CH];
         let mut sample_pos: f64 = 0.0;
-        let period = std::time::Duration::from_nanos((FRAMES as u64 * 1_000_000_000) / (SR as u64));
+        let period = std::time::Duration::from_nanos((frames as u64 * 1_000_000_000) / (sr as u64));
         let mut next_tick = Instant::now();
         let io_fn: extern "C" fn(
             u32,
@@ -415,7 +526,7 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
                 m_number_buffers: 1,
                 m_buffers: [AudioBufC {
                     m_number_channels: CH as u32,
-                    m_data_byte_size: (FRAMES * CH * 4) as u32,
+                    m_data_byte_size: (frames * CH * 4) as u32,
                     m_data: out_pcm.as_mut_ptr() as *mut c_void,
                 }],
             };
@@ -438,7 +549,7 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
                     }
                 }
             }
-            sample_pos += FRAMES as f64;
+            sample_pos += frames as f64;
             next_tick += period;
             let now = Instant::now();
             if next_tick > now {

@@ -450,7 +450,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if is_ns_menu(self_obj) {
                 notify_menu_needs_update(self_obj as usize);
             } else {
-                let gl_info = OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).copied();
+                let gl_info = OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).copied().or_else(|| {
+                    NSOPENGLVIEW_CONTEXTS
+                        .lock()
+                        .get(&(self_obj as usize))
+                        .copied()
+                        .and_then(|ctx| OPENGL_CONTEXTS.lock().get(&ctx).copied())
+                });
                 if let Some(st) = gl_info {
                     if st.cgl_ctx != 0 && st.view_obj != 0 {
                         if let Some((win_id, x, y, w, h)) = view_window_and_x11_rect(st.view_obj) {
@@ -1233,6 +1239,35 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     .is_some_and(|r| r.size.width <= 0.5 || r.size.height <= 0.5);
             (if collapsed { 1usize } else { 0usize }) as *mut c_void
         }
+        "isMiniaturized" => core::ptr::null_mut(),
+        "isOpaque" | "hasShadow" => 1usize as *mut c_void,
+        "setColorSpace:"
+        | "setOpaque:"
+        | "setHasShadow:"
+        | "setExcludedFromWindowsMenu:"
+        | "setIgnoresMouseEvents:"
+        | "setCollectionBehavior:"
+        | "setRestorable:"
+        | "setTabbingMode:"
+        | "setHidesOnDeactivate:"
+        | "setAccessibilityElement:"
+        | "setAppleMenu:"
+        | "setServicesMenu:" => core::ptr::null_mut(),
+        "windows" => {
+            let wins: Vec<*const c_void> = WINDOW_IDS
+                .lock()
+                .keys()
+                .copied()
+                .filter(|&w| w != 0)
+                .map(|w| w as *const c_void)
+                .collect();
+            cf::cf_array_create(
+                core::ptr::null(),
+                wins.as_ptr(),
+                wins.len() as isize,
+                core::ptr::null(),
+            )
+        }
         _ => {
             *handled = false;
             core::ptr::null_mut()
@@ -1368,4 +1403,20 @@ pub(super) const SELECTORS: &[&str] = &[
     "color",
     "childViewControllers",
     "isSubviewCollapsed:",
+    "isMiniaturized",
+    "isOpaque",
+    "hasShadow",
+    "setColorSpace:",
+    "setOpaque:",
+    "setHasShadow:",
+    "setExcludedFromWindowsMenu:",
+    "setIgnoresMouseEvents:",
+    "setCollectionBehavior:",
+    "setRestorable:",
+    "setTabbingMode:",
+    "setHidesOnDeactivate:",
+    "setAccessibilityElement:",
+    "setAppleMenu:",
+    "setServicesMenu:",
+    "windows",
 ];

@@ -165,6 +165,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSMutableSet", &raw const OBJC_CLASS_NSMUTABLESET);
     reg!("_OBJC_CLASS_$_NSOpenGLContext", &raw const OBJC_CLASS_NSOPENGLCONTEXT);
     reg!("_OBJC_CLASS_$_NSOpenGLPixelFormat", &raw const OBJC_CLASS_NSOPENGLPIXELFORMAT);
+    reg!("_OBJC_CLASS_$_NSOpenGLView", &raw const OBJC_CLASS_NSOPENGLVIEW);
+    reg!("_OBJC_METACLASS_$_NSOpenGLView", &raw const OBJC_META_NSOPENGLVIEW);
     reg!("_OBJC_CLASS_$_NSOpenPanel", &raw const OBJC_CLASS_NSOPENPANEL);
     reg!("_OBJC_CLASS_$_NSPopUpButton", &raw const OBJC_CLASS_NSPOPUPBUTTON);
     reg!("_OBJC_METACLASS_$_NSPopUpButton", &raw const OBJC_META_NSPOPUPBUTTON);

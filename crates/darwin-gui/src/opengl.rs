@@ -230,6 +230,22 @@ pub fn resolve_gl_proc(name: &str) -> Option<usize> {
     if sym.is_empty() {
         return None;
     }
+    static GL_PROC_CACHE: OnceLock<std::sync::RwLock<HashMap<String, Option<usize>>>> =
+        OnceLock::new();
+    let cache = GL_PROC_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(&hit) = guard.get(sym) {
+            return hit;
+        }
+    }
+    let resolved = resolve_gl_proc_uncached(sym);
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(sym.to_string(), resolved);
+    }
+    resolved
+}
+
+fn resolve_gl_proc_uncached(sym: &str) -> Option<usize> {
     let cname = CString::new(sym).ok()?;
     let libs = gl_libs();
     if !libs.primary.is_null() {
@@ -253,6 +269,61 @@ pub fn resolve_gl_proc(name: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[inline]
+fn cached_dump_frames_dir() -> Option<&'static str> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| std::env::var("MACRUN_DUMP_FRAMES_DIR").ok().filter(|s| !s.is_empty()))
+        .as_deref()
+}
+
+#[inline]
+fn cached_dump_gl_after() -> u32 {
+    static CACHED: OnceLock<u32> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("MACRUN_DUMP_GL_AFTER")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[inline]
+fn cached_trace_gl_fps() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var_os("MACRUN_TRACE_GL_FPS").is_some())
+}
+
+#[inline]
+fn fast_gl_read_pixels() -> Option<usize> {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
+    *P.get_or_init(|| resolve_gl_proc("glReadPixels"))
+}
+
+#[inline]
+fn fast_gl_pixel_storei() -> Option<usize> {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
+    *P.get_or_init(|| resolve_gl_proc("glPixelStorei"))
+}
+
+#[inline]
+fn fast_gl_tex_image_2d() -> Option<usize> {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
+    *P.get_or_init(|| resolve_gl_proc("glTexImage2D"))
+}
+
+#[inline]
+fn fast_gl_get_integerv() -> Option<usize> {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
+    *P.get_or_init(|| resolve_gl_proc("glGetIntegerv"))
+}
+
+#[inline]
+fn fast_gl_get_string() -> Option<usize> {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
+    *P.get_or_init(|| resolve_gl_proc("glGetString"))
 }
 
 #[repr(C)]
@@ -309,6 +380,7 @@ struct CglRendererInfoObj {
 
 thread_local! {
     static CURRENT_CGL_CONTEXT: Cell<usize> = const { Cell::new(0) };
+    static CURRENT_EGL_BOUND: Cell<(usize, usize, c_int)> = const { Cell::new((0, 0, -1)) };
 }
 
 #[inline]
@@ -796,6 +868,7 @@ pub extern "C" fn cgl_release_context(ctx: *mut c_void) {
             CURRENT_CGL_CONTEXT.with(|c| {
                 if c.get() == ctx as usize {
                     c.set(0);
+                    CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
                 }
             });
             let (egl_ctx, offscreen_surface, window_surface, child_xwin) = {
@@ -822,6 +895,7 @@ pub extern "C" fn cgl_release_context(ctx: *mut c_void) {
                             core::ptr::null_mut(),
                             core::ptr::null_mut(),
                         );
+                        CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
                     }
                     if window_surface != 0 {
                         let _ = (egl.egl_destroy_surface)(egl.display, window_surface as *mut c_void);
@@ -859,7 +933,11 @@ pub extern "C" fn cgl_get_context_retain_count(ctx: *mut c_void) -> c_uint {
 
 pub extern "C" fn cgl_set_current_context(ctx: *mut c_void) -> c_int {
     if ctx.is_null() {
-        CURRENT_CGL_CONTEXT.with(|c| c.set(0));
+        let was_cgl = CURRENT_CGL_CONTEXT.with(|c| c.replace(0));
+        let was_egl = CURRENT_EGL_BOUND.with(|b| b.replace((0, 0, -1)));
+        if was_cgl == 0 && was_egl.0 == 0 {
+            return 0;
+        }
         if let Some(egl) = egl_api() {
             unsafe {
                 let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
@@ -888,30 +966,52 @@ pub extern "C" fn cgl_set_current_context(ctx: *mut c_void) -> c_int {
         (st.egl_ctx, active, st.offscreen_surface, st.swap_interval)
     };
 
+    let cur_cgl = CURRENT_CGL_CONTEXT.with(|c| c.get());
+    let cur_egl = CURRENT_EGL_BOUND.with(|b| b.get());
+    if cur_cgl == ctx as usize && cur_egl == (egl_ctx, active_surface, swap_interval) {
+        return 0;
+    }
+
     if egl_ctx != 0 {
         if let Some(egl) = egl_api() {
             unsafe {
-                let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
-                let mut ok = (egl.egl_make_current)(
-                    egl.display,
-                    active_surface as *mut c_void,
-                    active_surface as *mut c_void,
-                    egl_ctx as *mut c_void,
-                );
-                if ok == EGL_FALSE && active_surface != offscreen_surface && offscreen_surface != 0
-                {
-                    ok = (egl.egl_make_current)(
+                if cur_egl.0 == egl_ctx && cur_egl.1 == active_surface {
+                    if cur_egl.2 != swap_interval {
+                        let _ = (egl.egl_swap_interval)(egl.display, swap_interval);
+                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, active_surface, swap_interval)));
+                    }
+                } else {
+                    let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
+                    let mut bound_surface = active_surface;
+                    let mut ok = (egl.egl_make_current)(
                         egl.display,
-                        offscreen_surface as *mut c_void,
-                        offscreen_surface as *mut c_void,
+                        active_surface as *mut c_void,
+                        active_surface as *mut c_void,
                         egl_ctx as *mut c_void,
                     );
-                }
-                if ok == EGL_TRUE {
-                    let _ = (egl.egl_swap_interval)(egl.display, swap_interval);
+                    if ok == EGL_FALSE
+                        && active_surface != offscreen_surface
+                        && offscreen_surface != 0
+                    {
+                        bound_surface = offscreen_surface;
+                        ok = (egl.egl_make_current)(
+                            egl.display,
+                            offscreen_surface as *mut c_void,
+                            offscreen_surface as *mut c_void,
+                            egl_ctx as *mut c_void,
+                        );
+                    }
+                    if ok == EGL_TRUE {
+                        let _ = (egl.egl_swap_interval)(egl.display, swap_interval);
+                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, bound_surface, swap_interval)));
+                    } else {
+                        CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
+                    }
                 }
             }
         }
+    } else {
+        CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
     }
     CURRENT_CGL_CONTEXT.with(|c| c.set(ctx as usize));
     0
@@ -965,12 +1065,18 @@ pub fn cgl_set_view_window(
             unsafe {
                 if egl_ctx != 0 && (egl.egl_get_current_context)() == egl_ctx as *mut c_void {
                     let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
-                    let _ = (egl.egl_make_current)(
+                    if (egl.egl_make_current)(
                         egl.display,
                         offscreen_surface as *mut c_void,
                         offscreen_surface as *mut c_void,
                         egl_ctx as *mut c_void,
-                    );
+                    ) == EGL_TRUE
+                    {
+                        CURRENT_EGL_BOUND
+                            .with(|b| b.set((egl_ctx, offscreen_surface, st.swap_interval)));
+                    } else {
+                        CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
+                    }
                 }
                 let _ = (egl.egl_destroy_surface)(egl.display, old_window_surface as *mut c_void);
             }
@@ -1009,6 +1115,8 @@ pub fn cgl_set_view_window(
                             ) == EGL_TRUE
                             {
                                 let _ = (egl.egl_swap_interval)(egl.display, st.swap_interval);
+                                CURRENT_EGL_BOUND
+                                    .with(|b| b.set((egl_ctx, surf as usize, st.swap_interval)));
                             }
                         }
                     }
@@ -1041,13 +1149,14 @@ pub fn cgl_clear_drawable(ctx: *mut c_void) -> c_int {
     let Some(obj) = (unsafe { as_cgl_ctx(ctx) }) else {
         return K_CGL_BAD_CONTEXT;
     };
-    let (window_surface, offscreen_surface, egl_ctx, child_xwin) = {
+    let (window_surface, offscreen_surface, egl_ctx, child_xwin, swap_interval) = {
         let mut st = obj.state.lock().unwrap();
         let res = (
             st.window_surface,
             st.offscreen_surface,
             st.egl_ctx,
             st.child_xwin,
+            st.swap_interval,
         );
         st.window_surface = 0;
         st.child_xwin = 0;
@@ -1061,12 +1170,18 @@ pub fn cgl_clear_drawable(ctx: *mut c_void) -> c_int {
             unsafe {
                 if egl_ctx != 0 && (egl.egl_get_current_context)() == egl_ctx as *mut c_void {
                     let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
-                    let _ = (egl.egl_make_current)(
+                    if (egl.egl_make_current)(
                         egl.display,
                         offscreen_surface as *mut c_void,
                         offscreen_surface as *mut c_void,
                         egl_ctx as *mut c_void,
-                    );
+                    ) == EGL_TRUE
+                    {
+                        CURRENT_EGL_BOUND
+                            .with(|b| b.set((egl_ctx, offscreen_surface, swap_interval)));
+                    } else {
+                        CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
+                    }
                 }
                 let _ = (egl.egl_destroy_surface)(egl.display, window_surface as *mut c_void);
             }
@@ -1106,25 +1221,51 @@ pub fn cgl_set_view_hidden(ctx: *mut c_void, hidden: bool) -> c_int {
     0
 }
 
-fn maybe_dump_gl_frame(win_id: u64, w: u32, h: u32) {
-    let Ok(dump_dir) = std::env::var("MACRUN_DUMP_FRAMES_DIR") else {
-        return;
-    };
-    if dump_dir.is_empty() || win_id == 0 || w == 0 || h == 0 {
+fn maybe_trace_gl_fps(win_id: u64, w: u32, h: u32) {
+    if !cached_trace_gl_fps() || win_id == 0 {
         return;
     }
-    static GL_DUMP_COUNTS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+    static FPS_STATE: Mutex<Option<HashMap<u64, (u32, std::time::Instant)>>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut g = FPS_STATE.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let entry = m.entry(win_id).or_insert((0, now));
+    entry.0 += 1;
+    let elapsed = now.duration_since(entry.1).as_secs_f64();
+    if elapsed >= 2.0 {
+        eprintln!(
+            "[macrun-gl-fps] win={win_id} {w}x{h}: {:.1} FPS ({} frames in {:.2}s)",
+            entry.0 as f64 / elapsed,
+            entry.0,
+            elapsed
+        );
+        entry.0 = 0;
+        entry.1 = now;
+    }
+}
+
+fn maybe_dump_gl_frame(win_id: u64, w: u32, h: u32) {
+    maybe_trace_gl_fps(win_id, w, h);
+    let Some(dump_dir) = cached_dump_frames_dir() else {
+        return;
+    };
+    if win_id == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let dump_after = cached_dump_gl_after();
+    static GL_DUMP_COUNTS: Mutex<Option<HashMap<u64, (u32, u32)>>> = Mutex::new(None);
     let count = {
         let mut g = GL_DUMP_COUNTS.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
-        let c = m.entry(win_id).or_insert(0);
-        if *c >= 8 {
+        let entry = m.entry(win_id).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 <= dump_after || entry.1 >= 8 {
             return;
         }
-        *c += 1;
-        *c
+        entry.1 += 1;
+        entry.1
     };
-    let Some(read_pixels_addr) = resolve_gl_proc("glReadPixels") else {
+    let Some(read_pixels_addr) = fast_gl_read_pixels() else {
         return;
     };
     type FnGlReadPixels = unsafe extern "C" fn(c_int, c_int, c_int, c_int, u32, u32, *mut c_void);
@@ -1272,6 +1413,12 @@ pub extern "C" fn cgl_set_parameter(
             unsafe {
                 if (egl.egl_get_current_context)() == egl_ctx as *mut c_void {
                     let _ = (egl.egl_swap_interval)(egl.display, interval);
+                    CURRENT_EGL_BOUND.with(|b| {
+                        let cur = b.get();
+                        if cur.0 == egl_ctx {
+                            b.set((cur.0, cur.1, interval));
+                        }
+                    });
                 }
             }
         }
@@ -1318,10 +1465,10 @@ pub extern "C" fn cgl_tex_image_iosurface_2d(
     let bpe = coregraphics::io_surface_get_bytes_per_element(io_surface).max(1);
     let row_len = if bpr > 0 { (bpr / bpe) as c_int } else { 0 };
 
-    let Some(pixel_store_addr) = resolve_gl_proc("glPixelStorei") else {
+    let Some(pixel_store_addr) = fast_gl_pixel_storei() else {
         return 0;
     };
-    let Some(tex_image_addr) = resolve_gl_proc("glTexImage2D") else {
+    let Some(tex_image_addr) = fast_gl_tex_image_2d() else {
         return 0;
     };
 
@@ -1333,7 +1480,7 @@ pub extern "C" fn cgl_tex_image_iosurface_2d(
 
     const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
     let mut prev_row_len: c_int = 0;
-    if let Some(get_int_addr) = resolve_gl_proc("glGetIntegerv") {
+    if let Some(get_int_addr) = fast_gl_get_integerv() {
         type FnGlGetIntegerv = unsafe extern "C" fn(u32, *mut c_int);
         let gl_get_integerv_host: FnGlGetIntegerv = unsafe { core::mem::transmute(get_int_addr) };
         unsafe { gl_get_integerv_host(GL_UNPACK_ROW_LENGTH, &raw mut prev_row_len) };
@@ -1370,7 +1517,7 @@ pub extern "C" fn gl_get_integerv(pname: u32, data: *mut c_int) {
         return;
     }
     if has_current_real_egl_context() {
-        if let Some(addr) = resolve_gl_proc("glGetIntegerv") {
+        if let Some(addr) = fast_gl_get_integerv() {
             type FnGlGetIntegerv = unsafe extern "C" fn(u32, *mut c_int);
             let f: FnGlGetIntegerv = unsafe { core::mem::transmute(addr) };
             unsafe { f(pname, data) };
@@ -1394,7 +1541,7 @@ pub extern "C" fn gl_get_integerv(pname: u32, data: *mut c_int) {
 
 pub extern "C" fn gl_get_string(name: u32) -> *const c_char {
     if has_current_real_egl_context() {
-        if let Some(addr) = resolve_gl_proc("glGetString") {
+        if let Some(addr) = fast_gl_get_string() {
             type FnGlGetString = unsafe extern "C" fn(u32) -> *const c_char;
             let f: FnGlGetString = unsafe { core::mem::transmute(addr) };
             let ptr = unsafe { f(name) };
@@ -1751,10 +1898,17 @@ mod tests {
         );
         coregraphics::release_iosurface_if_valid(surf);
 
-        // If libOpenGL.so.0 or libGL.so.1 is installed on the host, resolve_gl_proc finds glGetString.
-        let _ = resolve_gl_proc("_glGetString");
+        // Repeat bind hits fast path cleanly; resolve_gl_proc returns stable cached address.
+        assert_eq!(cgl_set_current_context(ctx2), 0);
+        assert_eq!(cgl_set_current_context(ctx2), 0);
+        assert_eq!(cgl_get_current_context(), ctx2);
+        let p1 = resolve_gl_proc("_glGetString");
+        let p2 = resolve_gl_proc("glGetString");
+        assert_eq!(p1, p2);
 
         assert_eq!(cgl_set_current_context(core::ptr::null_mut()), 0);
+        assert_eq!(cgl_set_current_context(core::ptr::null_mut()), 0);
+        assert!(cgl_get_current_context().is_null());
         assert_eq!(cgl_destroy_context(ctx2), 0);
         assert_eq!(cgl_destroy_context(ctx1), 0);
         cgl_release_pixel_format(pix);

@@ -85,6 +85,59 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "numberOfVirtualScreens" => 1usize as *mut c_void,
+        "currentVirtualScreen" => 0usize as *mut c_void,
+        "initWithFrame:pixelFormat:" => {
+            let r = sanitize_view_rect(stack_rect);
+            WINDOW_FRAMES.lock().insert(self_obj as usize, r);
+            if !a1.is_null() {
+                NSOPENGLVIEW_PIXFMTS.lock().insert(self_obj as usize, a1 as usize);
+            }
+            self_obj
+        }
+        "openGLContext" => {
+            let v = self_obj as usize;
+            if let Some(ctx) = NSOPENGLVIEW_CONTEXTS.lock().get(&v).copied() {
+                if ctx != 0 {
+                    return ctx as *mut c_void;
+                }
+            }
+            let pf = NSOPENGLVIEW_PIXFMTS.lock().get(&v).copied().unwrap_or(0);
+            if pf != 0 {
+                let ctx_alloc = objc_alloc((&raw const OBJC_CLASS_NSOPENGLCONTEXT) as *mut c_void);
+                let init_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
+                    unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+                let ctx = init_fn(
+                    ctx_alloc,
+                    sel_register_name(c"initWithFormat:shareContext:".as_ptr()),
+                    pf as *mut c_void,
+                    core::ptr::null_mut(),
+                );
+                if !ctx.is_null() {
+                    NSOPENGLVIEW_CONTEXTS.lock().insert(v, ctx as usize);
+                    let _ = msg_send1(ctx, sel_register_name(c"setView:".as_ptr()), self_obj);
+                    return ctx;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setOpenGLContext:" => {
+            let v = self_obj as usize;
+            if a1.is_null() {
+                NSOPENGLVIEW_CONTEXTS.lock().remove(&v);
+            } else {
+                NSOPENGLVIEW_CONTEXTS.lock().insert(v, a1 as usize);
+                let _ = msg_send1(a1, sel_register_name(c"setView:".as_ptr()), self_obj);
+            }
+            core::ptr::null_mut()
+        }
+        "clearGLContext" => {
+            if let Some(ctx) = NSOPENGLVIEW_CONTEXTS.lock().remove(&(self_obj as usize)) {
+                if ctx != 0 {
+                    let _ = msg_send0(ctx as *mut c_void, c"clearDrawable");
+                }
+            }
+            core::ptr::null_mut()
+        }
         "initWithFormat:shareContext:" => {
             if a1.is_null() {
                 return core::ptr::null_mut();
@@ -171,7 +224,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             let st_opt = OPENGL_CONTEXTS.lock().get(&(self_obj as usize)).copied();
             let Some(st) = st_opt else {
-                return core::ptr::null_mut();
+                return NSOPENGLVIEW_PIXFMTS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .copied()
+                    .unwrap_or(0) as *mut c_void;
             };
             if st.pixel_format_obj != 0 {
                 return st.pixel_format_obj as *mut c_void;
@@ -1350,6 +1407,22 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "wantsUpdateLayer" => core::ptr::null_mut(),
         "updateLayer" => core::ptr::null_mut(),
+        "viewWillDraw"
+        | "addTrackingArea:"
+        | "setPostsFrameChangedNotifications:"
+        | "setLayerContentsRedrawPolicy:"
+        | "setAppearance:"
+        | "setContentsFormat:"
+        | "setDrawsAsynchronously:"
+        | "setAlphaValue:"
+        | "setAccessibilityParent:" => core::ptr::null_mut(),
+        "trackingAreas" => {
+            cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
+        }
+        "inputContext" | "accessibilityParent" => core::ptr::null_mut(),
+        "initWithRect:options:owner:userInfo:" => self_obj,
+        "sRGBColorSpace" => objc_alloc((&raw const OBJC_CLASS_NSCOLORSPACE) as *mut c_void),
+        "appearanceNamed:" => objc_alloc((&raw const OBJC_CLASS_NSAPPEARANCE) as *mut c_void),
         "subviews" | "arrangedSubviews" => {
             let mut subs: Vec<*const c_void> = VIEW_SUBVIEWS.lock().get(&(self_obj as usize))
                 .map(|v| v.iter().map(|&p| p as *const c_void).collect())
@@ -1577,10 +1650,30 @@ pub(super) const SELECTORS: &[&str] = &[
     "updateConstraintsForSubtreeIfNeeded",
     "wantsUpdateLayer",
     "updateLayer",
+    "viewWillDraw",
+    "trackingAreas",
+    "addTrackingArea:",
+    "setPostsFrameChangedNotifications:",
+    "setLayerContentsRedrawPolicy:",
+    "setAppearance:",
+    "setContentsFormat:",
+    "setDrawsAsynchronously:",
+    "setAlphaValue:",
+    "accessibilityParent",
+    "setAccessibilityParent:",
+    "inputContext",
+    "initWithRect:options:owner:userInfo:",
+    "sRGBColorSpace",
+    "appearanceNamed:",
     "subviews",
     "arrangedSubviews",
     "setWantsBestResolutionOpenGLSurface:",
     "wantsBestResolutionOpenGLSurface",
+    "currentVirtualScreen",
+    "initWithFrame:pixelFormat:",
+    "openGLContext",
+    "setOpenGLContext:",
+    "clearGLContext",
     "retain",
     "release",
     "dealloc",

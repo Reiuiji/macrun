@@ -135,3 +135,99 @@ fn coreaudio_hal_default_device_and_audio_file_read() {
     assert_eq!(audio_file_close(af), NO_ERR);
     let _ = std::fs::remove_file(&wav_path);
 }
+
+#[test]
+fn coreaudio_hal_stream_ids_and_settable_properties_persist() {
+    let dev_id = 9999u32;
+    let out_scope = u32::from_be_bytes(*b"outp");
+    let addr_stm = AudioObjectPropertyAddress {
+        m_selector: u32::from_be_bytes(*b"stm#"),
+        m_scope: out_scope,
+        m_element: 0,
+    };
+    let mut stm_id = 0u32;
+    let mut sz = 4u32;
+    assert_eq!(
+        audio_object_get_property_data(
+            dev_id,
+            &raw const addr_stm,
+            0,
+            core::ptr::null(),
+            &raw mut sz,
+            (&raw mut stm_id) as *mut c_void,
+        ),
+        NO_ERR
+    );
+    assert_eq!(stm_id, 1);
+
+    let addr_fsiz = AudioObjectPropertyAddress {
+        m_selector: u32::from_be_bytes(*b"fsiz"),
+        m_scope: out_scope,
+        m_element: 0,
+    };
+    let mut settable = 0u8;
+    assert_eq!(
+        audio_object_is_property_settable(dev_id, &raw const addr_fsiz, &raw mut settable),
+        NO_ERR
+    );
+    assert_eq!(settable, 1);
+
+    let new_fsiz = 256u32;
+    assert_eq!(
+        audio_object_set_property_data(
+            dev_id,
+            &raw const addr_fsiz,
+            0,
+            core::ptr::null(),
+            4,
+            (&raw const new_fsiz) as *const c_void,
+        ),
+        NO_ERR
+    );
+    let mut read_fsiz = 0u32;
+    sz = 4;
+    assert_eq!(
+        audio_object_get_property_data(
+            dev_id,
+            &raw const addr_fsiz,
+            0,
+            core::ptr::null(),
+            &raw mut sz,
+            (&raw mut read_fsiz) as *mut c_void,
+        ),
+        NO_ERR
+    );
+    assert_eq!(read_fsiz, 256);
+
+    let addr_nsrt = AudioObjectPropertyAddress {
+        m_selector: u32::from_be_bytes(*b"nsrt"),
+        m_scope: out_scope,
+        m_element: 0,
+    };
+    let new_sr = 44100.0f64;
+    assert_eq!(
+        audio_object_set_property_data(
+            dev_id,
+            &raw const addr_nsrt,
+            0,
+            core::ptr::null(),
+            8,
+            (&raw const new_sr) as *const c_void,
+        ),
+        NO_ERR
+    );
+    let mut read_sr = 0.0f64;
+    sz = 8;
+    assert_eq!(
+        audio_object_get_property_data(
+            dev_id,
+            &raw const addr_nsrt,
+            0,
+            core::ptr::null(),
+            &raw mut sz,
+            (&raw mut read_sr) as *mut c_void,
+        ),
+        NO_ERR
+    );
+    assert_eq!(read_sr, 44100.0);
+}

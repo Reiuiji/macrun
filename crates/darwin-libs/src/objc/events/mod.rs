@@ -516,7 +516,10 @@ pub(in crate::objc) fn notify_menu_will_open(menu_ptr: usize) {
     if !notify_menu_update_impl(menu_ptr, true) {
         return;
     }
-    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+    if {
+        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+    } {
         let mtitle = menubar::menu_title(menu_ptr);
         let items: Vec<String> = menubar::menu_items(menu_ptr)
             .into_iter()
@@ -620,7 +623,10 @@ pub(in crate::objc) fn attach_menubar_to_eligible_windows() {
     if menubar::main_menu() == 0 {
         return;
     }
-    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+    if {
+        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+    } {
         let titles: Vec<String> = menubar::compute_top_bar_items()
             .into_iter()
             .map(|s| s.title)

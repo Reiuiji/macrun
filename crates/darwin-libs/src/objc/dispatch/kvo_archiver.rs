@@ -1381,11 +1381,24 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "setPixelFormat:" => {
-            METAL_LAYERS
-                .lock()
-                .entry(self_obj as usize)
-                .or_default()
-                .pixel_format = a1 as usize;
+            if objc_opt_is_kind_of_class(
+                self_obj as *const c_void,
+                (&raw const OBJC_CLASS_NSOPENGLVIEW) as *const c_void,
+            ) != 0
+                || OPENGL_PIXEL_FORMATS.lock().contains_key(&(a1 as usize))
+            {
+                if a1.is_null() {
+                    NSOPENGLVIEW_PIXFMTS.lock().remove(&(self_obj as usize));
+                } else {
+                    NSOPENGLVIEW_PIXFMTS.lock().insert(self_obj as usize, a1 as usize);
+                }
+            } else {
+                METAL_LAYERS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .pixel_format = a1 as usize;
+            }
             core::ptr::null_mut()
         }
         "nextDrawable" => metal_layer_next_drawable(self_obj),

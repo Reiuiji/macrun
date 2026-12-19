@@ -357,17 +357,59 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .insert(en as usize, (items, 0));
             en
         }
-        "nextObject" => ENUMERATORS.lock().get_mut(&(self_obj as usize))
-            .and_then(|(items, idx)| {
-                if *idx < items.len() {
-                    let v = items[*idx];
-                    *idx += 1;
-                    Some(v)
+        "nextObject" => {
+            if let Some(next_rel) = {
+                let mut guard = DIR_ENUMERATORS.lock();
+                if let Some(st) = guard.get_mut(&(self_obj as usize)) {
+                    if let Some((dir_path, dir_rel)) = st.last_dir.take() {
+                        if let Ok(rd) = std::fs::read_dir(&dir_path) {
+                            let mut children: Vec<(std::path::PathBuf, String)> = Vec::new();
+                            for entry in rd.flatten().take(4096) {
+                                if let Some(name_s) = entry.file_name().to_str() {
+                                    children.push((entry.path(), format!("{dir_rel}/{name_s}")));
+                                }
+                            }
+                            children.reverse();
+                            st.pending.extend(children);
+                        }
+                    }
+                    if let Some((entry_path, entry_rel)) = st.pending.pop() {
+                        if std::fs::symlink_metadata(&entry_path).is_ok_and(|m| m.is_dir()) {
+                            st.last_dir = Some((entry_path, entry_rel.clone()));
+                        }
+                        Some(Some(entry_rel))
+                    } else {
+                        Some(None)
+                    }
                 } else {
                     None
                 }
-            })
-            .unwrap_or(0) as *mut c_void,
+            } {
+                return match next_rel {
+                    Some(rel) => cf::create_cf_string_from_str(&rel),
+                    None => core::ptr::null_mut(),
+                };
+            }
+            ENUMERATORS
+                .lock()
+                .get_mut(&(self_obj as usize))
+                .and_then(|(items, idx)| {
+                    if *idx < items.len() {
+                        let v = items[*idx];
+                        *idx += 1;
+                        Some(v)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0) as *mut c_void
+        }
+        "skipDescendents" | "skipDescendants" => {
+            if let Some(st) = DIR_ENUMERATORS.lock().get_mut(&(self_obj as usize)) {
+                st.last_dir = None;
+            }
+            core::ptr::null_mut()
+        }
         "initWithString:" | "initWithString:attributes:" => {
             let s = cf::read_cf_string(a1).unwrap_or_default();
             let cname = obj_class_label(self_obj);
@@ -1425,6 +1467,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "reverseObjectEnumerator",
     "keyEnumerator",
     "nextObject",
+    "skipDescendents",
+    "skipDescendants",
     "initWithString:",
     "initWithString:attributes:",
     "initWithAttributedString:",

@@ -37,6 +37,43 @@ fn host_ncpu() -> u32 {
         .unwrap_or(4)
 }
 
+fn host_cpu_freq_hz() -> u64 {
+    if let Ok(khz) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") {
+        if let Ok(v) = khz.trim().parse::<u64>() {
+            if v > 0 {
+                return v.saturating_mul(1000);
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("cpu MHz") {
+                if let Some(val) = rest.split(':').nth(1).and_then(|s| s.trim().parse::<f64>().ok()) {
+                    if val > 0.0 && val.is_finite() {
+                        return (val * 1_000_000.0).round() as u64;
+                    }
+                }
+            }
+        }
+    }
+    3_500_000_000
+}
+
+fn host_cpu_brand_string() -> Vec<u8> {
+    if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("model name") {
+                if let Some(name) = rest.split(':').nth(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let mut out = name.as_bytes().to_vec();
+                    out.push(0);
+                    return out;
+                }
+            }
+        }
+    }
+    b"AMD64 Processor\0".to_vec()
+}
+
 fn host_memsize() -> u64 {
     // Default 16 GiB fallback if /proc/meminfo is unavailable
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
@@ -84,6 +121,15 @@ pub fn handle_sysctl(
             let mem = host_memsize();
             write_out(oldp, oldlenp, &mem.to_ne_bytes())
         }
+        (CTL_HW, 15 /* HW_CPU_FREQ */) => {
+            let freq = host_cpu_freq_hz();
+            if !oldlenp.is_null() && unsafe { *oldlenp } == 4 {
+                let f32_hz = freq.min(u32::MAX as u64) as u32;
+                write_out(oldp, oldlenp, &f32_hz.to_ne_bytes())
+            } else {
+                write_out(oldp, oldlenp, &freq.to_ne_bytes())
+            }
+        }
         _ => Err(DARWIN_ENOENT),
     }
 }
@@ -111,6 +157,21 @@ pub fn handle_sysctlbyname(
         }
         "hw.packages" => write_out(oldp, oldlenp, &1i32.to_ne_bytes()),
         "hw.cpufamily" => write_out(oldp, oldlenp, &0x37fc219fu32.to_ne_bytes()), // CPUFAMILY_INTEL_SKYLAKE
+        "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min" => {
+            let freq = host_cpu_freq_hz();
+            write_out(oldp, oldlenp, &freq.to_ne_bytes())
+        }
+        "hw.busfrequency" => write_out(oldp, oldlenp, &100_000_000u64.to_ne_bytes()),
+        "hw.cputype" => write_out(oldp, oldlenp, &0x0100_0007i32.to_ne_bytes()),
+        "hw.cpusubtype" => write_out(oldp, oldlenp, &8i32.to_ne_bytes()),
+        "machdep.cpu.core_count" | "machdep.cpu.thread_count" => {
+            let n = host_ncpu() as i32;
+            write_out(oldp, oldlenp, &n.to_ne_bytes())
+        }
+        "machdep.cpu.brand_string" => {
+            let brand = host_cpu_brand_string();
+            write_out(oldp, oldlenp, &brand)
+        }
         "hw.cacheconfig" => {
             let n = host_ncpu() as u64;
             let cfg: [u64; 4] = [n, 1, 1, n];
@@ -185,5 +246,22 @@ mod tests {
         len = core::mem::size_of_val(&l1d);
         handle_sysctlbyname("hw.l1dcachesize", (&raw mut l1d) as *mut u8, &raw mut len).unwrap();
         assert_eq!(l1d, 32 * 1024);
+
+        let mut freq = 0u64;
+        len = core::mem::size_of_val(&freq);
+        handle_sysctlbyname("hw.cpufrequency", (&raw mut freq) as *mut u8, &raw mut len).unwrap();
+        assert!(freq >= 500_000_000, "unexpected cpu freq: {freq}");
+
+        let mut brand_len = 0usize;
+        handle_sysctlbyname("machdep.cpu.brand_string", core::ptr::null_mut(), &raw mut brand_len).unwrap();
+        assert!(brand_len > 1);
+        let mut brand = vec![0u8; brand_len];
+        handle_sysctlbyname("machdep.cpu.brand_string", brand.as_mut_ptr(), &raw mut brand_len).unwrap();
+        assert_eq!(brand.last(), Some(&0));
+
+        let mut freq_mib = 0u64;
+        let mut mib_len = core::mem::size_of_val(&freq_mib);
+        handle_sysctl(&[CTL_HW, 15], (&raw mut freq_mib) as *mut u8, &raw mut mib_len).unwrap();
+        assert_eq!(freq_mib, freq);
     }
 }

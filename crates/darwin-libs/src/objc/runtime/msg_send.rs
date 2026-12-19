@@ -71,6 +71,7 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "setDuration:" => objc_ca_anim_set_duration as *const () as usize,
         "duration" => objc_ca_anim_duration as *const () as usize,
         "opacity" => objc_calayer_opacity as *const () as usize,
+        "pressure" => objc_event_pressure as *const () as usize,
         "drawableSize" => objc_metal_drawable_size as *const () as usize,
         "setDrawableSize:" => objc_metal_set_drawable_size as *const () as usize,
         "redComponent" => objc_color_red_component as *const () as usize,
@@ -812,6 +813,14 @@ pub extern "C" fn objc_msg_send_stret(
     sret
 }
 
+/// `-[NSEvent pressure]` returns `float` in `xmm0` on x86_64 SysV ABI.
+pub(in crate::objc) extern "C" fn objc_event_pressure(
+    _self_obj: *mut c_void,
+    _sel: *const c_char,
+) -> f32 {
+    1.0
+}
+
 pub extern "C" fn objc_msg_send_fpret(self_obj: *mut c_void, sel: *const c_char) -> f64 {
     match sel_str(sel) {
         "backingScaleFactor" | "userSpaceScaleFactor" => 1.0,
@@ -960,6 +969,7 @@ pub extern "C" fn objc_look_up_class(name: *const c_char) -> *const c_void {
         "NSOpenGLPixelFormat" => {
             return (&raw const OBJC_CLASS_NSOPENGLPIXELFORMAT) as *const c_void;
         }
+        "NSOpenGLView" => return (&raw const OBJC_CLASS_NSOPENGLVIEW) as *const c_void,
         "CALayer" => return (&raw const OBJC_CLASS_CALAYER) as *const c_void,
         "CATransaction" => return (&raw const OBJC_CLASS_CATRANSACTION) as *const c_void,
         "NSBitmapImageRep" => return (&raw const OBJC_CLASS_NSBITMAPIMAGEREP) as *const c_void,

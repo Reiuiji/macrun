@@ -108,7 +108,10 @@ pub fn active_backend() -> DisplayBackend {
                 }
             }
         };
-        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
             eprintln!("[macrun-gui] selected display backend: {chosen:?} (pref={pref:?})");
         }
         chosen
@@ -868,7 +871,10 @@ pub fn create_window_ex(
         api.win_top_inset.insert(id, top_inset);
         api.win_override_redirect.insert(id, override_redirect);
         api.win_pos.insert(id, (x, y));
-        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
             eprintln!(
                 "[macrun-gui] X11 create_window_ex(id={id}, xwin=0x{win:x}, pos=({x},{y}), {cw}x{ch}, top_inset={top_inset}, override_redirect={override_redirect}, title={title:?})"
             );
@@ -897,7 +903,10 @@ pub fn show_window(win_id: u64) {
                 apply_position_hints(api, win, x, y, cw, total_h);
                 (api.x_move_resize_window)(api.display, win, x, y, cw, total_h);
             }
-            if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+            if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
                 eprintln!("[macrun-gui] X11 show_window(id={win_id}, xwin=0x{win:x})");
             }
             (api.x_map_window)(api.display, win);
@@ -936,7 +945,10 @@ pub fn resize_window(win_id: u64, w: u32, h: u32) {
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             let inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
-            if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+            if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
                 eprintln!("[macrun-gui] X11 resize_window(id={win_id}, {w}x{h}, inset={inset})");
             }
             let cw = w.max(1);
@@ -983,7 +995,10 @@ pub fn set_window_frame(win_id: u64, x: i32, y: i32, content_w: u32, content_h: 
             if !is_or {
                 apply_position_hints(api, win, x, y, cw, total_h);
             }
-            if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+            if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
                 eprintln!(
                     "[macrun-gui] X11 set_window_frame(id={win_id}, pos=({x},{y}), {cw}x{ch}, inset={inset})"
                 );
@@ -1125,7 +1140,10 @@ pub fn set_window_title(win_id: u64, title: &str) {
     }
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
-            if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+            if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
                 eprintln!("[macrun-gui] X11 set_window_title(id={win_id}, title={title:?})");
             }
             if let Ok(ctitle) = CString::new(title) {
@@ -1583,7 +1601,10 @@ pub fn present_bgra(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pi
     let _ = with_x11(|api| unsafe {
         if let Some(&win) = api.windows.get(&win_id) {
             let top_inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
-            if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+            if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
                 static PRESENT_COUNTS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
                 let count = {
                     let mut g = PRESENT_COUNTS.lock().unwrap();
@@ -1623,7 +1644,16 @@ pub fn present_bgra(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pi
                 bytes_per_row,
                 pixels,
             );
-            if let Ok(dump_dir) = std::env::var("MACRUN_DUMP_FRAMES_DIR") {
+            if let Some(dump_dir) = {
+                static DUMP_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+                DUMP_DIR
+                    .get_or_init(|| {
+                        std::env::var("MACRUN_DUMP_FRAMES_DIR")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                    })
+                    .as_deref()
+            } {
                 if !dump_dir.is_empty() {
                     static DUMP_COUNTS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
                     let count = {

@@ -260,6 +260,15 @@ pub(super) static VIEW_TO_SUPER: crate::StateMap<usize, usize> = crate::StateMap
 pub(super) static VIEW_SUBVIEWS: crate::StateMap<usize, Vec<usize>> = crate::StateMap::new();
 pub(super) static VIEW_BEST_RES_GL: crate::StateMap<usize, bool> = crate::StateMap::new();
 pub(super) static VIEW_GL_CONTEXTS: crate::StateMap<usize, Vec<usize>> = crate::StateMap::new();
+pub(super) static NSOPENGLVIEW_CONTEXTS: crate::StateMap<usize, usize> = crate::StateMap::new();
+pub(super) static NSOPENGLVIEW_PIXFMTS: crate::StateMap<usize, usize> = crate::StateMap::new();
+pub(super) struct DirEnumeratorState {
+    pub(super) pending: Vec<(std::path::PathBuf, String)>,
+    pub(super) last_dir: Option<(std::path::PathBuf, String)>,
+}
+
+pub(super) static DIR_ENUMERATORS: crate::StateMap<usize, DirEnumeratorState> = crate::StateMap::new();
+pub(super) static CHARSET_STRINGS: crate::StateMap<usize, String> = crate::StateMap::new();
 pub(super) static VIEW_LAYERS: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static LAYER_TO_VIEW: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static LAYER_DELEGATES: crate::StateMap<usize, usize> = crate::StateMap::new();
@@ -789,6 +798,10 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     VIEW_DISABLED.lock().remove(&ptr);
     VIEW_BEST_RES_GL.lock().remove(&ptr);
     VIEW_GL_CONTEXTS.lock().remove(&ptr);
+    NSOPENGLVIEW_CONTEXTS.lock().remove(&ptr);
+    NSOPENGLVIEW_PIXFMTS.lock().remove(&ptr);
+    DIR_ENUMERATORS.lock().remove(&ptr);
+    CHARSET_STRINGS.lock().remove(&ptr);
     if let Some(layer) = VIEW_LAYERS.lock().remove(&ptr) {
         LAYER_TO_VIEW.lock().remove(&layer);
     }

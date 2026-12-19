@@ -87,7 +87,10 @@ pub(in crate::objc) fn start_drag_session(source_view: usize, pasteboard: usize,
         last_screen_pt: start_screen,
         sequence_number: seq,
     });
-    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+    if {
+        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+    } {
         eprintln!(
             "[macrun-gui] drag start(source=0x{source_view:x}, op_mask=0x{source_op_mask:x}, session=0x{:x})",
             session_obj as usize
@@ -241,7 +244,10 @@ pub(in crate::objc) fn finish_active_drag(nswin_opt: Option<(usize, i32, i32, us
     // Clear ACTIVE_DRAG before notifying the drag source so endedAtPoint: can exit any modal loop cleanly.
     *ACTIVE_DRAG.lock().unwrap() = None;
 
-    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+    if {
+        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+    } {
         eprintln!(
             "[macrun-gui] drag finish(cancelled={cancelled}, dest=0x{dest_view:x}, final_op=0x{final_op:x})"
         );

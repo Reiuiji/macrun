@@ -376,7 +376,16 @@ pub fn present_bgra(win_id: u64, width: u32, height: u32, bytes_per_row: u32, pi
         if let Some(win) = st.windows.get_mut(&win_id) {
             let top_inset = win.top_inset as i32;
             blit_into_canvas(win, 0, top_inset, width, height, bytes_per_row, pixels);
-            if let Ok(dump_dir) = std::env::var("MACRUN_DUMP_FRAMES_DIR") {
+            if let Some(dump_dir) = {
+                static DUMP_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+                DUMP_DIR
+                    .get_or_init(|| {
+                        std::env::var("MACRUN_DUMP_FRAMES_DIR")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                    })
+                    .as_deref()
+            } {
                 if !dump_dir.is_empty() {
                     static DUMP_COUNTS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
                     let count = {

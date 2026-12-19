@@ -1,5 +1,6 @@
 use crate::objc::*;
 use super::MsgArgs;
+use std::path::{Path, PathBuf};
 
 struct AvPcmBufferState {
     channels: Vec<Vec<f32>>,
@@ -198,7 +199,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             token as *mut c_void
         }
-        "addObserver:selector:name:object:" => {
+        "addObserver:selector:name:object:"
+        | "addObserver:selector:name:object:suspensionBehavior:" => {
             if !a1.is_null() && a2 != 0 {
                 let token = NEXT_OBSERVER_TOKEN.fetch_add(1, Ordering::Relaxed);
                 let name = cf::read_cf_string(a3 as *const c_void);
@@ -236,9 +238,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
-        "postNotificationName:object:" | "postNotificationName:object:userInfo:" => {
+        "postNotificationName:object:"
+        | "postNotificationName:object:userInfo:"
+        | "postNotificationName:object:userInfo:deliverImmediately:" => {
             if let Some(n) = cf::read_cf_string(a1) {
-                let ui = if sname == "postNotificationName:object:userInfo:" {
+                let ui = if sname != "postNotificationName:object:" {
                     a3 as *mut c_void
                 } else {
                     core::ptr::null_mut()
@@ -938,6 +942,300 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             arr
         }
+        "attributesOfItemAtPath:error:" => {
+            if a2 != 0 && is_valid_ptr(a2) {
+                unsafe { *(a2 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let Some(p) = cf::read_cf_string(a1) else {
+                return core::ptr::null_mut();
+            };
+            let hp = darwin_sys::vfs::translate_path_str(&p);
+            let Ok(meta) = std::fs::metadata(&hp) else {
+                return core::ptr::null_mut();
+            };
+            let dict = cf::cf_dictionary_create_mutable(
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            );
+            let sz_val = meta.len() as i64;
+            let sz_num = cf::cf_number_create(core::ptr::null(), 4, (&raw const sz_val) as *const c_void);
+            cf::cf_dictionary_set_value(
+                dict,
+                cf::create_cf_string_from_str("NSFileSize"),
+                sz_num,
+            );
+            let ftype = if meta.is_dir() {
+                "NSFileTypeDirectory"
+            } else {
+                "NSFileTypeRegular"
+            };
+            cf::cf_dictionary_set_value(
+                dict,
+                cf::create_cf_string_from_str("NSFileType"),
+                cf::create_cf_string_from_str(ftype),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = (meta.permissions().mode() & 0o7777) as i64;
+                let mode_num =
+                    cf::cf_number_create(core::ptr::null(), 4, (&raw const mode) as *const c_void);
+                cf::cf_dictionary_set_value(
+                    dict,
+                    cf::create_cf_string_from_str("NSFilePosixPermissions"),
+                    mode_num,
+                );
+            }
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                    let abs_time = dur.as_secs_f64() - NSDATE_EPOCH_OFFSET;
+                    let dt = alloc_ns_date_with_abs_time(core::ptr::null_mut(), abs_time);
+                    cf::cf_dictionary_set_value(
+                        dict,
+                        cf::create_cf_string_from_str("NSFileModificationDate"),
+                        dt,
+                    );
+                }
+            }
+            dict
+        }
+        "enumeratorAtPath:" => {
+            let mut pending: Vec<(PathBuf, String)> = Vec::new();
+            if let Some(root_v) = cf::read_cf_string(a1) {
+                let root_h = darwin_sys::vfs::translate_path_str(&root_v);
+                if let Ok(rd) = std::fs::read_dir(&root_h) {
+                    for entry in rd.flatten().take(4096) {
+                        if let Some(name_s) = entry.file_name().to_str() {
+                            pending.push((entry.path(), name_s.to_string()));
+                        }
+                    }
+                    pending.reverse();
+                }
+            }
+            let en = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !en.is_null() {
+                DIR_ENUMERATORS.lock().insert(
+                    en as usize,
+                    DirEnumeratorState {
+                        pending,
+                        last_dir: None,
+                    },
+                );
+            }
+            en
+        }
+        "getResourceValue:forKey:error:" => {
+            if a3 != 0 && is_valid_ptr(a3) {
+                unsafe { *(a3 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let path = cf::read_cf_string(cf::cf_url_copy_file_system_path(self_obj, 0))
+                .or_else(|| cf::read_cf_url_path(self_obj))
+                .unwrap_or_default();
+            if path.is_empty() {
+                return core::ptr::null_mut();
+            }
+            let hp = darwin_sys::vfs::translate_path_str(&path);
+            let Ok(meta) = std::fs::symlink_metadata(&hp) else {
+                return core::ptr::null_mut();
+            };
+            if !a1.is_null() {
+                let key = cf::read_cf_string(a2 as *const c_void).unwrap_or_default();
+                let val: *mut c_void = match key.as_str() {
+                    "NSURLIsHiddenKey" => {
+                        let hidden = Path::new(&hp)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('.'));
+                        (if hidden {
+                            cf::K_CF_BOOLEAN_TRUE.0
+                        } else {
+                            cf::K_CF_BOOLEAN_FALSE.0
+                        }) as *mut c_void
+                    }
+                    "NSURLIsDirectoryKey" => (if meta.is_dir() {
+                        cf::K_CF_BOOLEAN_TRUE.0
+                    } else {
+                        cf::K_CF_BOOLEAN_FALSE.0
+                    }) as *mut c_void,
+                    "NSURLIsRegularFileKey" => (if meta.is_file() {
+                        cf::K_CF_BOOLEAN_TRUE.0
+                    } else {
+                        cf::K_CF_BOOLEAN_FALSE.0
+                    }) as *mut c_void,
+                    "NSURLIsSymbolicLinkKey" => (if meta.file_type().is_symlink() {
+                        cf::K_CF_BOOLEAN_TRUE.0
+                    } else {
+                        cf::K_CF_BOOLEAN_FALSE.0
+                    }) as *mut c_void,
+                    "NSURLFileSizeKey" => {
+                        let sz = meta.len() as i64;
+                        cf::cf_number_create(core::ptr::null(), 4, (&raw const sz) as *const c_void)
+                    }
+                    "NSURLNameKey" => {
+                        let name = Path::new(&hp)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        cf::create_cf_string_from_str(&name)
+                    }
+                    "NSURLPathKey" => cf::create_cf_string_from_str(&path),
+                    "NSURLContentModificationDateKey" => meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| {
+                            alloc_ns_date_with_abs_time(
+                                core::ptr::null_mut(),
+                                d.as_secs_f64() - NSDATE_EPOCH_OFFSET,
+                            )
+                        })
+                        .unwrap_or(core::ptr::null_mut()),
+                    _ => core::ptr::null_mut(),
+                };
+                unsafe { *(a1 as *mut *mut c_void) = val };
+            }
+            1usize as *mut c_void
+        }
+        "checkResourceIsReachableAndReturnError:" => {
+            if !a1.is_null() && is_valid_ptr(a1 as usize) {
+                unsafe { *(a1 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            let path = cf::read_cf_string(cf::cf_url_copy_file_system_path(self_obj, 0))
+                .or_else(|| cf::read_cf_url_path(self_obj))
+                .unwrap_or_default();
+            if path.is_empty() {
+                return core::ptr::null_mut();
+            }
+            let hp = darwin_sys::vfs::translate_path_str(&path);
+            (if Path::new(&hp).exists() { 1usize } else { 0usize }) as *mut c_void
+        }
+        "fileHFSTypeCode" | "isSupersetOfSet:" => core::ptr::null_mut(),
+        "sharedAppleEventManager" => {
+            static APPLE_EVENT_MGR: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let mut p = APPLE_EVENT_MGR.load(Ordering::Acquire);
+            if p == 0 {
+                p = objc_alloc((&raw const OBJC_CLASS_NSAPPLEEVENTMANAGER) as *mut c_void) as usize;
+                APPLE_EVENT_MGR.store(p, Ordering::Release);
+            }
+            p as *mut c_void
+        }
+        "URLByAppendingPathComponent:" => {
+            let base = cf::read_cf_string(cf::cf_url_copy_file_system_path(self_obj, 0))
+                .or_else(|| cf::read_cf_url_path(self_obj))
+                .unwrap_or_default();
+            let comp = cf::read_cf_string(a1).unwrap_or_default();
+            let joined = if base.is_empty() {
+                comp
+            } else if comp.is_empty() {
+                base
+            } else {
+                format!("{}/{}", base.trim_end_matches('/'), comp.trim_start_matches('/'))
+            };
+            let s = cf::create_cf_string_from_str(&joined);
+            cf::cf_url_create_with_file_system_path(core::ptr::null(), s, 0, 0)
+        }
+        "dictionaryWithContentsOfURL:error:" => {
+            if a2 != 0 && is_valid_ptr(a2) {
+                unsafe { *(a2 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
+            if a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            let path = cf::read_cf_string(cf::cf_url_copy_file_system_path(a1, 0))
+                .or_else(|| cf::read_cf_url_path(a1))
+                .unwrap_or_default();
+            if path.is_empty() {
+                return core::ptr::null_mut();
+            }
+            let hp = darwin_sys::vfs::translate_path_str(&path);
+            let Ok(bytes) = std::fs::read(&hp) else {
+                return core::ptr::null_mut();
+            };
+            let data = cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+            cf::cf_property_list_create_with_data(
+                core::ptr::null(),
+                data,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
+        "windowNumber" => {
+            if !self_obj.is_null() && is_valid_ptr(self_obj as usize) {
+                let win_ptr = unsafe { (*(self_obj as *const NsEventObj)).window } as usize;
+                if win_ptr != 0 {
+                    if let Some(&wid) = WINDOW_IDS.lock().get(&win_ptr) {
+                        return wid as usize as *mut c_void;
+                    }
+                    return win_ptr as *mut c_void;
+                }
+            }
+            1usize as *mut c_void
+        }
+        "setName:" => core::ptr::null_mut(),
+        "cancelPerformSelectorsWithTarget:" => {
+            let tgt = a1 as usize;
+            if tgt != 0 {
+                DELAYED_PERFORMS.lock().unwrap().retain(|d| d.target != tgt);
+            }
+            core::ptr::null_mut()
+        }
+        "whitespaceAndNewlineCharacterSet" => {
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                CHARSET_STRINGS.lock().insert(obj as usize, " \t\n\r\x0b\x0c".to_string());
+            }
+            obj
+        }
+        "characterSetWithCharactersInString:" => {
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                let chars = cf::read_cf_string(a1).unwrap_or_default();
+                CHARSET_STRINGS.lock().insert(obj as usize, chars);
+            }
+            obj
+        }
+        "stringByTrimmingCharactersInSet:" => {
+            let s = cf::read_cf_string(self_obj).unwrap_or_default();
+            let cs = CHARSET_STRINGS
+                .lock()
+                .get(&(a1 as usize))
+                .cloned()
+                .or_else(|| cf::read_cf_string(a1))
+                .unwrap_or_else(|| " \t\n\r\x0b\x0c".to_string());
+            let trimmed = s.trim_matches(|c| cs.contains(c));
+            cf::create_cf_string_from_str(trimmed)
+        }
+        "initWithBase64EncodedString:options:" => {
+            let s = cf::read_cf_string(a1).unwrap_or_default();
+            let mut decoded = Vec::new();
+            let mut buf = 0u32;
+            let mut bits = 0u32;
+            for b in s.bytes() {
+                let val = match b {
+                    b'A'..=b'Z' => (b - b'A') as u32,
+                    b'a'..=b'z' => (b - b'a' + 26) as u32,
+                    b'0'..=b'9' => (b - b'0' + 52) as u32,
+                    b'+' => 62,
+                    b'/' => 63,
+                    b'=' => break,
+                    b' ' | b'\t' | b'\r' | b'\n' => continue,
+                    _ => return core::ptr::null_mut(),
+                };
+                buf = (buf << 6) | val;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    decoded.push(((buf >> bits) & 0xff) as u8);
+                }
+            }
+            cf::cf_data_create(core::ptr::null(), decoded.as_ptr(), decoded.len() as isize)
+        }
+        "initWithLocaleIdentifier:" => self_obj,
+        "timeZoneForSecondsFromGMT:" => objc_alloc((&raw const OBJC_CLASS_NSTIMEZONE) as *mut c_void),
         // --- NSProcessInfo ---
         "physicalMemory" => {
             unsafe extern "C" {
@@ -949,7 +1247,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let page_sz = unsafe { sysconf(SC_PAGESIZE) }.max(4096) as u64;
             (pages.saturating_mul(page_sz)) as usize as *mut c_void
         }
-        "processorCount" => {
+        "processorCount" | "activeProcessorCount" => {
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1) as *mut c_void
@@ -1672,10 +1970,12 @@ pub(super) const SELECTORS: &[&str] = &[
     "firstResponder",
     "addObserverForName:object:queue:usingBlock:",
     "addObserver:selector:name:object:",
+    "addObserver:selector:name:object:suspensionBehavior:",
     "removeObserver:",
     "removeObserver:name:object:",
     "postNotificationName:object:",
     "postNotificationName:object:userInfo:",
+    "postNotificationName:object:userInfo:deliverImmediately:",
     "notificationWithName:object:",
     "notificationWithName:object:userInfo:",
     "postNotification:",
@@ -1735,8 +2035,27 @@ pub(super) const SELECTORS: &[&str] = &[
     "contentsEqualAtPath:andPath:",
     "destinationOfSymbolicLinkAtPath:error:",
     "contentsOfDirectoryAtPath:error:",
+    "attributesOfItemAtPath:error:",
+    "enumeratorAtPath:",
+    "getResourceValue:forKey:error:",
+    "checkResourceIsReachableAndReturnError:",
+    "fileHFSTypeCode",
+    "isSupersetOfSet:",
+    "sharedAppleEventManager",
+    "URLByAppendingPathComponent:",
+    "dictionaryWithContentsOfURL:error:",
+    "windowNumber",
+    "setName:",
+    "cancelPerformSelectorsWithTarget:",
+    "whitespaceAndNewlineCharacterSet",
+    "characterSetWithCharactersInString:",
+    "stringByTrimmingCharactersInSet:",
+    "initWithBase64EncodedString:options:",
+    "initWithLocaleIdentifier:",
+    "timeZoneForSecondsFromGMT:",
     "physicalMemory",
     "processorCount",
+    "activeProcessorCount",
     "addOperationWithBlock:",
     "addOperation:",
     "cancelAllOperations",

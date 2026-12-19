@@ -190,7 +190,10 @@ pub(super) fn init_wayland() -> Option<Box<WaylandState>> {
             return None;
         }
 
-        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
             eprintln!(
                 "[macrun-gui] Wayland initialized ({}x{}, subcompositor={}, deco={}, wl_egl={}, xkb={})",
                 state.screen_width,
@@ -319,7 +322,10 @@ pub fn show_window_fullscreen_on_display(win_id: u64, display_id: u32) {
             .windows
             .get(&win_id)
             .is_some_and(|w| w.xdg_surface.is_null());
-        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
             eprintln!(
                 "[macrun-gui] Wayland show_window_fullscreen(id={win_id}, display_id={display_id}, needs_role={needs_role})"
             );
@@ -410,7 +416,10 @@ pub fn create_window_ex(
         WaylandState::ensure_canvas(&mut win);
         st.surface_to_id.insert(wl_surface as usize, id);
         st.windows.insert(id, win);
-        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
             eprintln!(
                 "[macrun-gui] Wayland create_window_ex(id={id}, pos=({x},{y}), {cw}x{ch}, top_inset={top_inset}, override_redirect={override_redirect}, title={title:?})"
             );
@@ -427,7 +436,10 @@ pub fn show_window(win_id: u64) {
         };
         win.visible = true;
         let needs_role = win.xdg_surface.is_null();
-        if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+        if {
+            static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        } {
             eprintln!("[macrun-gui] Wayland show_window(id={win_id}, needs_role={needs_role})");
         }
         if needs_role {

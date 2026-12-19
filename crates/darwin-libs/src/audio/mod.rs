@@ -142,6 +142,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_AudioObjectHasProperty", audio_object_has_property);
     reg!("_AudioObjectGetPropertyDataSize", audio_object_get_property_data_size);
     reg!("_AudioObjectGetPropertyData", audio_object_get_property_data);
+    reg!("_AudioObjectIsPropertySettable", audio_object_is_property_settable);
+    reg!("_AudioObjectSetPropertyData", audio_object_set_property_data);
     reg!("_AudioObjectAddPropertyListener", audio_return_ok);
     reg!("_AudioObjectRemovePropertyListener", audio_return_ok);
     reg!("_AudioDeviceCreateIOProcID", audio_device_create_io_proc_id);

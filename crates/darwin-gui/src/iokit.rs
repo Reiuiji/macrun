@@ -783,10 +783,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_pm_energy_impact", pm_energy_impact);
     reg!("_pm_sample_task", iokit_return_zero);
 
-    // CoreAudio property set stubs (`ExtAudioFile*` & `AudioObjectGet*` live in `darwin_libs::audio`)
+    // CoreAudio property set stubs (`ExtAudioFile*` & `AudioObject*` live in `darwin_libs::audio`)
     reg!("_AudioDeviceDuck", iokit_return_zero);
-    reg!("_AudioObjectIsPropertySettable", iokit_return_zero);
-    reg!("_AudioObjectSetPropertyData", iokit_return_zero);
 }
 
 #[cfg(test)]

@@ -1936,3 +1936,232 @@ fn nsmenu_update_skips_menu_will_open_and_prevents_recursion() {
     assert_eq!(NEEDS_UPDATE_COUNT.load(Ordering::SeqCst), 2);
     assert_eq!(WILL_OPEN_COUNT.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn phase10_nsopenglview_foundation_helpers_and_event_pressure() {
+    // 1. NSOpenGLView inheritance, initWithFrame:pixelFormat:, openGLContext, currentVirtualScreen
+    let gl_view_cls = (&raw const OBJC_CLASS_NSOPENGLVIEW) as *mut c_void;
+    assert_eq!(
+        objc_look_up_class(c"NSOpenGLView".as_ptr()),
+        gl_view_cls as *const c_void
+    );
+    let pf_attrs: [c_int; 1] = [0];
+    let pf = msg_send1(
+        objc_alloc((&raw const OBJC_CLASS_NSOPENGLPIXELFORMAT) as *mut c_void),
+        c"initWithAttributes:".as_ptr(),
+        pf_attrs.as_ptr() as *mut c_void,
+    );
+    assert!(!pf.is_null());
+
+    let init_gl_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        usize,
+        usize,
+        f64,
+        f64,
+        f64,
+        f64,
+        darwin_gui::coregraphics::CGRect,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let rect = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 10.0, y: 20.0 },
+        size: darwin_gui::coregraphics::CGSize {
+            width: 320.0,
+            height: 240.0,
+        },
+    };
+    let gl_view = init_gl_fn(
+        objc_alloc(gl_view_cls),
+        c"initWithFrame:pixelFormat:".as_ptr(),
+        pf,
+        0,
+        0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        rect,
+    );
+    assert!(!gl_view.is_null());
+    assert_eq!(
+        objc_opt_is_kind_of_class(gl_view, (&raw const OBJC_CLASS_NSVIEW) as *const c_void),
+        1
+    );
+    assert_eq!(msg_send0(gl_view, c"pixelFormat"), pf);
+    let gl_ctx = msg_send0(gl_view, c"openGLContext");
+    assert!(!gl_ctx.is_null());
+    assert_eq!(msg_send0(gl_ctx, c"view"), gl_view);
+    assert_eq!(msg_send0(gl_ctx, c"currentVirtualScreen") as usize, 0);
+
+    // 2. NSProcessInfo activeProcessorCount
+    let pi = msg_send0((&raw const OBJC_CLASS_NSPROCESSINFO) as *mut c_void, c"processInfo");
+    assert!((msg_send0(pi, c"activeProcessorCount") as usize) >= 1);
+
+    // 3. NSFileManager attributesOfItemAtPath:error:
+    let tmp = std::env::temp_dir().join("macrun_phase10_attr_test.txt");
+    std::fs::write(&tmp, b"hello!").unwrap();
+    let fm = msg_send0(
+        (&raw const OBJC_CLASS_NSFILEMANAGER) as *mut c_void,
+        c"defaultManager",
+    );
+    let mut err: *mut c_void = 0x1234 as *mut c_void;
+    let fn2: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let attrs = fn2(
+        fm,
+        c"attributesOfItemAtPath:error:".as_ptr(),
+        cf::create_cf_string_from_str(tmp.to_str().unwrap()),
+        (&raw mut err) as *mut c_void,
+    );
+    assert!(err.is_null());
+    assert!(!attrs.is_null());
+    let fsize_num = cf::cf_dictionary_get_value(attrs, cf::create_cf_string_from_str("NSFileSize"));
+    let mut fsize = 0i64;
+    assert_ne!(
+        cf::cf_number_get_value(fsize_num, 4, (&raw mut fsize) as *mut c_void),
+        0
+    );
+    assert_eq!(fsize, 6);
+    let _ = std::fs::remove_file(&tmp);
+
+    // 4. NSURL URLByAppendingPathComponent:
+    let base_url = msg_send1(
+        (&raw const OBJC_CLASS_NSURL) as *mut c_void,
+        c"fileURLWithPath:".as_ptr(),
+        cf::create_cf_string_from_str("/tmp/dir"),
+    );
+    let child_url = msg_send1(
+        base_url,
+        c"URLByAppendingPathComponent:".as_ptr(),
+        cf::create_cf_string_from_str("clip.mov"),
+    );
+    let child_path = cf::read_cf_string(cf::cf_url_copy_file_system_path(child_url, 0)).unwrap();
+    assert_eq!(child_path, "/tmp/dir/clip.mov");
+
+    // 5. NSCharacterSet + stringByTrimmingCharactersInSet:
+    let ws = msg_send0(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        c"whitespaceAndNewlineCharacterSet",
+    );
+    let trimmed = msg_send1(
+        cf::create_cf_string_from_str("  resolume \n\t"),
+        c"stringByTrimmingCharactersInSet:".as_ptr(),
+        ws,
+    );
+    assert_eq!(cf::read_cf_string(trimmed).as_deref(), Some("resolume"));
+
+    // 6. NSData initWithBase64EncodedString:options:
+    let decoded = fn2(
+        objc_alloc((&raw const OBJC_CLASS_NSDATA) as *mut c_void),
+        c"initWithBase64EncodedString:options:".as_ptr(),
+        cf::create_cf_string_from_str("UmVzb2x1bWU="),
+        core::ptr::null_mut(),
+    );
+    let len = cf::cf_data_get_length(decoded) as usize;
+    let ptr = cf::cf_data_get_byte_ptr(decoded);
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    assert_eq!(bytes, b"Resolume");
+
+    // 7. NSEvent pressure float ABI
+    let ev_p: f32 = objc_event_pressure(core::ptr::null_mut(), c"pressure".as_ptr());
+    assert_eq!(ev_p, 1.0);
+}
+
+#[test]
+fn ns_directory_enumerator_lazy_skip_descendents_and_url_resource_values() {
+    let root = std::env::temp_dir().join("macrun_phase11_enum_test");
+    let _ = std::fs::remove_dir_all(&root);
+    let sub = root.join("skip_me");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(root.join(".hidden"), b"h").unwrap();
+    std::fs::write(root.join("top.txt"), b"topdata").unwrap();
+    std::fs::write(sub.join("secret.txt"), b"nope").unwrap();
+
+    let fm = msg_send0(
+        (&raw const OBJC_CLASS_NSFILEMANAGER) as *mut c_void,
+        c"defaultManager",
+    );
+    let en = msg_send1(
+        fm,
+        c"enumeratorAtPath:".as_ptr(),
+        cf::create_cf_string_from_str(root.to_str().unwrap()),
+    );
+    assert!(!en.is_null());
+
+    let mut seen = Vec::new();
+    loop {
+        let item = msg_send0(en, c"nextObject");
+        if item.is_null() {
+            break;
+        }
+        let s = cf::read_cf_string(item).unwrap();
+        if s == "skip_me" {
+            let _ = msg_send0(en, c"skipDescendents");
+        }
+        seen.push(s);
+    }
+    assert!(seen.contains(&"top.txt".to_string()));
+    assert!(seen.contains(&".hidden".to_string()));
+    assert!(seen.contains(&"skip_me".to_string()));
+    assert!(!seen.iter().any(|s| s.contains("secret.txt")));
+
+    let fn3: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+
+    let hidden_url = msg_send1(
+        (&raw const OBJC_CLASS_NSURL) as *mut c_void,
+        c"fileURLWithPath:".as_ptr(),
+        cf::create_cf_string_from_str(root.join(".hidden").to_str().unwrap()),
+    );
+    let mut err: *mut c_void = 0x1234 as *mut c_void;
+    assert_eq!(
+        msg_send1(
+            hidden_url,
+            c"checkResourceIsReachableAndReturnError:".as_ptr(),
+            (&raw mut err) as *mut c_void,
+        ) as usize,
+        1
+    );
+    assert!(err.is_null());
+
+    let mut out_val: *mut c_void = core::ptr::null_mut();
+    assert_eq!(
+        fn3(
+            hidden_url,
+            c"getResourceValue:forKey:error:".as_ptr(),
+            (&raw mut out_val) as *mut c_void,
+            cf::create_cf_string_from_str("NSURLIsHiddenKey"),
+            (&raw mut err) as *mut c_void,
+        ) as usize,
+        1
+    );
+    assert_eq!(cf::cf_boolean_get_value(out_val), 1);
+
+    let top_url = msg_send1(
+        (&raw const OBJC_CLASS_NSURL) as *mut c_void,
+        c"fileURLWithPath:".as_ptr(),
+        cf::create_cf_string_from_str(root.join("top.txt").to_str().unwrap()),
+    );
+    assert_eq!(
+        fn3(
+            top_url,
+            c"getResourceValue:forKey:error:".as_ptr(),
+            (&raw mut out_val) as *mut c_void,
+            cf::create_cf_string_from_str("NSURLFileSizeKey"),
+            (&raw mut err) as *mut c_void,
+        ) as usize,
+        1
+    );
+    let mut fsz = 0i64;
+    assert_ne!(cf::cf_number_get_value(out_val, 4, (&raw mut fsz) as *mut c_void), 0);
+    assert_eq!(fsz, 7);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

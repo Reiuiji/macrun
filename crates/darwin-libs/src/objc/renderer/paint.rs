@@ -24,7 +24,10 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         if controls.is_empty() {
             continue;
         }
-        if std::env::var_os("MACRUN_TRACE_VIEWS").is_some() {
+        if {
+            static TRACE_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_VIEWS.get_or_init(|| std::env::var_os("MACRUN_TRACE_VIEWS").is_some())
+        } {
             eprintln!("[macrun-views] win=0x{nswin:x} ({w}x{h}) controls={}", controls.len());
             for c in &controls {
                 eprintln!(
@@ -39,7 +42,10 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
 
         // Create a real CGBitmapContext backed by `pixels` so guest `-[NSView drawRect:]`
         // overrides draw in true AppKit pre-order (parent background first, children on top).
-        let enable_draw_rect = std::env::var_os("MACRUN_DISABLE_DRAW_RECT").is_none();
+        let enable_draw_rect = {
+            static ENABLE_DR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLE_DR.get_or_init(|| std::env::var_os("MACRUN_DISABLE_DRAW_RECT").is_none())
+        };
         let draw_sel = sel_register_name(c"drawRect:".as_ptr());
         let flipped_sel = sel_register_name(c"isFlipped".as_ptr());
         let cg_ctx = if enable_draw_rect {
@@ -204,7 +210,10 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         } else {
             0
         };
-        if std::env::var_os("MACRUN_DUMP_CONTROLS").is_some() {
+        if {
+            static DUMP_CTRL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *DUMP_CTRL.get_or_init(|| std::env::var_os("MACRUN_DUMP_CONTROLS").is_some())
+        } {
             eprintln!("[macrun-ctrls] win={:#x} {}x{} count={} shift_x={:.1}", nswin, w, h, controls.len(), cue_list_shift_x);
             for c in &controls {
                 let ry_chk = (h as f64 - (c.y + c.h)).round() as i32;

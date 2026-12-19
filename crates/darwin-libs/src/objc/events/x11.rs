@@ -430,7 +430,10 @@ pub fn pump_x11_events() -> usize {
                 }
                 MOUSE_DOWN_VIEW.store(target.unwrap_or(0), Ordering::Release);
                 if let Some(view) = target {
-                    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+                    if {
+                        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+                    } {
                         eprintln!(
                             "[macrun-gui] mouseDown(win_id={win_id}, btn={button}, x11=({x},{y}), cocoa_y={cocoa_y:.1}, view=0x{view:x})"
                         );
@@ -530,7 +533,10 @@ pub fn pump_x11_events() -> usize {
                     continue;
                 }
                 if guest_up {
-                    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+                    if {
+                        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+                    } {
                         eprintln!("[macrun-gui] mouseUp -> guest view 0x{down_view:x}");
                     }
                     let before_rows: usize = Some(TABLE_ROW_COUNT.with(|m| m.values().sum()))
@@ -576,7 +582,10 @@ pub fn pump_x11_events() -> usize {
                     continue;
                 }
                 if let Some(view) = view_for_window(nswin) {
-                    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+                    if {
+                        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+                    } {
                         eprintln!(
                             "[macrun-gui] mouseUp(win_id={win_id}, btn={button}, x11=({x},{y}), cocoa_y={cocoa_y:.1}, view=0x{view:x})"
                         );
@@ -853,7 +862,10 @@ pub fn pump_x11_events() -> usize {
                     }
                 }
                 if let Some(view) = responder {
-                    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+                    if {
+                        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+                    } {
                         eprintln!(
                             "[macrun-gui] keyDown(win_id={win_id}, keycode={keycode}, keysym=0x{keysym:x}, mac=0x{mac_code:x}, text={text:?}, view=0x{view:x})"
                         );
@@ -914,7 +926,10 @@ pub fn pump_x11_events() -> usize {
                     found.or_else(|| view_for_window(nswin))
                 };
                 if let Some(view) = responder {
-                    if std::env::var("MACRUN_TRACE_GUI").is_ok() {
+                    if {
+                        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+                    } {
                         eprintln!(
                             "[macrun-gui] keyUp(win_id={win_id}, keycode={keycode}, keysym=0x{keysym:x}, mac=0x{mac_code:x}, text={text:?}, view=0x{view:x})"
                         );

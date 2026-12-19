@@ -752,6 +752,69 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             self_obj
         }
+        "initWithCGImage:" => {
+            if !a1.is_null() {
+                NSIMAGE_CGIMAGES.lock().insert(self_obj as usize, a1 as usize);
+                let w = darwin_gui::coregraphics::cg_image_get_width(a1);
+                let h = darwin_gui::coregraphics::cg_image_get_height(a1);
+                if w > 0 && h > 0 {
+                    IMAGE_SIZES.lock().insert(
+                        self_obj as usize,
+                        darwin_gui::coregraphics::CGSize {
+                            width: w as f64,
+                            height: h as f64,
+                        },
+                    );
+                }
+            }
+            self_obj
+        }
+        "initByReferencingFile:" => {
+            if let Some(path) = cf::read_cf_string(a1 as *const c_void) {
+                let hp = darwin_sys::vfs::translate_path_str(&path);
+                if let Ok(bytes) = std::fs::read(&hp) {
+                    if let Some((w, h, bgra)) = crate::host_bridges::decode_image_bytes(&bytes) {
+                        let cg = darwin_gui::coregraphics::cg_image_create_from_bgra(w, h, &bgra);
+                        if !cg.is_null() {
+                            NSIMAGE_CGIMAGES.lock().insert(self_obj as usize, cg as usize);
+                            IMAGE_SIZES.lock().insert(
+                                self_obj as usize,
+                                darwin_gui::coregraphics::CGSize {
+                                    width: w as f64,
+                                    height: h as f64,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            self_obj
+        }
+        "setSize:" => {
+            let w = if xmm0.is_finite() { xmm0 } else { 0.0 };
+            let h = if xmm1.is_finite() { xmm1 } else { 0.0 };
+            if w > 0.0 && h > 0.0 {
+                IMAGE_SIZES.lock().insert(
+                    self_obj as usize,
+                    darwin_gui::coregraphics::CGSize { width: w, height: h },
+                );
+            }
+            core::ptr::null_mut()
+        }
+        "addRepresentation:" => {
+            if !a1.is_null() {
+                let cg_opt = NSIMAGE_CGIMAGES.lock().get(&(a1 as usize)).copied();
+                if let Some(cg) = cg_opt {
+                    NSIMAGE_CGIMAGES.lock().insert(self_obj as usize, cg);
+                }
+                let sz_opt = IMAGE_SIZES.lock().get(&(a1 as usize)).copied();
+                if let Some(sz) = sz_opt {
+                    IMAGE_SIZES.lock().entry(self_obj as usize).or_insert(sz);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "initWithImage:hotSpot:" => self_obj,
         "initWithIconRef:" => {
             if a1.is_null() {
                 return core::ptr::null_mut();
@@ -1350,6 +1413,11 @@ pub(super) const SELECTORS: &[&str] = &[
     "registerForDraggedTypes:",
     "unregisterDraggedTypes",
     "initWithCGImage:size:",
+    "initWithCGImage:",
+    "initByReferencingFile:",
+    "setSize:",
+    "addRepresentation:",
+    "initWithImage:hotSpot:",
     "initWithIconRef:",
     "fontName",
     "familyName",
