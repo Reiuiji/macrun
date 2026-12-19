@@ -23,6 +23,28 @@ const K_DNS_SERVICE_ERR_NO_ERROR: c_int = 0;
 const K_DNS_SERVICE_ERR_UNKNOWN: c_int = -65537;
 const K_DNS_SERVICE_ERR_BAD_PARAM: c_int = -65540;
 const K_DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
+const K_DNS_SERVICE_FLAGS_SHARE_CONNECTION: u32 = 0x4000;
+const K_DNS_SERVICE_PROTOCOL_IPV4: u32 = 0x01;
+const K_DNS_SERVICE_PROTOCOL_IPV6: u32 = 0x02;
+
+#[repr(C)]
+struct DarwinSockAddrIn {
+    sin_len: u8,
+    sin_family: u8,
+    sin_port: u16,
+    sin_addr: [u8; 4],
+    sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+struct DarwinSockAddrIn6 {
+    sin6_len: u8,
+    sin6_family: u8,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
 
 #[repr(C)]
 struct LinuxIfAddrs {
@@ -124,9 +146,18 @@ enum PendingEvent {
         rdata: Vec<u8>,
         ttl: u32,
     },
+    AddrInfo {
+        hostname: String,
+        v4: Option<[u8; 4]>,
+        v6: Option<[u8; 16]>,
+        ttl: u32,
+    },
 }
 
 enum HandleKind {
+    SharedConn {
+        children: Mutex<Vec<(usize, Arc<ServiceHandle>)>>,
+    },
     Browse {
         regtype_key: String,
         query_name: String,
@@ -148,12 +179,20 @@ enum HandleKind {
         cb: usize,
         ctx: usize,
     },
+    AddrInfo {
+        host_key: String,
+        query_name: String,
+        protocol: u32,
+        cb: usize,
+        ctx: usize,
+    },
     Noop,
 }
 
 struct ServiceHandle {
     read_fd: c_int,
     write_fd: c_int,
+    parent: Option<Arc<ServiceHandle>>,
     closed: AtomicBool,
     kind: HandleKind,
     queue: Mutex<VecDeque<PendingEvent>>,
@@ -175,7 +214,14 @@ impl Drop for ServiceHandle {
 
 impl ServiceHandle {
     fn wake(&self) {
-        if !self.closed.load(Ordering::Acquire) && self.write_fd >= 0 {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(ref p) = self.parent {
+            p.wake();
+            return;
+        }
+        if self.write_fd >= 0 {
             let b = 1u8;
             unsafe {
                 let _ = write(self.write_fd, (&raw const b) as *const c_void, 1);
@@ -391,7 +437,7 @@ fn requery_pending_handles(eng: &MdnsEngine) {
                 continue;
             }
             match &h.kind {
-                HandleKind::Noop => continue,
+                HandleKind::Noop | HandleKind::SharedConn { .. } => continue,
                 HandleKind::Resolve { .. } if h.resolved_with_txt.load(Ordering::Acquire) => {
                     continue;
                 }
@@ -422,7 +468,19 @@ fn requery_pending_handles(eng: &MdnsEngine) {
                 HandleKind::Query {
                     query_name, rrtype, ..
                 } => out.push((query_name.clone(), *rrtype)),
-                HandleKind::Noop => {}
+                HandleKind::AddrInfo {
+                    query_name,
+                    protocol,
+                    ..
+                } => {
+                    if *protocol == 0 || (*protocol & K_DNS_SERVICE_PROTOCOL_IPV4) != 0 {
+                        out.push((query_name.clone(), RR_TYPE_A));
+                    }
+                    if *protocol == 0 || (*protocol & K_DNS_SERVICE_PROTOCOL_IPV6) != 0 {
+                        out.push((query_name.clone(), RR_TYPE_AAAA));
+                    }
+                }
+                HandleKind::Noop | HandleKind::SharedConn { .. } => {}
             }
         }
         out
@@ -878,7 +936,49 @@ fn dispatch_cache_for_handle(h: &ServiceHandle, cache: &MdnsCache) {
                 }
             }
         }
-        HandleKind::Noop => {}
+        HandleKind::AddrInfo {
+            host_key,
+            protocol,
+            ..
+        } => {
+            let want_v4 = *protocol == 0 || (*protocol & K_DNS_SERVICE_PROTOCOL_IPV4) != 0;
+            let want_v6 = *protocol == 0 || (*protocol & K_DNS_SERVICE_PROTOCOL_IPV6) != 0;
+            if want_v4 {
+                if let Some(addrs) = cache.addrs_v4.get(host_key) {
+                    for a in addrs {
+                        if let Ok(ip) = <[u8; 4]>::try_from(a.rdata.as_slice()) {
+                            h.push_event(
+                                format!("AddrV4:{host_key}:{ip:?}"),
+                                PendingEvent::AddrInfo {
+                                    hostname: ensure_trailing_dot(host_key),
+                                    v4: Some(ip),
+                                    v6: None,
+                                    ttl: a.ttl,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if want_v6 {
+                if let Some(addrs) = cache.addrs_v6.get(host_key) {
+                    for a in addrs {
+                        if let Ok(ip) = <[u8; 16]>::try_from(a.rdata.as_slice()) {
+                            h.push_event(
+                                format!("AddrV6:{host_key}:{ip:?}"),
+                                PendingEvent::AddrInfo {
+                                    hostname: ensure_trailing_dot(host_key),
+                                    v4: None,
+                                    v6: Some(ip),
+                                    ttl: a.ttl,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        HandleKind::Noop | HandleKind::SharedConn { .. } => {}
     }
 }
 
@@ -890,21 +990,56 @@ fn cstr_opt(p: *const c_char) -> Option<String> {
     }
 }
 
-fn install_service_ref(sd_ref: *mut *mut c_void, kind: HandleKind) -> Result<Arc<ServiceHandle>, c_int> {
+fn install_service_ref(
+    sd_ref: *mut *mut c_void,
+    flags: u32,
+    kind: HandleKind,
+) -> Result<Arc<ServiceHandle>, c_int> {
     if sd_ref.is_null() {
         return Err(K_DNS_SERVICE_ERR_BAD_PARAM);
     }
-    let Some((read_fd, write_fd)) = create_nonblocking_pipe() else {
-        return Err(K_DNS_SERVICE_ERR_UNKNOWN);
-    };
-    let initial_queries = if matches!(kind, HandleKind::Noop) {
+    let initial_queries = if matches!(kind, HandleKind::Noop | HandleKind::SharedConn { .. }) {
         u8::MAX
     } else {
         1
     };
+    if (flags & K_DNS_SERVICE_FLAGS_SHARE_CONNECTION) != 0 {
+        let parent_ptr = unsafe { *sd_ref };
+        if parent_ptr.is_null() {
+            return Err(K_DNS_SERVICE_ERR_BAD_PARAM);
+        }
+        let parent = Arc::clone(&unsafe { &*(parent_ptr as *const ServiceRefBox) }.handle);
+        if !matches!(parent.kind, HandleKind::SharedConn { .. }) {
+            return Err(K_DNS_SERVICE_ERR_BAD_PARAM);
+        }
+        let child = Arc::new(ServiceHandle {
+            read_fd: -1,
+            write_fd: -1,
+            parent: Some(Arc::clone(&parent)),
+            closed: AtomicBool::new(false),
+            kind,
+            queue: Mutex::new(VecDeque::new()),
+            reported: Mutex::new(HashSet::new()),
+            retry_state: Mutex::new((initial_queries, Instant::now())),
+            resolved_with_txt: AtomicBool::new(false),
+        });
+        let boxed = Box::new(ServiceRefBox {
+            handle: Arc::clone(&child),
+        });
+        let child_ptr = Box::into_raw(boxed) as *mut c_void;
+        if let HandleKind::SharedConn { ref children } = parent.kind {
+            children.lock().unwrap().push((child_ptr as usize, Arc::clone(&child)));
+        }
+        unsafe { *sd_ref = child_ptr };
+        return Ok(child);
+    }
+    let Some((read_fd, write_fd)) = create_nonblocking_pipe() else {
+        return Err(K_DNS_SERVICE_ERR_UNKNOWN);
+    };
     let handle = Arc::new(ServiceHandle {
         read_fd,
         write_fd,
+        parent: None,
         closed: AtomicBool::new(false),
         kind,
         queue: Mutex::new(VecDeque::new()),
@@ -919,9 +1054,22 @@ fn install_service_ref(sd_ref: *mut *mut c_void, kind: HandleKind) -> Result<Arc
     Ok(handle)
 }
 
+pub extern "C" fn dns_service_create_connection(sd_ref: *mut *mut c_void) -> c_int {
+    match install_service_ref(
+        sd_ref,
+        0,
+        HandleKind::SharedConn {
+            children: Mutex::new(Vec::new()),
+        },
+    ) {
+        Ok(_) => K_DNS_SERVICE_ERR_NO_ERROR,
+        Err(rc) => rc,
+    }
+}
+
 pub extern "C" fn dns_service_browse(
     sd_ref: *mut *mut c_void,
-    _flags: u32,
+    flags: u32,
     _interface_index: u32,
     regtype: *const c_char,
     domain: *const c_char,
@@ -939,16 +1087,18 @@ pub extern "C" fn dns_service_browse(
     let query_name = format!("{regtype_trim}.{domain_trim}.");
     let regtype_key = query_name.trim_end_matches('.').to_ascii_lowercase();
 
-    let Ok(handle) = install_service_ref(
+    let handle = match install_service_ref(
         sd_ref,
+        flags,
         HandleKind::Browse {
             regtype_key,
             query_name: query_name.clone(),
             cb: callback as usize,
             ctx: context as usize,
         },
-    ) else {
-        return K_DNS_SERVICE_ERR_UNKNOWN;
+    ) {
+        Ok(h) => h,
+        Err(rc) => return rc,
     };
 
     let eng = engine();
@@ -963,7 +1113,7 @@ pub extern "C" fn dns_service_browse(
 
 pub extern "C" fn dns_service_resolve(
     sd_ref: *mut *mut c_void,
-    _flags: u32,
+    flags: u32,
     _interface_index: u32,
     name: *const c_char,
     regtype: *const c_char,
@@ -982,8 +1132,9 @@ pub extern "C" fn dns_service_resolve(
     let query_name = format!("{service_name}.{regtype_dot}{domain_dot}");
     let fullname_key = query_name.trim_end_matches('.').to_ascii_lowercase();
 
-    let Ok(handle) = install_service_ref(
+    let handle = match install_service_ref(
         sd_ref,
+        flags,
         HandleKind::Resolve {
             fullname_key,
             service_name,
@@ -992,8 +1143,9 @@ pub extern "C" fn dns_service_resolve(
             cb: callback as usize,
             ctx: context as usize,
         },
-    ) else {
-        return K_DNS_SERVICE_ERR_UNKNOWN;
+    ) {
+        Ok(h) => h,
+        Err(rc) => return rc,
     };
 
     let eng = engine();
@@ -1009,7 +1161,7 @@ pub extern "C" fn dns_service_resolve(
 
 pub extern "C" fn dns_service_query_record(
     sd_ref: *mut *mut c_void,
-    _flags: u32,
+    flags: u32,
     _interface_index: u32,
     fullname: *const c_char,
     rrtype: u16,
@@ -1023,8 +1175,9 @@ pub extern "C" fn dns_service_query_record(
     let query_name = ensure_trailing_dot(&unescape_dns_str(&full_raw));
     let host_key = trim_dot_lower(&full_raw);
 
-    let Ok(handle) = install_service_ref(
+    let handle = match install_service_ref(
         sd_ref,
+        flags,
         HandleKind::Query {
             host_key,
             query_name: query_name.clone(),
@@ -1032,8 +1185,9 @@ pub extern "C" fn dns_service_query_record(
             cb: callback as usize,
             ctx: context as usize,
         },
-    ) else {
-        return K_DNS_SERVICE_ERR_UNKNOWN;
+    ) {
+        Ok(h) => h,
+        Err(rc) => return rc,
     };
 
     let eng = engine();
@@ -1046,9 +1200,54 @@ pub extern "C" fn dns_service_query_record(
     K_DNS_SERVICE_ERR_NO_ERROR
 }
 
+pub extern "C" fn dns_service_get_addr_info(
+    sd_ref: *mut *mut c_void,
+    flags: u32,
+    _interface_index: u32,
+    protocol: u32,
+    hostname: *const c_char,
+    callback: *const c_void,
+    context: *mut c_void,
+) -> c_int {
+    let Some(host_raw) = cstr_opt(hostname) else {
+        return K_DNS_SERVICE_ERR_BAD_PARAM;
+    };
+    let query_name = ensure_trailing_dot(&unescape_dns_str(&host_raw));
+    let host_key = trim_dot_lower(&host_raw);
+
+    let handle = match install_service_ref(
+        sd_ref,
+        flags,
+        HandleKind::AddrInfo {
+            host_key,
+            query_name: query_name.clone(),
+            protocol,
+            cb: callback as usize,
+            ctx: context as usize,
+        },
+    ) {
+        Ok(h) => h,
+        Err(rc) => return rc,
+    };
+
+    let eng = engine();
+    eng.handles.lock().unwrap().push(Arc::clone(&handle));
+    {
+        let cache = eng.cache.lock().unwrap();
+        dispatch_cache_for_handle(&handle, &cache);
+    }
+    if protocol == 0 || (protocol & K_DNS_SERVICE_PROTOCOL_IPV4) != 0 {
+        send_mdns_query(eng, &query_name, RR_TYPE_A);
+    }
+    if protocol == 0 || (protocol & K_DNS_SERVICE_PROTOCOL_IPV6) != 0 {
+        send_mdns_query(eng, &query_name, RR_TYPE_AAAA);
+    }
+    K_DNS_SERVICE_ERR_NO_ERROR
+}
+
 pub extern "C" fn dns_service_register(
     sd_ref: *mut *mut c_void,
-    _flags: u32,
+    flags: u32,
     _interface_index: u32,
     _name: *const c_char,
     _regtype: *const c_char,
@@ -1060,8 +1259,8 @@ pub extern "C" fn dns_service_register(
     _callback: *const c_void,
     _context: *mut c_void,
 ) -> c_int {
-    if install_service_ref(sd_ref, HandleKind::Noop).is_err() {
-        return K_DNS_SERVICE_ERR_UNKNOWN;
+    if let Err(rc) = install_service_ref(sd_ref, flags, HandleKind::Noop) {
+        return rc;
     }
     K_DNS_SERVICE_ERR_NO_ERROR
 }
@@ -1110,20 +1309,7 @@ pub extern "C" fn dns_service_ref_sockfd(sd_ref: *mut c_void) -> c_int {
     box_ref.handle.read_fd
 }
 
-pub extern "C" fn dns_service_process_result(sd_ref: *mut c_void) -> c_int {
-    if sd_ref.is_null() {
-        return K_DNS_SERVICE_ERR_BAD_PARAM;
-    }
-    let handle = Arc::clone(&unsafe { &*(sd_ref as *const ServiceRefBox) }.handle);
-    if handle.closed.load(Ordering::Acquire) {
-        return K_DNS_SERVICE_ERR_BAD_PARAM;
-    }
-
-    if handle.read_fd >= 0 {
-        let mut drain = [0u8; 64];
-        while unsafe { read(handle.read_fd, drain.as_mut_ptr() as *mut c_void, drain.len()) } > 0 {}
-    }
-
+fn process_handle_events(sd_ref: *mut c_void, handle: &Arc<ServiceHandle>) {
     let events: Vec<PendingEvent> = {
         let mut q = handle.queue.lock().unwrap();
         q.drain(..).collect()
@@ -1249,8 +1435,99 @@ pub extern "C" fn dns_service_process_result(sd_ref: *mut c_void) -> c_int {
                     );
                 }
             }
+            (
+                HandleKind::AddrInfo { cb, ctx, .. },
+                PendingEvent::AddrInfo {
+                    hostname,
+                    v4,
+                    v6,
+                    ttl,
+                },
+            ) if *cb != 0 => {
+                if let Ok(ch) = CString::new(hostname) {
+                    let f: extern "C" fn(
+                        *mut c_void,
+                        u32,
+                        u32,
+                        c_int,
+                        *const c_char,
+                        *const c_void,
+                        u32,
+                        *mut c_void,
+                    ) = unsafe { core::mem::transmute(*cb) };
+                    if let Some(ip4) = v4 {
+                        let sa = DarwinSockAddrIn {
+                            sin_len: 16,
+                            sin_family: 2, // Darwin AF_INET
+                            sin_port: 0,
+                            sin_addr: ip4,
+                            sin_zero: [0; 8],
+                        };
+                        f(
+                            sd_ref,
+                            K_DNS_SERVICE_FLAGS_ADD,
+                            0,
+                            K_DNS_SERVICE_ERR_NO_ERROR,
+                            ch.as_ptr(),
+                            (&raw const sa) as *const c_void,
+                            ttl,
+                            *ctx as *mut c_void,
+                        );
+                    } else if let Some(ip6) = v6 {
+                        let sa6 = DarwinSockAddrIn6 {
+                            sin6_len: 28,
+                            sin6_family: 30, // Darwin AF_INET6
+                            sin6_port: 0,
+                            sin6_flowinfo: 0,
+                            sin6_addr: ip6,
+                            sin6_scope_id: 0,
+                        };
+                        f(
+                            sd_ref,
+                            K_DNS_SERVICE_FLAGS_ADD,
+                            0,
+                            K_DNS_SERVICE_ERR_NO_ERROR,
+                            ch.as_ptr(),
+                            (&raw const sa6) as *const c_void,
+                            ttl,
+                            *ctx as *mut c_void,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
+    }
+}
+
+pub extern "C" fn dns_service_process_result(sd_ref: *mut c_void) -> c_int {
+    if sd_ref.is_null() {
+        return K_DNS_SERVICE_ERR_BAD_PARAM;
+    }
+    let handle = Arc::clone(&unsafe { &*(sd_ref as *const ServiceRefBox) }.handle);
+    if handle.closed.load(Ordering::Acquire) {
+        return K_DNS_SERVICE_ERR_BAD_PARAM;
+    }
+
+    if handle.read_fd >= 0 {
+        let mut drain = [0u8; 64];
+        while unsafe { read(handle.read_fd, drain.as_mut_ptr() as *mut c_void, drain.len()) } > 0 {}
+    }
+
+    if let HandleKind::SharedConn { ref children } = handle.kind {
+        let live: Vec<(usize, Arc<ServiceHandle>)> = {
+            let mut list = children.lock().unwrap();
+            list.retain(|(_, h)| !h.closed.load(Ordering::Acquire));
+            list.clone()
+        };
+        for (child_ptr, child) in live {
+            if handle.closed.load(Ordering::Acquire) {
+                break;
+            }
+            process_handle_events(child_ptr as *mut c_void, &child);
+        }
+    } else {
+        process_handle_events(sd_ref, &handle);
     }
 
     K_DNS_SERVICE_ERR_NO_ERROR
@@ -1262,6 +1539,33 @@ pub extern "C" fn dns_service_ref_deallocate(sd_ref: *mut c_void) {
     }
     let boxed = unsafe { Box::from_raw(sd_ref as *mut ServiceRefBox) };
     boxed.handle.closed.store(true, Ordering::Release);
+    if let Some(ref parent) = boxed.handle.parent {
+        if let HandleKind::SharedConn { ref children } = parent.kind {
+            children
+                .lock()
+                .unwrap()
+                .retain(|(_, h)| !Arc::ptr_eq(h, &boxed.handle));
+        }
+    }
+    if let HandleKind::SharedConn { ref children } = boxed.handle.kind {
+        let child_list: Vec<Arc<ServiceHandle>> = children
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|(_, h)| h)
+            .collect();
+        for ch in &child_list {
+            ch.closed.store(true, Ordering::Release);
+        }
+        if let Some(eng) = ENGINE.get() {
+            let mut list = eng.handles.lock().unwrap();
+            list.retain(|h| {
+                !Arc::ptr_eq(h, &boxed.handle)
+                    && !child_list.iter().any(|ch| Arc::ptr_eq(h, ch))
+            });
+        }
+        return;
+    }
     if let Some(eng) = ENGINE.get() {
         let mut list = eng.handles.lock().unwrap();
         list.retain(|h| !Arc::ptr_eq(h, &boxed.handle));
@@ -1578,9 +1882,11 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
             s.insert($name, $ptr as *const () as usize);
         };
     }
+    reg!("_DNSServiceCreateConnection", dns_service_create_connection);
     reg!("_DNSServiceBrowse", dns_service_browse);
     reg!("_DNSServiceResolve", dns_service_resolve);
     reg!("_DNSServiceQueryRecord", dns_service_query_record);
+    reg!("_DNSServiceGetAddrInfo", dns_service_get_addr_info);
     reg!("_DNSServiceRegister", dns_service_register);
     reg!("_DNSServiceProcessResult", dns_service_process_result);
     reg!("_DNSServiceConstructFullName", dns_service_construct_full_name);
@@ -1725,6 +2031,7 @@ mod tests {
         let browse_handle = Arc::new(ServiceHandle {
             read_fd: -1,
             write_fd: -1,
+            parent: None,
             closed: AtomicBool::new(false),
             kind: HandleKind::Browse {
                 regtype_key: "_http._tcp.local".to_string(),
@@ -1741,6 +2048,7 @@ mod tests {
         let resolve_no_txt = Arc::new(ServiceHandle {
             read_fd: -1,
             write_fd: -1,
+            parent: None,
             closed: AtomicBool::new(false),
             kind: HandleKind::Resolve {
                 fullname_key: "webpresenter4k._http._tcp.local".to_string(),
@@ -1761,6 +2069,7 @@ mod tests {
         let resolve_with_txt = Arc::new(ServiceHandle {
             read_fd: -1,
             write_fd: -1,
+            parent: None,
             closed: AtomicBool::new(false),
             kind: HandleKind::Resolve {
                 fullname_key: "done._http._tcp.local".to_string(),
@@ -1812,6 +2121,7 @@ mod tests {
         let handle = ServiceHandle {
             read_fd: -1,
             write_fd: -1,
+            parent: None,
             closed: AtomicBool::new(false),
             kind: HandleKind::Resolve {
                 fullname_key: fullname_key.clone(),
@@ -1883,5 +2193,128 @@ mod tests {
             );
             assert!(seen.insert(ip), "duplicate address {ip}");
         }
+    }
+
+    #[test]
+    fn shared_connection_multiplexes_browse_and_addr_info_and_cleans_up() {
+        use std::sync::atomic::AtomicUsize;
+
+        static BROWSE_HITS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_BROWSE_REF: AtomicUsize = AtomicUsize::new(0);
+        static ADDR_HITS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn on_browse(
+            sd_ref: *mut c_void,
+            _flags: u32,
+            _iface: u32,
+            err: c_int,
+            name: *const c_char,
+            _regtype: *const c_char,
+            _domain: *const c_char,
+            _ctx: *mut c_void,
+        ) {
+            assert_eq!(err, K_DNS_SERVICE_ERR_NO_ERROR);
+            let s = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
+            assert_eq!(s, "TestNDI");
+            BROWSE_HITS.fetch_add(1, Ordering::SeqCst);
+            LAST_BROWSE_REF.store(sd_ref as usize, Ordering::SeqCst);
+        }
+
+        extern "C" fn on_addr(
+            _sd_ref: *mut c_void,
+            _flags: u32,
+            _iface: u32,
+            err: c_int,
+            _host: *const c_char,
+            sa_ptr: *const c_void,
+            _ttl: u32,
+            _ctx: *mut c_void,
+        ) {
+            assert_eq!(err, K_DNS_SERVICE_ERR_NO_ERROR);
+            let sa = unsafe { &*(sa_ptr as *const DarwinSockAddrIn) };
+            assert_eq!(sa.sin_len, 16);
+            assert_eq!(sa.sin_family, 2);
+            assert_eq!(sa.sin_addr, [192, 168, 1, 42]);
+            ADDR_HITS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut main_ref: *mut c_void = core::ptr::null_mut();
+        assert_eq!(dns_service_create_connection(&raw mut main_ref), 0);
+        assert!(!main_ref.is_null());
+        let sock_fd = dns_service_ref_sockfd(main_ref);
+        assert!(sock_fd >= 0);
+
+        let mut child_browse = main_ref;
+        assert_eq!(
+            dns_service_browse(
+                &raw mut child_browse,
+                K_DNS_SERVICE_FLAGS_SHARE_CONNECTION,
+                0,
+                c"_ndi._tcp".as_ptr(),
+                c"local.".as_ptr(),
+                on_browse as *const () as *const c_void,
+                core::ptr::null_mut(),
+            ),
+            0
+        );
+        assert_ne!(child_browse, main_ref);
+
+        let mut child_addr = main_ref;
+        assert_eq!(
+            dns_service_get_addr_info(
+                &raw mut child_addr,
+                K_DNS_SERVICE_FLAGS_SHARE_CONNECTION,
+                0,
+                K_DNS_SERVICE_PROTOCOL_IPV4,
+                c"ndi-test.local.".as_ptr(),
+                on_addr as *const () as *const c_void,
+                core::ptr::null_mut(),
+            ),
+            0
+        );
+        assert_ne!(child_addr, main_ref);
+
+        let browse_h = Arc::clone(&unsafe { &*(child_browse as *const ServiceRefBox) }.handle);
+        browse_h.push_event(
+            "test-browse".to_string(),
+            PendingEvent::Browse {
+                service_name: "TestNDI".to_string(),
+                regtype: "_ndi._tcp.".to_string(),
+                domain: "local.".to_string(),
+            },
+        );
+        let addr_h = Arc::clone(&unsafe { &*(child_addr as *const ServiceRefBox) }.handle);
+        addr_h.push_event(
+            "test-addr".to_string(),
+            PendingEvent::AddrInfo {
+                hostname: "ndi-test.local.".to_string(),
+                v4: Some([192, 168, 1, 42]),
+                v6: None,
+                ttl: 120,
+            },
+        );
+
+        let mut pfd = crate::net::DarwinPollFd {
+            fd: sock_fd,
+            events: 0x0001, // POLLIN
+            revents: 0,
+        };
+        assert_eq!(crate::net::darwin_poll(&raw mut pfd, 1, 100), 1);
+        assert_eq!(pfd.revents & 0x0020, 0, "sock_fd must not return POLLNVAL");
+        assert_ne!(pfd.revents & 0x0001, 0, "expected POLLIN from shared child wake");
+
+        assert_eq!(dns_service_process_result(main_ref), 0);
+        assert_eq!(BROWSE_HITS.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_BROWSE_REF.load(Ordering::SeqCst), child_browse as usize);
+        assert_eq!(ADDR_HITS.load(Ordering::SeqCst), 1);
+
+        // Deallocating a child must leave main_ref open and pollable.
+        dns_service_ref_deallocate(child_browse);
+        pfd.revents = 0;
+        assert_eq!(crate::net::darwin_poll(&raw mut pfd, 1, 0), 0);
+        assert_eq!(pfd.revents & 0x0020, 0);
+
+        dns_service_ref_deallocate(child_addr);
+        dns_service_ref_deallocate(main_ref);
     }
 }

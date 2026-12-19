@@ -218,6 +218,8 @@ unsafe extern "C" {
     ) -> c_int;
     #[link_name = "socket"]
     fn host_socket(domain: c_int, sock_type: c_int, protocol: c_int) -> c_int;
+    #[link_name = "socketpair"]
+    fn host_socketpair(domain: c_int, sock_type: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
     #[link_name = "bind"]
     fn host_bind(sockfd: c_int, addr: *const u8, addrlen: u32) -> c_int;
     #[link_name = "connect"]
@@ -701,6 +703,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_listen", darwin_listen);
     reg!("_shutdown", darwin_shutdown);
     reg!("_poll", darwin_poll);
+    reg!("_socketpair", darwin_socketpair);
+    reg!("___socketpair", darwin_socketpair);
     reg!("_getsockname", darwin_getsockname);
     reg!("_getpeername", darwin_getpeername);
     reg!("_setsockopt", darwin_setsockopt);

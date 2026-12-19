@@ -523,3 +523,35 @@ fn unix_socket_translates_vfs_and_exceeds_sun_path_limit() {
     darwin_sys::vfs::set_prefix_macos_root(prev_root.as_deref());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn socketpair_creates_pollable_unix_pair() {
+    let mut fds = [-1i32; 2];
+    assert_eq!(darwin_socketpair(DARWIN_AF_UNIX, 1, 0, fds.as_mut_ptr()), 0);
+    assert!(fds[0] >= 0 && fds[1] >= 0 && fds[0] != fds[1]);
+
+    let mut pfd = DarwinPollFd {
+        fd: fds[1],
+        events: 0x0001, // POLLIN
+        revents: 0,
+    };
+    assert_eq!(darwin_poll(&raw mut pfd, 1, 0), 0);
+    assert_eq!(pfd.revents & 0x0020, 0, "socketpair fd must not return POLLNVAL");
+
+    let byte: u8 = 0x42;
+    assert_eq!(
+        darwin_send(fds[0], (&raw const byte) as *const c_void, 1, 0),
+        1
+    );
+    pfd.revents = 0;
+    assert_eq!(darwin_poll(&raw mut pfd, 1, 100), 1);
+    assert_ne!(pfd.revents & 0x0001, 0, "expected POLLIN after write");
+
+    unsafe extern "C" {
+        fn close(fd: c_int) -> c_int;
+    }
+    unsafe {
+        close(fds[0]);
+        close(fds[1]);
+    }
+}

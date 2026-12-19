@@ -8,6 +8,23 @@ pub extern "C" fn darwin_socket(domain: c_int, sock_type: c_int, protocol: c_int
     rc
 }
 
+pub extern "C" fn darwin_socketpair(
+    domain: c_int,
+    sock_type: c_int,
+    protocol: c_int,
+    sv: *mut c_int,
+) -> c_int {
+    if sv.is_null() {
+        crate::set_darwin_errno(darwin_abi::errno::DARWIN_EFAULT);
+        return -1;
+    }
+    let rc = unsafe { host_socketpair(darwin_af_to_linux(domain), sock_type, protocol, sv) };
+    if rc < 0 {
+        crate::sync_errno_from_host();
+    }
+    rc
+}
+
 pub extern "C" fn darwin_bind(sockfd: c_int, addr: *const u8, addrlen: u32) -> c_int {
     let translated = TranslatedSockaddr::from_darwin(addr, addrlen);
     if translated.is_ro_unix {
@@ -397,13 +414,16 @@ pub extern "C" fn darwin_poll(fds: *mut DarwinPollFd, nfds: u32, timeout: c_int)
         }
         return rc;
     }
-    let mut rlim = crate::LinuxRlimit::default();
-    let rlim_cur = if unsafe { crate::getrlimit(7, &raw mut rlim) } == 0 {
-        rlim.rlim_cur
-    } else {
-        1_048_576
-    };
-    let max_nfds = rlim_cur.min(1_048_576);
+    static MAX_POLL_NFDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let max_nfds = *MAX_POLL_NFDS.get_or_init(|| {
+        let mut rlim = crate::LinuxRlimit::default();
+        let rlim_cur = if unsafe { crate::getrlimit(7, &raw mut rlim) } == 0 {
+            rlim.rlim_cur
+        } else {
+            1_048_576
+        };
+        rlim_cur.min(1_048_576)
+    });
     if (nfds as u64) > max_nfds {
         crate::set_darwin_errno(darwin_abi::errno::DARWIN_EINVAL);
         return -1;
@@ -415,6 +435,27 @@ pub extern "C" fn darwin_poll(fds: *mut DarwinPollFd, nfds: u32, timeout: c_int)
 
     let count = nfds as usize;
     let caller_fds = unsafe { core::slice::from_raw_parts_mut(fds, count) };
+    if count <= 16 {
+        let mut stack = [LinuxPollFd {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        }; 16];
+        for (dst, src) in stack[..count].iter_mut().zip(caller_fds.iter()) {
+            dst.fd = src.fd;
+            dst.events = darwin_poll_events_to_linux(src.events);
+            dst.revents = 0;
+        }
+        let rc = unsafe { host_poll(stack.as_mut_ptr() as *mut c_void, nfds as c_ulong, timeout) };
+        if rc < 0 {
+            crate::sync_errno_from_host();
+            return rc;
+        }
+        for (dst, src) in caller_fds.iter_mut().zip(stack[..count].iter()) {
+            dst.revents = linux_poll_revents_to_darwin(src.revents);
+        }
+        return rc;
+    }
     let mut scratch: Vec<LinuxPollFd> = Vec::with_capacity(count);
     for f in caller_fds.iter() {
         scratch.push(LinuxPollFd {
