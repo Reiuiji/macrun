@@ -252,6 +252,260 @@ pub extern "C" fn darwin_ut_copy_preferred_tag(_uti: *const c_void, _tag_class: 
 }
 pub extern "C" fn darwin_t1_ret_zero() -> usize { 0 }
 
+// CoreServices CarbonCore UnicodeConverter (used by JUCE File::getSpecialLocation /
+// convertToPrecomposedUnicode).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UnicodeMapping {
+    pub unicode_encoding: u32,
+    pub other_encoding: u32,
+    pub mapping_version: i32,
+}
+
+#[derive(Clone, Copy)]
+struct UnicodeConverterInfo {
+    _unicode_encoding: u32,
+    other_encoding: u32,
+}
+
+const K_TEXT_ENCODING_UNICODE_DEFAULT: u32 = 0x0100;
+const K_TEXT_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_PARAM_ERR: i32 = -50;
+const K_TEC_OUTPUT_BUFFER_FULL_STATUS: i32 = -8749;
+
+#[inline]
+fn is_utf16_encoding(enc: u32) -> bool {
+    (enc & 0xFFFF) == K_TEXT_ENCODING_UNICODE_DEFAULT && (enc >> 24) == 0
+}
+
+#[inline]
+fn is_utf8_encoding(enc: u32) -> bool {
+    enc == K_TEXT_ENCODING_UTF8
+        || ((enc & 0xFFFF) == K_TEXT_ENCODING_UNICODE_DEFAULT && (enc >> 24) == 2)
+}
+
+pub extern "C" fn darwin_create_text_encoding(base: u32, variant: u32, format: u32) -> u32 {
+    (base & 0xFFFF) | ((variant & 0xFF) << 16) | ((format & 0xFF) << 24)
+}
+
+pub extern "C" fn darwin_create_unicode_to_text_info(
+    mapping: *const UnicodeMapping,
+    out_info: *mut *mut c_void,
+) -> i32 {
+    if out_info.is_null() {
+        return K_PARAM_ERR;
+    }
+    let (unicode_encoding, other_encoding) = if mapping.is_null() {
+        (K_TEXT_ENCODING_UNICODE_DEFAULT, K_TEXT_ENCODING_UNICODE_DEFAULT)
+    } else {
+        let m = unsafe { *mapping };
+        (m.unicode_encoding, m.other_encoding)
+    };
+    let info = Box::new(UnicodeConverterInfo {
+        _unicode_encoding: unicode_encoding,
+        other_encoding,
+    });
+    unsafe { *out_info = Box::into_raw(info) as *mut c_void };
+    0
+}
+
+pub extern "C" fn darwin_create_unicode_to_text_info_by_encoding(
+    encoding: u32,
+    out_info: *mut *mut c_void,
+) -> i32 {
+    if out_info.is_null() {
+        return K_PARAM_ERR;
+    }
+    let info = Box::new(UnicodeConverterInfo {
+        _unicode_encoding: K_TEXT_ENCODING_UNICODE_DEFAULT,
+        other_encoding: encoding,
+    });
+    unsafe { *out_info = Box::into_raw(info) as *mut c_void };
+    0
+}
+
+pub extern "C" fn darwin_dispose_unicode_to_text_info(io_info: *mut *mut c_void) -> i32 {
+    if !io_info.is_null() {
+        let ptr = unsafe { *io_info };
+        if !ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(ptr as *mut UnicodeConverterInfo));
+                *io_info = core::ptr::null_mut();
+            }
+        }
+    }
+    0
+}
+
+pub extern "C" fn darwin_convert_from_unicode_to_text(
+    info: *mut c_void,
+    unicode_len: usize,
+    unicode_str: *const u16,
+    _control_flags: u32,
+    _offset_count: usize,
+    _offset_array: *const usize,
+    o_offset_count: *mut usize,
+    _o_offset_array: *mut usize,
+    output_buf_len: usize,
+    o_input_read: *mut usize,
+    o_output_len: *mut usize,
+    o_output_str: *mut u8,
+) -> i32 {
+    if !o_offset_count.is_null() {
+        unsafe { *o_offset_count = 0 };
+    }
+    let other_encoding = if info.is_null() {
+        K_TEXT_ENCODING_UNICODE_DEFAULT
+    } else {
+        unsafe { (*(info as *const UnicodeConverterInfo)).other_encoding }
+    };
+    if unicode_str.is_null() || o_output_str.is_null() || unicode_len == 0 || output_buf_len == 0 {
+        if !o_input_read.is_null() {
+            unsafe { *o_input_read = 0 };
+        }
+        if !o_output_len.is_null() {
+            unsafe { *o_output_len = 0 };
+        }
+        return 0;
+    }
+
+    if is_utf16_encoding(other_encoding) {
+        let total = unicode_len & !1;
+        let n = unicode_len.min(output_buf_len) & !1;
+        if n > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(unicode_str as *const u8, o_output_str, n);
+            }
+        }
+        if !o_input_read.is_null() {
+            unsafe { *o_input_read = n };
+        }
+        if !o_output_len.is_null() {
+            unsafe { *o_output_len = n };
+        }
+        if n == total {
+            0
+        } else {
+            K_TEC_OUTPUT_BUFFER_FULL_STATUS
+        }
+    } else if is_utf8_encoding(other_encoding) {
+        let units = unsafe { core::slice::from_raw_parts(unicode_str, unicode_len / 2) };
+        let s = String::from_utf16_lossy(units);
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(output_buf_len);
+        if n > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), o_output_str, n);
+            }
+        }
+        if !o_input_read.is_null() {
+            unsafe { *o_input_read = unicode_len & !1 };
+        }
+        if !o_output_len.is_null() {
+            unsafe { *o_output_len = n };
+        }
+        if n == bytes.len() {
+            0
+        } else {
+            K_TEC_OUTPUT_BUFFER_FULL_STATUS
+        }
+    } else {
+        let in_units = unicode_len / 2;
+        let count = in_units.min(output_buf_len);
+        for i in 0..count {
+            let u = unsafe { *unicode_str.add(i) };
+            unsafe { *o_output_str.add(i) = if u <= 0xFF { u as u8 } else { b'?' } };
+        }
+        if !o_input_read.is_null() {
+            unsafe { *o_input_read = count * 2 };
+        }
+        if !o_output_len.is_null() {
+            unsafe { *o_output_len = count };
+        }
+        if count == in_units {
+            0
+        } else {
+            K_TEC_OUTPUT_BUFFER_FULL_STATUS
+        }
+    }
+}
+
+pub extern "C" fn darwin_convert_from_text_to_unicode(
+    info: *mut c_void,
+    source_len: usize,
+    source_str: *const u8,
+    _control_flags: u32,
+    _offset_count: usize,
+    _offset_array: *const usize,
+    o_offset_count: *mut usize,
+    _o_offset_array: *mut usize,
+    output_buf_len: usize,
+    o_input_read: *mut usize,
+    o_output_len: *mut usize,
+    o_unicode_str: *mut u16,
+) -> i32 {
+    if !o_offset_count.is_null() {
+        unsafe { *o_offset_count = 0 };
+    }
+    let other_encoding = if info.is_null() {
+        K_TEXT_ENCODING_UNICODE_DEFAULT
+    } else {
+        unsafe { (*(info as *const UnicodeConverterInfo)).other_encoding }
+    };
+    if source_str.is_null() || o_unicode_str.is_null() || source_len == 0 || output_buf_len == 0 {
+        if !o_input_read.is_null() {
+            unsafe { *o_input_read = 0 };
+        }
+        if !o_output_len.is_null() {
+            unsafe { *o_output_len = 0 };
+        }
+        return 0;
+    }
+
+    if is_utf16_encoding(other_encoding) {
+        let total = source_len & !1;
+        let n = source_len.min(output_buf_len) & !1;
+        if n > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(source_str, o_unicode_str as *mut u8, n);
+            }
+        }
+        if !o_input_read.is_null() {
+            unsafe { *o_input_read = n };
+        }
+        if !o_output_len.is_null() {
+            unsafe { *o_output_len = n };
+        }
+        if n == total {
+            0
+        } else {
+            K_TEC_OUTPUT_BUFFER_FULL_STATUS
+        }
+    } else {
+        let bytes = unsafe { core::slice::from_raw_parts(source_str, source_len) };
+        let s = String::from_utf8_lossy(bytes);
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let max_units = output_buf_len / 2;
+        let count = units.len().min(max_units);
+        if count > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(units.as_ptr(), o_unicode_str, count);
+            }
+        }
+        if !o_input_read.is_null() {
+            unsafe { *o_input_read = source_len };
+        }
+        if !o_output_len.is_null() {
+            unsafe { *o_output_len = count * 2 };
+        }
+        if count == units.len() {
+            0
+        } else {
+            K_TEC_OUTPUT_BUFFER_FULL_STATUS
+        }
+    }
+}
+
 const TIER1_DEFAULT_FUNCS: &str = include_str!("../../symbols/tier1/funcs.txt");
 const TIER1_STRING_CONSTANTS: &str = include_str!("../../symbols/tier1/strings.tsv");
 const TIER1_CLASSES: &str = include_str!("../../symbols/tier1/classes.txt");
@@ -294,6 +548,21 @@ pub(crate) fn register_explicit_shims(reg: &mut HashMap<&'static str, usize>) {
     reg!("_UTTypeCopyPreferredTagWithClass", darwin_ut_copy_preferred_tag);
     reg!("_UTTypeCreatePreferredIdentifierForTag", darwin_ut_preferred_id_for_tag);
     reg!("_UTTypeEqual", darwin_ut_type_equal);
+    reg!("_CreateTextEncoding", darwin_create_text_encoding);
+    reg!("_CreateUnicodeToTextInfo", darwin_create_unicode_to_text_info);
+    reg!("_CreateUnicodeToTextInfoByEncoding", darwin_create_unicode_to_text_info_by_encoding);
+    reg!("_CreateUnicodeToTextInfoNoInit", darwin_create_unicode_to_text_info);
+    reg!("_ConvertFromUnicodeToText", darwin_convert_from_unicode_to_text);
+    reg!("_ConvertFromUnicodeToTextNoInit", darwin_convert_from_unicode_to_text);
+    reg!("_DisposeUnicodeToTextInfo", darwin_dispose_unicode_to_text_info);
+    reg!("_DisposeUnicodeToTextInfoNoInit", darwin_dispose_unicode_to_text_info);
+    reg!("_CreateTextToUnicodeInfo", darwin_create_unicode_to_text_info);
+    reg!("_CreateTextToUnicodeInfoByEncoding", darwin_create_unicode_to_text_info_by_encoding);
+    reg!("_CreateTextToUnicodeInfoNoInit", darwin_create_unicode_to_text_info);
+    reg!("_ConvertFromTextToUnicode", darwin_convert_from_text_to_unicode);
+    reg!("_ConvertFromTextToUnicodeNoInit", darwin_convert_from_text_to_unicode);
+    reg!("_DisposeTextToUnicodeInfo", darwin_dispose_unicode_to_text_info);
+    reg!("_DisposeTextToUnicodeInfoNoInit", darwin_dispose_unicode_to_text_info);
     reg.entry("_CATransform3DIdentity").or_insert((&raw const CA_TRANSFORM3D_IDENTITY) as usize);
     reg.entry("_kSecRandomDefault").or_insert((&raw const T1_ZERO_PTR) as usize);
 }
@@ -327,5 +596,54 @@ mod tests {
         let os_str = darwin_ut_create_string_for_ostype(0x4150504C); // 'APPL'
         assert_eq!(read_cf_string(os_str).as_deref(), Some("APPL"));
         assert_eq!(darwin_ut_get_ostype_from_string(os_str), 0x4150504C);
+    }
+
+    #[test]
+    fn unicode_converter_hfs_plus_utf16_roundtrip() {
+        let src_enc = darwin_create_text_encoding(0x0100, 0, 0);
+        let dst_enc = darwin_create_text_encoding(0x0100, 3, 0); // kUnicodeHFSPlusCompVariant
+        assert_eq!(src_enc, 0x0000_0100);
+        assert_eq!(dst_enc, 0x0003_0100);
+
+        let mapping = UnicodeMapping {
+            unicode_encoding: src_enc,
+            other_encoding: dst_enc,
+            mapping_version: -1,
+        };
+        let mut info: *mut c_void = core::ptr::null_mut();
+        assert_eq!(darwin_create_unicode_to_text_info(&mapping, &mut info), 0);
+        assert!(!info.is_null());
+
+        let input: Vec<u16> = "~/Documents".encode_utf16().collect();
+        let input_bytes = input.len() * 2;
+        let mut out_buf = vec![0u8; input_bytes + 4];
+        let mut input_read = 0usize;
+        let mut output_len = 0usize;
+        let status = darwin_convert_from_unicode_to_text(
+            info,
+            input_bytes,
+            input.as_ptr(),
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            out_buf.len(),
+            &mut input_read,
+            &mut output_len,
+            out_buf.as_mut_ptr(),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(input_read, input_bytes);
+        assert_eq!(output_len, input_bytes);
+
+        let out_units: Vec<u16> = out_buf[..output_len]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&out_units).unwrap(), "~/Documents");
+
+        assert_eq!(darwin_dispose_unicode_to_text_info(&mut info), 0);
+        assert!(info.is_null());
     }
 }

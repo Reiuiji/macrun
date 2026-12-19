@@ -1479,20 +1479,69 @@ fn settings_tab(s: &AppState, summary: &PrefixSummary, kit: &Kit, pal: Palette) 
             .build(kit),
         );
 
+    let active_home_desc = summary
+        .filesystem
+        .effective_host_home()
+        .unwrap_or_else(|| "unset".to_string());
+    let use_active_btn = Button::new("Use Active System")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Regular)
+        .on_press(|s: &mut AppState| s.use_active_system_home())
+        .build(kit);
+
     let mut storage_rows = vec![
         setting_row(
             pal,
-            "User Directories",
-            "How /Users/user/{Desktop,Documents,Downloads,...} map to your Linux home",
-            user_dirs_ctrl,
+            "Active Host Home",
+            &active_home_desc,
+            use_active_btn,
         ),
         setting_row(
             pal,
-            "Quick Volume Mounts",
-            "Toggle Linux host folders exposed under /Volumes/",
-            mount_toggles,
+            "User Directories (All)",
+            "Default mapping for /Users/user/{Desktop,Documents,Downloads,...}",
+            user_dirs_ctrl,
         ),
     ];
+
+    for (dir_kind, eff_mode, eff_path) in summary.filesystem.resolved_user_dirs() {
+        let ov_idx = match summary
+            .filesystem
+            .user_dir_overrides
+            .iter()
+            .find(|o| o.dir == dir_kind)
+            .map(|o| o.mode)
+        {
+            None => 0,
+            Some(UserDirsMode::Isolated) => 1,
+            Some(UserDirsMode::Host) => 2,
+            Some(UserDirsMode::HostRo) => 3,
+        };
+        let sub_desc = match eff_path {
+            Some(p) => format!("{} -> {} ({})", dir_kind.virtual_path(), p, eff_mode),
+            None => format!("{} -> prefix ({})", dir_kind.virtual_path(), eff_mode),
+        };
+        let ov_ctrl = SegmentedControl::new(&["Default", "Isolated", "Host RW", "Host RO"], Some(ov_idx))
+            .fit()
+            .on_pick(move |s: &mut AppState, idx, _| {
+                let mode = match idx {
+                    1 => Some(UserDirsMode::Isolated),
+                    2 => Some(UserDirsMode::Host),
+                    3 => Some(UserDirsMode::HostRo),
+                    _ => None,
+                };
+                s.set_user_dir_override(dir_kind, mode);
+            })
+            .build(kit);
+        storage_rows.push(setting_row(pal, dir_kind.macos_name(), &sub_desc, ov_ctrl));
+    }
+
+    storage_rows.push(setting_row(
+        pal,
+        "Quick Volume Mounts",
+        "Toggle Linux host folders exposed under /Volumes/",
+        mount_toggles,
+    ));
 
     for m in &summary.filesystem.mounts {
         let m_name = m.name.clone();

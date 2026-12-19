@@ -2,7 +2,6 @@
 //! Wine-style user directory abstraction, `/Volumes/<Name>` host mounts,
 //! and async-signal-safe read-only (`EROFS`) enforcement.
 
-use std::path::Path;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -128,41 +127,27 @@ pub fn set_filesystem_settings(settings: &MacFilesystemSettings) {
         });
     }
 
-    if settings.user_dirs != UserDirsMode::Isolated {
-        if let Some(host_home) = settings.effective_host_home() {
-            let ro = settings.user_dirs == UserDirsMode::HostRo;
-            if ro {
-                any_ro = true;
-            }
-            let movies_host = {
-                let home_p = Path::new(&host_home);
-                if home_p.join("Videos").is_dir() && !home_p.join("Movies").is_dir() {
-                    format!("{host_home}/Videos")
-                } else {
-                    format!("{host_home}/Movies")
-                }
-            };
-            let pairs = [
-                ("/Users/user/Desktop", format!("{host_home}/Desktop")),
-                ("/Users/user/Documents", format!("{host_home}/Documents")),
-                ("/Users/user/Downloads", format!("{host_home}/Downloads")),
-                ("/Users/user/Pictures", format!("{host_home}/Pictures")),
-                ("/Users/user/Movies", movies_host),
-                ("/Users/user/Music", format!("{host_home}/Music")),
-            ];
-            for (vdir, hdir) in pairs {
-                let hb = hdir.into_bytes();
-                state.user_dir_mounts.push(ResolvedMountRule {
-                    virtual_prefix: vdir.as_bytes().to_vec(),
-                    host_prefix: hb.clone(),
-                    read_only: ro,
-                });
-                state.host_ro_rules.push(HostRoRule {
-                    host_prefix: hb,
-                    read_only: ro,
-                });
-            }
+    for (kind, mode, host_path_opt) in settings.resolved_user_dirs() {
+        if mode == UserDirsMode::Isolated {
+            continue;
         }
+        let Some(hdir) = host_path_opt else {
+            continue;
+        };
+        let ro = mode == UserDirsMode::HostRo;
+        if ro {
+            any_ro = true;
+        }
+        let hb = hdir.into_bytes();
+        state.user_dir_mounts.push(ResolvedMountRule {
+            virtual_prefix: kind.virtual_path().as_bytes().to_vec(),
+            host_prefix: hb.clone(),
+            read_only: ro,
+        });
+        state.host_ro_rules.push(HostRoRule {
+            host_prefix: hb,
+            read_only: ro,
+        });
     }
 
     // Longest prefix first so nested overrides take precedence cleanly.
@@ -945,6 +930,35 @@ mod tests {
         assert!(vols.contains(&"/Volumes/Macintosh HD".to_string()));
         assert!(vols.contains(&"/Volumes/Home".to_string()));
         assert!(vols.contains(&"/Volumes/Host".to_string()));
+
+        set_filesystem_settings(&MacFilesystemSettings::default());
+        set_prefix_macos_root(None);
+    }
+
+    #[test]
+    fn per_directory_user_dir_override_allows_rw_documents_with_ro_desktop() {
+        let _g = TEST_LOCK.lock().unwrap();
+        use crate::mounts::{UserDirKind, UserDirOverride};
+        set_prefix_macos_root(Some("/bottles/test/macos"));
+        let mut cfg = MacFilesystemSettings {
+            user_dirs: UserDirsMode::HostRo,
+            host_home: Some("/var/home/okuu".to_string()),
+            ..Default::default()
+        };
+        cfg.upsert_user_dir_override(UserDirOverride {
+            dir: UserDirKind::Documents,
+            mode: UserDirsMode::Host,
+            host_path: Some("/tmp/active_docs".to_string()),
+        })
+        .unwrap();
+        set_filesystem_settings(&cfg);
+
+        assert_eq!(
+            translate_path_str("/Users/user/Documents/Resolume Arena"),
+            "/tmp/active_docs/Resolume Arena"
+        );
+        assert!(!is_path_read_only("/Users/user/Documents/Resolume Arena/a.avc"));
+        assert!(is_path_read_only("/Users/user/Desktop/notes.txt"));
 
         set_filesystem_settings(&MacFilesystemSettings::default());
         set_prefix_macos_root(None);

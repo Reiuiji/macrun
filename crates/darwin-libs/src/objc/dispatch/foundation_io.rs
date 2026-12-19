@@ -675,7 +675,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "stringByExpandingTildeInPath" | "stringByStandardizingPath" => {
             let mut s = cf::read_cf_string(self_obj).unwrap_or_default();
             if s == "~" || s.starts_with("~/") {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                let home = if darwin_sys::vfs::get_prefix_macos_root().is_some() {
+                    "/Users/user".to_string()
+                } else {
+                    std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
+                };
                 s = format!("{}{}", home.trim_end_matches('/'), &s[1..]);
             }
             if sname == "stringByStandardizingPath" {

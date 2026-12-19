@@ -2275,3 +2275,12 @@ fn nsopengl_current_context_wraps_raw_cgl_context() {
     darwin_gui::opengl::cgl_release_context(cgl_ctx);
     darwin_gui::opengl::cgl_release_pixel_format(pix);
 }
+
+#[test]
+fn nsstring_file_system_representation_returns_utf8_path() {
+    let s = cf::create_cf_string_from_str("/Users/user/Documents");
+    let cptr = msg_send0(s, c"fileSystemRepresentation") as *const c_char;
+    assert!(!cptr.is_null());
+    let text = unsafe { core::ffi::CStr::from_ptr(cptr) }.to_str().unwrap();
+    assert_eq!(text, "/Users/user/Documents");
+}

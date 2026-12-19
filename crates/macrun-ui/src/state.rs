@@ -9,7 +9,10 @@ use darwin_prefix::{
     DisplayBackendMode, InstallOptions, InstalledApp, PrefixLayout, PrefixSummary,
     create_native_prefix, delete_prefix, install_package, list_prefixes,
 };
-use darwin_sys::mounts::{MacFilesystemSettings, MountEntry, UserDirsMode};
+use darwin_sys::mounts::{
+    MacFilesystemSettings, MountEntry, UserDirKind, UserDirOverride, UserDirsMode,
+    detect_active_host_home, resolve_active_host_user_dir,
+};
 use darwin_sys::os_version::MacOsVersionProfile;
 use darwin_sys::security::{CodeSigningMode, KeychainMode, MacSecuritySettings, TrustCertsMode};
 use rune::{AppHandle, ColorScheme, TextEdit};
@@ -213,6 +216,7 @@ impl AppState {
                 filesystem: MacFilesystemSettings {
                     user_dirs: UserDirsMode::HostRo,
                     host_home: Some("/home/user".to_string()),
+                    user_dir_overrides: Vec::new(),
                     mounts: vec![MountEntry {
                         name: "Home".to_string(),
                         host_path: "/home/user".to_string(),
@@ -584,6 +588,65 @@ impl AppState {
             Ok(()) => {
                 self.refresh_prefixes();
                 self.set_banner(false, format!("Set User Directories to '{mode}'."));
+            }
+            Err(e) => self.set_banner(true, e),
+        }
+    }
+
+    pub fn use_active_system_home(&mut self) {
+        let Some(root) = self.current_root() else {
+            return;
+        };
+        let Some(active) = detect_active_host_home() else {
+            self.set_banner(true, "Could not detect an active system home directory.");
+            return;
+        };
+        let layout = PrefixLayout::new(root);
+        let mut cfg = layout.read_filesystem_settings();
+        cfg.host_home = Some(active.clone());
+        match layout.set_filesystem_settings(&cfg) {
+            Ok(()) => {
+                self.refresh_prefixes();
+                self.set_banner(false, format!("Updated active host home to '{active}'."));
+            }
+            Err(e) => self.set_banner(true, e),
+        }
+    }
+
+    pub fn set_user_dir_override(&mut self, dir: UserDirKind, mode: Option<UserDirsMode>) {
+        let Some(root) = self.current_root() else {
+            return;
+        };
+        let layout = PrefixLayout::new(root);
+        let mut cfg = layout.read_filesystem_settings();
+        let msg = match mode {
+            None => {
+                cfg.remove_user_dir_override(dir);
+                format!("Reset /Users/user/{} to default.", dir.macos_name())
+            }
+            Some(m) => {
+                let host_path = if m == UserDirsMode::Isolated {
+                    None
+                } else {
+                    cfg.effective_host_home()
+                        .or_else(detect_active_host_home)
+                        .map(|h| resolve_active_host_user_dir(dir, &h))
+                };
+                if let Err(e) = cfg.upsert_user_dir_override(UserDirOverride {
+                    dir,
+                    mode: m,
+                    host_path,
+                }) {
+                    self.set_banner(true, e);
+                    return;
+                }
+                format!("Set /Users/user/{} to '{m}'.", dir.macos_name())
+            }
+        };
+        match layout.set_filesystem_settings(&cfg) {
+            Ok(()) => {
+                self.refresh_prefixes();
+                self.set_banner(false, msg);
             }
             Err(e) => self.set_banner(true, e),
         }

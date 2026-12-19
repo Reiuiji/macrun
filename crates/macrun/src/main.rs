@@ -29,7 +29,10 @@ use darwin_prefix::{
     generate_lutris_installer_yaml, install_package, install_runner_at,
     install_versioned_runner_at,
 };
-use darwin_sys::mounts::{MacFilesystemSettings, MountEntry, UserDirsMode};
+use darwin_sys::mounts::{
+    MacFilesystemSettings, MountEntry, UserDirKind, UserDirOverride, UserDirsMode,
+    detect_active_host_home,
+};
 use darwin_sys::os_version::{
     MacOsVersionProfile, canonical_version_id, set_active_os_version,
 };
@@ -57,7 +60,8 @@ fn usage() {
          \tmacrun prefix mount <list|add|remove|user|host> [--prefix <dir>] [args...] [--ro|--rw]\n\
          \tmacrun prefix install-lib [--prefix <dir>] [--dest <rel-dir>] <lib.dylib|dir|pkg|dmg|zip>\n\
          \tmacrun libs <list|install|remove> [--prefix <dir>] [--from-file <path>] [<lib-id>]\n\
-         \tmacrun prefix set-user-dirs [--prefix <dir>] <isolated|host|host-ro> [--home <dir>]\n\
+         \tmacrun prefix set-user-dirs [--prefix <dir>] <isolated|host|host-ro> [--home <dir|auto|active>]\n\
+         \tmacrun prefix set-user-dir [--prefix <dir>] <documents|desktop|downloads|pictures|movies|music|all> <isolated|host|host-ro|reset|/abs/path> [--ro|--rw]\n\
          \tmacrun prefix info [--prefix <dir>]\n\
          \tmacrun prefix list [--prefix <dir>]\n\
          \tmacrun version <presets|list|create|info|delete> [args...]\n\
@@ -473,6 +477,18 @@ fn print_filesystem_summary(fs_cfg: &MacFilesystemSettings) {
         println!("  User dirs:      {}", fs_cfg.user_dirs);
     } else {
         println!("  User dirs:      {} -> {}", fs_cfg.user_dirs, home_desc);
+    }
+    if !fs_cfg.user_dir_overrides.is_empty() {
+        println!("  User dir overrides ({}):", fs_cfg.user_dir_overrides.len());
+        for (kind, mode, path_opt) in fs_cfg.resolved_user_dirs() {
+            if !fs_cfg.user_dir_overrides.iter().any(|o| o.dir == kind) {
+                continue;
+            }
+            match path_opt {
+                Some(p) => println!("    - {:<14} -> {} [{}]", kind.virtual_path(), p, mode),
+                None => println!("    - {:<14} -> (prefix) [{}]", kind.virtual_path(), mode),
+            }
+        }
     }
     if fs_cfg.mounts.is_empty() {
         println!("  Mounts:         /Volumes/Macintosh HD (prefix root only)");
@@ -995,7 +1011,7 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
         "set-user-dirs" | "user-dirs" => {
             let Some(mode_raw) = positional.first() else {
                 eprintln!(
-                    "usage: macrun prefix set-user-dirs [--prefix <dir>] <isolated|host|host-ro> [--home <dir>]"
+                    "usage: macrun prefix set-user-dirs [--prefix <dir>] <isolated|host|host-ro> [--home <dir|auto|active>]"
                 );
                 return ExitCode::FAILURE;
             };
@@ -1009,8 +1025,13 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
             fs_cfg.user_dirs = mode;
             if let Some(ref h) = home_flag {
                 let trimmed = h.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("auto")
+                    || trimmed.eq_ignore_ascii_case("none")
+                {
                     fs_cfg.host_home = None;
+                } else if trimmed.eq_ignore_ascii_case("active") {
+                    fs_cfg.host_home = detect_active_host_home();
                 } else if let Some(norm) = MountEntry::normalize_host_path(trimmed) {
                     fs_cfg.host_home = Some(norm);
                 } else {
@@ -1020,6 +1041,85 @@ fn cmd_prefix(mut args: Vec<String>) -> ExitCode {
             }
             if let Err(e) = prefix.set_filesystem_settings(&fs_cfg) {
                 eprintln!("macrun prefix set-user-dirs failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            print_filesystem_summary(&fs_cfg);
+            ExitCode::SUCCESS
+        }
+        "set-user-dir" | "user-dir" => {
+            if positional.len() < 2 {
+                eprintln!(
+                    "usage: macrun prefix set-user-dir [--prefix <dir>] <documents|desktop|downloads|pictures|movies|music|all> <isolated|host|host-ro|reset|/abs/path> [--ro|--rw]"
+                );
+                return ExitCode::FAILURE;
+            }
+            let target_raw = positional[0].trim();
+            let val_raw = positional[1].trim();
+            let mut fs_cfg = prefix.read_filesystem_settings();
+            if target_raw.eq_ignore_ascii_case("all") {
+                if val_raw.eq_ignore_ascii_case("reset") || val_raw.eq_ignore_ascii_case("default") {
+                    fs_cfg.user_dir_overrides.clear();
+                } else if let Some(mode) = UserDirsMode::parse(val_raw) {
+                    fs_cfg.user_dirs = mode;
+                    fs_cfg.user_dir_overrides.clear();
+                    if mode != UserDirsMode::Isolated && fs_cfg.host_home.is_none() {
+                        if let Some(active) = detect_active_host_home() {
+                            fs_cfg.host_home = Some(active);
+                        }
+                    }
+                } else if let Some(norm) = MountEntry::normalize_host_path(val_raw) {
+                    fs_cfg.host_home = Some(norm);
+                    fs_cfg.user_dirs = if ro_flag.unwrap_or(false) {
+                        UserDirsMode::HostRo
+                    } else {
+                        UserDirsMode::Host
+                    };
+                    fs_cfg.user_dir_overrides.clear();
+                } else {
+                    eprintln!("invalid value '{val_raw}' (expected: isolated, host, host-ro, reset, or /abs/path)");
+                    return ExitCode::FAILURE;
+                }
+            } else {
+                let Some(dir) = UserDirKind::parse(target_raw) else {
+                    eprintln!(
+                        "invalid user dir '{target_raw}' (expected: documents, desktop, downloads, pictures, movies, music, or all)"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if val_raw.eq_ignore_ascii_case("reset") || val_raw.eq_ignore_ascii_case("default") {
+                    fs_cfg.remove_user_dir_override(dir);
+                } else if let Some(mode) = UserDirsMode::parse(val_raw) {
+                    if mode != UserDirsMode::Isolated && fs_cfg.host_home.is_none() {
+                        let env_ok = std::env::var("HOME")
+                            .ok()
+                            .is_some_and(|h| std::path::Path::new(&h).join(dir.macos_name()).is_dir());
+                        if !env_ok {
+                            fs_cfg.host_home = detect_active_host_home();
+                        }
+                    }
+                    let _ = fs_cfg.upsert_user_dir_override(UserDirOverride {
+                        dir,
+                        mode,
+                        host_path: None,
+                    });
+                } else if let Some(norm) = MountEntry::normalize_host_path(val_raw) {
+                    let mode = if ro_flag.unwrap_or(false) {
+                        UserDirsMode::HostRo
+                    } else {
+                        UserDirsMode::Host
+                    };
+                    let _ = fs_cfg.upsert_user_dir_override(UserDirOverride {
+                        dir,
+                        mode,
+                        host_path: Some(norm),
+                    });
+                } else {
+                    eprintln!("invalid value '{val_raw}' (expected: isolated, host, host-ro, reset, or /abs/path)");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Err(e) = prefix.set_filesystem_settings(&fs_cfg) {
+                eprintln!("macrun prefix set-user-dir failed: {e}");
                 return ExitCode::FAILURE;
             }
             print_filesystem_summary(&fs_cfg);
@@ -2167,6 +2267,25 @@ fn cmd_settings(args: Vec<String>) -> ExitCode {
                 )
             })
             .collect();
+        let resolved_dirs_json: Vec<String> = fs_cfg
+            .resolved_user_dirs()
+            .iter()
+            .map(|(k, mode, path_opt)| {
+                let p_json = path_opt
+                    .as_deref()
+                    .map(json_escape)
+                    .unwrap_or_else(|| "null".to_string());
+                let overridden = fs_cfg.user_dir_overrides.iter().any(|o| o.dir == *k);
+                format!(
+                    "{{\"dir\":{},\"virtual_path\":{},\"mode\":{},\"host_path\":{},\"overridden\":{}}}",
+                    json_escape(k.key()),
+                    json_escape(k.virtual_path()),
+                    json_escape(mode.as_str()),
+                    p_json,
+                    overridden
+                )
+            })
+            .collect();
         let apps_json: Vec<String> = apps
             .iter()
             .map(|a| {
@@ -2201,6 +2320,7 @@ fn cmd_settings(args: Vec<String>) -> ExitCode {
              \x20 \"storage\": {{\n\
              \x20   \"user_dirs\": {},\n\
              \x20   \"host_home\": {},\n\
+             \x20   \"user_dir_overrides\": [{}],\n\
              \x20   \"mounts\": [{}]\n\
              \x20 }},\n\
              \x20 \"security\": {{\n\
@@ -2232,6 +2352,7 @@ fn cmd_settings(args: Vec<String>) -> ExitCode {
             linked_json,
             json_escape(&fs_cfg.user_dirs.to_string()),
             host_home_json,
+            resolved_dirs_json.join(", "),
             mounts_json.join(", "),
             json_escape(&sec.trust_certs.to_string()),
             ca_bundle_json,

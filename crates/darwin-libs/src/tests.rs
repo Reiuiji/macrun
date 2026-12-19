@@ -170,6 +170,7 @@ fn readonly_mount_blocks_writes_with_erofs_and_allows_reads() {
     let mut cfg = MacFilesystemSettings {
         user_dirs: UserDirsMode::Isolated,
         host_home: None,
+        user_dir_overrides: Vec::new(),
         mounts: Vec::new(),
     };
     cfg.upsert_mount(MountEntry {

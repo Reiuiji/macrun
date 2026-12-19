@@ -104,6 +104,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "path" => cf::cf_url_copy_file_system_path(self_obj, 0),
         "absoluteString" => cf::cf_url_get_string(self_obj),
         "fileSystemRepresentation" => {
+            if cf::read_cf_string(self_obj).is_some() {
+                return cf::cf_string_get_cstring_ptr(self_obj, 0x0800_0100) as *mut c_void;
+            }
             let s = cf::cf_url_copy_file_system_path(self_obj, 0);
             cf::cf_string_get_cstring_ptr(s, 0x0800_0100) as *mut c_void
         }

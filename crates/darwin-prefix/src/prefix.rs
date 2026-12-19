@@ -1110,6 +1110,7 @@ mod tests {
         let mut fs_cfg = MacFilesystemSettings {
             user_dirs: UserDirsMode::HostRo,
             host_home: Some("/var/home/okuu".to_string()),
+            user_dir_overrides: Vec::new(),
             mounts: Vec::new(),
         };
         fs_cfg
