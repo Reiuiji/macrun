@@ -497,3 +497,300 @@ pub extern "C" fn cv_pixel_buffer_pool_flush(_pool: *mut c_void, _options: u64) 
 pub extern "C" fn cv_pixel_buffer_pool_release(pool: *mut c_void) {
     cf::cf_release(pool);
 }
+
+// ============================================================================
+// CVOpenGLTextureCache & CVOpenGLTexture
+// ============================================================================
+
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_LINEAR: i32 = 0x2601;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
+const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+const GL_RGBA: u32 = 0x1908;
+const GL_RGBA8: i32 = 0x8058;
+const GL_BGRA: u32 = 0x80E1;
+const GL_RED: u32 = 0x1903;
+const GL_R8: i32 = 0x8229;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+
+static NEXT_SYNTHETIC_GL_TEX: AtomicUsize = AtomicUsize::new(10_000);
+
+#[repr(C)]
+pub(super) struct CvOpenGLTextureCacheObj {
+    pub(super) magic: u64,
+    pub(super) refcount: AtomicUsize,
+    pub(super) cgl_context: usize,
+    pub(super) cgl_pixel_format: usize,
+    pub(super) created_count: AtomicUsize,
+}
+
+#[repr(C)]
+pub(super) struct CvOpenGLTextureObj {
+    pub(super) magic: u64,
+    pub(super) refcount: AtomicUsize,
+    pub(super) tex_name: u32,
+    pub(super) target: u32,
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) is_flipped: bool,
+    pub(super) gl_owned: bool,
+    pub(super) cache: *mut c_void,
+    pub(super) source_image: *mut c_void,
+}
+
+unsafe fn as_gl_tex_cache<'a>(ptr: *const c_void) -> Option<&'a CvOpenGLTextureCacheObj> {
+    if !is_valid_heap_ptr(ptr) {
+        return None;
+    }
+    let obj = unsafe { &*(ptr as *const CvOpenGLTextureCacheObj) };
+    if obj.magic == K_CV_GL_TEXTURE_CACHE_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+unsafe fn as_gl_tex<'a>(ptr: *const c_void) -> Option<&'a CvOpenGLTextureObj> {
+    if !is_valid_heap_ptr(ptr) {
+        return None;
+    }
+    let obj = unsafe { &*(ptr as *const CvOpenGLTextureObj) };
+    if obj.magic == K_CV_GL_TEXTURE_MAGIC {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+pub(super) fn delete_gl_texture_if_current(tex_name: u32) {
+    if tex_name == 0 || !darwin_gui::opengl::has_current_egl_context() {
+        return;
+    }
+    if let Some(addr) = darwin_gui::opengl::resolve_gl_proc("glDeleteTextures") {
+        let gl_delete: extern "C" fn(i32, *const u32) = unsafe { core::mem::transmute(addr) };
+        gl_delete(1, &raw const tex_name);
+    }
+}
+
+fn upload_pixel_buffer_to_gl_texture(pb: &CvPixelBufferObj) -> (u32, bool) {
+    if !darwin_gui::opengl::has_current_egl_context() {
+        let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
+        return (syn.max(1), false);
+    }
+    let (
+        Some(gen_addr),
+        Some(bind_addr),
+        Some(param_addr),
+        Some(tex_img_addr),
+        Some(store_addr),
+        Some(get_int_addr),
+    ) = (
+        darwin_gui::opengl::resolve_gl_proc("glGenTextures"),
+        darwin_gui::opengl::resolve_gl_proc("glBindTexture"),
+        darwin_gui::opengl::resolve_gl_proc("glTexParameteri"),
+        darwin_gui::opengl::resolve_gl_proc("glTexImage2D"),
+        darwin_gui::opengl::resolve_gl_proc("glPixelStorei"),
+        darwin_gui::opengl::resolve_gl_proc("glGetIntegerv"),
+    )
+    else {
+        let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
+        return (syn.max(1), false);
+    };
+
+    let gl_gen_textures: extern "C" fn(i32, *mut u32) = unsafe { core::mem::transmute(gen_addr) };
+    let gl_bind_texture: extern "C" fn(u32, u32) = unsafe { core::mem::transmute(bind_addr) };
+    let gl_tex_parameteri: extern "C" fn(u32, u32, i32) =
+        unsafe { core::mem::transmute(param_addr) };
+    let gl_tex_image_2d: extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void) =
+        unsafe { core::mem::transmute(tex_img_addr) };
+    let gl_pixel_storei: extern "C" fn(u32, i32) = unsafe { core::mem::transmute(store_addr) };
+    let gl_get_integerv: extern "C" fn(u32, *mut i32) =
+        unsafe { core::mem::transmute(get_int_addr) };
+
+    let mut tex_name: u32 = 0;
+    gl_gen_textures(1, &raw mut tex_name);
+    if tex_name == 0 {
+        let syn = NEXT_SYNTHETIC_GL_TEX.fetch_add(1, Ordering::Relaxed) as u32;
+        return (syn.max(1), false);
+    }
+
+    let mut prev_tex: i32 = 0;
+    gl_get_integerv(GL_TEXTURE_BINDING_2D, &raw mut prev_tex);
+    gl_bind_texture(GL_TEXTURE_2D, tex_name);
+    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    let (internal_fmt, fmt, bpp) = match pb.pixel_format {
+        0x5247_4241 => (GL_RGBA8, GL_RGBA, 4usize), // 'RGBA'
+        0x3432_3076 | 0x3432_3066 => (GL_R8, GL_RED, 1usize), // '420v' / '420f' luma plane
+        _ => (GL_RGBA8, GL_BGRA, 4usize), // 'BGRA' and default 32-bit packed formats
+    };
+
+    let data_ptr: *const u8 = if !pb.ext_base_addr.is_null() {
+        pb.ext_base_addr as *const u8
+    } else if !pb.pixels.is_empty() {
+        pb.pixels.as_ptr()
+    } else {
+        core::ptr::null()
+    };
+    let avail_bytes = if !pb.ext_base_addr.is_null() {
+        pb.bytes_per_row.saturating_mul(pb.height)
+    } else {
+        pb.pixels.len()
+    };
+    let needed = pb.bytes_per_row.saturating_mul(pb.height);
+    if !data_ptr.is_null() && pb.width > 0 && pb.height > 0 && pb.bytes_per_row >= pb.width * bpp && avail_bytes >= needed {
+        gl_pixel_storei(GL_UNPACK_ALIGNMENT, 1);
+        let row_pixels = if pb.bytes_per_row % bpp == 0 && pb.bytes_per_row != pb.width * bpp {
+            (pb.bytes_per_row / bpp) as i32
+        } else {
+            0
+        };
+        gl_pixel_storei(GL_UNPACK_ROW_LENGTH, row_pixels);
+        gl_tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            internal_fmt,
+            pb.width as i32,
+            pb.height as i32,
+            0,
+            fmt,
+            GL_UNSIGNED_BYTE,
+            data_ptr as *const c_void,
+        );
+        gl_pixel_storei(GL_UNPACK_ROW_LENGTH, 0);
+        gl_pixel_storei(GL_UNPACK_ALIGNMENT, 4);
+    }
+
+    gl_bind_texture(GL_TEXTURE_2D, prev_tex as u32);
+    (tex_name, true)
+}
+
+pub extern "C" fn cv_opengl_texture_cache_create(
+    _alloc: *const c_void,
+    _cache_attrs: *const c_void,
+    cgl_context: *mut c_void,
+    cgl_pixel_format: *mut c_void,
+    _tex_attrs: *const c_void,
+    cache_out: *mut *mut c_void,
+) -> c_int {
+    if cache_out.is_null() {
+        return -6661; // kCVReturnInvalidArgument
+    }
+    let ptr = Box::into_raw(Box::new(CvOpenGLTextureCacheObj {
+        magic: K_CV_GL_TEXTURE_CACHE_MAGIC,
+        refcount: AtomicUsize::new(1),
+        cgl_context: cgl_context as usize,
+        cgl_pixel_format: cgl_pixel_format as usize,
+        created_count: AtomicUsize::new(0),
+    })) as *mut c_void;
+    unsafe { *cache_out = ptr };
+    0
+}
+
+pub extern "C" fn cv_opengl_texture_cache_create_texture_from_image(
+    _alloc: *const c_void,
+    texture_cache: *mut c_void,
+    source_image: *mut c_void,
+    _attributes: *const c_void,
+    texture_out: *mut *mut c_void,
+) -> c_int {
+    if texture_out.is_null() || source_image.is_null() {
+        return -6661;
+    }
+    let Some(pb) = (unsafe { as_pixel_buf(source_image) }) else {
+        return -6661;
+    };
+    let (tex_name, gl_owned) = upload_pixel_buffer_to_gl_texture(pb);
+    let cache_ptr = if let Some(cache) = unsafe { as_gl_tex_cache(texture_cache) } {
+        cache.created_count.fetch_add(1, Ordering::Relaxed);
+        cf::cf_retain(texture_cache);
+        texture_cache
+    } else {
+        core::ptr::null_mut()
+    };
+    cf::cf_retain(source_image);
+    let ptr = Box::into_raw(Box::new(CvOpenGLTextureObj {
+        magic: K_CV_GL_TEXTURE_MAGIC,
+        refcount: AtomicUsize::new(1),
+        tex_name,
+        target: GL_TEXTURE_2D,
+        width: pb.width,
+        height: pb.height,
+        is_flipped: true,
+        gl_owned,
+        cache: cache_ptr,
+        source_image,
+    })) as *mut c_void;
+    unsafe { *texture_out = ptr };
+    0
+}
+
+pub extern "C" fn cv_opengl_texture_cache_flush(texture_cache: *mut c_void, _options: u64) {
+    if let Some(cache) = unsafe { as_gl_tex_cache(texture_cache) } {
+        cache.created_count.store(0, Ordering::Relaxed);
+    }
+}
+
+pub extern "C" fn cv_opengl_texture_cache_release(texture_cache: *mut c_void) {
+    cf::cf_release(texture_cache);
+}
+
+pub extern "C" fn cv_opengl_texture_get_name(image: *const c_void) -> u32 {
+    unsafe { as_gl_tex(image) }.map(|t| t.tex_name).unwrap_or(0)
+}
+
+pub extern "C" fn cv_opengl_texture_get_target(image: *const c_void) -> u32 {
+    unsafe { as_gl_tex(image) }
+        .map(|t| t.target)
+        .unwrap_or(GL_TEXTURE_2D)
+}
+
+pub extern "C" fn cv_opengl_texture_get_clean_tex_coords(
+    image: *const c_void,
+    lower_left: *mut f32,
+    lower_right: *mut f32,
+    upper_right: *mut f32,
+    upper_left: *mut f32,
+) {
+    let flipped = unsafe { as_gl_tex(image) }
+        .map(|t| t.is_flipped)
+        .unwrap_or(true);
+    let (v_bottom, v_top) = if flipped { (1.0f32, 0.0f32) } else { (0.0f32, 1.0f32) };
+    unsafe {
+        if !lower_left.is_null() {
+            *lower_left.add(0) = 0.0;
+            *lower_left.add(1) = v_bottom;
+        }
+        if !lower_right.is_null() {
+            *lower_right.add(0) = 1.0;
+            *lower_right.add(1) = v_bottom;
+        }
+        if !upper_right.is_null() {
+            *upper_right.add(0) = 1.0;
+            *upper_right.add(1) = v_top;
+        }
+        if !upper_left.is_null() {
+            *upper_left.add(0) = 0.0;
+            *upper_left.add(1) = v_top;
+        }
+    }
+}
+
+pub extern "C" fn cv_opengl_texture_is_flipped(image: *const c_void) -> u8 {
+    unsafe { as_gl_tex(image) }
+        .map(|t| u8::from(t.is_flipped))
+        .unwrap_or(0)
+}
+
+pub extern "C" fn cv_opengl_texture_release(texture: *mut c_void) {
+    cf::cf_release(texture);
+}

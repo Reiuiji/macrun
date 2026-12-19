@@ -401,6 +401,7 @@ pub fn create_window_ex(
             visible: false,
             configured: false,
             dirty: true,
+            dirty_rect: None,
             pos: (x, y),
             content_size: (cw, ch),
             pending_config_size: None,

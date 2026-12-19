@@ -751,6 +751,78 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null(),
             core::ptr::null(),
         ),
+        "dictionaryWithObjects:forKeys:" => {
+            if a1.is_null() || a2 == 0 {
+                cf::cf_dictionary_create(
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                )
+            } else {
+                let objs = a1 as *const c_void;
+                let keys = a2 as *const c_void;
+                let n = cf::cf_array_get_count(objs)
+                    .min(cf::cf_array_get_count(keys))
+                    .max(0);
+                let mut k_ptrs: Vec<*const c_void> = Vec::with_capacity(n as usize);
+                let mut v_ptrs: Vec<*const c_void> = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let k = cf::cf_array_get_value_at_index(keys, i);
+                    let v = cf::cf_array_get_value_at_index(objs, i);
+                    if !k.is_null() && !v.is_null() {
+                        k_ptrs.push(k);
+                        v_ptrs.push(v);
+                    }
+                }
+                cf::cf_dictionary_create(
+                    core::ptr::null(),
+                    k_ptrs.as_ptr(),
+                    v_ptrs.as_ptr(),
+                    k_ptrs.len() as isize,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                )
+            }
+        }
+        "dictionaryWithObjectsAndKeys:" => {
+            let mut words: Vec<usize> = Vec::with_capacity(8);
+            let reg_args = [a1 as usize, a2, a3, a4];
+            let mut hit_nil = false;
+            for v in reg_args {
+                if v == 0 {
+                    hit_nil = true;
+                    break;
+                }
+                words.push(v);
+            }
+            if !hit_nil {
+                let stack_words: [usize; 4] = unsafe { core::mem::transmute(stack_rect) };
+                for v in stack_words {
+                    if v == 0 {
+                        break;
+                    }
+                    words.push(v);
+                }
+            }
+            let pairs = words.len() / 2;
+            let mut k_ptrs: Vec<*const c_void> = Vec::with_capacity(pairs);
+            let mut v_ptrs: Vec<*const c_void> = Vec::with_capacity(pairs);
+            for i in 0..pairs {
+                v_ptrs.push(words[i * 2] as *const c_void);
+                k_ptrs.push(words[i * 2 + 1] as *const c_void);
+            }
+            cf::cf_dictionary_create(
+                core::ptr::null(),
+                k_ptrs.as_ptr(),
+                v_ptrs.as_ptr(),
+                pairs as isize,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+        }
         "objectForKey:" | "objectForKeyedSubscript:" => {
             if let Some(app_id) = user_defaults_app_id(self_obj) {
                 cf::cf_preferences_copy_app_value(a1, app_id)
@@ -1506,6 +1578,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "localizedStandardCompare:",
     "isEqualToDate:",
     "dictionaryWithObjects:forKeys:count:",
+    "dictionaryWithObjects:forKeys:",
+    "dictionaryWithObjectsAndKeys:",
     "objectForKey:",
     "objectForKeyedSubscript:",
     "valueForKey:",

@@ -1021,6 +1021,10 @@ pub extern "C" fn cgl_get_current_context() -> *mut c_void {
     CURRENT_CGL_CONTEXT.with(|c| c.get() as *mut c_void)
 }
 
+pub fn has_current_egl_context() -> bool {
+    CURRENT_EGL_BOUND.with(|b| b.get().0 != 0)
+}
+
 pub fn cgl_set_view_window(
     ctx: *mut c_void,
     win_id: u64,

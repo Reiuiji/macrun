@@ -225,6 +225,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFBundleCopyInfoDictionaryForURL", cf_bundle_copy_info_dictionary_in_directory);
     reg!("_CFBundleCopyInfoDictionaryInDirectory", cf_bundle_copy_info_dictionary_in_directory);
     reg!("_CFBundleGetPackageInfoInDirectory", cf_return_zero_u8);
+    reg!("_CFBundleGetInfoDictionary", cf_bundle_get_info_dictionary);
     reg!("_CFBundleGetValueForInfoDictionaryKey", cf_bundle_get_value_for_info_key);
     reg!("_CFURLCopyAbsoluteURL", cf_url_copy_absolute_url);
     reg!("_CFURLCopyFileSystemPath", cf_url_copy_file_system_path);

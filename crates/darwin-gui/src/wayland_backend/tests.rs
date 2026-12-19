@@ -26,6 +26,7 @@ fn blit_fit_into_canvas_pillarboxes_16_9_on_21_9_display() {
         visible: true,
         configured: true,
         dirty: false,
+        dirty_rect: None,
         pos: (0, 0),
         content_size: (21, 9),
         pending_config_size: None,
@@ -80,6 +81,7 @@ fn canvas_blit_handles_inset_and_clipping() {
         visible: true,
         configured: true,
         dirty: false,
+        dirty_rect: None,
         pos: (0, 0),
         content_size: (4, 4),
         pending_config_size: None,
@@ -106,4 +108,48 @@ fn canvas_blit_handles_inset_and_clipping() {
     assert_eq!(&win.canvas[2 * stride + 4..2 * stride + 8], &[0, 0, 255, 255]);
     // Row 0, col 0 (menu bar inset) should still be default background
     assert_eq!(&win.canvas[0..4], &[0x20, 0x20, 0x20, 0xff]);
+}
+
+#[test]
+fn blit_into_canvas_tracks_and_unions_dirty_rect() {
+    let mut win = WlWindow {
+        wl_surface: core::ptr::null_mut(),
+        xdg_surface: core::ptr::null_mut(),
+        xdg_toplevel: core::ptr::null_mut(),
+        xdg_popup: core::ptr::null_mut(),
+        decoration: core::ptr::null_mut(),
+        override_redirect: false,
+        visible: true,
+        configured: true,
+        dirty: false,
+        dirty_rect: None,
+        pos: (0, 0),
+        content_size: (10, 10),
+        pending_config_size: None,
+        top_inset: 0,
+        title: String::new(),
+        fullscreen_display_id: None,
+        popup_parent: None,
+        canvas: Vec::new(),
+        canvas_w: 0,
+        canvas_h: 0,
+        buffers: Vec::new(),
+    };
+    let px = [
+        0x11u8, 0x22, 0x33, 0xFF, 0x11, 0x22, 0x33, 0xFF,
+        0x11, 0x22, 0x33, 0xFF, 0x11, 0x22, 0x33, 0xFF,
+    ];
+    blit_into_canvas(&mut win, 1, 2, 2, 2, 8, px.as_ptr());
+    assert!(win.dirty);
+    assert_eq!(win.dirty_rect, Some((1, 2, 2, 2)));
+
+    // Second blit while dirty unions rects
+    blit_into_canvas(&mut win, 5, 4, 2, 2, 8, px.as_ptr());
+    assert_eq!(win.dirty_rect, Some((1, 2, 6, 4)));
+
+    // Reset dirty state, verify next blit tracks fresh clamped rect
+    win.dirty = false;
+    win.dirty_rect = None;
+    blit_into_canvas(&mut win, 8, 8, 5, 5, 8, px.as_ptr());
+    assert_eq!(win.dirty_rect, Some((8, 8, 2, 2)));
 }

@@ -1582,6 +1582,12 @@ pub extern "C" fn cf_bundle_get_identifier(bundle: *const c_void) -> *mut c_void
             }
         }
     }
+    let id_val = bundle_info_value(bundle, "CFBundleIdentifier");
+    if let Some(id) = read_cf_string(id_val) {
+        if !id.is_empty() {
+            return create_cf_string_from_str(&id);
+        }
+    }
     create_cf_string_from_str("com.blackmagic-design.switchers.softwarecontrol")
 }
 

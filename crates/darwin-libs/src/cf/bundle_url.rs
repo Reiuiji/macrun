@@ -148,15 +148,12 @@ pub extern "C" fn cf_bundle_copy_resources_url(bundle: *const c_void) -> *mut c_
     alloc_cf(CfKind::Url, CfPayload::Url(format!("{root}/Contents/Resources")))
 }
 
-pub extern "C" fn cf_bundle_copy_info_dictionary_in_directory(
-    bundle_url: *const c_void,
-) -> *mut c_void {
-    let Some(raw) = read_cf_url_path(bundle_url) else {
-        return core::ptr::null_mut();
-    };
-    let mut dir = std::path::PathBuf::from(&raw);
+pub(super) static BUNDLE_INFO_DICT_CACHE: crate::StateMap<String, usize> = crate::StateMap::new();
+
+pub(super) fn read_info_plist_in_dir(raw: &str) -> Option<String> {
+    let mut dir = std::path::PathBuf::from(raw);
     if !dir.exists() {
-        dir = std::path::PathBuf::from(darwin_sys::vfs::translate_path_str(&raw));
+        dir = std::path::PathBuf::from(darwin_sys::vfs::translate_path_str(raw));
     }
     let candidates = [
         dir.join("Contents").join("Info.plist"),
@@ -164,10 +161,63 @@ pub extern "C" fn cf_bundle_copy_info_dictionary_in_directory(
         dir.join("Versions").join("Current").join("Resources").join("Info.plist"),
         dir.join("Info.plist"),
     ];
-    let Some(xml) = candidates
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-    else {
+    candidates.iter().find_map(|p| std::fs::read_to_string(p).ok())
+}
+
+pub(super) fn bundle_info_dict_cached(bundle: *const c_void) -> *mut c_void {
+    let path = bundle_path_of(bundle);
+    if let Some(&ptr) = BUNDLE_INFO_DICT_CACHE.lock().get(&path) {
+        return ptr as *mut c_void;
+    }
+    let dict_ptr = if let Some(xml) = read_info_plist_in_dir(&path) {
+        let parsed = parse_prefs_plist(&xml);
+        let mut m = HashMap::with_capacity(parsed.len());
+        for (k, v) in parsed {
+            let cf_k = create_cf_string_from_str(&k) as usize;
+            m.insert(cf_k, v);
+        }
+        alloc_cf(CfKind::Dictionary, CfPayload::Dictionary(m)) as usize
+    } else {
+        0
+    };
+    BUNDLE_INFO_DICT_CACHE.lock().insert(path, dict_ptr);
+    dict_ptr as *mut c_void
+}
+
+pub(super) fn bundle_info_value(bundle: *const c_void, key_str: &str) -> *const c_void {
+    let dict = bundle_info_dict_cached(bundle);
+    if dict.is_null() {
+        return core::ptr::null();
+    }
+    let Some(obj) = (unsafe { as_cf_obj(dict) }) else {
+        return core::ptr::null();
+    };
+    if let CfPayload::Dictionary(ref map) = obj.payload {
+        for (&k, &v) in map {
+            if read_cf_string(k as *const c_void).as_deref() == Some(key_str) {
+                return v as *const c_void;
+            }
+        }
+    }
+    core::ptr::null()
+}
+
+pub extern "C" fn cf_bundle_get_info_dictionary(bundle: *const c_void) -> *mut c_void {
+    let dict = bundle_info_dict_cached(bundle);
+    if !dict.is_null() {
+        return dict;
+    }
+    // Return an empty dictionary rather than NULL so callers expecting a non-null InfoDictionary work.
+    alloc_cf(CfKind::Dictionary, CfPayload::Dictionary(HashMap::new()))
+}
+
+pub extern "C" fn cf_bundle_copy_info_dictionary_in_directory(
+    bundle_url: *const c_void,
+) -> *mut c_void {
+    let Some(raw) = read_cf_url_path(bundle_url) else {
+        return core::ptr::null_mut();
+    };
+    let Some(xml) = read_info_plist_in_dir(&raw) else {
         return core::ptr::null_mut();
     };
     let parsed = parse_prefs_plist(&xml);
@@ -180,10 +230,16 @@ pub extern "C" fn cf_bundle_copy_info_dictionary_in_directory(
 }
 
 pub extern "C" fn cf_bundle_get_value_for_info_key(
-    _bundle: *const c_void,
+    bundle: *const c_void,
     key: *const c_void,
 ) -> *const c_void {
     let key_str = read_cf_string(key).unwrap_or_default();
+    if !key_str.is_empty() {
+        let val = bundle_info_value(bundle, &key_str);
+        if !val.is_null() {
+            return val;
+        }
+    }
     match key_str.as_str() {
         "CFBundleName" | "CFBundleDisplayName" | "CFBundleExecutable" => {
             create_cf_string_from_str(&app_name_from_exe()) as *const c_void

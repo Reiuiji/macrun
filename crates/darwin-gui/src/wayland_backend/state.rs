@@ -34,6 +34,9 @@ pub(super) struct WlWindow {
     pub(super) visible: bool,
     pub(super) configured: bool,
     pub(super) dirty: bool,
+    /// Accumulated surface-coordinate damage rect `(x, y, w, h)` for `WL_SURFACE_DAMAGE_BUFFER`.
+    /// `None` means the full surface is damaged.
+    pub(super) dirty_rect: Option<(i32, i32, i32, i32)>,
     pub(super) pos: (i32, i32),
     pub(super) content_size: (u32, u32),
     pub(super) pending_config_size: Option<(u32, u32)>,

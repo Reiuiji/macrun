@@ -1315,6 +1315,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             (if res { 1usize } else { 0usize }) as *mut c_void
         }
         "keyWindow" | "mainWindow" => KEY_WINDOW.load(Ordering::Acquire) as *mut c_void,
+        "setShouldCascadeWindows:" => core::ptr::null_mut(),
         "makeKeyWindow" | "makeMainWindow" => {
             if WINDOW_IDS.with(|m| m.contains_key(&(self_obj as usize)))
             {
@@ -1504,4 +1505,5 @@ pub(super) const SELECTORS: &[&str] = &[
     "mainWindow",
     "makeKeyWindow",
     "makeMainWindow",
+    "setShouldCascadeWindows:",
 ];

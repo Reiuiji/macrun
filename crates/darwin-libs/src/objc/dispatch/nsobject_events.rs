@@ -1112,6 +1112,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             (if Path::new(&hp).exists() { 1usize } else { 0usize }) as *mut c_void
         }
         "fileHFSTypeCode" | "isSupersetOfSet:" => core::ptr::null_mut(),
+        "setEventHandler:andSelector:forEventClass:andEventID:" => core::ptr::null_mut(),
+        "discoverySessionWithDeviceTypes:mediaType:position:" => objc_alloc(if is_objc_class(self_obj) {
+            self_obj
+        } else {
+            (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void
+        }),
+        "devices" => cf::cf_array_create(
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+        ),
         "sharedAppleEventManager" => {
             static APPLE_EVENT_MGR: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
@@ -2168,4 +2180,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "openURL:",
     "launchApplication:",
     "openFile:",
+    "setEventHandler:andSelector:forEventClass:andEventID:",
+    "discoverySessionWithDeviceTypes:mediaType:position:",
+    "devices",
 ];

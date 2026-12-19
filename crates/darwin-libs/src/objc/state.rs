@@ -824,6 +824,8 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     FRAME_VIEW_TO_WINDOW.lock().remove(&ptr);
     NIB_WINDOW_CONTROLS.lock().remove(&ptr);
     NIB_WINDOWS_DIRTY.lock().remove(&ptr);
+    WINDOW_BACKING_PIXELS.lock().remove(&ptr);
+    WINDOW_DIRTY_RECTS.lock().remove(&ptr);
 
     NIB_VIEW_META.lock().remove(&ptr);
     VIEW_TAGS.lock().remove(&ptr);

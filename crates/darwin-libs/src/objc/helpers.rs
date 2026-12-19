@@ -667,6 +667,12 @@ pub(super) struct NibViewMeta {
 pub(super) static NIB_WINDOW_CONTROLS: crate::StateMap<usize, Vec<NibControlEntry>> = crate::StateMap::new();
 pub(super) static NIB_VIEW_META: crate::StateMap<usize, NibViewMeta> = crate::StateMap::new();
 pub(super) static NIB_WINDOWS_DIRTY: crate::StateSet<usize> = crate::StateSet::new();
+pub(super) static WINDOW_BACKING_PIXELS: crate::StateMap<usize, (usize, usize, Vec<u8>)> =
+    crate::StateMap::new();
+pub(super) static WINDOW_DIRTY_RECTS: crate::StateMap<
+    usize,
+    Option<(usize, darwin_gui::coregraphics::CGRect)>,
+> = crate::StateMap::new();
 pub(super) static WINDOW_CTRL_NIBS: crate::StateMap<usize, String> = crate::StateMap::new();
 pub(super) static WINDOW_CTRL_OWNERS: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) struct DelayedPerform {

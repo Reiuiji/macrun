@@ -233,6 +233,10 @@ pub(super) fn blit_into_canvas(
     let ch = win.canvas_h as i32;
     let src_bpr = bytes_per_row as usize;
     let dst_bpr = (win.canvas_w as usize) * 4;
+    let mut min_x = cw;
+    let mut min_y = ch;
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
     for row in 0..height as i32 {
         let dy = dest_y + row;
         if dy < 0 || dy >= ch {
@@ -250,9 +254,25 @@ pub(super) fn blit_into_canvas(
         if dst_off + copy_bytes <= win.canvas.len() {
             let src_slice = unsafe { core::slice::from_raw_parts(pixels.add(src_off), copy_bytes) };
             win.canvas[dst_off..dst_off + copy_bytes].copy_from_slice(src_slice);
+            min_x = min_x.min(start_x);
+            min_y = min_y.min(dy);
+            max_x = max_x.max(end_x);
+            max_y = max_y.max(dy + 1);
         }
     }
-    win.dirty = true;
+    if min_x < max_x && min_y < max_y {
+        let rect = (min_x, min_y, max_x - min_x, max_y - min_y);
+        if !win.dirty {
+            win.dirty_rect = Some(rect);
+        } else if let Some((ox, oy, ow, oh)) = win.dirty_rect {
+            let ux0 = ox.min(rect.0);
+            let uy0 = oy.min(rect.1);
+            let ux1 = (ox + ow).max(rect.0 + rect.2);
+            let uy1 = (oy + oh).max(rect.1 + rect.3);
+            win.dirty_rect = Some((ux0, uy0, ux1 - ux0, uy1 - uy0));
+        }
+        win.dirty = true;
+    }
 }
 
 /// Blit a 32-bit BGRA pixel buffer at `(dest_x, dest_y)` inside a Wayland window.
@@ -348,6 +368,7 @@ pub(super) fn blit_fit_into_canvas(
             }
         }
     }
+    win.dirty_rect = None;
     win.dirty = true;
 }
 

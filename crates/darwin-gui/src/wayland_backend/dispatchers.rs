@@ -823,6 +823,7 @@ impl WaylandState {
         win.canvas = next;
         win.canvas_w = w;
         win.canvas_h = h;
+        win.dirty_rect = None;
     }
 
     pub(super) unsafe fn commit_window_canvas(&mut self, win_id: u64) {
@@ -896,7 +897,7 @@ impl WaylandState {
             win.buffers.len() - 1
         };
 
-        let wl_buffer = {
+        let (wl_buffer, dmg_rect) = {
             let Some(win) = self.windows.get_mut(&win_id) else {
                 return;
             };
@@ -906,8 +907,9 @@ impl WaylandState {
                 core::ptr::copy_nonoverlapping(win.canvas.as_ptr(), slot.ptr, copy_len);
             }
             slot.busy.store(true, Ordering::Release);
+            let dr = win.dirty_rect.take();
             win.dirty = false;
-            slot.wl_buffer
+            (slot.wl_buffer, dr)
         };
 
         unsafe {
@@ -922,11 +924,12 @@ impl WaylandState {
             }
             let mut aargs = [WlArgument::obj(wl_buffer), WlArgument::int(0), WlArgument::int(0)];
             self.marshal(wl_surface, WL_SURFACE_ATTACH, core::ptr::null(), 0, &mut aargs);
+            let (dx, dy, dw, dh) = dmg_rect.unwrap_or((0, 0, w as i32, h as i32));
             let mut dargs = [
-                WlArgument::int(0),
-                WlArgument::int(0),
-                WlArgument::int(w as i32),
-                WlArgument::int(h as i32),
+                WlArgument::int(dx.clamp(0, w as i32)),
+                WlArgument::int(dy.clamp(0, h as i32)),
+                WlArgument::int(dw.clamp(1, w as i32)),
+                WlArgument::int(dh.clamp(1, h as i32)),
             ];
             let dmg_op = if self.compositor_version >= 4 {
                 WL_SURFACE_DAMAGE_BUFFER

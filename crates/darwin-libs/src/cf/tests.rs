@@ -932,3 +932,59 @@ fn cf_attributed_string_and_cf_show_work() {
     cf_release(k_col);
     cf_release(txt);
 }
+
+#[test]
+fn cf_bundle_reads_info_plist_name_and_identifier() {
+    let tmp = std::env::temp_dir().join(format!(
+        "macrun_cf_bundle_test_{}.vst",
+        std::process::id()
+    ));
+    let contents = tmp.join("Contents");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&contents).unwrap();
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Resolume EQ</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.resolume.eq3</string>
+    <key>CFBundleVersion</key>
+    <string>7.29.0</string>
+</dict>
+</plist>
+"#;
+    std::fs::write(contents.join("Info.plist"), plist).unwrap();
+
+    let url_str = create_cf_string_from_str(tmp.to_str().unwrap());
+    let url = cf_url_create_with_file_system_path(core::ptr::null(), url_str, 0, 1);
+    let bundle = cf_bundle_create(core::ptr::null(), url);
+    assert!(!bundle.is_null());
+
+    let id = cf_bundle_get_identifier(bundle);
+    assert_eq!(read_cf_string(id).as_deref(), Some("com.resolume.eq3"));
+
+    let k_name = create_cf_string_from_str("CFBundleName");
+    let name_val = cf_bundle_get_value_for_info_key(bundle, k_name);
+    assert_eq!(read_cf_string(name_val).as_deref(), Some("Resolume EQ"));
+
+    let k_ver = create_cf_string_from_str("CFBundleVersion");
+    let ver_val = cf_bundle_get_value_for_info_key(bundle, k_ver);
+    assert_eq!(read_cf_string(ver_val).as_deref(), Some("7.29.0"));
+
+    let info_dict = cf_bundle_get_info_dictionary(bundle);
+    assert!(!info_dict.is_null());
+    assert_eq!(
+        read_cf_string(cf_dictionary_get_value(info_dict, k_name)).as_deref(),
+        Some("Resolume EQ")
+    );
+
+    cf_release(id);
+    cf_release(k_name);
+    cf_release(k_ver);
+    cf_release(bundle);
+    cf_release(url);
+    cf_release(url_str);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

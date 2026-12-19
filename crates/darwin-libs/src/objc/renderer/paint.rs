@@ -1,14 +1,78 @@
 use crate::objc::*;
 
-pub(in crate::objc) fn render_dirty_nib_windows() {
-    let dirty: Vec<usize> = {
-        let mut guard = NIB_WINDOWS_DIRTY.lock();
-        core::mem::take(&mut *guard).into_iter().collect()
-    };
-    if dirty.is_empty() {
+struct UiPerfStats {
+    window_start: std::time::Instant,
+    full_frames: u64,
+    partial_frames: u64,
+    total_ms: f64,
+    dirty_area_pct_sum: f64,
+}
+
+fn record_ui_perf(is_partial: bool, elapsed_ms: f64, dirty_area: usize, full_area: usize) {
+    static TRACE_UI_PERF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*TRACE_UI_PERF.get_or_init(|| std::env::var_os("MACRUN_TRACE_UI_PERF").is_some()) {
         return;
     }
-    for nswin in dirty {
+    static STATS: std::sync::OnceLock<Mutex<UiPerfStats>> = std::sync::OnceLock::new();
+    let stats_lock = STATS.get_or_init(|| {
+        Mutex::new(UiPerfStats {
+            window_start: std::time::Instant::now(),
+            full_frames: 0,
+            partial_frames: 0,
+            total_ms: 0.0,
+            dirty_area_pct_sum: 0.0,
+        })
+    });
+    let mut st = stats_lock.lock().unwrap();
+    if is_partial {
+        st.partial_frames += 1;
+    } else {
+        st.full_frames += 1;
+    }
+    st.total_ms += elapsed_ms;
+    let pct = if full_area > 0 {
+        (dirty_area as f64) * 100.0 / (full_area as f64)
+    } else {
+        100.0
+    };
+    st.dirty_area_pct_sum += pct;
+    let dt = st.window_start.elapsed().as_secs_f64();
+    if dt >= 1.0 {
+        let total = (st.full_frames + st.partial_frames).max(1) as f64;
+        eprintln!(
+            "[macrun-ui-perf] full={} partial={} avg_ms={:.2} dirty_area_pct={:.1}",
+            st.full_frames,
+            st.partial_frames,
+            st.total_ms / total,
+            st.dirty_area_pct_sum / total
+        );
+        st.window_start = std::time::Instant::now();
+        st.full_frames = 0;
+        st.partial_frames = 0;
+        st.total_ms = 0.0;
+        st.dirty_area_pct_sum = 0.0;
+    }
+}
+
+pub(in crate::objc) fn render_dirty_nib_windows() {
+    let dirty: Vec<(usize, Option<(usize, darwin_gui::coregraphics::CGRect)>)> = {
+        let wins: Vec<usize> = {
+            let mut guard = NIB_WINDOWS_DIRTY.lock();
+            core::mem::take(&mut *guard).into_iter().collect()
+        };
+        if wins.is_empty() {
+            return;
+        }
+        let mut rects = WINDOW_DIRTY_RECTS.lock();
+        wins.into_iter()
+            .map(|w| (w, rects.remove(&w).flatten()))
+            .collect()
+    };
+    let trace_ui_perf = {
+        static TRACE_UI_PERF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE_UI_PERF.get_or_init(|| std::env::var_os("MACRUN_TRACE_UI_PERF").is_some())
+    };
+    for (nswin, dirty_rect) in dirty {
         let visible = WINDOW_VISIBLE.lock().get(&nswin).copied()
             == Some(true);
         if !visible {
@@ -16,6 +80,11 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         }
         let Some(wid) = win_id_for_window(nswin) else {
             continue;
+        };
+        let frame_t0 = if trace_ui_perf {
+            Some(std::time::Instant::now())
+        } else {
+            None
         };
         let frame = window_frame_or_default(nswin);
         let w = (frame.size.width.round() as usize).clamp(100, 4096);
@@ -36,9 +105,15 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                 );
             }
         }
-        let mut pixels = vec![0u8; w * h * 4];
-        // macOS dark-mode window surface (#28282C in BGRA)
-        fill_rect_bgra(&mut pixels, w, h, 0, 0, w as i32, h as i32, [0x2C, 0x28, 0x28, 0xFF]);
+        let prev_backing = WINDOW_BACKING_PIXELS.lock().remove(&nswin);
+        let (mut pixels, has_prev_backing) = match prev_backing {
+            Some((pw, ph, buf)) if pw == w && ph == h && buf.len() == w * h * 4 => (buf, true),
+            Some((_, _, mut buf)) => {
+                buf.resize(w * h * 4, 0);
+                (buf, false)
+            }
+            None => (vec![0u8; w * h * 4], false),
+        };
 
         // Create a real CGBitmapContext backed by `pixels` so guest `-[NSView drawRect:]`
         // overrides draw in true AppKit pre-order (parent background first, children on top).
@@ -48,6 +123,196 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         };
         let draw_sel = sel_register_name(c"drawRect:".as_ptr());
         let flipped_sel = sel_register_name(c"isFlipped".as_ptr());
+
+        // Fast partial dirty-rect repaint path for programmatic single-view windows (e.g. JUCE/Resolume)
+        if has_prev_backing && enable_draw_rect && controls.len() == 1 {
+            let c = &controls[0];
+            let is_full_single = c.kind == crate::nib::NibViewKind::Container
+                && c.x.abs() < 0.5
+                && c.y.abs() < 0.5
+                && (c.w - w as f64).abs() < 1.0
+                && (c.h - h as f64).abs() < 1.0;
+            if is_full_single {
+                if let Some((dirty_view, dr)) = dirty_rect {
+                    if dirty_view == c.view {
+                        let imp = resolve_macho_imp(dirty_view as *mut c_void, draw_sel);
+                        let has_subs = view_for_window(nswin)
+                            .and_then(|rv| VIEW_LAYERS.lock().get(&rv).copied())
+                            .filter(|&l| l != 0)
+                            .is_some_and(|rl| {
+                                CA_LAYERS
+                                    .lock()
+                                    .get(&rl)
+                                    .is_some_and(|st| !st.sublayers.is_empty())
+                            });
+                        if imp != 0 && !has_subs {
+                            let is_flipped = {
+                                let fimp = resolve_macho_imp(dirty_view as *mut c_void, flipped_sel);
+                                if fimp != 0 {
+                                    let ff: extern "C" fn(*mut c_void, *const c_char) -> u8 =
+                                        unsafe { core::mem::transmute(fimp) };
+                                    ff(dirty_view as *mut c_void, flipped_sel) != 0
+                                } else {
+                                    false
+                                }
+                            };
+                            let px0 = dr.origin.x.floor().max(0.0) as i32;
+                            let px1 = (dr.origin.x + dr.size.width).ceil().min(w as f64) as i32;
+                            let (py0, py1) = if is_flipped {
+                                (
+                                    dr.origin.y.floor().max(0.0) as i32,
+                                    (dr.origin.y + dr.size.height).ceil().min(h as f64) as i32,
+                                )
+                            } else {
+                                (
+                                    (h as f64 - (dr.origin.y + dr.size.height)).floor().max(0.0)
+                                        as i32,
+                                    (h as f64 - dr.origin.y).ceil().min(h as f64) as i32,
+                                )
+                            };
+                            let pw = (px1 - px0).max(0);
+                            let ph = (py1 - py0).max(0);
+                            if pw > 0 && ph > 0 {
+                                fill_rect_bgra(
+                                    &mut pixels,
+                                    w,
+                                    h,
+                                    px0,
+                                    py0,
+                                    pw,
+                                    ph,
+                                    [0x2C, 0x28, 0x28, 0xFF],
+                                );
+                                let cg_ctx = darwin_gui::coregraphics::cg_bitmap_context_create(
+                                    pixels.as_mut_ptr() as *mut c_void,
+                                    w,
+                                    h,
+                                    8,
+                                    w * 4,
+                                    core::ptr::null(),
+                                    0x2006,
+                                );
+                                if !cg_ctx.is_null() {
+                                    let mut ns_gctx = NsGraphicsContextObj {
+                                        isa: &raw const OBJC_CLASS_NSGRAPHICSCONTEXT,
+                                        cg_ctx,
+                                        flipped: is_flipped,
+                                    };
+                                    let ns_gctx_ptr: *mut NsGraphicsContextObj = &raw mut ns_gctx;
+                                    let prev_gctx = CURRENT_NS_GRAPHICS_CTX.with(|cell| {
+                                        let prev = cell.get();
+                                        cell.set(ns_gctx_ptr as usize);
+                                        prev
+                                    });
+                                    let vwd_sel = sel_register_name(c"viewWillDraw".as_ptr());
+                                    let vwd_imp =
+                                        resolve_macho_imp(dirty_view as *mut c_void, vwd_sel);
+                                    if vwd_imp != 0 {
+                                        let vwd_fn: extern "C" fn(*mut c_void, *const c_char) =
+                                            unsafe { core::mem::transmute(vwd_imp) };
+                                        vwd_fn(dirty_view as *mut c_void, vwd_sel);
+                                    }
+                                    let cg_y = (h as i32 - (py0 + ph)) as f64;
+                                    darwin_gui::coregraphics::cg_context_save_gstate(cg_ctx);
+                                    darwin_gui::coregraphics::cg_context_set_rgb_fill_color(
+                                        cg_ctx, 0.0, 0.0, 0.0, 0.0,
+                                    );
+                                    darwin_gui::coregraphics::cg_context_clip_to_rect(
+                                        cg_ctx,
+                                        darwin_gui::coregraphics::CGRect {
+                                            origin: darwin_gui::coregraphics::CGPoint {
+                                                x: px0 as f64,
+                                                y: cg_y,
+                                            },
+                                            size: darwin_gui::coregraphics::CGSize {
+                                                width: pw as f64,
+                                                height: ph as f64,
+                                            },
+                                        },
+                                    );
+                                    if is_flipped {
+                                        darwin_gui::coregraphics::cg_context_translate_ctm(
+                                            cg_ctx,
+                                            0.0,
+                                            h as f64,
+                                        );
+                                        darwin_gui::coregraphics::cg_context_scale_ctm(
+                                            cg_ctx, 1.0, -1.0,
+                                        );
+                                    }
+                                    let view_draw_rect = darwin_gui::coregraphics::CGRect {
+                                        origin: darwin_gui::coregraphics::CGPoint {
+                                            x: px0 as f64,
+                                            y: if is_flipped { py0 as f64 } else { cg_y },
+                                        },
+                                        size: darwin_gui::coregraphics::CGSize {
+                                            width: pw as f64,
+                                            height: ph as f64,
+                                        },
+                                    };
+                                    let prev_draw_rect = CURRENT_DRAW_RECT.with(|cell| unsafe {
+                                        let prev = *cell.get();
+                                        *cell.get() = view_draw_rect;
+                                        prev
+                                    });
+                                    let f: extern "C" fn(
+                                        *mut c_void,
+                                        *const c_char,
+                                        darwin_gui::coregraphics::CGRect,
+                                    ) = unsafe { core::mem::transmute(imp) };
+                                    f(dirty_view as *mut c_void, draw_sel, view_draw_rect);
+                                    CURRENT_DRAW_RECT.with(|cell| unsafe {
+                                        *cell.get() = prev_draw_rect;
+                                    });
+                                    darwin_gui::coregraphics::cg_context_restore_gstate(cg_ctx);
+                                    CURRENT_NS_GRAPHICS_CTX.with(|cell| cell.set(prev_gctx));
+                                    darwin_gui::coregraphics::cg_context_release(cg_ctx);
+                                }
+                                if px0 == 0 && py0 == 0 && pw == w as i32 && ph == h as i32 {
+                                    darwin_gui::x11_backend::present_bgra(
+                                        wid,
+                                        w as u32,
+                                        h as u32,
+                                        (w * 4) as u32,
+                                        pixels.as_mut_ptr(),
+                                    );
+                                    if menubar::has_menubar(wid) {
+                                        menubar::draw_menubar_for_window(wid, w as u32);
+                                    }
+                                } else {
+                                    let top_inset =
+                                        darwin_gui::x11_backend::window_top_inset(wid) as i32;
+                                    let src_off =
+                                        (py0 as usize) * w * 4 + (px0 as usize) * 4;
+                                    darwin_gui::x11_backend::present_bgra_region(
+                                        wid,
+                                        px0,
+                                        py0 + top_inset,
+                                        pw as u32,
+                                        ph as u32,
+                                        (w * 4) as u32,
+                                        unsafe { pixels.as_mut_ptr().add(src_off) },
+                                    );
+                                }
+                                if let Some(t0) = frame_t0 {
+                                    record_ui_perf(
+                                        true,
+                                        t0.elapsed().as_secs_f64() * 1000.0,
+                                        (pw as usize) * (ph as usize),
+                                        w * h,
+                                    );
+                                }
+                            }
+                            WINDOW_BACKING_PIXELS.lock().insert(nswin, (w, h, pixels));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // macOS dark-mode window surface (#28282C in BGRA)
+        fill_rect_bgra(&mut pixels, w, h, 0, 0, w as i32, h as i32, [0x2C, 0x28, 0x28, 0xFF]);
         let cg_ctx = if enable_draw_rect {
             darwin_gui::coregraphics::cg_bitmap_context_create(
                 pixels.as_mut_ptr() as *mut c_void,
@@ -1342,6 +1607,62 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         if menubar::has_menubar(wid) {
             menubar::draw_menubar_for_window(wid, w as u32);
         }
+        if let Some(t0) = frame_t0 {
+            record_ui_perf(false, t0.elapsed().as_secs_f64() * 1000.0, w * h, w * h);
+        }
+        WINDOW_BACKING_PIXELS.lock().insert(nswin, (w, h, pixels));
+    }
+}
+
+pub(in crate::objc) fn mark_window_dirty_rect(
+    win: usize,
+    view_rect: Option<(usize, darwin_gui::coregraphics::CGRect)>,
+) {
+    if !is_valid_ptr(win) {
+        return;
+    }
+    let has_nib = NIB_WINDOW_CONTROLS.with(|m| m.contains_key(&win))
+        || WINDOW_VIEWS.with(|m| m.contains_key(&win));
+    if !has_nib {
+        return;
+    }
+    match view_rect {
+        None => {
+            WINDOW_DIRTY_RECTS.lock().insert(win, None);
+            NIB_WINDOWS_DIRTY.lock().insert(win);
+        }
+        Some((view, raw_r)) => {
+            let r = sanitize_view_rect(raw_r);
+            if r.size.width <= 0.0 || r.size.height <= 0.0 {
+                return;
+            }
+            let already_dirty = NIB_WINDOWS_DIRTY.lock().contains(&win);
+            let mut rects = WINDOW_DIRTY_RECTS.lock();
+            if !already_dirty {
+                rects.insert(win, Some((view, r)));
+            } else if let Some(Some((v0, r0))) = rects.get(&win).copied() {
+                if v0 == view {
+                    let x0 = r0.origin.x.min(r.origin.x);
+                    let y0 = r0.origin.y.min(r.origin.y);
+                    let x1 = (r0.origin.x + r0.size.width).max(r.origin.x + r.size.width);
+                    let y1 = (r0.origin.y + r0.size.height).max(r.origin.y + r.size.height);
+                    let u = darwin_gui::coregraphics::CGRect {
+                        origin: darwin_gui::coregraphics::CGPoint { x: x0, y: y0 },
+                        size: darwin_gui::coregraphics::CGSize {
+                            width: (x1 - x0).max(0.0),
+                            height: (y1 - y0).max(0.0),
+                        },
+                    };
+                    rects.insert(win, Some((view, u)));
+                } else {
+                    rects.insert(win, None);
+                }
+            } else {
+                rects.insert(win, None);
+            }
+            drop(rects);
+            NIB_WINDOWS_DIRTY.lock().insert(win);
+        }
     }
 }
 
@@ -1352,6 +1673,7 @@ pub(in crate::objc) fn mark_window_dirty(win: usize) {
     let has_nib = NIB_WINDOW_CONTROLS.with(|m| m.contains_key(&win))
         || WINDOW_VIEWS.with(|m| m.contains_key(&win));
     if has_nib {
+        WINDOW_DIRTY_RECTS.lock().insert(win, None);
         NIB_WINDOWS_DIRTY.lock()
             .insert(win);
     }

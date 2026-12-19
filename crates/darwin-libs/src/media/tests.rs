@@ -198,3 +198,71 @@ fn cv_pixel_buffer_iosurface_pool_and_videotoolbox() {
     cv_pixel_buffer_release(pb_surf);
     cv_pixel_buffer_release(pb);
 }
+
+#[test]
+fn cv_opengl_texture_cache_lifecycle_from_pixel_buffer() {
+    let mut pb = core::ptr::null_mut();
+    assert_eq!(
+        cv_pixel_buffer_create(
+            core::ptr::null(),
+            8,
+            4,
+            u32::from_be_bytes(*b"BGRA"),
+            core::ptr::null(),
+            &raw mut pb,
+        ),
+        0
+    );
+    assert!(!pb.is_null());
+
+    let mut cache = core::ptr::null_mut();
+    assert_eq!(
+        cv_opengl_texture_cache_create(
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            &raw mut cache,
+        ),
+        0
+    );
+    assert!(!cache.is_null());
+
+    let mut tex = core::ptr::null_mut();
+    assert_eq!(
+        cv_opengl_texture_cache_create_texture_from_image(
+            core::ptr::null(),
+            cache,
+            pb,
+            core::ptr::null(),
+            &raw mut tex,
+        ),
+        0
+    );
+    assert!(!tex.is_null());
+    assert_ne!(cv_opengl_texture_get_name(tex), 0);
+    assert_eq!(cv_opengl_texture_get_target(tex), 0x0DE1); // GL_TEXTURE_2D
+    assert_eq!(cv_opengl_texture_is_flipped(tex), 1);
+
+    let mut ll = [0.0f32; 2];
+    let mut lr = [0.0f32; 2];
+    let mut ur = [0.0f32; 2];
+    let mut ul = [0.0f32; 2];
+    cv_opengl_texture_get_clean_tex_coords(
+        tex,
+        ll.as_mut_ptr(),
+        lr.as_mut_ptr(),
+        ur.as_mut_ptr(),
+        ul.as_mut_ptr(),
+    );
+    assert_eq!(ll, [0.0, 1.0]);
+    assert_eq!(lr, [1.0, 1.0]);
+    assert_eq!(ur, [1.0, 0.0]);
+    assert_eq!(ul, [0.0, 0.0]);
+
+    cv_opengl_texture_cache_flush(cache, 0);
+    cv_opengl_texture_release(tex);
+    cv_opengl_texture_cache_release(cache);
+    cv_pixel_buffer_release(pb);
+}

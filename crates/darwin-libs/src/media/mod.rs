@@ -17,6 +17,8 @@ const K_CM_FORMAT_DESC_MAGIC: u64 = 0x434d_464d_5444_4553; // CMFMTDES
 const K_CM_SAMPLE_BUFFER_MAGIC: u64 = 0x434d_534d_5042_5546; // CMSMPBUF
 const K_CV_PIXEL_BUFFER_MAGIC: u64 = 0x4356_5058_4255_465f; // CVPXBUF_
 const K_CV_PIXEL_POOL_MAGIC: u64 = 0x4356_5058_504f_4f4c; // CVPXPOOL
+const K_CV_GL_TEXTURE_CACHE_MAGIC: u64 = 0x4356_474c_4341_4348; // CVGLCACH
+const K_CV_GL_TEXTURE_MAGIC: u64 = 0x4356_474c_5445_585f; // CVGLTEX_
 const K_VT_SESSION_MAGIC: u64 = 0x5654_5345_5353_494f; // VTSESSIO
 
 pub const CV_PIXEL_BUFFER_TYPE_ID: u64 = 101;
@@ -25,6 +27,8 @@ const CM_FORMAT_DESC_TYPE_ID: u64 = 104;
 const CM_SAMPLE_BUFFER_TYPE_ID: u64 = 105;
 const CV_PIXEL_POOL_TYPE_ID: u64 = 106;
 const VT_SESSION_TYPE_ID: u64 = 107;
+const CV_GL_TEXTURE_CACHE_TYPE_ID: u64 = 108;
+const CV_GL_TEXTURE_TYPE_ID: u64 = 109;
 
 const K_VT_PROPERTY_NOT_SUPPORTED_ERR: c_int = -12900;
 const K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR: c_int = -12906;
@@ -51,6 +55,8 @@ fn is_media_magic(m: u64) -> bool {
             | K_CM_SAMPLE_BUFFER_MAGIC
             | K_CV_PIXEL_BUFFER_MAGIC
             | K_CV_PIXEL_POOL_MAGIC
+            | K_CV_GL_TEXTURE_CACHE_MAGIC
+            | K_CV_GL_TEXTURE_MAGIC
             | K_VT_SESSION_MAGIC
     )
 }
@@ -103,6 +109,21 @@ pub(crate) fn try_cf_release(ptr: *mut c_void) -> bool {
                     }
                 }
                 K_CV_PIXEL_POOL_MAGIC => drop(Box::from_raw(ptr as *mut CvPixelBufferPoolObj)),
+                K_CV_GL_TEXTURE_CACHE_MAGIC => {
+                    drop(Box::from_raw(ptr as *mut CvOpenGLTextureCacheObj))
+                }
+                K_CV_GL_TEXTURE_MAGIC => {
+                    let tex = Box::from_raw(ptr as *mut CvOpenGLTextureObj);
+                    if tex.gl_owned && tex.tex_name != 0 {
+                        delete_gl_texture_if_current(tex.tex_name);
+                    }
+                    if !tex.source_image.is_null() {
+                        cf::cf_release(tex.source_image);
+                    }
+                    if !tex.cache.is_null() {
+                        cf::cf_release(tex.cache);
+                    }
+                }
                 K_VT_SESSION_MAGIC => drop(Box::from_raw(ptr as *mut VtSessionObj)),
                 _ => {}
             }
@@ -122,6 +143,8 @@ pub(crate) fn try_cf_type_id(ptr: *const c_void) -> Option<u64> {
         K_CM_SAMPLE_BUFFER_MAGIC => Some(CM_SAMPLE_BUFFER_TYPE_ID),
         K_CV_PIXEL_BUFFER_MAGIC => Some(CV_PIXEL_BUFFER_TYPE_ID),
         K_CV_PIXEL_POOL_MAGIC => Some(CV_PIXEL_POOL_TYPE_ID),
+        K_CV_GL_TEXTURE_CACHE_MAGIC => Some(CV_GL_TEXTURE_CACHE_TYPE_ID),
+        K_CV_GL_TEXTURE_MAGIC => Some(CV_GL_TEXTURE_TYPE_ID),
         K_VT_SESSION_MAGIC => Some(VT_SESSION_TYPE_ID),
         _ => None,
     }
@@ -744,6 +767,21 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     );
     reg!("_CVPixelBufferPoolFlush", cv_pixel_buffer_pool_flush);
     reg!("_CVPixelBufferPoolRelease", cv_pixel_buffer_pool_release);
+    reg!("_CVOpenGLTextureCacheCreate", cv_opengl_texture_cache_create);
+    reg!(
+        "_CVOpenGLTextureCacheCreateTextureFromImage",
+        cv_opengl_texture_cache_create_texture_from_image
+    );
+    reg!("_CVOpenGLTextureCacheFlush", cv_opengl_texture_cache_flush);
+    reg!("_CVOpenGLTextureCacheRelease", cv_opengl_texture_cache_release);
+    reg!("_CVOpenGLTextureGetName", cv_opengl_texture_get_name);
+    reg!("_CVOpenGLTextureGetTarget", cv_opengl_texture_get_target);
+    reg!(
+        "_CVOpenGLTextureGetCleanTexCoords",
+        cv_opengl_texture_get_clean_tex_coords
+    );
+    reg!("_CVOpenGLTextureIsFlipped", cv_opengl_texture_is_flipped);
+    reg!("_CVOpenGLTextureRelease", cv_opengl_texture_release);
 
     // VideoToolbox
     reg!(

@@ -2165,3 +2165,71 @@ fn ns_directory_enumerator_lazy_skip_descendents_and_url_resource_values() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn nsdictionary_objects_for_keys_and_objects_and_keys() {
+    let k1 = cf::create_cf_string_from_str("alpha");
+    let k2 = cf::create_cf_string_from_str("beta");
+    let v1 = cf::create_cf_string_from_str("one");
+    let v2 = cf::create_cf_string_from_str("two");
+
+    let keys_ptrs = [k1 as *const c_void, k2 as *const c_void];
+    let vals_ptrs = [v1 as *const c_void, v2 as *const c_void];
+    let keys_arr = cf::cf_array_create(core::ptr::null(), keys_ptrs.as_ptr(), 2, core::ptr::null());
+    let vals_arr = cf::cf_array_create(core::ptr::null(), vals_ptrs.as_ptr(), 2, core::ptr::null());
+
+    let fn2: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let d1 = fn2(
+        (&raw const OBJC_CLASS_NSDICTIONARY) as *mut c_void,
+        c"dictionaryWithObjects:forKeys:".as_ptr(),
+        vals_arr,
+        keys_arr,
+    );
+    assert_eq!(cf::cf_dictionary_get_count(d1), 2);
+    assert_eq!(
+        cf::read_cf_string(cf::cf_dictionary_get_value(d1, k1)).as_deref(),
+        Some("one")
+    );
+    assert_eq!(
+        cf::read_cf_string(cf::cf_dictionary_get_value(d1, k2)).as_deref(),
+        Some("two")
+    );
+
+    let fn5: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let d2 = fn5(
+        (&raw const OBJC_CLASS_NSDICTIONARY) as *mut c_void,
+        c"dictionaryWithObjectsAndKeys:".as_ptr(),
+        v1,
+        k1,
+        v2,
+        k2,
+        core::ptr::null_mut(),
+    );
+    assert_eq!(cf::cf_dictionary_get_count(d2), 2);
+    assert_eq!(
+        cf::read_cf_string(cf::cf_dictionary_get_value(d2, k1)).as_deref(),
+        Some("one")
+    );
+    assert_eq!(
+        cf::read_cf_string(cf::cf_dictionary_get_value(d2, k2)).as_deref(),
+        Some("two")
+    );
+
+    cf::cf_release(d2);
+    cf::cf_release(d1);
+    cf::cf_release(vals_arr);
+    cf::cf_release(keys_arr);
+    cf::cf_release(k1);
+    cf::cf_release(k2);
+    cf::cf_release(v1);
+    cf::cf_release(v2);
+}

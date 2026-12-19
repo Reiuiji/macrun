@@ -671,6 +671,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if sname == "setNeedsDisplay:" && a1.is_null() {
                 return core::ptr::null_mut();
             }
+            let dirty_opt = if sname == "setNeedsDisplayInRect:" {
+                Some((self_obj as usize, stack_rect))
+            } else {
+                None
+            };
             let display_layer_sel = sel_register_name(c"displayLayer:".as_ptr());
             let is_layer = LAYER_TO_VIEW.with(|m| m.contains_key(&(self_obj as usize)))
                 || LAYER_DELEGATES.with(|m| m.contains_key(&(self_obj as usize)));
@@ -679,7 +684,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if let Some(view) = LAYER_TO_VIEW.lock().get(&(self_obj as usize)).copied() {
                     if resolve_macho_imp(view as *mut c_void, display_layer_sel) == 0 {
                         if let Some(win) = VIEW_TO_WINDOW.lock().get(&view).copied() {
-                            NIB_WINDOWS_DIRTY.lock().insert(win);
+                            mark_window_dirty_rect(win, None);
                         }
                     }
                 }
@@ -693,7 +698,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     }
                     if resolve_macho_imp(self_obj, display_layer_sel) == 0 {
                         if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied() {
-                            NIB_WINDOWS_DIRTY.lock().insert(win);
+                            mark_window_dirty_rect(win, dirty_opt);
                         }
                     }
                 }
@@ -719,7 +724,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     let display_layer_sel = sel_register_name(c"displayLayer:".as_ptr());
                     if resolve_macho_imp(self_obj, display_layer_sel) == 0 {
                         if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied() {
-                            NIB_WINDOWS_DIRTY.lock().insert(win);
+                            mark_window_dirty_rect(win, None);
                         }
                     }
                     flush_dirty_layers();
@@ -1253,6 +1258,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         | "setAccessibilityElement:"
         | "setAppleMenu:"
         | "setServicesMenu:" => core::ptr::null_mut(),
+        "activationPolicy" => core::ptr::null_mut(),
         "windows" => {
             let wins: Vec<*const c_void> = WINDOW_IDS
                 .lock()
@@ -1418,5 +1424,6 @@ pub(super) const SELECTORS: &[&str] = &[
     "setAccessibilityElement:",
     "setAppleMenu:",
     "setServicesMenu:",
+    "activationPolicy",
     "windows",
 ];
