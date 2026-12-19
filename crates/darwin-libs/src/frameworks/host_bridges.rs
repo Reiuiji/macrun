@@ -945,27 +945,28 @@ impl StreamingVideoDecoder {
         start_frame_idx: i64,
         width: u32,
         height: u32,
+        src_size: Option<(u32, u32)>,
     ) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-        let mut child = std::process::Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-ss",
-                &format!("{:.6}", start_secs.max(0.0)),
-                "-i",
-                path,
-                "-vf",
-                &format!("scale={width}:{height}"),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "bgra",
-                "pipe:1",
-            ])
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-threads",
+            "2",
+            "-ss",
+            &format!("{:.6}", start_secs.max(0.0)),
+            "-i",
+            path,
+        ]);
+        if src_size != Some((width, height)) {
+            cmd.args(["-vf", &format!("scale={width}:{height}")]);
+        }
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]);
+        let mut child = cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

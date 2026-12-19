@@ -1002,7 +1002,14 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
             Some(bytes)
         } else {
             *slot = None;
-            let opened = host_bridges::StreamingVideoDecoder::open(&path, clamped, frame_idx, w, h);
+            let opened = host_bridges::StreamingVideoDecoder::open(
+                &path,
+                clamped,
+                frame_idx,
+                w,
+                h,
+                Some((trk_w, trk_h)),
+            );
             *slot = opened;
             slot.as_mut().and_then(|d| d.read_frame(frame_idx))
         };

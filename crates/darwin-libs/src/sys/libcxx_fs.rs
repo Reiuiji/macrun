@@ -123,6 +123,11 @@ struct FsSyms {
     dir_iter_c2: usize,
     rec_dir_iter_c1: usize,
     rec_dir_iter_c2: usize,
+    filebuf_open_cstr: usize,
+    ifstream_open_cstr: usize,
+    ifstream_open_str: usize,
+    ofstream_open_cstr: usize,
+    ofstream_open_str: usize,
 }
 
 static FS_SYMS: OnceLock<FsSyms> = OnceLock::new();
@@ -269,7 +274,97 @@ pub(crate) fn init_host_libcxx_fs(host_libcxx: usize) {
             host_libcxx,
             c"_ZNSt3__14__fs10filesystem28recursive_directory_iteratorC2ERKNS1_4pathENS1_17directory_optionsEPNS_10error_codeE",
         ),
+        filebuf_open_cstr: resolve_sym(
+            host_libcxx,
+            c"_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj",
+        ),
+        ifstream_open_cstr: resolve_sym(
+            host_libcxx,
+            c"_ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openEPKcj",
+        ),
+        ifstream_open_str: resolve_sym(
+            host_libcxx,
+            c"_ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
+        ),
+        ofstream_open_cstr: resolve_sym(
+            host_libcxx,
+            c"_ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj",
+        ),
+        ofstream_open_str: resolve_sym(
+            host_libcxx,
+            c"_ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
+        ),
     });
+}
+
+fn translate_cstr_path(path: *const c_char) -> Option<CString> {
+    if path.is_null() {
+        return None;
+    }
+    let raw = unsafe { std::ffi::CStr::from_ptr(path) }.to_str().ok()?;
+    let translated = vfs::translate_path_str(raw);
+    CString::new(translated).ok()
+}
+
+extern "C" fn libcxx_filebuf_open_cstr(
+    this: *mut c_void,
+    path: *const c_char,
+    mode: u32,
+) -> *mut c_void {
+    let Some(sym) = FS_SYMS.get().map(|s| s.filebuf_open_cstr).filter(|&p| p != 0) else {
+        return core::ptr::null_mut();
+    };
+    let f: extern "C" fn(*mut c_void, *const c_char, u32) -> *mut c_void =
+        unsafe { core::mem::transmute(sym) };
+    if let Some(tp) = translate_cstr_path(path) {
+        f(this, tp.as_ptr(), mode)
+    } else {
+        f(this, path, mode)
+    }
+}
+
+extern "C" fn libcxx_ifstream_open_cstr(this: *mut c_void, path: *const c_char, mode: u32) {
+    let Some(sym) = FS_SYMS.get().map(|s| s.ifstream_open_cstr).filter(|&p| p != 0) else {
+        return;
+    };
+    let f: extern "C" fn(*mut c_void, *const c_char, u32) =
+        unsafe { core::mem::transmute(sym) };
+    if let Some(tp) = translate_cstr_path(path) {
+        f(this, tp.as_ptr(), mode);
+    } else {
+        f(this, path, mode);
+    }
+}
+
+extern "C" fn libcxx_ifstream_open_str(this: *mut c_void, path_str: *const c_void, mode: u32) {
+    let Some(sym) = FS_SYMS.get().map(|s| s.ifstream_open_str).filter(|&p| p != 0) else {
+        return;
+    };
+    let f: extern "C" fn(*mut c_void, *const c_void, u32) =
+        unsafe { core::mem::transmute(sym) };
+    with_translated_path(path_str, |tp| f(this, tp, mode));
+}
+
+extern "C" fn libcxx_ofstream_open_cstr(this: *mut c_void, path: *const c_char, mode: u32) {
+    let Some(sym) = FS_SYMS.get().map(|s| s.ofstream_open_cstr).filter(|&p| p != 0) else {
+        return;
+    };
+    let f: extern "C" fn(*mut c_void, *const c_char, u32) =
+        unsafe { core::mem::transmute(sym) };
+    if let Some(tp) = translate_cstr_path(path) {
+        f(this, tp.as_ptr(), mode);
+    } else {
+        f(this, path, mode);
+    }
+}
+
+extern "C" fn libcxx_ofstream_open_str(this: *mut c_void, path_str: *const c_void, mode: u32) {
+    let Some(sym) = FS_SYMS.get().map(|s| s.ofstream_open_str).filter(|&p| p != 0) else {
+        return;
+    };
+    let f: extern "C" fn(*mut c_void, *const c_void, u32) =
+        unsafe { core::mem::transmute(sym) };
+    with_translated_path(path_str, |tp| f(this, tp, mode));
 }
 
 macro_rules! wrap_sret_1p {
@@ -766,6 +861,31 @@ pub(crate) fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         "__ZNSt3__14__fs10filesystem28recursive_directory_iteratorC2ERKNS1_4pathENS1_17directory_optionsEPNS_10error_codeE",
         fs_rec_dir_iter_c2
     );
+    reg!(
+        filebuf_open_cstr,
+        "__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj",
+        libcxx_filebuf_open_cstr
+    );
+    reg!(
+        ifstream_open_cstr,
+        "__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openEPKcj",
+        libcxx_ifstream_open_cstr
+    );
+    reg!(
+        ifstream_open_str,
+        "__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
+        libcxx_ifstream_open_str
+    );
+    reg!(
+        ofstream_open_cstr,
+        "__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj",
+        libcxx_ofstream_open_cstr
+    );
+    reg!(
+        ofstream_open_str,
+        "__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
+        libcxx_ofstream_open_str
+    );
     let _ = core::mem::size_of::<c_char>();
 }
 
@@ -842,6 +962,24 @@ mod tests {
         );
         assert_eq!(ec2[0] as i32, 0);
         assert_eq!(st.ftype, 2, "expected file_type::directory (2)");
+
+        // Verify std::basic_filebuf::open translates virtual Darwin paths into the prefix.
+        let fb_ctor = resolve_sym(h_cxx, c"_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev");
+        let fb_dtor = resolve_sym(h_cxx, c"_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev");
+        assert_ne!(fb_ctor, 0);
+        assert_ne!(fb_dtor, 0);
+        let mut fb_buf = [0u64; 64]; // oversized storage for libc++ basic_filebuf<char>
+        let fb_ptr = fb_buf.as_mut_ptr() as *mut c_void;
+        let ctor_fn: extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(fb_ctor) };
+        let dtor_fn: extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(fb_dtor) };
+        ctor_fn(fb_ptr);
+        let virt_file =
+            CString::new("/Users/user/Library/Application Support/Resolume Wire/test_cache.json")
+                .unwrap();
+        let ret = libcxx_filebuf_open_cstr(fb_ptr, virt_file.as_ptr(), 0x10 /* ios::out */);
+        assert!(!ret.is_null(), "expected basic_filebuf::open to succeed via VFS");
+        dtor_fn(fb_ptr);
+        assert!(expected_dir.join("test_cache.json").exists());
 
         vfs::set_prefix_macos_root(prev_root.as_deref());
         let _ = std::fs::remove_dir_all(&base);
