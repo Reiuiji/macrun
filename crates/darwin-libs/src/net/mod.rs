@@ -204,6 +204,8 @@ unsafe extern "C" {
     ) -> c_int;
     #[link_name = "freeaddrinfo"]
     fn host_freeaddrinfo(res: *mut LinuxAddrInfo);
+    #[link_name = "gai_strerror"]
+    fn host_gai_strerror(errcode: c_int) -> *const c_char;
     #[link_name = "getnameinfo"]
     fn host_getnameinfo(
         addr: *const u8,
@@ -565,6 +567,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     }
     reg!("_getaddrinfo", darwin_getaddrinfo);
     reg!("_freeaddrinfo", darwin_freeaddrinfo);
+    reg!("_gai_strerror", host_gai_strerror);
     reg!("_getnameinfo", darwin_getnameinfo);
     reg!("_socket", darwin_socket);
     reg!("_bind", darwin_bind);

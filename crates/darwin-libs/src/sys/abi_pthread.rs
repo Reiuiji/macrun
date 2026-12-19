@@ -1583,3 +1583,243 @@ pub(crate) extern "C" fn darwin_getpeereid(_fd: c_int, euid: *mut u32, egid: *mu
 pub(crate) extern "C" fn darwin_responsibility_get_pid_responsible_for_pid(pid: c_int) -> c_int {
     pid
 }
+
+pub(crate) extern "C" fn darwin_raise(sig: c_int) -> c_int {
+    let lsig = darwin_to_linux_signal(sig);
+    let rc = unsafe { raise(lsig) };
+    if rc != 0 {
+        sync_errno_from_host();
+    }
+    rc
+}
+
+pub(crate) extern "C" fn darwin_futimens(fd: c_int, times: *const Timespec) -> c_int {
+    if times.is_null() {
+        let rc = unsafe { futimens(fd, core::ptr::null()) };
+        if rc != 0 {
+            sync_errno_from_host();
+        }
+        return rc;
+    }
+    const DARWIN_UTIME_NOW: i64 = -1;
+    const DARWIN_UTIME_OMIT: i64 = -2;
+    const LINUX_UTIME_NOW: i64 = 0x3fff_ffff;
+    const LINUX_UTIME_OMIT: i64 = 0x3fff_fffe;
+    let mut translated = [
+        Timespec { tv_sec: 0, tv_nsec: 0 },
+        Timespec { tv_sec: 0, tv_nsec: 0 },
+    ];
+    for i in 0..2 {
+        let t = unsafe { *times.add(i) };
+        let nsec = match t.tv_nsec {
+            DARWIN_UTIME_NOW => LINUX_UTIME_NOW,
+            DARWIN_UTIME_OMIT => LINUX_UTIME_OMIT,
+            other => other,
+        };
+        translated[i] = Timespec {
+            tv_sec: t.tv_sec,
+            tv_nsec: nsec,
+        };
+    }
+    let rc = unsafe { futimens(fd, translated.as_ptr()) };
+    if rc != 0 {
+        sync_errno_from_host();
+    }
+    rc
+}
+
+pub(crate) extern "C" fn darwin_madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    let linux_advice = match advice {
+        0 => 0, // MADV_NORMAL
+        1 => 1, // MADV_RANDOM
+        2 => 2, // MADV_SEQUENTIAL
+        3 => 3, // MADV_WILLNEED
+        4 => 4, // MADV_DONTNEED
+        5 => 8, // MADV_FREE
+        6 => return 0, // MADV_ZERO_WIRED_PAGES (no-op on Linux)
+        7 => 8, // MADV_FREE_REUSABLE -> MADV_FREE
+        8 => return 0, // MADV_FREE_REUSE (no-op on Linux)
+        _ => return 0,
+    };
+    let rc = unsafe { madvise(addr, len, linux_advice) };
+    if rc != 0 {
+        if linux_advice == 8 {
+            // Older kernels return EINVAL for MADV_FREE; treat as advisory no-op.
+            return 0;
+        }
+        sync_errno_from_host();
+    }
+    rc
+}
+
+pub(crate) extern "C" fn darwin_posix_madvise(
+    addr: *mut c_void,
+    len: usize,
+    advice: c_int,
+) -> c_int {
+    let rc = unsafe { posix_madvise(addr, len, advice) };
+    if rc != 0 {
+        linux_to_darwin_errno(rc)
+    } else {
+        0
+    }
+}
+
+pub(crate) extern "C" fn darwin_pthread_setcancelstate(
+    state: c_int,
+    oldstate: *mut c_int,
+) -> c_int {
+    // Darwin: PTHREAD_CANCEL_ENABLE = 1, PTHREAD_CANCEL_DISABLE = 0
+    // Linux:  PTHREAD_CANCEL_ENABLE = 0, PTHREAD_CANCEL_DISABLE = 1
+    let linux_state = match state {
+        1 => 0,
+        0 => 1,
+        _ => return DARWIN_EINVAL,
+    };
+    let mut linux_old: c_int = 0;
+    let rc = unsafe { pthread_setcancelstate(linux_state, &raw mut linux_old) };
+    if rc != 0 {
+        return linux_to_darwin_errno(rc);
+    }
+    if !oldstate.is_null() {
+        let darwin_old = match linux_old {
+            0 => 1,
+            1 => 0,
+            other => other,
+        };
+        unsafe { *oldstate = darwin_old };
+    }
+    0
+}
+
+#[repr(C)]
+struct LinuxLconv {
+    decimal_point: *mut c_char,
+    thousands_sep: *mut c_char,
+    grouping: *mut c_char,
+    int_curr_symbol: *mut c_char,
+    currency_symbol: *mut c_char,
+    mon_decimal_point: *mut c_char,
+    mon_thousands_sep: *mut c_char,
+    mon_grouping: *mut c_char,
+    positive_sign: *mut c_char,
+    negative_sign: *mut c_char,
+    int_frac_digits: c_char,
+    frac_digits: c_char,
+    p_cs_precedes: c_char,
+    p_sep_by_space: c_char,
+    n_cs_precedes: c_char,
+    n_sep_by_space: c_char,
+    p_sign_posn: c_char,
+    n_sign_posn: c_char,
+    int_p_cs_precedes: c_char,
+    int_p_sep_by_space: c_char,
+    int_n_cs_precedes: c_char,
+    int_n_sep_by_space: c_char,
+    int_p_sign_posn: c_char,
+    int_n_sign_posn: c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DarwinLconv {
+    pub(crate) decimal_point: *mut c_char,
+    pub(crate) thousands_sep: *mut c_char,
+    pub(crate) grouping: *mut c_char,
+    pub(crate) int_curr_symbol: *mut c_char,
+    pub(crate) currency_symbol: *mut c_char,
+    pub(crate) mon_decimal_point: *mut c_char,
+    pub(crate) mon_thousands_sep: *mut c_char,
+    pub(crate) mon_grouping: *mut c_char,
+    pub(crate) positive_sign: *mut c_char,
+    pub(crate) negative_sign: *mut c_char,
+    pub(crate) int_frac_digits: c_char,
+    pub(crate) frac_digits: c_char,
+    pub(crate) p_cs_precedes: c_char,
+    pub(crate) p_sep_by_space: c_char,
+    pub(crate) n_cs_precedes: c_char,
+    pub(crate) n_sep_by_space: c_char,
+    pub(crate) p_sign_posn: c_char,
+    pub(crate) n_sign_posn: c_char,
+    pub(crate) int_p_cs_precedes: c_char,
+    pub(crate) int_n_cs_precedes: c_char,
+    pub(crate) int_p_sep_by_space: c_char,
+    pub(crate) int_n_sep_by_space: c_char,
+    pub(crate) int_p_sign_posn: c_char,
+    pub(crate) int_n_sign_posn: c_char,
+}
+
+impl DarwinLconv {
+    const fn zeroed() -> Self {
+        Self {
+            decimal_point: core::ptr::null_mut(),
+            thousands_sep: core::ptr::null_mut(),
+            grouping: core::ptr::null_mut(),
+            int_curr_symbol: core::ptr::null_mut(),
+            currency_symbol: core::ptr::null_mut(),
+            mon_decimal_point: core::ptr::null_mut(),
+            mon_thousands_sep: core::ptr::null_mut(),
+            mon_grouping: core::ptr::null_mut(),
+            positive_sign: core::ptr::null_mut(),
+            negative_sign: core::ptr::null_mut(),
+            int_frac_digits: 0,
+            frac_digits: 0,
+            p_cs_precedes: 0,
+            p_sep_by_space: 0,
+            n_cs_precedes: 0,
+            n_sep_by_space: 0,
+            p_sign_posn: 0,
+            n_sign_posn: 0,
+            int_p_cs_precedes: 0,
+            int_n_cs_precedes: 0,
+            int_p_sep_by_space: 0,
+            int_n_sep_by_space: 0,
+            int_p_sign_posn: 0,
+            int_n_sign_posn: 0,
+        }
+    }
+}
+
+pub(crate) extern "C" fn darwin_localeconv() -> *mut c_void {
+    thread_local! {
+        static LCONV: std::cell::UnsafeCell<DarwinLconv> =
+            const { std::cell::UnsafeCell::new(DarwinLconv::zeroed()) };
+    }
+    let src_ptr = unsafe { localeconv() } as *const LinuxLconv;
+    if src_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    let src = unsafe { &*src_ptr };
+    LCONV.with(|cell| {
+        let dst = cell.get();
+        unsafe {
+            *dst = DarwinLconv {
+                decimal_point: src.decimal_point,
+                thousands_sep: src.thousands_sep,
+                grouping: src.grouping,
+                int_curr_symbol: src.int_curr_symbol,
+                currency_symbol: src.currency_symbol,
+                mon_decimal_point: src.mon_decimal_point,
+                mon_thousands_sep: src.mon_thousands_sep,
+                mon_grouping: src.mon_grouping,
+                positive_sign: src.positive_sign,
+                negative_sign: src.negative_sign,
+                int_frac_digits: src.int_frac_digits,
+                frac_digits: src.frac_digits,
+                p_cs_precedes: src.p_cs_precedes,
+                p_sep_by_space: src.p_sep_by_space,
+                n_cs_precedes: src.n_cs_precedes,
+                n_sep_by_space: src.n_sep_by_space,
+                p_sign_posn: src.p_sign_posn,
+                n_sign_posn: src.n_sign_posn,
+                int_p_cs_precedes: src.int_p_cs_precedes,
+                int_n_cs_precedes: src.int_n_cs_precedes,
+                int_p_sep_by_space: src.int_p_sep_by_space,
+                int_n_sep_by_space: src.int_n_sep_by_space,
+                int_p_sign_posn: src.int_p_sign_posn,
+                int_n_sign_posn: src.int_n_sign_posn,
+            };
+        }
+        dst as *mut c_void
+    })
+}

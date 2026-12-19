@@ -372,6 +372,67 @@ unsafe extern "C" {
     pub(crate) fn strpbrk(s: *const c_char, accept: *const c_char) -> *mut c_char;
     pub(crate) fn wcslen(s: *const c_int) -> usize;
     pub(crate) fn wcscmp(s1: *const c_int, s2: *const c_int) -> c_int;
+    pub(crate) fn wcsncmp(s1: *const c_int, s2: *const c_int, n: usize) -> c_int;
+    pub(crate) fn wcscpy(dst: *mut c_int, src: *const c_int) -> *mut c_int;
+    pub(crate) fn wcsncpy(dst: *mut c_int, src: *const c_int, n: usize) -> *mut c_int;
+    pub(crate) fn wcschr(s: *const c_int, c: c_int) -> *const c_int;
+    pub(crate) fn wcsrchr(s: *const c_int, c: c_int) -> *const c_int;
+    pub(crate) fn wcscat(dst: *mut c_int, src: *const c_int) -> *mut c_int;
+    pub(crate) fn wcsncat(dst: *mut c_int, src: *const c_int, n: usize) -> *mut c_int;
+    pub(crate) fn wcsstr(haystack: *const c_int, needle: *const c_int) -> *const c_int;
+    pub(crate) fn wcscspn(s: *const c_int, reject: *const c_int) -> usize;
+    pub(crate) fn wcsspn(s: *const c_int, accept: *const c_int) -> usize;
+    pub(crate) fn wcspbrk(s: *const c_int, accept: *const c_int) -> *const c_int;
+    pub(crate) fn wcsdup(s: *const c_int) -> *mut c_int;
+    pub(crate) fn wmemchr(s: *const c_int, c: c_int, n: usize) -> *const c_int;
+    pub(crate) fn wmemcmp(s1: *const c_int, s2: *const c_int, n: usize) -> c_int;
+    pub(crate) fn wmemcpy(dst: *mut c_int, src: *const c_int, n: usize) -> *mut c_int;
+    pub(crate) fn wmemmove(dst: *mut c_int, src: *const c_int, n: usize) -> *mut c_int;
+    pub(crate) fn wmemset(s: *mut c_int, c: c_int, n: usize) -> *mut c_int;
+
+    // Stdio / scanf / file locking / seeking
+    pub(crate) fn sscanf(s: *const c_char, fmt: *const c_char, ...) -> c_int;
+    pub(crate) fn vsscanf(s: *const c_char, fmt: *const c_char, ap: *mut c_void) -> c_int;
+    pub(crate) fn fseeko(stream: *mut c_void, offset: i64, whence: c_int) -> c_int;
+    pub(crate) fn ftello(stream: *mut c_void) -> i64;
+    pub(crate) fn flockfile(stream: *mut c_void);
+    pub(crate) fn funlockfile(stream: *mut c_void);
+    pub(crate) fn ftrylockfile(stream: *mut c_void) -> c_int;
+    pub(crate) fn setbuf(stream: *mut c_void, buf: *mut c_char);
+    pub(crate) fn setlinebuf(stream: *mut c_void);
+
+    // Time / timezone
+    pub(crate) fn gmtime(timep: *const i64) -> *mut c_void;
+    pub(crate) fn localtime(timep: *const i64) -> *mut c_void;
+    pub(crate) fn asctime(tm: *const c_void) -> *mut c_char;
+    pub(crate) fn ctime(timep: *const i64) -> *mut c_char;
+    pub(crate) fn difftime(t1: i64, t0: i64) -> f64;
+    pub(crate) fn timegm(tm: *mut c_void) -> i64;
+    pub(crate) fn tzset();
+    pub(crate) static mut tzname: [*mut c_char; 2];
+    pub(crate) static mut timezone: c_long;
+    pub(crate) static mut daylight: c_int;
+
+    // Misc POSIX / pthreads / memory / backtrace
+    pub(crate) fn fchdir(fd: c_int) -> c_int;
+    pub(crate) fn fchmod(fd: c_int, mode: c_uint) -> c_int;
+    pub(crate) fn flock(fd: c_int, op: c_int) -> c_int;
+    pub(crate) fn futimens(fd: c_int, times: *const Timespec) -> c_int;
+    pub(crate) fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    pub(crate) fn posix_madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    pub(crate) fn mlock(addr: *const c_void, len: usize) -> c_int;
+    pub(crate) fn munlock(addr: *const c_void, len: usize) -> c_int;
+    pub(crate) fn setsid() -> c_int;
+    pub(crate) fn raise(sig: c_int) -> c_int;
+    pub(crate) fn localeconv() -> *mut c_void;
+    pub(crate) fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+    pub(crate) fn backtrace_symbols(buffer: *const *mut c_void, size: c_int) -> *mut *mut c_char;
+    pub(crate) fn pthread_exit(retval: *mut c_void) -> !;
+    pub(crate) fn pthread_cancel(thread: c_ulong) -> c_int;
+    pub(crate) fn pthread_setcancelstate(state: c_int, oldstate: *mut c_int) -> c_int;
+    pub(crate) fn pthread_testcancel();
+    pub(crate) fn sched_get_priority_max(policy: c_int) -> c_int;
+    pub(crate) fn sched_get_priority_min(policy: c_int) -> c_int;
 
     // Ctype
     pub(crate) fn isalpha(c: c_int) -> c_int;

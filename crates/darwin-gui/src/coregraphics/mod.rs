@@ -204,7 +204,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGDisplayStreamStop", cg_return_zero_i32);
     reg!("_CGDisplayStreamUpdateGetRects", cg_return_null);
     reg!("_CGColorSpaceCopyPropertyList", cg_return_null);
-    reg!("_CGColorSpaceCopyICCData", cg_return_null);
+    reg!("_CGColorSpaceCopyICCData", cg_color_space_copy_icc_data);
+    reg!("_CGColorSpaceCopyICCProfile", cg_color_space_copy_icc_data);
     reg!("_CGEventCreate", cg_return_null);
     reg!("_CGEventCreateData", cg_return_null);
     reg!("_CGEventCreateFromData", cg_return_null);
@@ -972,6 +973,35 @@ pub fn blit_bgra_scaled_alpha(
             dst[di + 1] = (sg * sa + (dst[di + 1] as f64) * inv).clamp(0.0, 255.0) as u8;
             dst[di + 2] = (sr * sa + (dst[di + 2] as f64) * inv).clamp(0.0, 255.0) as u8;
             dst[di + 3] = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+mod icc_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_icc_profile_is_well_formed() {
+        let icc = srgb_icc_profile();
+        assert!(icc.len() >= 128);
+        let hdr_size = u32::from_be_bytes(icc[0..4].try_into().unwrap()) as usize;
+        assert_eq!(hdr_size, icc.len());
+        assert_eq!(&icc[12..16], b"mntr");
+        assert_eq!(&icc[16..20], b"RGB ");
+        assert_eq!(&icc[20..24], b"XYZ ");
+        assert_eq!(&icc[36..40], b"acsp");
+        assert_eq!(&icc[40..44], b"APPL");
+
+        let tag_count = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+        assert_eq!(tag_count, 9);
+        assert!(132 + tag_count * 12 <= icc.len());
+        for i in 0..tag_count {
+            let entry = 132 + i * 12;
+            let off = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(icc[entry + 8..entry + 12].try_into().unwrap()) as usize;
+            assert_eq!(off % 4, 0, "tag {i} offset not 4-byte aligned");
+            assert!(off + len <= icc.len(), "tag {i} exceeds profile bounds");
         }
     }
 }

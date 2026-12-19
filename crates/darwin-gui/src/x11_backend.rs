@@ -548,6 +548,7 @@ struct X11Api {
     win_pos: HashMap<u64, (i32, i32)>,
     gl_child_colormaps: HashMap<u64, c_ulong>,
     gl_child_parents: HashMap<u64, u64>,
+    gl_child_rects: HashMap<u64, (i32, i32, u32, u32)>,
     next_win_id: u64,
 }
 
@@ -647,6 +648,7 @@ fn init_x11() -> Option<X11Api> {
             win_pos: HashMap::new(),
             gl_child_colormaps: HashMap::new(),
             gl_child_parents: HashMap::new(),
+            gl_child_rects: HashMap::new(),
             next_win_id: 1,
         })
     }
@@ -1041,6 +1043,20 @@ pub fn set_window_top_inset(win_id: u64, top_inset: u32) {
                 api.win_stale_total_size.insert(win_id, old_total);
                 api.win_total_sizes.insert(win_id, new_total);
                 (api.x_resize_window)(api.display, win, cw, new_total.1);
+                for (&child_xwin, &parent_id) in &api.gl_child_parents {
+                    if parent_id == win_id {
+                        if let Some(&(cx, cy, gcw, gch)) = api.gl_child_rects.get(&child_xwin) {
+                            (api.x_move_resize_window)(
+                                api.display,
+                                child_xwin as c_ulong,
+                                cx,
+                                cy.saturating_add(top_inset as i32),
+                                gcw.max(1),
+                                gch.max(1),
+                            );
+                        }
+                    }
+                }
                 (api.x_flush)(api.display);
             }
         }
@@ -1137,7 +1153,15 @@ pub fn destroy_window(win_id: u64) {
             api.win_top_inset.remove(&win_id);
             api.win_override_redirect.remove(&win_id);
             api.win_pos.remove(&win_id);
-            api.gl_child_parents.retain(|_, &mut p| p != win_id);
+            let rects = &mut api.gl_child_rects;
+            api.gl_child_parents.retain(|child, &mut p| {
+                if p == win_id {
+                    rects.remove(child);
+                    false
+                } else {
+                    true
+                }
+            });
             (api.x_destroy_window)(api.display, win);
             (api.x_flush)(api.display);
         }
@@ -1246,6 +1270,7 @@ pub fn create_gl_child_window(
         let child_u64 = child_xwin as u64;
         api.gl_child_colormaps.insert(child_u64, colormap);
         api.gl_child_parents.insert(child_u64, parent_win_id);
+        api.gl_child_rects.insert(child_u64, (x, y, w.max(1), h.max(1)));
         (api.x_flush)(api.display);
         Some(child_u64)
     })
@@ -1306,6 +1331,7 @@ pub fn update_gl_child_window(
     }
     let _ = with_x11(|api| unsafe {
         let top_inset = api.win_top_inset.get(&parent_win_id).copied().unwrap_or(0);
+        api.gl_child_rects.insert(xwin_child, (x, y, w.max(1), h.max(1)));
         (api.x_move_resize_window)(
             api.display,
             xwin_child as c_ulong,
@@ -1331,6 +1357,7 @@ pub fn destroy_gl_child_window(xwin_child: u64) {
     }
     let _ = with_x11(|api| unsafe {
         let parent_alive = api.gl_child_parents.remove(&xwin_child).is_some();
+        api.gl_child_rects.remove(&xwin_child);
         if parent_alive {
             (api.x_destroy_window)(api.display, xwin_child as c_ulong);
         }

@@ -231,9 +231,31 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
             if c.class_name == "NSProgressIndicator"
                 || c.class_name == "F53TableHeaderView"
                 || c.class_name == "CueCartView"
-                || (has_cue_list && c.class_name == "ToolboxListView")
+                || (has_cue_list && (c.class_name == "ToolboxListView" || c.class_name == "ToolboxRowView"))
             {
                 continue;
+            }
+            if has_cue_list {
+                let in_toolbox = {
+                    let supers = VIEW_TO_SUPER.lock();
+                    let meta = NIB_VIEW_META.lock();
+                    let mut cur = c.view;
+                    let mut hit = false;
+                    for _ in 0..4 {
+                        let Some(&sup) = supers.get(&cur) else { break };
+                        if meta.get(&sup).is_some_and(|m| {
+                            m.class_name == "ToolboxListView" || m.class_name == "ToolboxRowView"
+                        }) {
+                            hit = true;
+                            break;
+                        }
+                        cur = sup;
+                    }
+                    hit
+                };
+                if in_toolbox {
+                    continue;
+                }
             }
             // Skip empty TabBarView (0 tabs) inside InspectorContainerView or single-page Settings (Audition/Collaboration).
             if c.class_name.contains("TabBarView") {
@@ -289,7 +311,7 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
             let expand_cuelist = has_cue_list
                 && (c.class_name == "CueListOutlineView"
                     || c.class_name == "CueListHeaderView"
-                    || (c.class_name == "QLabScrollView" && c.x > 100.0 && c.y >= 380.0 && c.y < 540.0));
+                    || (c.class_name == "QLabScrollView" && c.x > 100.0 && c.y >= 240.0 && c.y < 540.0));
             let pre_ry = (h as f64 - (c.y + c.h)).round() as i32;
             if has_cue_list
                 && c.kind == crate::nib::NibViewKind::Label
@@ -299,6 +321,13 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                     c.title.trim(),
                     "Number" | "Name" | "Target" | "Pre-Wait" | "Duration" | "Post-Wait"
                 )
+            {
+                continue;
+            }
+            if has_cue_list
+                && pre_ry >= 60
+                && pre_ry <= 220
+                && matches!(c.image_name.as_str(), "time-elapsed" | "auto-stubby")
             {
                 continue;
             }

@@ -858,7 +858,8 @@ pub extern "C" fn objc_get_property(
     if obj.is_null() || offset < 0 {
         return core::ptr::null_mut();
     }
-    unsafe { *((obj as *const u8).offset(offset) as *const *mut c_void) }
+    let val = unsafe { *((obj as *const u8).offset(offset) as *const *mut c_void) };
+    objc_retain(val)
 }
 
 pub extern "C" fn objc_set_property(
@@ -872,7 +873,8 @@ pub extern "C" fn objc_set_property(
     if obj.is_null() || offset < 0 {
         return;
     }
-    unsafe { *((obj as *mut u8).offset(offset) as *mut *mut c_void) = new_val };
+    let slot = unsafe { (obj as *mut u8).offset(offset) as *mut *mut c_void };
+    objc_store_strong(slot, new_val);
 }
 
 pub extern "C" fn objc_set_property_simple(
@@ -884,7 +886,8 @@ pub extern "C" fn objc_set_property_simple(
     if obj.is_null() || offset < 0 {
         return;
     }
-    unsafe { *((obj as *mut u8).offset(offset) as *mut *mut c_void) = new_val };
+    let slot = unsafe { (obj as *mut u8).offset(offset) as *mut *mut c_void };
+    objc_store_strong(slot, new_val);
 }
 
 pub extern "C" fn sel_register_name(name: *const c_char) -> *const c_char {

@@ -149,12 +149,21 @@ impl LibSystemResolver {
         reg!("_fwrite", fwrite);
         reg!("_fflush", fflush);
         reg!("_fseek", fseek);
+        reg!("_fseeko", fseeko);
         reg!("_ftell", ftell);
+        reg!("_ftello", ftello);
+        reg!("_flockfile", flockfile);
+        reg!("_funlockfile", funlockfile);
+        reg!("_ftrylockfile", ftrylockfile);
+        reg!("_sscanf", sscanf);
+        reg!("_vsscanf", vsscanf);
         reg!("_rewind", rewind);
         reg!("_feof", feof);
         reg!("_ferror", ferror);
         reg!("_clearerr", clearerr);
         reg!("_fileno", fileno);
+        reg!("_setbuf", setbuf);
+        reg!("_setlinebuf", setlinebuf);
         reg!("_setvbuf", setvbuf);
         reg!("_perror", darwin_perror);
 
@@ -234,6 +243,7 @@ impl LibSystemResolver {
         reg!("_atexit", atexit);
         reg!("___cxa_atexit", darwin_cxa_atexit);
         reg!("_signal", darwin_signal);
+        reg!("_raise", darwin_raise);
         reg!("_sigaction", darwin_sigaction);
         reg!("_pthread_kill", darwin_pthread_kill);
         reg!("_sigprocmask", darwin_sigprocmask);
@@ -244,6 +254,8 @@ impl LibSystemResolver {
         reg!("_unsetenv", unsetenv);
         reg!("_getcwd", getcwd);
         reg!("_chdir", darwin_chdir);
+        reg!("_fchdir", fchdir);
+        reg!("_setsid", setsid);
         reg!("_getpid", getpid);
         reg!("_getppid", getppid);
         reg!("_getuid", getuid);
@@ -268,6 +280,9 @@ impl LibSystemResolver {
         reg!("_rmdir", darwin_rmdir);
         reg!("_access", darwin_access);
         reg!("_chmod", darwin_chmod);
+        reg!("_fchmod", fchmod);
+        reg!("_flock", flock);
+        reg!("_futimens", darwin_futimens);
         reg!("_readlink", darwin_readlink);
         reg!("_symlink", darwin_symlink);
         reg!("_link", darwin_link);
@@ -284,6 +299,12 @@ impl LibSystemResolver {
         reg!("_mmap", darwin_mmap);
         reg!("_munmap", munmap);
         reg!("_mprotect", mprotect);
+        reg!("_madvise", darwin_madvise);
+        reg!("_posix_madvise", darwin_posix_madvise);
+        reg!("_mlock", mlock);
+        reg!("_munlock", munlock);
+        reg!("_backtrace", backtrace);
+        reg!("_backtrace_symbols", backtrace_symbols);
 
         // Stat (INODE64 + plain)
         reg!("_stat$INODE64", darwin_stat64);
@@ -375,6 +396,12 @@ impl LibSystemResolver {
         reg!("_pthread_attr_setschedparam", darwin_pthread_noop_ok);
         reg!("_pthread_setname_np", darwin_pthread_noop_ok);
         reg!("_pthread_main_np", darwin_pthread_main_np);
+        reg!("_pthread_exit", pthread_exit);
+        reg!("_pthread_cancel", pthread_cancel);
+        reg!("_pthread_setcancelstate", darwin_pthread_setcancelstate);
+        reg!("_pthread_testcancel", pthread_testcancel);
+        reg!("_sched_get_priority_max", sched_get_priority_max);
+        reg!("_sched_get_priority_min", sched_get_priority_min);
         // Intercept libc++ std::__1::mutex / condition_variable so Darwin static
         // PTHREAD_MUTEX_INITIALIZER (0x32AAABA7) & PTHREAD_COND_INITIALIZER (0x3CB0B1BB)
         // are converted to Linux glibc layout instead of deadlocking in libc++.so.1!
@@ -450,8 +477,19 @@ impl LibSystemResolver {
         reg!("_sched_yield", sched_yield);
         reg!("_gethostname", gethostname);
         reg!("_mkstemp", mkstemp);
+        reg!("_gmtime", gmtime);
         reg!("_gmtime_r", gmtime_r);
+        reg!("_localtime", localtime);
         reg!("_localtime_r", localtime_r);
+        reg!("_asctime", asctime);
+        reg!("_ctime", ctime);
+        reg!("_difftime", difftime);
+        reg!("_timegm", timegm);
+        reg!("_tzset", tzset);
+        reg!("_tzname", &raw mut tzname);
+        reg!("_timezone", &raw mut timezone);
+        reg!("_daylight", &raw mut daylight);
+        reg!("_localeconv", darwin_localeconv);
         reg!("_mktime", mktime);
         reg!("_strftime", strftime);
         reg!("_strcspn", strcspn);
@@ -459,6 +497,23 @@ impl LibSystemResolver {
         reg!("_strpbrk", strpbrk);
         reg!("_wcslen", wcslen);
         reg!("_wcscmp", wcscmp);
+        reg!("_wcsncmp", wcsncmp);
+        reg!("_wcscpy", wcscpy);
+        reg!("_wcsncpy", wcsncpy);
+        reg!("_wcschr", wcschr);
+        reg!("_wcsrchr", wcsrchr);
+        reg!("_wcscat", wcscat);
+        reg!("_wcsncat", wcsncat);
+        reg!("_wcsstr", wcsstr);
+        reg!("_wcscspn", wcscspn);
+        reg!("_wcsspn", wcsspn);
+        reg!("_wcspbrk", wcspbrk);
+        reg!("_wcsdup", wcsdup);
+        reg!("_wmemchr", wmemchr);
+        reg!("_wmemcmp", wmemcmp);
+        reg!("_wmemcpy", wmemcpy);
+        reg!("_wmemmove", wmemmove);
+        reg!("_wmemset", wmemset);
 
         // Darwin setjmp / longjmp, availability, Mach semaphores, statfs, passwd, rlimit, xattr & VFS
         #[cfg(target_arch = "x86_64")]
@@ -1020,5 +1075,42 @@ mod resolver_audit {
         let path_cell = objc::objc_alloc(path_cell_cls as *mut c_void);
         let action_cell_cls = objc::objc_look_up_class(c"NSActionCell".as_ptr());
         assert_eq!(objc::objc_opt_is_kind_of_class(path_cell, action_cell_cls), 1);
+    }
+
+    #[test]
+    fn standard_libc_wide_and_posix_symbols_are_not_zero_stubs() {
+        let resolver = LibSystemResolver::new();
+        let zero_stub = libsystem_ext::darwin_libsys_ret_zero as *const () as usize;
+        for sym in [
+            "_wmemchr",
+            "_wmemcmp",
+            "_wmemcpy",
+            "_wmemmove",
+            "_wmemset",
+            "_sscanf",
+            "_gmtime",
+            "_localeconv",
+            "_gai_strerror",
+        ] {
+            let addr = resolver.resolve(None, sym).unwrap_or(0);
+            assert_ne!(addr, 0, "{sym} failed to resolve");
+            assert_ne!(addr, zero_stub, "{sym} resolved to zero stub");
+        }
+
+        // Verify wmemchr actually finds elements in an i32 array (QtPrivate::argToQString relies on this).
+        let wmemchr_addr = resolver.resolve(None, "_wmemchr").unwrap();
+        let wmemchr_fn: extern "C" fn(*const i32, i32, usize) -> *const i32 =
+            unsafe { core::mem::transmute(wmemchr_addr) };
+        let haystack = [1i32, 2i32, 3i32];
+        let found = wmemchr_fn(haystack.as_ptr(), 2, haystack.len());
+        assert_eq!(found, unsafe { haystack.as_ptr().add(1) });
+        assert!(wmemchr_fn(haystack.as_ptr(), 9, haystack.len()).is_null());
+
+        // Verify darwin_localeconv returns a valid DarwinLconv pointer with a decimal point string.
+        let lc_ptr = darwin_localeconv() as *const DarwinLconv;
+        assert!(!lc_ptr.is_null());
+        unsafe {
+            assert!(!(*lc_ptr).decimal_point.is_null());
+        }
     }
 }

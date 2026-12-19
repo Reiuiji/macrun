@@ -97,6 +97,7 @@ pub(super) struct WaylandState {
     pub(super) if_subcompositor: *const WlInterface,
     pub(super) if_subsurface: *const WlInterface,
     pub(super) if_surface: *const WlInterface,
+    pub(super) if_region: *const WlInterface,
     pub(super) if_shm: *const WlInterface,
     pub(super) if_shm_pool: *const WlInterface,
     pub(super) if_buffer: *const WlInterface,
@@ -139,6 +140,7 @@ pub(super) struct WaylandState {
     pub(super) gl_subsurfaces: HashMap<u64, GlSubsurface>,
 
     pub(super) pointer_focus_win: Option<u64>,
+    pub(super) pointer_focus_offset: (i32, i32),
     pub(super) pointer_x: i32,
     pub(super) pointer_y: i32,
     pub(super) keyboard_focus_win: Option<u64>,

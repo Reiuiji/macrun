@@ -43,6 +43,7 @@ pub(super) fn init_wayland() -> Option<Box<WaylandState>> {
         let if_subcompositor: *const WlInterface = dlsym(lib, c"wl_subcompositor_interface".as_ptr()) as *const WlInterface;
         let if_subsurface: *const WlInterface = dlsym(lib, c"wl_subsurface_interface".as_ptr()) as *const WlInterface;
         let if_surface: *const WlInterface = dlsym(lib, c"wl_surface_interface".as_ptr()) as *const WlInterface;
+        let if_region: *const WlInterface = dlsym(lib, c"wl_region_interface".as_ptr()) as *const WlInterface;
         let if_shm: *const WlInterface = dlsym(lib, c"wl_shm_interface".as_ptr()) as *const WlInterface;
         let if_shm_pool: *const WlInterface = dlsym(lib, c"wl_shm_pool_interface".as_ptr()) as *const WlInterface;
         let if_buffer: *const WlInterface = dlsym(lib, c"wl_buffer_interface".as_ptr()) as *const WlInterface;
@@ -127,6 +128,7 @@ pub(super) fn init_wayland() -> Option<Box<WaylandState>> {
             if_subcompositor,
             if_subsurface,
             if_surface,
+            if_region,
             if_shm,
             if_shm_pool,
             if_buffer,
@@ -162,6 +164,7 @@ pub(super) fn init_wayland() -> Option<Box<WaylandState>> {
             xdg_popup_to_id: HashMap::new(),
             gl_subsurfaces: HashMap::new(),
             pointer_focus_win: None,
+            pointer_focus_offset: (0, 0),
             pointer_x: 0,
             pointer_y: 0,
             keyboard_focus_win: None,
@@ -508,21 +511,53 @@ pub fn set_popup_parent(win_id: u64, parent_win_id: u64, rel_x: i32, rel_y: i32)
 
 pub fn set_window_top_inset(win_id: u64, top_inset: u32) {
     let _ = with_wayland(|st| unsafe {
-        let should_commit = if let Some(win) = st.windows.get_mut(&win_id) {
+        let (should_commit, parent_surface) = if let Some(win) = st.windows.get_mut(&win_id) {
             let old = win.top_inset;
             win.top_inset = top_inset;
             if old != top_inset {
                 WaylandState::ensure_canvas(win);
                 win.dirty = true;
-                win.visible && win.configured
+                (win.visible && win.configured, win.wl_surface)
             } else {
-                false
+                (false, core::ptr::null_mut())
             }
         } else {
-            false
+            (false, core::ptr::null_mut())
         };
+        let mut repositioned = false;
+        if !parent_surface.is_null() {
+            let subs: Vec<(*mut c_void, i32, i32)> = st
+                .gl_subsurfaces
+                .values()
+                .filter(|s| s.parent_win_id == win_id)
+                .map(|s| (s.wl_subsurface, s.x, s.y))
+                .collect();
+            for (sub_proxy, sx, sy) in subs {
+                let mut pos_args = [
+                    WlArgument::int(sx),
+                    WlArgument::int(sy.saturating_add(top_inset as i32)),
+                ];
+                st.marshal(
+                    sub_proxy,
+                    WL_SUBSURFACE_SET_POSITION,
+                    core::ptr::null(),
+                    0,
+                    &mut pos_args,
+                );
+                repositioned = true;
+            }
+        }
         if should_commit {
             st.commit_window_canvas(win_id);
+        } else if repositioned && !parent_surface.is_null() {
+            st.marshal(
+                parent_surface,
+                WL_SURFACE_COMMIT,
+                core::ptr::null(),
+                0,
+                &mut [],
+            );
+            (st.wl_display_flush)(st.display);
         }
     });
 }

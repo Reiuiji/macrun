@@ -284,6 +284,23 @@ impl WaylandState {
         }
     }
 
+    pub(super) fn resolve_surface_for_input(&self, surf: usize) -> Option<(u64, i32, i32)> {
+        if let Some(&win_id) = self.surface_to_id.get(&surf) {
+            return Some((win_id, 0, 0));
+        }
+        for sub in self.gl_subsurfaces.values() {
+            if sub.wl_surface as usize == surf {
+                let top_inset = self
+                    .windows
+                    .get(&sub.parent_win_id)
+                    .map(|w| w.top_inset as i32)
+                    .unwrap_or(0);
+                return Some((sub.parent_win_id, sub.x, sub.y.saturating_add(top_inset)));
+            }
+        }
+        None
+    }
+
     pub(super) unsafe fn on_pointer_event(&mut self, _target: *mut c_void, opcode: u32, args: *mut WlArgument) {
         match opcode {
             0 => {
@@ -291,39 +308,45 @@ impl WaylandState {
                 let surf = unsafe { (*args.add(1)).o } as usize;
                 let sx = unsafe { (*args.add(2)).f } / 256;
                 let sy = unsafe { (*args.add(3)).f } / 256;
-                self.pointer_focus_win = self.surface_to_id.get(&surf).copied();
-                self.pointer_x = sx;
-                self.pointer_y = sy;
-                if let Some(win_id) = self.pointer_focus_win {
+                if let Some((win_id, ox, oy)) = self.resolve_surface_for_input(surf) {
+                    self.pointer_focus_win = Some(win_id);
+                    self.pointer_focus_offset = (ox, oy);
+                    self.pointer_x = sx.saturating_add(ox);
+                    self.pointer_y = sy.saturating_add(oy);
                     if self.windows.get(&win_id).is_some_and(|w| !w.override_redirect) {
                         self.last_active_toplevel = Some(win_id);
                     }
                     self.events.push(X11Event::MouseMove {
                         win_id,
-                        x: sx,
-                        y: sy,
+                        x: self.pointer_x,
+                        y: self.pointer_y,
                         state: self.mod_state,
                     });
+                } else {
+                    self.pointer_focus_win = None;
+                    self.pointer_focus_offset = (0, 0);
                 }
             }
             1 => {
                 // leave(serial, surface)
                 let surf = unsafe { (*args.add(1)).o } as usize;
-                if self.pointer_focus_win == self.surface_to_id.get(&surf).copied() {
+                if self.pointer_focus_win == self.resolve_surface_for_input(surf).map(|(id, _, _)| id) {
                     self.pointer_focus_win = None;
+                    self.pointer_focus_offset = (0, 0);
                 }
             }
             2 => {
                 // motion(time, surface_x, surface_y)
                 let sx = unsafe { (*args.add(1)).f } / 256;
                 let sy = unsafe { (*args.add(2)).f } / 256;
-                self.pointer_x = sx;
-                self.pointer_y = sy;
+                let (ox, oy) = self.pointer_focus_offset;
+                self.pointer_x = sx.saturating_add(ox);
+                self.pointer_y = sy.saturating_add(oy);
                 if let Some(win_id) = self.pointer_focus_win {
                     self.events.push(X11Event::MouseMove {
                         win_id,
-                        x: sx,
-                        y: sy,
+                        x: self.pointer_x,
+                        y: self.pointer_y,
                         state: self.mod_state,
                     });
                 }
@@ -434,7 +457,7 @@ impl WaylandState {
             1 => {
                 // enter(serial, surface, keys)
                 let surf = unsafe { (*args.add(1)).o } as usize;
-                self.keyboard_focus_win = self.surface_to_id.get(&surf).copied();
+                self.keyboard_focus_win = self.resolve_surface_for_input(surf).map(|(id, _, _)| id);
                 if let Some(win_id) = self.keyboard_focus_win {
                     if self.windows.get(&win_id).is_some_and(|w| !w.override_redirect) {
                         self.last_active_toplevel = Some(win_id);
@@ -444,7 +467,7 @@ impl WaylandState {
             2 => {
                 // leave(serial, surface)
                 let surf = unsafe { (*args.add(1)).o } as usize;
-                if self.keyboard_focus_win == self.surface_to_id.get(&surf).copied() {
+                if self.keyboard_focus_win == self.resolve_surface_for_input(surf).map(|(id, _, _)| id) {
                     self.keyboard_focus_win = None;
                 }
             }

@@ -702,6 +702,131 @@ pub extern "C" fn cg_color_space_get_number_of_components(cs: *const c_void) -> 
     }
 }
 
+/// Build and cache a valid, 4-byte-aligned ICC v4.3 IEC 61966-2.1 sRGB display profile.
+pub fn srgb_icc_profile() -> &'static [u8] {
+    static PROFILE: OnceLock<Vec<u8>> = OnceLock::new();
+    PROFILE.get_or_init(|| {
+        fn s15_fixed16(v: f64) -> i32 {
+            (v * 65536.0).round() as i32
+        }
+        fn build_mluc(text: &str) -> Vec<u8> {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let str_len = (utf16.len() * 2) as u32;
+            let mut out = Vec::with_capacity(28 + str_len as usize);
+            out.extend_from_slice(b"mluc");
+            out.extend_from_slice(&0u32.to_be_bytes()); // reserved
+            out.extend_from_slice(&1u32.to_be_bytes()); // record count
+            out.extend_from_slice(&12u32.to_be_bytes()); // record size
+            out.extend_from_slice(b"enUS"); // language + country
+            out.extend_from_slice(&str_len.to_be_bytes());
+            out.extend_from_slice(&28u32.to_be_bytes()); // string offset
+            for cu in utf16 {
+                out.extend_from_slice(&cu.to_be_bytes());
+            }
+            out
+        }
+        fn build_xyz(x: f64, y: f64, z: f64) -> Vec<u8> {
+            let mut out = Vec::with_capacity(20);
+            out.extend_from_slice(b"XYZ ");
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&s15_fixed16(x).to_be_bytes());
+            out.extend_from_slice(&s15_fixed16(y).to_be_bytes());
+            out.extend_from_slice(&s15_fixed16(z).to_be_bytes());
+            out
+        }
+        fn build_srgb_para() -> Vec<u8> {
+            // ICC v4 parametricCurveType functionType 3:
+            //   y = (a*x + b)^g  for x >= d
+            //   y = c*x          for x < d
+            let mut out = Vec::with_capacity(32);
+            out.extend_from_slice(b"para");
+            out.extend_from_slice(&0u32.to_be_bytes()); // reserved
+            out.extend_from_slice(&3u16.to_be_bytes()); // functionType 3
+            out.extend_from_slice(&0u16.to_be_bytes()); // reserved
+            out.extend_from_slice(&s15_fixed16(2.4).to_be_bytes());
+            out.extend_from_slice(&s15_fixed16(1.0 / 1.055).to_be_bytes());
+            out.extend_from_slice(&s15_fixed16(0.055 / 1.055).to_be_bytes());
+            out.extend_from_slice(&s15_fixed16(1.0 / 12.92).to_be_bytes());
+            out.extend_from_slice(&s15_fixed16(0.04045).to_be_bytes());
+            out
+        }
+
+        let desc = build_mluc("sRGB IEC61966-2.1");
+        let cprt = build_mluc("Public Domain");
+        let wtpt = build_xyz(0.96420, 1.00000, 0.82491);
+        let r_xyz = build_xyz(0.43607, 0.22249, 0.01392);
+        let g_xyz = build_xyz(0.38515, 0.71687, 0.09708);
+        let b_xyz = build_xyz(0.14307, 0.06061, 0.71410);
+        let trc = build_srgb_para();
+
+        let tag_count: u32 = 9;
+        let data_start = 128 + 4 + (tag_count as usize) * 12;
+        let mut body = Vec::new();
+        let mut push_tag = |data: &[u8]| -> (u32, u32) {
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+            let off = (data_start + body.len()) as u32;
+            let len = data.len() as u32;
+            body.extend_from_slice(data);
+            (off, len)
+        };
+
+        let (desc_off, desc_len) = push_tag(&desc);
+        let (cprt_off, cprt_len) = push_tag(&cprt);
+        let (wtpt_off, wtpt_len) = push_tag(&wtpt);
+        let (r_off, r_len) = push_tag(&r_xyz);
+        let (g_off, g_len) = push_tag(&g_xyz);
+        let (b_off, b_len) = push_tag(&b_xyz);
+        let (trc_off, trc_len) = push_tag(&trc);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+
+        let total_size = (data_start + body.len()) as u32;
+        let mut icc = vec![0u8; 128];
+        icc[0..4].copy_from_slice(&total_size.to_be_bytes());
+        icc[8..12].copy_from_slice(&[0x04, 0x30, 0x00, 0x00]); // version 4.3.0
+        icc[12..16].copy_from_slice(b"mntr"); // Display device class
+        icc[16..20].copy_from_slice(b"RGB "); // Data colour space
+        icc[20..24].copy_from_slice(b"XYZ "); // PCS
+        icc[36..40].copy_from_slice(b"acsp"); // Profile signature
+        icc[40..44].copy_from_slice(b"APPL"); // Primary platform
+        // D50 PCS illuminant
+        icc[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
+        icc[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        icc[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
+
+        icc.extend_from_slice(&tag_count.to_be_bytes());
+        let tags: [(&[u8; 4], u32, u32); 9] = [
+            (b"desc", desc_off, desc_len),
+            (b"cprt", cprt_off, cprt_len),
+            (b"wtpt", wtpt_off, wtpt_len),
+            (b"rXYZ", r_off, r_len),
+            (b"gXYZ", g_off, g_len),
+            (b"bXYZ", b_off, b_len),
+            (b"rTRC", trc_off, trc_len),
+            (b"gTRC", trc_off, trc_len),
+            (b"bTRC", trc_off, trc_len),
+        ];
+        for (sig, off, len) in tags {
+            icc.extend_from_slice(sig);
+            icc.extend_from_slice(&off.to_be_bytes());
+            icc.extend_from_slice(&len.to_be_bytes());
+        }
+        icc.extend_from_slice(&body);
+        debug_assert_eq!(icc.len(), total_size as usize);
+        icc
+    })
+    .as_slice()
+}
+
+pub extern "C" fn cg_color_space_copy_icc_data(_cs: *const c_void) -> *mut c_void {
+    cf_bridge()
+        .map(|b| (b.create_cf_data)(srgb_icc_profile()))
+        .unwrap_or(core::ptr::null_mut())
+}
+
 /// Extract tightly packed RGBA8 pixels `(width, height, rgba)` from a `CGImageRef`.
 pub fn cg_image_copy_rgba_pixels(img: *const c_void) -> Option<(u32, u32, Vec<u8>)> {
     let obj = unsafe { as_cg_image(img)? };

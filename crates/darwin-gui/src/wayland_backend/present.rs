@@ -36,6 +36,36 @@ pub fn create_gl_child_window(
             return None;
         }
 
+        // Route pointer input through to the parent window surface.
+        if !st.if_region.is_null() {
+            let mut rargs = [WlArgument::new_id()];
+            let region = st.marshal(
+                st.compositor,
+                WL_COMPOSITOR_CREATE_REGION,
+                st.if_region,
+                0,
+                &mut rargs,
+            );
+            if !region.is_null() {
+                let mut ir_args = [WlArgument::obj(region)];
+                st.marshal(
+                    sub_wl_surface,
+                    WL_SURFACE_SET_INPUT_REGION,
+                    core::ptr::null(),
+                    0,
+                    &mut ir_args,
+                );
+                st.marshal(
+                    region,
+                    WL_REGION_DESTROY,
+                    core::ptr::null(),
+                    WL_MARSHAL_FLAG_DESTROY,
+                    &mut [],
+                );
+                st.marshal(sub_wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
+            }
+        }
+
         let mut sub_args = [
             WlArgument::new_id(),
             WlArgument::obj(sub_wl_surface),

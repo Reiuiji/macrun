@@ -1363,6 +1363,36 @@ mod tests {
     }
 
     #[test]
+    fn property_accessors_balance_arc_refcounts_and_weak_refs() {
+        use crate::objc::{objc_alloc, objc_get_property, objc_release, objc_set_property_simple};
+        let mut owner = [0usize; 2];
+        let mut weak_slot: *mut c_void = core::ptr::null_mut();
+        let val = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+        assert!(!val.is_null());
+        objc_store_weak(&raw mut weak_slot, val);
+
+        // Setter retains (+1 -> rc=2), caller releases (-1 -> rc=1): weak ref stays alive.
+        objc_set_property_simple(owner.as_mut_ptr() as *mut c_void, core::ptr::null(), val, 8);
+        objc_release(val);
+        assert_eq!(weak_slot, val);
+
+        // Getter retains (+1 -> rc=2), caller releases (-1 -> rc=1): weak ref stays alive.
+        let got = objc_get_property(owner.as_ptr() as *const c_void, core::ptr::null(), 8, 0);
+        assert_eq!(got, val);
+        objc_release(got);
+        assert_eq!(weak_slot, val);
+
+        // Clearing property releases old (-1 -> rc=0): weak ref is zeroed.
+        objc_set_property_simple(
+            owner.as_mut_ptr() as *mut c_void,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            8,
+        );
+        assert!(weak_slot.is_null());
+    }
+
+    #[test]
     fn uttype_singletons_dereference_to_uttype_isa() {
         let mut map = HashMap::new();
         register_symbols(&mut map);

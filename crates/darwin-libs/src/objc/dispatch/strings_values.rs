@@ -1334,6 +1334,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "depth" => 520usize as *mut c_void, // NSWindowDepth 32-bit ARGB (24-bit color)
         "colorSpace" => (&raw const OBJC_CLASS_NSCOLORSPACE) as *mut c_void,
+        "ICCProfileData" => {
+            let bytes = darwin_gui::coregraphics::srgb_icc_profile();
+            cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+        }
         "alloc" | "allocWithZone:" => objc_alloc(self_obj),
         "new" => objc_alloc_init(self_obj),
         "init" | "initWithCapacity:" => {
@@ -1536,6 +1540,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "deviceDescription",
     "depth",
     "colorSpace",
+    "ICCProfileData",
     "alloc",
     "allocWithZone:",
     "new",
