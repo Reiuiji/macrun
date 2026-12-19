@@ -4,7 +4,7 @@ mod msg_send;
 pub(in crate::objc) use macho::*;
 pub use macho::register_objc_categories;
 pub(in crate::objc) use msg_send::*;
-pub(crate) use msg_send::is_objc_class;
+pub(crate) use msg_send::{is_objc_class, objc_msg_send_stret_abi};
 pub use msg_send::{
     class_get_superclass, objc_alloc, objc_alloc_extra, objc_alloc_init, objc_allocate_class_pair,
     objc_autorelease, objc_autorelease_pool_pop, objc_autorelease_pool_push,

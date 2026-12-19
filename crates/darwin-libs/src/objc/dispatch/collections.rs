@@ -132,6 +132,16 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "dataWithBytes:length:" | "initWithBytes:length:" => {
             cf::cf_data_create(core::ptr::null(), a1 as *const u8, a2 as isize)
         }
+        "dataWithLength:" | "initWithLength:" => {
+            let len = (a1 as usize).min(256 * 1024 * 1024) as isize;
+            let d = cf::cf_data_create_mutable(core::ptr::null(), len);
+            cf::cf_data_set_length(d, len);
+            d
+        }
+        "setLength:" => {
+            cf::cf_data_set_length(self_obj, (a1 as usize).min(256 * 1024 * 1024) as isize);
+            core::ptr::null_mut()
+        }
         "subdataWithRange:" => {
             // NSRange { location: usize, length: usize } passed in (a1, a2) on x86_64 SysV ABI.
             let loc = a1 as usize;
@@ -1230,6 +1240,9 @@ pub(super) const SELECTORS: &[&str] = &[
     "bytes",
     "mutableBytes",
     "dataWithBytes:length:",
+    "dataWithLength:",
+    "initWithLength:",
+    "setLength:",
     "initWithBytes:length:",
     "subdataWithRange:",
     "getBytes:",

@@ -640,7 +640,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 empty_cf_string()
             }
         }
-        "stringWithUTF8String:" => {
+        "stringWithUTF8String:" | "initWithUTF8String:" => {
             cf::cf_string_create_with_cstring(core::ptr::null(), a1 as *const c_char, 0x0800_0100)
         }
         "stringWithFormat:" | "localizedStringWithFormat:" | "initWithFormat:" => {
@@ -1602,6 +1602,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "capitalizedString",
     "string",
     "stringWithUTF8String:",
+    "initWithUTF8String:",
     "stringWithFormat:",
     "localizedStringWithFormat:",
     "initWithFormat:",

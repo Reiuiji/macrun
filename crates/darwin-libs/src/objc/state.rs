@@ -913,4 +913,5 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     cleanup_calayer_state(ptr);
     cleanup_metal_state(ptr);
     cleanup_appkit_core_ext(ptr);
+    crate::avfoundation::cleanup_objc_object(ptr);
 }

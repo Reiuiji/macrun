@@ -635,6 +635,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         cm_video_format_description_get_clean_aperture
     );
     reg!(
+        "_CMFormatDescriptionGetMediaType",
+        cm_format_description_get_media_type
+    );
+    reg!(
         "_CMFormatDescriptionGetMediaSubType",
         cm_format_description_get_media_subtype
     );

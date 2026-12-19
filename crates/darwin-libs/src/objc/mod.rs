@@ -61,7 +61,7 @@ use quirks::*;
 use renderer::*;
 pub use renderer::paint::flush_dirty_layers;
 use runtime::*;
-pub(crate) use runtime::is_objc_class;
+pub(crate) use runtime::{is_objc_class, objc_msg_send_stret_abi};
 pub use runtime::{
     class_get_superclass, objc_alloc, objc_alloc_extra, objc_alloc_init, objc_allocate_class_pair,
     objc_autorelease, objc_autorelease_pool_pop, objc_autorelease_pool_push,

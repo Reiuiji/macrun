@@ -780,6 +780,17 @@ pub extern "C" fn cm_video_format_description_get_clean_aperture(
     }
 }
 
+pub extern "C" fn cm_format_description_get_media_type(desc: *const c_void) -> u32 {
+    let Some(fd) = (unsafe { as_format_desc(desc) }) else {
+        return 0;
+    };
+    if fd.audio_asbd.is_some() {
+        u32::from_be_bytes(*b"soun")
+    } else {
+        u32::from_be_bytes(*b"vide")
+    }
+}
+
 pub extern "C" fn cm_format_description_get_media_subtype(desc: *const c_void) -> u32 {
     unsafe { as_format_desc(desc) }
         .map(|fd| fd.codec_type)

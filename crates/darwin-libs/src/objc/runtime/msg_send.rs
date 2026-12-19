@@ -32,6 +32,21 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "contentSize" | "fittingSize" => objc_view_content_size as *const () as usize,
         "naturalSize" | "presentationSize" => crate::avfoundation::av_track_natural_size as *const () as usize,
         "nominalFrameRate" => crate::avfoundation::av_track_nominal_frame_rate as *const () as usize,
+        "rate" => crate::avfoundation::av_player_rate as *const () as usize,
+        "setRate:" => crate::avfoundation::av_player_set_rate as *const () as usize,
+        "seekToTime:" => crate::avfoundation::av_player_seek_to_time as *const () as usize,
+        "seekToTime:toleranceBefore:toleranceAfter:" => {
+            crate::avfoundation::av_player_seek_to_time_tolerance as *const () as usize
+        }
+        "seekToTime:toleranceBefore:toleranceAfter:completionHandler:" => {
+            crate::avfoundation::av_player_seek_to_time_tolerance_completion as *const () as usize
+        }
+        "hasNewPixelBufferForItemTime:" => {
+            crate::avfoundation::av_video_output_has_new_pixel_buffer as *const () as usize
+        }
+        "copyPixelBufferForItemTime:itemTimeForDisplay:" => {
+            crate::avfoundation::av_video_output_copy_pixel_buffer as *const () as usize
+        }
         "initStandardFormatWithSampleRate:channels:" => objc_avaudio_format_init_standard as *const () as usize,
         "sampleRate" => objc_avaudio_format_sample_rate as *const () as usize,
         "rangeAtIndex:" => crate::objc::dispatch::foundation_ext_real::objc_text_checking_range_at_index as *const () as usize,
@@ -217,7 +232,7 @@ extern "C" fn objc_kvo_setter_trampoline(
     ret
 }
 
-pub(in crate::objc) extern "C" fn resolve_macho_imp(self_obj: *mut c_void, sel: *const c_char) -> usize {
+pub(in crate::objc) fn resolve_guest_macho_imp(self_obj: *mut c_void, sel: *const c_char) -> usize {
     let saddr = self_obj as usize;
     if !is_valid_ptr(saddr) || sel.is_null() {
         return 0;
@@ -249,7 +264,18 @@ pub(in crate::objc) extern "C" fn resolve_macho_imp(self_obj: *mut c_void, sel: 
         }
         return imp;
     }
-    builtin_float_imp(sname)
+    0
+}
+
+pub(in crate::objc) extern "C" fn resolve_macho_imp(self_obj: *mut c_void, sel: *const c_char) -> usize {
+    let imp = resolve_guest_macho_imp(self_obj, sel);
+    if imp != 0 {
+        return imp;
+    }
+    if sel.is_null() {
+        return 0;
+    }
+    builtin_float_imp(sel_str(sel))
 }
 
 pub(in crate::objc) extern "C" fn resolve_macho_super_imp(sup: *const MachOObjcSuper, sel: *const c_char) -> usize {
@@ -566,7 +592,7 @@ pub extern "C" fn objc_msg_send_stret_abi(
     stack_rect: darwin_gui::coregraphics::CGRect,
 ) -> *mut c_void {
     if !self_obj.is_null() && !sel.is_null() {
-        let imp = resolve_macho_imp(self_obj, sel);
+        let imp = resolve_guest_macho_imp(self_obj, sel);
         if imp != 0 {
             let f: extern "C" fn(
                 *mut c_void,
@@ -609,13 +635,20 @@ pub extern "C" fn objc_msg_send_stret(
                     unsafe { core::ptr::write_bytes(sret as *mut u8, 0, 24) };
                 }
             }
-            "currentTime" => unsafe {
-                *(sret as *mut crate::media::CMTime) = crate::media::CMTime {
-                    value: 0,
-                    timescale: 600,
-                    flags: 1,
-                    epoch: 0,
-                };
+            "preferredTransform" => unsafe {
+                let id = [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+                core::ptr::copy_nonoverlapping(id.as_ptr(), sret as *mut f64, 6);
+            },
+            "currentTime" | "itemTimeForHostTime:" => unsafe {
+                *(sret as *mut crate::media::CMTime) =
+                    crate::avfoundation::av_player_current_cmtime(self_obj as usize).unwrap_or(
+                        crate::media::CMTime {
+                            value: 0,
+                            timescale: 600,
+                            flags: 1,
+                            epoch: 0,
+                        },
+                    );
             },
             "timeRange" => {
                 if let Some(r) = crate::avfoundation::av_time_range(self_obj as usize) {

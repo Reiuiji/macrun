@@ -72,6 +72,17 @@ pub extern "C" fn cf_data_create_mutable(_alloc: *const c_void, _cap: isize) -> 
     alloc_cf(CfKind::Data, CfPayload::Data(Vec::new()))
 }
 
+pub extern "C" fn cf_data_set_length(data: *mut c_void, new_len: isize) {
+    if new_len < 0 {
+        return;
+    }
+    if let Some(obj) = unsafe { as_cf_obj(data) } {
+        if let CfPayload::Data(ref mut v) = obj.payload {
+            v.resize(new_len as usize, 0);
+        }
+    }
+}
+
 pub extern "C" fn cf_data_append_bytes(data: *mut c_void, bytes: *const u8, len: isize) {
     if bytes.is_null() || len <= 0 {
         return;
