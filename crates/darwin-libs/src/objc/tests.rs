@@ -2784,35 +2784,73 @@ fn file_panel_alloc_init_and_subclass_dispatch_async_completion_and_urls() {
 }
 
 #[test]
-fn file_panel_python_scripts_compile_cleanly() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+fn file_panel_portal_uri_decoding_and_options() {
+    assert_eq!(
+        decode_file_uri("file:///home/user/FreeFrame").as_deref(),
+        Some("/home/user/FreeFrame")
+    );
+    assert_eq!(
+        decode_file_uri("file:///home/user/My%20Plugins/Caf%C3%A9").as_deref(),
+        Some("/home/user/My Plugins/Café")
+    );
+    assert_eq!(decode_file_uri("https://example.com/a"), None);
+    assert_eq!(decode_file_uri("file://"), None);
+    assert_eq!(decode_file_uri(""), None);
 
-    for (name, script) in [
-        ("PORTAL_FILE_PANEL_PY", PORTAL_FILE_PANEL_PY),
-        ("TKINTER_FILE_PANEL_PY", TKINTER_FILE_PANEL_PY),
-    ] {
-        let mut child = Command::new("python3")
-            .args([
-                "-c",
-                "import sys; compile(sys.stdin.read(), '<test>', 'exec')",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn python3");
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "{name} failed python compile: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let dir_state = FilePanelState {
+        is_save: false,
+        can_choose_files: false,
+        can_choose_dirs: true,
+        allows_multiple: false,
+        title: "Choose Folder".into(),
+        name_field: String::new(),
+        initial_dir: "/tmp".into(),
+        filters: Vec::new(),
+        urls: Vec::new(),
+    };
+    let dir_opts = build_portal_options(&dir_state, "tok_dir");
+    assert_eq!(
+        dir_opts.get("handle_token").map(|v| v.value_signature().to_string()),
+        Some("s".to_string())
+    );
+    assert_eq!(
+        bool::try_from(dir_opts.get("modal").unwrap().try_clone().unwrap()).ok(),
+        Some(true)
+    );
+    assert_eq!(
+        bool::try_from(dir_opts.get("directory").unwrap().try_clone().unwrap()).ok(),
+        Some(true)
+    );
+    assert!(!dir_opts.contains_key("multiple"));
+    let folder = dir_opts.get("current_folder").expect("current_folder set");
+    assert_eq!(folder.value_signature().to_string(), "ay");
+    let folder_bytes: Vec<u8> = Vec::try_from(folder.try_clone().unwrap()).unwrap();
+    assert_eq!(folder_bytes, b"/tmp\0".to_vec());
+
+    let multi_state = FilePanelState {
+        is_save: false,
+        can_choose_files: true,
+        can_choose_dirs: false,
+        allows_multiple: true,
+        ..Default::default()
+    };
+    let multi_opts = build_portal_options(&multi_state, "tok_multi");
+    assert!(!multi_opts.contains_key("directory"));
+    assert_eq!(
+        bool::try_from(multi_opts.get("multiple").unwrap().try_clone().unwrap()).ok(),
+        Some(true)
+    );
+
+    let save_state = FilePanelState {
+        is_save: true,
+        name_field: "preset.avc".into(),
+        ..Default::default()
+    };
+    let save_opts = build_portal_options(&save_state, "tok_save");
+    assert!(!save_opts.contains_key("directory"));
+    assert!(!save_opts.contains_key("multiple"));
+    assert_eq!(
+        String::try_from(save_opts.get("current_name").unwrap().try_clone().unwrap()).ok(),
+        Some("preset.avc".to_string())
+    );
 }

@@ -711,6 +711,7 @@ dependencies = [
  "darwin-dyld",
  "darwin-gui",
  "darwin-sys",
+ "zbus",
 ]
 
 [[package]]

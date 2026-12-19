@@ -10,3 +10,4 @@ darwin-abi.workspace = true
 darwin-sys.workspace = true
 darwin-dyld.workspace = true
 darwin-gui.workspace = true
+zbus = "5.19"
