@@ -2233,3 +2233,45 @@ fn nsdictionary_objects_for_keys_and_objects_and_keys() {
     cf::cf_release(v1);
     cf::cf_release(v2);
 }
+
+#[test]
+fn nsopengl_current_context_wraps_raw_cgl_context() {
+    let attribs = [0i32];
+    let mut pix = core::ptr::null_mut();
+    let mut npix = 0i32;
+    assert_eq!(
+        darwin_gui::opengl::cgl_choose_pixel_format(attribs.as_ptr(), &raw mut pix, &raw mut npix),
+        0
+    );
+    let mut cgl_ctx = core::ptr::null_mut();
+    assert_eq!(
+        darwin_gui::opengl::cgl_create_context(pix, core::ptr::null_mut(), &raw mut cgl_ctx),
+        0
+    );
+    assert!(!cgl_ctx.is_null());
+    assert_eq!(darwin_gui::opengl::cgl_set_current_context(cgl_ctx), 0);
+
+    let ns_ctx = msg_send0(
+        (&raw const OBJC_CLASS_NSOPENGLCONTEXT) as *mut c_void,
+        c"currentContext",
+    );
+    assert!(!ns_ctx.is_null());
+    let wrapped = msg_send0(ns_ctx, c"CGLContextObj");
+    assert_eq!(wrapped, cgl_ctx);
+
+    let _ = msg_send0(
+        (&raw const OBJC_CLASS_NSOPENGLCONTEXT) as *mut c_void,
+        c"clearCurrentContext",
+    );
+    assert!(
+        msg_send0(
+            (&raw const OBJC_CLASS_NSOPENGLCONTEXT) as *mut c_void,
+            c"currentContext",
+        )
+        .is_null()
+    );
+    OPENGL_CONTEXTS.lock().remove(&(ns_ctx as usize));
+    darwin_gui::opengl::cgl_release_context(cgl_ctx);
+    darwin_gui::opengl::cgl_release_context(cgl_ctx);
+    darwin_gui::opengl::cgl_release_pixel_format(pix);
+}

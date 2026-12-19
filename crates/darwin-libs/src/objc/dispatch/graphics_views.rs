@@ -381,6 +381,25 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                         .unwrap_or(0)
                 }
             };
+            let resolved = if resolved != 0 {
+                resolved
+            } else {
+                let ns_obj = objc_alloc((&raw const OBJC_CLASS_NSOPENGLCONTEXT) as *mut c_void);
+                if !ns_obj.is_null() {
+                    darwin_gui::opengl::cgl_retain_context(cgl_cur as *mut c_void);
+                    OPENGL_CONTEXTS.lock().insert(
+                        ns_obj as usize,
+                        OpenGLContextState {
+                            cgl_ctx: cgl_cur,
+                            pixel_format_obj: 0,
+                            view_obj: 0,
+                            objc_refcount: 1,
+                        },
+                    );
+                    ACTIVE_NSGL_OBJECTS.fetch_add(1, Ordering::Relaxed);
+                }
+                ns_obj as usize
+            };
             CURRENT_NSGL_CONTEXT.with(|c| c.set(resolved));
             resolved as *mut c_void
         }

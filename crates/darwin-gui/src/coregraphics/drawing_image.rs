@@ -733,23 +733,90 @@ pub(crate) fn draw_glyph_bitmap_to_ctx(
     let mem_base_y = (c.height as f64) - cg_y;
     let dst_x0 = cg_x.round() as isize + bitmap_left as isize;
     let dst_y0 = mem_base_y.round() as isize - bitmap_top as isize;
+    let dst_x1 = dst_x0 + width as isize;
+    let dst_y1 = dst_y0 + rows as isize;
+    let (cx0, cy0, cx1, cy1) = clip_bounds(
+        c,
+        dst_x0.max(0) as usize,
+        dst_y0.max(0) as usize,
+        dst_x1.max(0) as usize,
+        dst_y1.max(0) as usize,
+    );
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let row_start = cy0 as isize - dst_y0;
+    let row_end = cy1 as isize - dst_y0;
+    let col_start = cx0 as isize - dst_x0;
+    let col_end = cx1 as isize - dst_x0;
 
-    for row in 0..rows as isize {
-        let my = dst_y0 + row;
-        if my < 0 || my >= c.height as isize {
-            continue;
+    // Fast path: unmasked 32Little BGRA SourceOver 8-bit glyph coverage
+    if c.clip_mask.is_none() && c.bytes_per_pixel == 4 && c.blend_mode == 0 && pixel_mode != 1 {
+        let (alpha_info, little) = channel_layout(c.bitmap_info);
+        if little && matches!(alpha_info, 2 | 6) {
+            let sr = (c.fill_rgba[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let sg = (c.fill_rgba[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let sb = (c.fill_rgba[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let sa_u = (c.fill_rgba[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            if sa_u == 0 {
+                return;
+            }
+            let is_opaque_dst = alpha_info == 6;
+            for row in row_start..row_end {
+                let my = (dst_y0 + row) as usize;
+                let src_row_off = if pitch >= 0 {
+                    row * pitch as isize
+                } else {
+                    (rows as isize - 1 - row) * (-pitch as isize)
+                };
+                let src_row = unsafe { bitmap_buf.offset(src_row_off) };
+                let dst_row_off = my * c.bytes_per_row;
+                for col in col_start..col_end {
+                    let cov = unsafe { *src_row.offset(col) } as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let eff_a = if sa_u == 255 {
+                        cov
+                    } else {
+                        (sa_u * cov + 127) / 255
+                    };
+                    let mx = (dst_x0 + col) as usize;
+                    let p = unsafe {
+                        core::slice::from_raw_parts_mut(c.data_ptr.add(dst_row_off + mx * 4), 4)
+                    };
+                    if eff_a == 255 {
+                        p[0] = sb as u8;
+                        p[1] = sg as u8;
+                        p[2] = sr as u8;
+                        p[3] = 0xFF;
+                    } else if eff_a > 0 {
+                        let inv_a = 255 - eff_a;
+                        p[0] = ((sb * eff_a + p[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        p[1] = ((sg * eff_a + p[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        p[2] = ((sr * eff_a + p[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        p[3] = if is_opaque_dst {
+                            0xFF
+                        } else {
+                            (eff_a + (p[3] as u32 * inv_a + 127) / 255).min(255) as u8
+                        };
+                    }
+                }
+            }
+            return;
         }
+    }
+
+    for row in row_start..row_end {
+        let my = dst_y0 + row;
         let src_row_off = if pitch >= 0 {
             row * pitch as isize
         } else {
             (rows as isize - 1 - row) * (-pitch as isize)
         };
         let src_row = unsafe { bitmap_buf.offset(src_row_off) };
-        for col in 0..width as isize {
+        for col in col_start..col_end {
             let mx = dst_x0 + col;
-            if mx < 0 || mx >= c.width as isize {
-                continue;
-            }
             let cov = match pixel_mode {
                 1 => {
                     // FT_PIXEL_MODE_MONO
@@ -1327,14 +1394,13 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
     let src_w_f = img.width as f64;
     let src_h_f = img.height as f64;
 
-    // Fast path: 1:1 unrotated unscaled integer-aligned 32Little BGRA blit
+    // Fast path: 1:1 unrotated unscaled integer-aligned 32Little BGRA blit (opaque or translucent)
     if !is_rotated
         && !flip_x
         && !flip_y
         && c.clip_mask.is_none()
         && c.bytes_per_pixel == 4
         && (img.bits_per_pixel / 8) == 4
-        && g_alpha >= 0.9999
         && (dst_w_f - src_w_f).abs() < 1e-3
         && (dst_h_f - src_h_f).abs() < 1e-3
         && (dst_x0_f - dst_x0_f.round()).abs() < 1e-3
@@ -1343,13 +1409,17 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
         let (src_ai, src_little) = channel_layout(img.bitmap_info);
         let (dst_ai, dst_little) = channel_layout(c.bitmap_info);
         if src_little && dst_little && matches!(src_ai, 2 | 6) && matches!(dst_ai, 2 | 6) {
+            let ga_u = (g_alpha * 255.0 + 0.5) as u32;
+            if ga_u == 0 && !is_copy {
+                return;
+            }
             let dst_ox = dst_x0_f.round() as isize;
             let dst_oy = dst_mem_y0_f.round() as isize;
             let count = x1 - x0;
             let row_bytes = count * 4;
             let is_opaque_src = src_ai == 6;
             let is_opaque_dst = dst_ai == 6;
-            if is_copy || is_opaque_src {
+            if is_copy || (is_opaque_src && ga_u >= 255) {
                 for y in y0..y1 {
                     let sy_i = y as isize - dst_oy;
                     let sx0_i = x0 as isize - dst_ox;
@@ -1384,7 +1454,8 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
                     }
                 }
                 return;
-            } else if c.blend_mode == 0 && src_ai == 2 {
+            } else if c.blend_mode == 0 && is_opaque_src && ga_u < 255 {
+                let inv_a = 255 - ga_u;
                 for y in y0..y1 {
                     let sy_i = y as isize - dst_oy;
                     let sx0_i = x0 as isize - dst_ox;
@@ -1409,23 +1480,84 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
                         .chunks_exact(4)
                         .zip(dst_slice.chunks_exact_mut(4))
                     {
-                        let sa = s[3] as u32;
-                        if sa == 0 {
-                            continue;
-                        } else if sa == 255 {
-                            d[0] = s[0];
-                            d[1] = s[1];
-                            d[2] = s[2];
-                            d[3] = 0xFF;
+                        d[0] = ((s[0] as u32 * ga_u + d[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        d[1] = ((s[1] as u32 * ga_u + d[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        d[2] = ((s[2] as u32 * ga_u + d[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        d[3] = if is_opaque_dst {
+                            0xFF
                         } else {
-                            let inv_a = 255 - sa;
-                            d[0] = (s[0] as u32 + (d[0] as u32 * inv_a + 127) / 255).min(255) as u8;
-                            d[1] = (s[1] as u32 + (d[1] as u32 * inv_a + 127) / 255).min(255) as u8;
-                            d[2] = (s[2] as u32 + (d[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                            (ga_u + (d[3] as u32 * inv_a + 127) / 255).min(255) as u8
+                        };
+                    }
+                }
+                return;
+            } else if c.blend_mode == 0 && src_ai == 2 {
+                for y in y0..y1 {
+                    let sy_i = y as isize - dst_oy;
+                    let sx0_i = x0 as isize - dst_ox;
+                    if sy_i < 0 || sx0_i < 0 {
+                        continue;
+                    }
+                    let sy = sy_i as usize;
+                    let sx0 = sx0_i as usize;
+                    if sy >= img.height || sx0 + count > img.width {
+                        continue;
+                    }
+                    let src_off = sy * img.bytes_per_row + sx0 * 4;
+                    if src_off + row_bytes > img.pixels.len() {
+                        continue;
+                    }
+                    let dst_off = y * c.bytes_per_row + x0 * 4;
+                    let src_slice = &img.pixels[src_off..src_off + row_bytes];
+                    let dst_slice = unsafe {
+                        core::slice::from_raw_parts_mut(c.data_ptr.add(dst_off), row_bytes)
+                    };
+                    if ga_u >= 255 {
+                        for (s, d) in src_slice
+                            .chunks_exact(4)
+                            .zip(dst_slice.chunks_exact_mut(4))
+                        {
+                            let sa = s[3] as u32;
+                            if sa == 0 {
+                                continue;
+                            } else if sa == 255 {
+                                d[0] = s[0];
+                                d[1] = s[1];
+                                d[2] = s[2];
+                                d[3] = 0xFF;
+                            } else {
+                                let inv_a = 255 - sa;
+                                d[0] = (s[0] as u32 + (d[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                                d[1] = (s[1] as u32 + (d[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                                d[2] = (s[2] as u32 + (d[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                                d[3] = if is_opaque_dst {
+                                    0xFF
+                                } else {
+                                    (sa + (d[3] as u32 * inv_a + 127) / 255).min(255) as u8
+                                };
+                            }
+                        }
+                    } else {
+                        for (s, d) in src_slice
+                            .chunks_exact(4)
+                            .zip(dst_slice.chunks_exact_mut(4))
+                        {
+                            let sa = s[3] as u32;
+                            if sa == 0 {
+                                continue;
+                            }
+                            let eff_a = (sa * ga_u + 127) / 255;
+                            let inv_a = 255 - eff_a;
+                            let sb = (s[0] as u32 * ga_u + 127) / 255;
+                            let sg = (s[1] as u32 * ga_u + 127) / 255;
+                            let sr = (s[2] as u32 * ga_u + 127) / 255;
+                            d[0] = (sb + (d[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                            d[1] = (sg + (d[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                            d[2] = (sr + (d[2] as u32 * inv_a + 127) / 255).min(255) as u8;
                             d[3] = if is_opaque_dst {
                                 0xFF
                             } else {
-                                (sa + (d[3] as u32 * inv_a + 127) / 255).min(255) as u8
+                                (eff_a + (d[3] as u32 * inv_a + 127) / 255).min(255) as u8
                             };
                         }
                     }

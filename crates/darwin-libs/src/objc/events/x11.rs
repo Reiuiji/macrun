@@ -34,7 +34,24 @@ pub(in crate::objc) fn take_autoclick_events() -> Vec<darwin_gui::x11_backend::X
     let (x, y) = pts.remove(0);
     *when = std::time::Instant::now() + std::time::Duration::from_millis(600);
     drop(g);
-    let kw = KEY_WINDOW.load(Ordering::Acquire);
+    let kw = if std::env::var_os("MACRUN_AUTOCLICK_MAIN").is_some() {
+        let frames = WINDOW_FRAMES.lock();
+        let vis = WINDOW_VISIBLE.lock();
+        vis.iter()
+            .filter(|&(&w, &is_vis)| is_vis && win_id_for_window(w).is_some())
+            .map(|(&w, _)| {
+                let area = frames
+                    .get(&w)
+                    .map(|r| (r.size.width.max(0.0) * r.size.height.max(0.0)) as u64)
+                    .unwrap_or(0);
+                (area, w)
+            })
+            .max_by_key(|&(area, _)| area)
+            .map(|(_, w)| w)
+            .unwrap_or_else(|| KEY_WINDOW.load(Ordering::Acquire))
+    } else {
+        KEY_WINDOW.load(Ordering::Acquire)
+    };
     let (win_id, yy) = if let Some(dd_wid) = menubar::active_dropdown_win_id() {
         (dd_wid, y)
     } else {

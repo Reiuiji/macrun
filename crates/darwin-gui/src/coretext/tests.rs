@@ -226,3 +226,30 @@ fn ct_run_glyph_positions_advances_and_cg_show_glyphs() {
     }
     cg_context_release(ctx);
 }
+
+#[test]
+fn ct_font_glyph_cache_renders_repeated_glyphs() {
+    if ft_api().is_none() {
+        return;
+    }
+    let font = ct_font_create_with_name(core::ptr::null(), 14.0, core::ptr::null());
+    let chars: [u16; 2] = [b'H' as u16, b'i' as u16];
+    let mut glyphs = [0u16; 2];
+    let _ = ct_font_get_glyphs_for_chars(font, chars.as_ptr(), glyphs.as_mut_ptr(), 2);
+    let positions = [CGPoint { x: 0.0, y: 0.0 }, CGPoint { x: 10.0, y: 0.0 }];
+
+    let mut buf1 = vec![0u8; 32 * 24 * 4];
+    let ctx1 = cg_bitmap_context_create(buf1.as_mut_ptr() as *mut c_void, 32, 24, 8, 32 * 4, core::ptr::null(), 0x2002);
+    cg_context_set_rgb_fill_color(ctx1, 1.0, 1.0, 1.0, 1.0);
+    ct_font_draw_glyphs(font, glyphs.as_ptr(), positions.as_ptr(), 2, ctx1);
+    cg_context_release(ctx1);
+
+    let mut buf2 = vec![0u8; 32 * 24 * 4];
+    let ctx2 = cg_bitmap_context_create(buf2.as_mut_ptr() as *mut c_void, 32, 24, 8, 32 * 4, core::ptr::null(), 0x2002);
+    cg_context_set_rgb_fill_color(ctx2, 1.0, 1.0, 1.0, 1.0);
+    ct_font_draw_glyphs(font, glyphs.as_ptr(), positions.as_ptr(), 2, ctx2);
+    cg_context_release(ctx2);
+
+    assert!(buf1.iter().any(|&b| b != 0));
+    assert_eq!(buf1, buf2);
+}

@@ -370,3 +370,50 @@ fn cg_clipped_fill_clear_path_and_fast_1to1_draw_image() {
     cg_context_restore_gstate(ctx);
     cg_context_release(ctx);
 }
+
+#[test]
+fn cg_fast_glyph_blit_and_translucent_1to1_draw_image() {
+    let w = 8usize;
+    let h = 8usize;
+    let mut buf = vec![0u8; w * h * 4];
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&[20, 40, 60, 0xFF]);
+    }
+    let ctx = cg_bitmap_context_create(buf.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, core::ptr::null(), 0x2002);
+    cg_context_save_gstate(ctx);
+    // Clip to bottom-up (2, 2, 4, 4) => top-down rows 2..6, cols 2..6
+    cg_context_clip_to_rect(ctx, CGRect { origin: CGPoint { x: 2.0, y: 2.0 }, size: CGSize { width: 4.0, height: 4.0 } });
+
+    // 1. Clipped 8-bit glyph blit with solid white fill
+    let glyph = [255u8, 128, 0, 255, 128, 0, 255, 128, 0, 255, 128, 0, 255, 128, 0, 255];
+    cg_context_set_rgb_fill_color(ctx, 1.0, 1.0, 1.0, 1.0);
+    draw_glyph_bitmap_to_ctx(ctx, CGPoint { x: 1.0, y: 6.0 }, glyph.as_ptr(), 4, 4, 4, 2, 0, 0);
+    // (1, 2) is outside clip -> untouched
+    assert_eq!(&buf[(2 * w + 1) * 4..(2 * w + 1) * 4 + 4], &[20, 40, 60, 0xFF]);
+    // (2, 2) had cov=128 over [20, 40, 60, 255]
+    let gp = &buf[(2 * w + 2) * 4..(2 * w + 2) * 4 + 4];
+    assert_eq!(gp[0], 138); // (255*128 + 20*127 + 127)/255 = 138
+    assert_eq!(gp[1], 148);
+    assert_eq!(gp[2], 158);
+    assert_eq!(gp[3], 255);
+
+    // 2. Translucent 1:1 32Little BGRA opaque image with global alpha 0.5 (ga_u=128, inv_a=127)
+    let src_opaque: Vec<u8> = [200u8, 100, 0, 0].repeat(w * h);
+    let dp = cg_data_provider_create_with_data(core::ptr::null_mut(), src_opaque.as_ptr(), src_opaque.len(), core::ptr::null());
+    let img = cg_image_create(w, h, 8, 32, w * 4, core::ptr::null(), 0x2006, dp, core::ptr::null(), false, 0);
+    cg_data_provider_release(dp);
+    cg_context_set_alpha(ctx, 0.5);
+    cg_context_draw_image(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 8.0, height: 8.0 } }, img);
+    // Outside clip untouched
+    assert_eq!(&buf[0..4], &[20, 40, 60, 0xFF]);
+    // (5, 5) is inside clip and was NOT touched by the glyph at x=1..5, y=2..6, so it was [20, 40, 60, 255]
+    let ip = &buf[(5 * w + 5) * 4..(5 * w + 5) * 4 + 4];
+    assert_eq!(ip[0], 110); // (200*128 + 20*127 + 127)/255
+    assert_eq!(ip[1], 70);  // (100*128 + 40*127 + 127)/255
+    assert_eq!(ip[2], 30);  // (0*128 + 60*127 + 127)/255
+    assert_eq!(ip[3], 255);
+    cg_image_release(img);
+
+    cg_context_restore_gstate(ctx);
+    cg_context_release(ctx);
+}

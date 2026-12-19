@@ -231,6 +231,152 @@ pub extern "C" fn ct_font_get_bounding_rects_for_glyphs(
     }
 }
 
+struct CachedGlyphBitmap {
+    width: u32,
+    rows: u32,
+    bitmap_left: i32,
+    bitmap_top: i32,
+    coverage: Vec<u8>,
+}
+
+const GLYPH_CACHE_MAX_ENTRIES: usize = 8192;
+
+fn glyph_bitmap_cache() -> &'static Mutex<HashMap<(usize, u32, u16), Arc<CachedGlyphBitmap>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, u32, u16), Arc<CachedGlyphBitmap>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn draw_glyphs_for_face(
+    face_idx: usize,
+    sz: f64,
+    glyphs: *const u16,
+    positions: *const CGPoint,
+    count: usize,
+    context: *mut c_void,
+) {
+    if glyphs.is_null() || positions.is_null() || count == 0 || context.is_null() {
+        return;
+    }
+    let Some(ft) = ft_api() else {
+        return;
+    };
+    let px = sz.round().max(1.0) as u32;
+    let cache_mutex = glyph_bitmap_cache();
+
+    for i in 0..count {
+        let gid = unsafe { *glyphs.add(i) };
+        let pos = unsafe { *positions.add(i) };
+        if gid == 0 {
+            continue;
+        }
+        let key = (face_idx, px, gid);
+        let cached = {
+            let g = cache_mutex.lock().unwrap();
+            g.get(&key).cloned()
+        };
+        let glyph = if let Some(hit) = cached {
+            hit
+        } else {
+            let built = {
+                let reg = FONT_REGISTRY.lock().unwrap();
+                let Some(ft_face) = reg.faces.get(face_idx).map(|e| e.face) else {
+                    return;
+                };
+                unsafe {
+                    let _ = (ft.set_pixel_sizes)(ft_face, 0, px);
+                    if (ft.load_glyph)(ft_face, gid as u32, FT_LOAD_RENDER) != 0 {
+                        Arc::new(CachedGlyphBitmap {
+                            width: 0,
+                            rows: 0,
+                            bitmap_left: 0,
+                            bitmap_top: 0,
+                            coverage: Vec::new(),
+                        })
+                    } else {
+                        let slot =
+                            *((ft_face as *const u8).add(FT_FACE_OFF_GLYPH) as *const *const u8);
+                        if slot.is_null() {
+                            Arc::new(CachedGlyphBitmap {
+                                width: 0,
+                                rows: 0,
+                                bitmap_left: 0,
+                                bitmap_top: 0,
+                                coverage: Vec::new(),
+                            })
+                        } else {
+                            let rows = *(slot.add(FT_SLOT_OFF_BITMAP_ROWS) as *const u32);
+                            let width = *(slot.add(FT_SLOT_OFF_BITMAP_WIDTH) as *const u32);
+                            let pitch = *(slot.add(FT_SLOT_OFF_BITMAP_PITCH) as *const i32);
+                            let buffer = *(slot.add(FT_SLOT_OFF_BITMAP_BUFFER) as *const *const u8);
+                            let pixel_mode = *slot.add(FT_SLOT_OFF_BITMAP_PIXEL_MODE);
+                            let bitmap_left = *(slot.add(FT_SLOT_OFF_BITMAP_LEFT) as *const i32);
+                            let bitmap_top = *(slot.add(FT_SLOT_OFF_BITMAP_TOP) as *const i32);
+                            let mut coverage = Vec::new();
+                            if !buffer.is_null() && width > 0 && rows > 0 {
+                                let w_u = width as usize;
+                                let r_u = rows as usize;
+                                coverage.resize(w_u * r_u, 0);
+                                for row in 0..r_u {
+                                    let src_row_off = if pitch >= 0 {
+                                        row as isize * pitch as isize
+                                    } else {
+                                        (r_u as isize - 1 - row as isize) * (-pitch as isize)
+                                    };
+                                    let src_row = buffer.offset(src_row_off);
+                                    let dst_row = &mut coverage[row * w_u..(row + 1) * w_u];
+                                    if pixel_mode == 1 {
+                                        for col in 0..w_u {
+                                            let b = *src_row.add(col >> 3);
+                                            dst_row[col] = if (b & (0x80 >> (col & 7))) != 0 {
+                                                255
+                                            } else {
+                                                0
+                                            };
+                                        }
+                                    } else {
+                                        core::ptr::copy_nonoverlapping(
+                                            src_row,
+                                            dst_row.as_mut_ptr(),
+                                            w_u,
+                                        );
+                                    }
+                                }
+                            }
+                            Arc::new(CachedGlyphBitmap {
+                                width,
+                                rows,
+                                bitmap_left,
+                                bitmap_top,
+                                coverage,
+                            })
+                        }
+                    }
+                }
+            };
+            let mut g = cache_mutex.lock().unwrap();
+            if g.len() >= GLYPH_CACHE_MAX_ENTRIES {
+                g.clear();
+            }
+            g.insert(key, Arc::clone(&built));
+            built
+        };
+        if glyph.width > 0 && glyph.rows > 0 && !glyph.coverage.is_empty() {
+            draw_glyph_bitmap_to_ctx(
+                context,
+                pos,
+                glyph.coverage.as_ptr(),
+                glyph.width,
+                glyph.rows,
+                glyph.width as i32,
+                2,
+                glyph.bitmap_left,
+                glyph.bitmap_top,
+            );
+        }
+    }
+}
+
 pub(crate) fn ct_font_draw_glyphs_from_cg(
     cg_font: *mut c_void,
     size: f64,
@@ -244,16 +390,19 @@ pub(crate) fn ct_font_draw_glyphs_from_cg(
     } else {
         12.0
     };
-    let tmp_font = if let Some(gf) = unsafe { as_cg_font(cg_font) } {
-        alloc_font_for(&gf.family, eff_size, false, false, gf.face_idx)
+    let face_idx = if let Some(gf) = unsafe { as_cg_font(cg_font) } {
+        gf.face_idx
     } else if let Some(cf) = unsafe { as_ct_font(cg_font) } {
-        alloc_font_for(&cf.family, eff_size, cf.bold, cf.italic, cf.face_idx)
+        cf.face_idx
     } else {
-        alloc_font_for("Helvetica", eff_size, false, false, None)
+        None
     };
-    if !tmp_font.is_null() {
-        ct_font_draw_glyphs(tmp_font, glyphs, positions, count, context);
-        unsafe { drop(Box::from_raw(tmp_font as *mut CtFontObj)) };
+    let resolved = face_idx.or_else(|| {
+        let mut reg = FONT_REGISTRY.lock().unwrap();
+        match_font_locked(&mut reg, "Helvetica", false, false)
+    });
+    if let Some(idx) = resolved {
+        draw_glyphs_for_face(idx, eff_size, glyphs, positions, count, context);
     }
 }
 
@@ -268,52 +417,10 @@ pub extern "C" fn ct_font_draw_glyphs(
         return;
     }
     let sz = ct_font_get_size(font);
-    let reg = FONT_REGISTRY.lock().unwrap();
-    let Some(ft_face) = unsafe { as_ct_font(font) }
-        .and_then(|f| f.face_idx)
-        .and_then(|i| reg.faces.get(i))
-        .map(|e| e.face)
-    else {
+    let Some(face_idx) = (unsafe { as_ct_font(font) }).and_then(|f| f.face_idx) else {
         return;
     };
-    let Some(ft) = ft_api() else {
-        return;
-    };
-
-    let px = sz.round().max(1.0) as u32;
-    unsafe {
-        let _ = (ft.set_pixel_sizes)(ft_face, 0, px);
-        for i in 0..count {
-            let gid = *glyphs.add(i);
-            let pos = *positions.add(i);
-            if gid == 0 || (ft.load_glyph)(ft_face, gid as u32, FT_LOAD_RENDER) != 0 {
-                continue;
-            }
-            let slot = *((ft_face as *const u8).add(FT_FACE_OFF_GLYPH) as *const *const u8);
-            if slot.is_null() {
-                continue;
-            }
-            let rows = *(slot.add(FT_SLOT_OFF_BITMAP_ROWS) as *const u32);
-            let width = *(slot.add(FT_SLOT_OFF_BITMAP_WIDTH) as *const u32);
-            let pitch = *(slot.add(FT_SLOT_OFF_BITMAP_PITCH) as *const i32);
-            let buffer = *(slot.add(FT_SLOT_OFF_BITMAP_BUFFER) as *const *const u8);
-            let pixel_mode = *slot.add(FT_SLOT_OFF_BITMAP_PIXEL_MODE);
-            let bitmap_left = *(slot.add(FT_SLOT_OFF_BITMAP_LEFT) as *const i32);
-            let bitmap_top = *(slot.add(FT_SLOT_OFF_BITMAP_TOP) as *const i32);
-
-            draw_glyph_bitmap_to_ctx(
-                context,
-                pos,
-                buffer,
-                width,
-                rows,
-                pitch,
-                pixel_mode,
-                bitmap_left,
-                bitmap_top,
-            );
-        }
-    }
+    draw_glyphs_for_face(face_idx, sz, glyphs, positions, count, context);
 }
 
 /// Measure pixel advance width of `text` in a host sans-serif UI font at `size_px`.
