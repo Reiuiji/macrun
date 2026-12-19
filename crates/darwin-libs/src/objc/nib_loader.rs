@@ -874,6 +874,10 @@ fn instantiate_nib_archive_bytes_named(
         }
     }
     let awake = sel_register_name(c"awakeFromNib".as_ptr());
+    // Nib-instantiated objects are owned by the nib/owner graph (outlets are wired without retains).
+    for &obj in &created {
+        mark_objc_escaped(obj as usize);
+    }
     let mut awakened: Vec<*mut c_void> = Vec::new();
     for obj in created.iter().copied().chain(core::iter::once(owner)) {
         if obj.is_null() || awakened.contains(&obj) {

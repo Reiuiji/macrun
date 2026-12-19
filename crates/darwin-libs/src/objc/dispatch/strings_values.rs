@@ -467,8 +467,65 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
+        "attribute:atIndex:effectiveRange:" | "attribute:atIndex:longestEffectiveRange:inRange:" => {
+            // a1 = attribute name, a2 = index, a3 = NSRangePointer (may be NULL)
+            let total = {
+                let cf_len = cf::cf_attributed_string_get_length(self_obj).max(0) as usize;
+                let side_len = ATTRIBUTED_STRINGS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .map(|s| s.encode_utf16().count())
+                    .unwrap_or(0);
+                cf_len.max(side_len)
+            };
+            let idx = a2;
+            let (dict, mut loc, mut len) = cf::cf_attributed_string_attributes_at_index(self_obj, idx);
+            // Guarantee forward progress for `for (i = 0; i < len; i = NSMaxRange(r))` loops.
+            if len == 0 || idx < loc || idx >= loc + len {
+                loc = idx.min(total);
+                len = total.saturating_sub(loc).max(if idx < total { 1 } else { 0 });
+            }
+            if sname == "attribute:atIndex:longestEffectiveRange:inRange:" {
+                // Clamp to the caller-supplied range limit (passed by value on the stack).
+                let lim_loc = stack_rect.origin.x.to_bits() as usize;
+                let lim_len = stack_rect.origin.y.to_bits() as usize;
+                if lim_len > 0 && lim_loc <= total {
+                    let lim_end = lim_loc.saturating_add(lim_len).min(total);
+                    let start = loc.max(lim_loc);
+                    let end = (loc + len).min(lim_end);
+                    if end > start {
+                        loc = start;
+                        len = end - start;
+                    }
+                }
+            }
+            if a3 != 0 && is_valid_ptr(a3) {
+                unsafe {
+                    *(a3 as *mut NsRange) = NsRange { location: loc, length: len };
+                }
+            }
+            let val = if dict.is_null() || a1.is_null() {
+                core::ptr::null_mut()
+            } else {
+                cf::cf_dictionary_get_value(dict, a1) as *mut c_void
+            };
+            val
+        }
         "attributesAtIndex:effectiveRange:" => {
-            let (dict, loc, len) = cf::cf_attributed_string_attributes_at_index(self_obj, a1 as usize);
+            let (dict, mut loc, mut len) = cf::cf_attributed_string_attributes_at_index(self_obj, a1 as usize);
+            let idx = a1 as usize;
+            if len == 0 || idx < loc || idx >= loc + len {
+                let total = (cf::cf_attributed_string_get_length(self_obj).max(0) as usize)
+                    .max(
+                        ATTRIBUTED_STRINGS
+                            .lock()
+                            .get(&(self_obj as usize))
+                            .map(|s| s.encode_utf16().count())
+                            .unwrap_or(0),
+                    );
+                loc = idx.min(total);
+                len = total.saturating_sub(loc).max(if idx < total { 1 } else { 0 });
+            }
             if a2 != 0 && is_valid_ptr(a2) {
                 unsafe {
                     *(a2 as *mut NsRange) = NsRange { location: loc, length: len };
@@ -1372,6 +1429,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "setString:",
     "replaceCharactersInRange:withString:",
     "attributesAtIndex:effectiveRange:",
+    "attribute:atIndex:effectiveRange:",
+    "attribute:atIndex:longestEffectiveRange:inRange:",
     "appendString:",
     "replaceCharactersInRange:withAttributedString:",
     "appendAttributedString:",

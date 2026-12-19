@@ -68,7 +68,43 @@ pub(in crate::objc) fn has_builtin_selector(sname: &str) -> bool {
     SELECTOR_TABLE.contains_key(sname)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn objc_msg_send_builtin(
+    self_obj: *mut c_void,
+    sel: *const c_char,
+    a1: *mut c_void,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    xmm0: f64,
+    xmm1: f64,
+    xmm2: f64,
+    xmm3: f64,
+    stack_rect: darwin_gui::coregraphics::CGRect,
+) -> *mut c_void {
+    let ret = objc_msg_send_builtin_inner(
+        self_obj, sel, a1, a2, a3, a4, xmm0, xmm1, xmm2, xmm3, stack_rect,
+    );
+    // Objects returned by non-owning built-in getters (e.g. `-[NSMenuItem submenu]`) are kept
+    // alive by built-in state; a guest `objc_release` after `objc_retainAutoreleasedReturnValue`
+    // must not zero `__weak` references to them. Ownership-transferring families are excluded.
+    if !ret.is_null() && !sel.is_null() {
+        let sname = sel_str(sel);
+        let owning = sname.starts_with("init")
+            || sname.starts_with("alloc")
+            || sname.starts_with("new")
+            || sname.starts_with("copy")
+            || sname.starts_with("mutableCopy")
+            || matches!(sname, "retain" | "autorelease" | "self");
+        if !owning {
+            mark_objc_escaped(ret as usize);
+        }
+    }
+    ret
+}
+
+#[allow(clippy::too_many_arguments)]
+fn objc_msg_send_builtin_inner(
     self_obj: *mut c_void,
     sel: *const c_char,
     a1: *mut c_void,
@@ -84,6 +120,12 @@ pub extern "C" fn objc_msg_send_builtin(
     if self_obj.is_null() || sel.is_null() {
         return core::ptr::null_mut();
     }
+    // Guest objects handed to built-in AppKit/Foundation code may be retained by built-in state
+    // that does not participate in retain/release; never treat them as deallocated.
+    mark_objc_escaped(a1 as usize);
+    mark_objc_escaped(a2);
+    mark_objc_escaped(a3);
+    mark_objc_escaped(a4);
     if let Some((um_ptr, target_ptr)) = UNDO_PROXIES.lock().remove(&(self_obj as usize)) {
         let mut g = UNDO_MANAGERS.lock();
         let st = g.entry(um_ptr).or_default();

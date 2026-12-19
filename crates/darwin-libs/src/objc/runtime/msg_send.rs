@@ -407,6 +407,23 @@ pub extern "C" fn objc_retain(obj: *mut c_void) -> *mut c_void {
     obj
 }
 
+/// Objects that have been handed to built-in AppKit/Foundation code (as message arguments or as
+/// nib-instantiated objects). Built-in containers do not participate in retain/release, so the
+/// guest-visible retain count of these objects is not authoritative and they must never be
+/// treated as deallocated (which would zero `__weak` references to still-live objects).
+static OBJC_ESCAPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Mark a tracked guest object as retained by built-in runtime state.
+pub(in crate::objc) fn mark_objc_escaped(obj: usize) {
+    if obj == 0 {
+        return;
+    }
+    if OBJC_REFCOUNTS.lock().unwrap().contains_key(&obj) {
+        OBJC_ESCAPED.lock().unwrap().insert(obj);
+    }
+}
+
 pub extern "C" fn objc_release(obj: *mut c_void) {
     let _ = release_nsgl_object(obj);
     if !obj.is_null() {
@@ -422,7 +439,9 @@ pub extern "C" fn objc_release(obj: *mut c_void) {
                 }
             }
         }
-        if zeroed {
+        // Only objects owned exclusively by guest code are considered deallocated when their
+        // retain count reaches zero; escaped objects may still be referenced by built-in state.
+        if zeroed && !OBJC_ESCAPED.lock().unwrap().contains(&(obj as usize)) {
             crate::objc_extra::zero_weak_refs_for(obj as usize);
         }
     }

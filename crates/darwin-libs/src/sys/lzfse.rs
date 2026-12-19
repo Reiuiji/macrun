@@ -274,6 +274,9 @@ fn decode_lzvn(src: &[u8], out: &mut Vec<u8>, expected_raw: usize) -> Option<()>
     let mut prev_d = 0usize;
     let target_len = out.len().checked_add(expected_raw)?;
     while i < src.len() {
+        if out.len() >= target_len {
+            break;
+        }
         let op = src[i];
         i += 1;
         let (l, m, d): (usize, usize, usize) = match op {
@@ -595,6 +598,13 @@ pub fn decompress(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Decompress a raw Apple LZVN stream (no `bvxn` framing header) up to `max_out` bytes.
+pub fn decompress_lzvn(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(max_out.min(4 * 1024 * 1024));
+    decode_lzvn(src, &mut out, max_out)?;
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +618,12 @@ mod tests {
         stream.extend_from_slice(b"bvx$");
         let out = decompress(&stream, 64).expect("should decompress");
         assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn decompress_raw_lzvn_stream() {
+        let out = decompress_lzvn(&[0xe4, 0, 1, 1, 0, 0x06, 0, 0], 4)
+            .expect("should decompress raw LZVN");
+        assert_eq!(out, vec![0, 1, 1, 0]);
     }
 }

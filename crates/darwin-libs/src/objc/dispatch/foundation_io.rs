@@ -924,7 +924,23 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             (if std::fs::write(&host, s.as_bytes()).is_ok() { 1usize } else { 0usize })
                 as *mut c_void
         }
-        "dataWithContentsOfFile:" | "dataWithContentsOfURL:" | "initWithContentsOfURL:" => {
+        "dataWithContentsOfFile:"
+        | "dataWithContentsOfURL:"
+        | "dataWithContentsOfFile:options:error:"
+        | "dataWithContentsOfURL:options:error:"
+        | "initWithContentsOfFile:options:error:"
+        | "initWithContentsOfURL:options:error:"
+        | "initWithContentsOfURL:" => {
+            if matches!(
+                sname,
+                "dataWithContentsOfFile:options:error:"
+                    | "dataWithContentsOfURL:options:error:"
+                    | "initWithContentsOfFile:options:error:"
+                    | "initWithContentsOfURL:options:error:"
+            ) && a3 != 0
+            {
+                unsafe { *(a3 as *mut *mut c_void) = core::ptr::null_mut() };
+            }
             let Some(p) = read_path_arg(a1) else {
                 return core::ptr::null_mut();
             };
@@ -1142,6 +1158,10 @@ pub(super) const SELECTORS: &[&str] = &[
     "writeToURL:atomically:encoding:error:",
     "dataWithContentsOfFile:",
     "dataWithContentsOfURL:",
+    "dataWithContentsOfFile:options:error:",
+    "dataWithContentsOfURL:options:error:",
+    "initWithContentsOfFile:options:error:",
+    "initWithContentsOfURL:options:error:",
     "initWithContentsOfURL:",
     "stringWithContentsOfFile:encoding:error:",
     "stringWithContentsOfURL:encoding:error:",
