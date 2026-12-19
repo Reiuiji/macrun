@@ -1025,7 +1025,9 @@ impl WaylandState {
         let mut xdg_popup = core::ptr::null_mut();
         let mut decoration = core::ptr::null_mut();
 
-        let parent_xdg = if override_redirect && fullscreen_did.is_none() {
+        let is_popup_role = fullscreen_did.is_none()
+            && (popup_parent.is_some() || (override_redirect && total_w < 640));
+        let parent_xdg = if is_popup_role {
             popup_parent
                 .and_then(|(pid, rx, ry)| {
                     self.windows

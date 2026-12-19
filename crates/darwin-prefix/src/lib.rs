@@ -15,7 +15,8 @@ pub use libraries::{
 };
 pub use prefix::{
     DisplayBackendMode, InstalledApp, PrefixLayout, PrefixSummary, create_native_prefix,
-    default_prefixes_dir, delete_prefix, inspect_prefix, list_prefixes,
+    default_prefixes_dir, delete_prefix, ensure_compat_fonts, inspect_prefix, list_prefixes,
+    rewrite_ttf_family_name,
 };
 pub use runners::{
     RUNNER_NAME, RunnerInstallResult, detect_runner_parents, detect_runner_targets,

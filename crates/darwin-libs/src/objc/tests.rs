@@ -2339,3 +2339,56 @@ fn display_cocoa_frame_roundtrip_and_fullscreen_matching() {
     };
     assert_eq!(matching_fullscreen_display_id_in(popup, 0, &displays, main_h), None);
 }
+
+#[test]
+fn nsview_frame_did_change_notification_fires_on_post() {
+    static HIT_OBJ: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn on_notif(_blk: *mut c_void, notif: *mut c_void) {
+        let obj = msg_send0(notif, c"object");
+        HIT_OBJ.store(obj as usize, Ordering::Release);
+    }
+    #[repr(C)]
+    struct BlockLiteral {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut c_void, *mut c_void),
+    }
+    let mut stack_blk = BlockLiteral {
+        isa: core::ptr::null(),
+        flags: 0,
+        reserved: 0,
+        invoke: on_notif,
+    };
+    let target_view = 0x55AA_1234usize as *mut c_void;
+    let notif_name = cf::create_cf_string_from_str("NSViewFrameDidChangeNotification");
+    let add_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let token = add_fn(
+        (&raw const NSNOTIFICATIONCENTER_SINGLETON) as *mut c_void,
+        c"addObserverForName:object:queue:usingBlock:".as_ptr(),
+        notif_name,
+        target_view,
+        core::ptr::null_mut(),
+        (&raw mut stack_blk) as *mut c_void,
+    );
+    assert!(!token.is_null());
+
+    HIT_OBJ.store(0, Ordering::Release);
+    post_ns_notification("NSViewFrameDidChangeNotification", target_view);
+    assert_eq!(HIT_OBJ.load(Ordering::Acquire), target_view as usize);
+
+    let rem_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    rem_fn(
+        (&raw const NSNOTIFICATIONCENTER_SINGLETON) as *mut c_void,
+        c"removeObserver:".as_ptr(),
+        token,
+    );
+}

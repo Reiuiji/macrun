@@ -511,7 +511,8 @@ pub fn set_window_frame(win_id: u64, x: i32, y: i32, content_w: u32, content_h: 
             win.content_size = (cw, ch);
             WaylandState::ensure_canvas(win);
             win.dirty = true;
-            let reattach = win.visible && !win.xdg_popup.is_null() && changed;
+            let reattach =
+                win.visible && !win.xdg_popup.is_null() && changed && x.abs() < 16384 && y.abs() < 16384;
             (win.visible && win.configured, reattach)
         } else {
             (false, false)

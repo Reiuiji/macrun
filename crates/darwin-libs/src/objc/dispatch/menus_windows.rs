@@ -612,6 +612,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if let Some(osz) = old_sz {
                     if (osz.width - r.size.width).abs() > 0.25 || (osz.height - r.size.height).abs() > 0.25 {
                         propagate_view_resize(self_obj as usize, osz, r.size);
+                        post_ns_notification("NSViewFrameDidChangeNotification", self_obj);
                     }
                 }
                 sync_view_subtree_gl_rects(self_obj as usize);

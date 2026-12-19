@@ -1948,6 +1948,7 @@ fn cmd_run(mut args: Vec<String>) -> ExitCode {
     let prefix = PrefixLayout::resolve(explicit_prefix.as_deref());
     let macos_root = prefix.macos_root();
     if macos_root.is_dir() {
+        darwin_prefix::ensure_compat_fonts(&macos_root);
         darwin_sys::vfs::set_prefix_macos_root(macos_root.to_str());
     }
 

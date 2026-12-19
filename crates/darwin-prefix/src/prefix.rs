@@ -258,6 +258,7 @@ impl PrefixLayout {
             Path::new(".."),
             &macos.join("Volumes").join("Macintosh HD"),
         );
+        ensure_compat_fonts(&macos);
 
         let want_wine = wine_compat || self.has_wine_compat();
         if want_wine {
@@ -1062,6 +1063,196 @@ fn replace_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
     })
 }
 
+fn sfnt_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut last = [0u8; 4];
+        last[..rem.len()].copy_from_slice(rem);
+        sum = sum.wrapping_add(u32::from_be_bytes(last));
+    }
+    sum
+}
+
+/// Rewrite a TrueType/OpenType SFNT font's `name` table so its family/subfamily match
+/// `(family, subfamily)` across both Mac Roman and Windows Unicode BMP entries, updating
+/// table directory offsets and `head.checkSumAdjustment`.
+pub fn rewrite_ttf_family_name(src: &[u8], family: &str, subfamily: &str) -> Option<Vec<u8>> {
+    if src.len() < 12 {
+        return None;
+    }
+    let sfnt_ver = u32::from_be_bytes(src[0..4].try_into().ok()?);
+    if sfnt_ver != 0x0001_0000 && &src[0..4] != b"OTTO" {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes(src[4..6].try_into().ok()?) as usize;
+    if num_tables == 0 || src.len() < 12 + num_tables * 16 {
+        return None;
+    }
+
+    let ps_name = family.replace(' ', "");
+    let entries: [(u16, &str); 7] = [
+        (1, family),
+        (2, subfamily),
+        (3, family),
+        (4, family),
+        (6, ps_name.as_str()),
+        (16, family),
+        (17, subfamily),
+    ];
+
+    let mut name_records: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::with_capacity(entries.len() * 2);
+    for &(name_id, val) in &entries {
+        let mac_bytes: Vec<u8> = val
+            .bytes()
+            .map(|b| if b.is_ascii() { b } else { b'?' })
+            .collect();
+        name_records.push((1, 0, 0, name_id, mac_bytes));
+
+        let mut win_bytes = Vec::with_capacity(val.len() * 2);
+        for u in val.encode_utf16() {
+            win_bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        name_records.push((3, 1, 0x0409, name_id, win_bytes));
+    }
+    name_records.sort_by_key(|&(plat, enc, lang, nid, _)| (plat, enc, lang, nid));
+
+    let count = name_records.len();
+    let storage_offset = 6 + count * 12;
+    let mut name_table = Vec::with_capacity(storage_offset + 256);
+    name_table.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    name_table.extend_from_slice(&(count as u16).to_be_bytes());
+    name_table.extend_from_slice(&(storage_offset as u16).to_be_bytes());
+
+    let mut str_storage = Vec::new();
+    for (plat, enc, lang, nid, bytes) in name_records {
+        let off = str_storage.len();
+        let len = bytes.len();
+        str_storage.extend_from_slice(&bytes);
+        name_table.extend_from_slice(&plat.to_be_bytes());
+        name_table.extend_from_slice(&enc.to_be_bytes());
+        name_table.extend_from_slice(&lang.to_be_bytes());
+        name_table.extend_from_slice(&nid.to_be_bytes());
+        name_table.extend_from_slice(&(len as u16).to_be_bytes());
+        name_table.extend_from_slice(&(off as u16).to_be_bytes());
+    }
+    name_table.extend_from_slice(&str_storage);
+
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables);
+    let mut saw_name = false;
+    for i in 0..num_tables {
+        let base = 12 + i * 16;
+        let tag: [u8; 4] = src[base..base + 4].try_into().ok()?;
+        let off = u32::from_be_bytes(src[base + 8..base + 12].try_into().ok()?) as usize;
+        let len = u32::from_be_bytes(src[base + 12..base + 16].try_into().ok()?) as usize;
+        let end = off.checked_add(len)?;
+        if end > src.len() {
+            return None;
+        }
+        if &tag == b"name" {
+            saw_name = true;
+            tables.push((tag, name_table.clone()));
+        } else {
+            let mut body = src[off..end].to_vec();
+            if &tag == b"head" && body.len() >= 12 {
+                body[8..12].copy_from_slice(&0u32.to_be_bytes());
+            }
+            tables.push((tag, body));
+        }
+    }
+    if !saw_name {
+        tables.push((*b"name", name_table));
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let out_num = tables.len();
+    let max_pow2 = 1usize << (usize::BITS - 1 - out_num.leading_zeros());
+    let entry_selector = max_pow2.trailing_zeros() as u16;
+    let search_range = (max_pow2 * 16) as u16;
+    let range_shift = (out_num * 16 - max_pow2 * 16) as u16;
+
+    let mut out = Vec::with_capacity(src.len() + 512);
+    out.extend_from_slice(&src[0..4]);
+    out.extend_from_slice(&(out_num as u16).to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let dir_start = out.len();
+    out.resize(dir_start + out_num * 16, 0);
+
+    let mut head_file_off: Option<usize> = None;
+    for (i, (tag, body)) in tables.iter().enumerate() {
+        let offset = out.len();
+        let len = body.len();
+        if tag == b"head" && len >= 12 {
+            head_file_off = Some(offset);
+        }
+        let checksum = sfnt_checksum(body);
+        out.extend_from_slice(body);
+        let pad = (4 - (len % 4)) % 4;
+        out.resize(out.len() + pad, 0);
+
+        let rec = dir_start + i * 16;
+        out[rec..rec + 4].copy_from_slice(tag);
+        out[rec + 4..rec + 8].copy_from_slice(&checksum.to_be_bytes());
+        out[rec + 8..rec + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&(len as u32).to_be_bytes());
+    }
+
+    if let Some(hoff) = head_file_off {
+        let whole_sum = sfnt_checksum(&out);
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(whole_sum);
+        out[hoff + 8..hoff + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+
+    Some(out)
+}
+
+/// Ensure macOS font directories contain host font visibility and a compatibility `Arial.ttf`
+/// (rewritten from a host sans-serif `.ttf`) for apps that scan `/System/Library/Fonts` and
+/// `/Library/Fonts` directly (such as Resolume Arena / JUCE).
+pub fn ensure_compat_fonts(macos_root: &Path) {
+    let sys_fonts = macos_root.join("System").join("Library").join("Fonts");
+    let lib_fonts = macos_root.join("Library").join("Fonts");
+    let _ = fs::create_dir_all(&sys_fonts);
+    let _ = fs::create_dir_all(&lib_fonts);
+
+    let host_fonts_dir = Path::new("/usr/share/fonts");
+    let host_link = sys_fonts.join("HostFonts");
+    if host_fonts_dir.is_dir() && fs::symlink_metadata(&host_link).is_err() {
+        ensure_symlink(host_fonts_dir, &host_link);
+    }
+
+    let arial_dst = lib_fonts.join("Arial.ttf");
+    if !arial_dst.exists() {
+        const CANDIDATES: &[&str] = &[
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ];
+        for cand in CANDIDATES {
+            let p = Path::new(cand);
+            if p.is_file() {
+                if let Ok(bytes) = fs::read(p) {
+                    if let Some(rewritten) = rewrite_ttf_family_name(&bytes, "Arial", "Regular") {
+                        let _ = fs::write(&arial_dst, rewritten);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,5 +1487,92 @@ mod tests {
         assert!(list_prefixes(Some(&base)).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rewrite_ttf_family_name_produces_valid_sfnt_and_checksum() {
+        let candidates = [
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ];
+        let src = candidates
+            .iter()
+            .find_map(|p| fs::read(p).ok())
+            .unwrap_or_else(|| {
+                // Minimal synthetic SFNT with head + name tables.
+                let mut f = vec![0u8; 12 + 32 + 54 + 6];
+                f[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+                f[4..6].copy_from_slice(&2u16.to_be_bytes());
+                f[6..8].copy_from_slice(&32u16.to_be_bytes());
+                f[8..10].copy_from_slice(&1u16.to_be_bytes());
+                f[10..12].copy_from_slice(&0u16.to_be_bytes());
+                // head record
+                f[12..16].copy_from_slice(b"head");
+                f[20..24].copy_from_slice(&44u32.to_be_bytes());
+                f[24..28].copy_from_slice(&54u32.to_be_bytes());
+                // name record
+                f[28..32].copy_from_slice(b"name");
+                f[36..40].copy_from_slice(&98u32.to_be_bytes());
+                f[40..44].copy_from_slice(&6u32.to_be_bytes());
+                f
+            });
+
+        let out = rewrite_ttf_family_name(&src, "Arial", "Regular").expect("valid SFNT");
+        assert_eq!(&out[0..4], &src[0..4]);
+        assert_eq!(sfnt_checksum(&out), 0xB1B0_AFBA);
+
+        let num_tables = u16::from_be_bytes(out[4..6].try_into().unwrap()) as usize;
+        let mut name_slice = None;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &out[rec..rec + 4] == b"name" {
+                let off = u32::from_be_bytes(out[rec + 8..rec + 12].try_into().unwrap()) as usize;
+                let len = u32::from_be_bytes(out[rec + 12..rec + 16].try_into().unwrap()) as usize;
+                name_slice = Some(&out[off..off + len]);
+            }
+        }
+        let nt = name_slice.expect("name table present");
+        let count = u16::from_be_bytes(nt[2..4].try_into().unwrap()) as usize;
+        let storage_off = u16::from_be_bytes(nt[4..6].try_into().unwrap()) as usize;
+        let mut saw_mac_arial = false;
+        let mut saw_win_arial = false;
+        let mut saw_mac_reg = false;
+        let mut saw_win_reg = false;
+        for i in 0..count {
+            let r = 6 + i * 12;
+            let plat = u16::from_be_bytes(nt[r..r + 2].try_into().unwrap());
+            let nid = u16::from_be_bytes(nt[r + 6..r + 8].try_into().unwrap());
+            let slen = u16::from_be_bytes(nt[r + 8..r + 10].try_into().unwrap()) as usize;
+            let soff = u16::from_be_bytes(nt[r + 10..r + 12].try_into().unwrap()) as usize;
+            let raw = &nt[storage_off + soff..storage_off + soff + slen];
+            if plat == 1 && nid == 1 && raw == b"Arial" {
+                saw_mac_arial = true;
+            }
+            if plat == 1 && nid == 2 && raw == b"Regular" {
+                saw_mac_reg = true;
+            }
+            if plat == 3 && nid == 1 {
+                let u16s: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                if String::from_utf16(&u16s).ok().as_deref() == Some("Arial") {
+                    saw_win_arial = true;
+                }
+            }
+            if plat == 3 && nid == 2 {
+                let u16s: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                if String::from_utf16(&u16s).ok().as_deref() == Some("Regular") {
+                    saw_win_reg = true;
+                }
+            }
+        }
+        assert!(saw_mac_arial && saw_win_arial && saw_mac_reg && saw_win_reg);
     }
 }

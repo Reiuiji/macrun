@@ -239,7 +239,18 @@ pub extern "C" fn ct_font_manager_copy_available_families() -> *mut c_void {
             seen.push(f.family.clone());
         }
     }
-    for alias in [".AppleSystemUIFont", "Helvetica", "Helvetica Neue", "Menlo", "Courier"] {
+    for alias in [
+        ".AppleSystemUIFont",
+        "Arial",
+        "Arial Black",
+        "Arial Unicode MS",
+        "Verdana",
+        "Lucida Grande",
+        "Helvetica",
+        "Helvetica Neue",
+        "Menlo",
+        "Courier",
+    ] {
         let s = alias.to_string();
         if !seen.contains(&s) {
             seen.push(s);

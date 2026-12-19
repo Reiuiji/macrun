@@ -386,6 +386,9 @@ pub fn pump_x11_events() -> usize {
                         s.remove(&nswin);
                     }
                     post_ns_notification("NSWindowDidResizeNotification", nswin as *mut c_void);
+                    if let Some(v) = view {
+                        post_ns_notification("NSViewFrameDidChangeNotification", v as *mut c_void);
+                    }
                     mark_window_dirty(nswin);
                 }
             }
