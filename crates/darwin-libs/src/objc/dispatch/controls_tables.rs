@@ -166,6 +166,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 menubar::set_menu_title(self_obj as usize, &title);
             } else if is_ns_menu_item(self_obj) {
                 menubar::set_item_title(self_obj as usize, &title);
+            } else if ensure_file_panel_state(self_obj) {
+                if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                    st.title = title;
+                }
             } else if let Some(wid) = win_id_for_window(self_obj as usize) {
                 darwin_gui::x11_backend::set_window_title(wid, &title);
             } else {

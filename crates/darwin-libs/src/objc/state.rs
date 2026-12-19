@@ -737,11 +737,13 @@ pub(super) fn map_x11_keycode_and_chars(keycode: u32, keysym: u64, raw_chars: &s
 pub(super) fn sanitize_rect(r: darwin_gui::coregraphics::CGRect) -> darwin_gui::coregraphics::CGRect {
     let ok = r.origin.x.is_finite()
         && r.origin.y.is_finite()
+        && r.origin.x.abs() <= 100_000.0
+        && r.origin.y.abs() <= 100_000.0
         && r.size.width.is_finite()
         && r.size.height.is_finite()
-        && r.size.width >= 1.0
+        && r.size.width >= 0.0
         && r.size.width <= 7680.0
-        && r.size.height >= 1.0
+        && r.size.height >= 0.0
         && r.size.height <= 4320.0;
     if ok {
         r

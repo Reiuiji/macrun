@@ -480,6 +480,14 @@ pub fn hide_window(win_id: u64) {
             win.visible = false;
         }
         st.detach_xdg_role(win_id);
+        if st.last_active_toplevel == Some(win_id) {
+            st.last_active_toplevel = super::dispatchers::select_popup_parent_toplevel(
+                None,
+                st.windows
+                    .iter()
+                    .map(|(&id, w)| (id, !w.xdg_surface.is_null(), w.visible, w.override_redirect)),
+            );
+        }
     });
 }
 

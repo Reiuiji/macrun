@@ -2467,3 +2467,352 @@ fn nsscreen_visible_frame_insets_for_desktop_chrome() {
         "expected visibleFrame height inset below frame height, got frame={frame:?} visible={visible:?}"
     );
 }
+
+#[test]
+fn sanitize_rect_and_window_geometry_preserve_zero_sized_rects() {
+    use darwin_gui::coregraphics::{CGPoint, CGRect, CGSize};
+
+    let zero = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: 0.0, height: 0.0 },
+    };
+    let s_zero = sanitize_rect(zero);
+    assert_eq!((s_zero.origin.x, s_zero.origin.y, s_zero.size.width, s_zero.size.height), (0.0, 0.0, 0.0, 0.0));
+
+    let anchor = CGRect {
+        origin: CGPoint { x: 2423.0, y: 914.0 },
+        size: CGSize { width: 0.0, height: 0.0 },
+    };
+    let s_anchor = sanitize_rect(anchor);
+    assert_eq!(
+        (s_anchor.origin.x, s_anchor.origin.y, s_anchor.size.width, s_anchor.size.height),
+        (2423.0, 914.0, 0.0, 0.0)
+    );
+
+    // Invalid rects still fall back to (80, 80, 1280, 800)
+    for bad in [
+        CGRect {
+            origin: CGPoint { x: f64::NAN, y: 0.0 },
+            size: CGSize { width: 100.0, height: 100.0 },
+        },
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: -5.0, height: 100.0 },
+        },
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 9000.0, height: 100.0 },
+        },
+        CGRect {
+            origin: CGPoint { x: 200_000.0, y: 0.0 },
+            size: CGSize { width: 100.0, height: 100.0 },
+        },
+    ] {
+        let out = sanitize_rect(bad);
+        assert_eq!((out.origin.x, out.origin.y, out.size.width, out.size.height), (80.0, 80.0, 1280.0, 800.0));
+    }
+
+    // Geometry conversion selectors preserve zero-sized and negative multi-monitor rects
+    let test_win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let mut out_frame = zero;
+    objc_msg_send_stret(
+        (&raw mut out_frame) as *mut c_void,
+        test_win,
+        c"frameRectForContentRect:".as_ptr(),
+        0,
+        0,
+        0,
+        anchor,
+    );
+    assert_eq!(
+        (out_frame.origin.x, out_frame.origin.y, out_frame.size.width, out_frame.size.height),
+        (2423.0, 914.0, 0.0, 0.0)
+    );
+
+    let neg_monitor = CGRect {
+        origin: CGPoint { x: -1920.0, y: -200.0 },
+        size: CGSize { width: 0.0, height: 0.0 },
+    };
+    let mut constrained = zero;
+    objc_msg_send_stret(
+        (&raw mut constrained) as *mut c_void,
+        test_win,
+        c"constrainFrameRect:toScreen:".as_ptr(),
+        0,
+        0,
+        0,
+        neg_monitor,
+    );
+    assert_eq!(
+        (constrained.origin.x, constrained.origin.y, constrained.size.width, constrained.size.height),
+        (-1920.0, -200.0, 0.0, 0.0)
+    );
+
+    // initWithContentRect: + setFrame:display: store exact zero-sized frame instead of (80, 80, 1280, 800)
+    let send_rect_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        usize,
+        usize,
+        usize,
+        f64,
+        f64,
+        f64,
+        f64,
+        CGRect,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let popup = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    send_rect_fn(
+        popup,
+        c"initWithContentRect:styleMask:backing:defer:".as_ptr(),
+        0,
+        2,
+        1,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        zero,
+    );
+    let init_stored = WINDOW_FRAMES.lock().get(&(popup as usize)).copied().unwrap();
+    assert_eq!(
+        (init_stored.origin.x, init_stored.origin.y, init_stored.size.width, init_stored.size.height),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+    send_rect_fn(
+        popup,
+        c"setFrame:display:".as_ptr(),
+        0,
+        0,
+        0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        anchor,
+    );
+    let set_stored = WINDOW_FRAMES.lock().get(&(popup as usize)).copied().unwrap();
+    assert_eq!(
+        (set_stored.origin.x, set_stored.origin.y, set_stored.size.width, set_stored.size.height),
+        (2423.0, 914.0, 0.0, 0.0)
+    );
+}
+
+#[test]
+fn file_panel_alloc_init_and_subclass_dispatch_async_completion_and_urls() {
+    use std::sync::atomic::{AtomicIsize, AtomicUsize};
+
+    const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
+
+    #[repr(C)]
+    struct TestBlockDesc {
+        reserved: usize,
+        size: usize,
+        copy: extern "C" fn(*mut c_void, *const c_void),
+        dispose: extern "C" fn(*mut c_void),
+    }
+
+    #[repr(C)]
+    struct TestBlock {
+        isa: *const c_void,
+        flags: std::sync::atomic::AtomicI32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut c_void, isize),
+        descriptor: *const TestBlockDesc,
+        captured_panel: usize,
+    }
+
+    static COPY_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static DISPOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static LAST_RESP: AtomicIsize = AtomicIsize::new(-999);
+    static LAST_URL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn copy_helper(_dst: *mut c_void, _src: *const c_void) {
+        COPY_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+    extern "C" fn dispose_helper(_src: *mut c_void) {
+        DISPOSE_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+    extern "C" fn completion_invoke(blk: *mut c_void, resp: isize) {
+        let b = unsafe { &*(blk as *const TestBlock) };
+        LAST_RESP.store(resp, Ordering::Release);
+        let urls = msg_send0(b.captured_panel as *mut c_void, c"URLs");
+        let cnt = if urls.is_null() {
+            0
+        } else {
+            cf::cf_array_get_count(urls).max(0) as usize
+        };
+        LAST_URL_COUNT.store(cnt, Ordering::Release);
+        CALL_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    let send1 = |obj: *mut c_void, sel: &CStr, arg: *mut c_void| -> *mut c_void {
+        msg_send1(obj, sel_register_name(sel.as_ptr()), arg)
+    };
+    let send2 = |obj: *mut c_void, sel: &CStr, a1: usize, a2: usize| -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *const c_char, usize, usize) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        f(obj, sel_register_name(sel.as_ptr()), a1, a2)
+    };
+
+    let prev_env = std::env::var_os("MACRUN_FILE_DIALOG_RESPONSE");
+
+    let open_panel = objc_alloc_init((&raw const OBJC_CLASS_NSOPENPANEL) as *mut c_void);
+    let save_panel = objc_alloc_init((&raw const OBJC_CLASS_NSSAVEPANEL) as *mut c_void);
+    assert!(!open_panel.is_null());
+    assert!(!save_panel.is_null());
+
+    // Dynamic JUCE-like subclass of NSOpenPanel allocated via class_createInstance + init
+    let sub_cls = objc_allocate_class_pair(
+        &raw const OBJC_CLASS_NSOPENPANEL,
+        c"JUCEOpenPanelTest".as_ptr(),
+        0,
+    );
+    assert!(!sub_cls.is_null());
+    objc_register_class_pair(sub_cls);
+    let sub_raw = crate::objc_extra::class_create_instance(sub_cls, 0);
+    let sub_panel = msg_send0(sub_raw, c"init");
+    assert!(!sub_panel.is_null());
+
+    for panel in [open_panel, save_panel, sub_panel] {
+        let title_cf = cf::create_cf_string_from_str("Choose Folder");
+        send1(panel, c"setTitle:", title_cf);
+        send1(panel, c"setCanChooseDirectories:", 1usize as *mut c_void);
+        send1(panel, c"setCanChooseFiles:", core::ptr::null_mut());
+        send1(panel, c"setAllowsMultipleSelection:", 1usize as *mut c_void);
+
+        let st = FILE_PANELS.lock().get(&(panel as usize)).cloned().expect("panel state registered");
+        assert_eq!(st.title, "Choose Folder");
+        assert!(st.can_choose_dirs);
+        assert!(!st.can_choose_files);
+        assert!(st.allows_multiple);
+    }
+
+    // Synchronous runModal: OK and Cancel
+    unsafe { std::env::set_var("MACRUN_FILE_DIALOG_RESPONSE", "/tmp") };
+    let r_ok = msg_send0(open_panel, c"runModal") as isize;
+    assert_eq!(r_ok, 1);
+    let urls = msg_send0(open_panel, c"URLs");
+    assert_eq!(cf::cf_array_get_count(urls), 1);
+    let u0 = cf::cf_array_get_value_at_index(urls, 0) as *mut c_void;
+    let scheme = msg_send0(u0, c"scheme");
+    assert_eq!(cf::read_cf_string(scheme).as_deref(), Some("file"));
+    let path = msg_send0(u0, c"path");
+    assert_eq!(cf::read_cf_string(path).as_deref(), Some("/tmp"));
+
+    unsafe { std::env::set_var("MACRUN_FILE_DIALOG_RESPONSE", "") };
+    let r_cancel = msg_send0(open_panel, c"runModal") as isize;
+    assert_eq!(r_cancel, 0);
+
+    // Async beginWithCompletionHandler: with stack block (BLOCK_HAS_COPY_DISPOSE)
+    let desc = TestBlockDesc {
+        reserved: 0,
+        size: core::mem::size_of::<TestBlock>(),
+        copy: copy_helper,
+        dispose: dispose_helper,
+    };
+    let wait_for_calls = |expected: usize| {
+        for _ in 0..200 {
+            let _ = cf::pump_main_runloop();
+            if CALL_COUNT.load(Ordering::Acquire) >= expected {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!(
+            "timed out waiting for completion block call {expected}, got {}",
+            CALL_COUNT.load(Ordering::Acquire)
+        );
+    };
+
+    COPY_COUNT.store(0, Ordering::Release);
+    DISPOSE_COUNT.store(0, Ordering::Release);
+    CALL_COUNT.store(0, Ordering::Release);
+
+    unsafe { std::env::set_var("MACRUN_FILE_DIALOG_RESPONSE", "/tmp") };
+    let mut stack_blk_ok = TestBlock {
+        isa: core::ptr::null(),
+        flags: std::sync::atomic::AtomicI32::new(BLOCK_HAS_COPY_DISPOSE),
+        reserved: 0,
+        invoke: completion_invoke,
+        descriptor: &desc,
+        captured_panel: sub_panel as usize,
+    };
+    let _ = send1(
+        sub_panel,
+        c"beginWithCompletionHandler:",
+        (&raw mut stack_blk_ok) as *mut c_void,
+    );
+    // Must have copied the stack block immediately before returning.
+    assert_eq!(COPY_COUNT.load(Ordering::Acquire), 1);
+    wait_for_calls(1);
+    assert_eq!(LAST_RESP.load(Ordering::Acquire), 1);
+    assert_eq!(LAST_URL_COUNT.load(Ordering::Acquire), 1);
+    assert_eq!(DISPOSE_COUNT.load(Ordering::Acquire), 1);
+
+    // Async beginSheetModalForWindow:completionHandler: with Cancel
+    unsafe { std::env::set_var("MACRUN_FILE_DIALOG_RESPONSE", "") };
+    let mut stack_blk_cancel = TestBlock {
+        isa: core::ptr::null(),
+        flags: std::sync::atomic::AtomicI32::new(BLOCK_HAS_COPY_DISPOSE),
+        reserved: 0,
+        invoke: completion_invoke,
+        descriptor: &desc,
+        captured_panel: sub_panel as usize,
+    };
+    let dummy_win = objc_alloc_init((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let _ = send2(
+        sub_panel,
+        c"beginSheetModalForWindow:completionHandler:",
+        dummy_win as usize,
+        (&raw mut stack_blk_cancel) as usize,
+    );
+    assert_eq!(COPY_COUNT.load(Ordering::Acquire), 2);
+    wait_for_calls(2);
+    assert_eq!(LAST_RESP.load(Ordering::Acquire), 0);
+    assert_eq!(LAST_URL_COUNT.load(Ordering::Acquire), 0);
+    assert_eq!(DISPOSE_COUNT.load(Ordering::Acquire), 2);
+
+    // Restore env var
+    unsafe {
+        match prev_env {
+            Some(v) => std::env::set_var("MACRUN_FILE_DIALOG_RESPONSE", v),
+            None => std::env::remove_var("MACRUN_FILE_DIALOG_RESPONSE"),
+        }
+    }
+}
+
+#[test]
+fn file_panel_python_scripts_compile_cleanly() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    for (name, script) in [
+        ("PORTAL_FILE_PANEL_PY", PORTAL_FILE_PANEL_PY),
+        ("TKINTER_FILE_PANEL_PY", TKINTER_FILE_PANEL_PY),
+    ] {
+        let mut child = Command::new("python3")
+            .args([
+                "-c",
+                "import sys; compile(sys.stdin.read(), '<test>', 'exec')",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{name} failed python compile: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

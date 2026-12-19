@@ -645,8 +645,9 @@ pub extern "C" fn objc_msg_send_stret(
             | "contentRectForFrameRect:"
             | "frameRectForContentRect:"
             | "contentRectForFrameRect:styleMask:"
-            | "frameRectForContentRect:styleMask:" => unsafe {
-                *(sret as *mut darwin_gui::coregraphics::CGRect) = sanitize_rect(stack_rect);
+            | "frameRectForContentRect:styleMask:"
+            | "constrainFrameRect:toScreen:" => unsafe {
+                *(sret as *mut darwin_gui::coregraphics::CGRect) = sanitize_view_rect(stack_rect);
             },
             "convertRect:toView:" => unsafe {
                 *(sret as *mut darwin_gui::coregraphics::CGRect) =

@@ -217,3 +217,28 @@ fn popup_role_heuristic_keeps_large_windowed_output_toplevel() {
     assert!(should_use_popup_role(None, false, true, 287, 24));
     assert!(!should_use_popup_role(Some(1), true, true, 287, 24));
 }
+
+#[test]
+fn select_popup_parent_toplevel_prefers_valid_active_and_falls_back_to_highest_visible_toplevel() {
+    use super::dispatchers::select_popup_parent_toplevel;
+
+    // Candidate tuple: (win_id, has_xdg_surface, visible, override_redirect)
+    let windows = vec![
+        (9, true, true, false),   // main window
+        (10, true, true, true),   // override-redirect popup (ignored)
+        (13, true, true, false),  // Preferences dialog
+        (14, false, true, false), // unmapped titled window (ignored)
+        (15, true, false, false), // hidden titled window (ignored)
+    ];
+
+    assert_eq!(select_popup_parent_toplevel(Some(9), windows.iter().copied()), Some(9));
+    assert_eq!(select_popup_parent_toplevel(Some(13), windows.iter().copied()), Some(13));
+    assert_eq!(select_popup_parent_toplevel(Some(10), windows.iter().copied()), Some(13));
+    assert_eq!(select_popup_parent_toplevel(Some(15), windows.iter().copied()), Some(13));
+    assert_eq!(select_popup_parent_toplevel(None, windows.iter().copied()), Some(13));
+
+    // When Preferences hides, fallback drops back to main window.
+    let after_hide = vec![(9, true, true, false), (10, true, true, true)];
+    assert_eq!(select_popup_parent_toplevel(None, after_hide.iter().copied()), Some(9));
+    assert_eq!(select_popup_parent_toplevel(Some(13), after_hide.iter().copied()), Some(9));
+}

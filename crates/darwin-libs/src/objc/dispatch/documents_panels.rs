@@ -1084,7 +1084,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "openPanel" | "savePanel" => {
             let is_save = sname == "savePanel";
-            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            let cls = if is_save {
+                (&raw const OBJC_CLASS_NSSAVEPANEL) as *mut c_void
+            } else {
+                (&raw const OBJC_CLASS_NSOPENPANEL) as *mut c_void
+            };
+            let obj = objc_alloc(cls);
             FILE_PANELS.lock()
                 .insert(
                     obj as usize,
@@ -1103,53 +1108,75 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             obj
         }
         "setCanChooseFiles:" => {
-            if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
-                st.can_choose_files = (a1 as usize & 0xff) != 0;
+            if ensure_file_panel_state(self_obj) {
+                if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                    st.can_choose_files = (a1 as usize & 0xff) != 0;
+                }
             }
             core::ptr::null_mut()
         }
         "canChooseFiles" => {
-            let v = FILE_PANELS
-                .lock()
-                .get(&(self_obj as usize))
-                .map(|s| s.can_choose_files)
-                .unwrap_or(true);
+            let v = if ensure_file_panel_state(self_obj) {
+                FILE_PANELS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .map(|s| s.can_choose_files)
+                    .unwrap_or(true)
+            } else {
+                true
+            };
             (if v { 1usize } else { 0usize }) as *mut c_void
         }
         "setCanChooseDirectories:" => {
-            if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
-                st.can_choose_dirs = (a1 as usize & 0xff) != 0;
+            if ensure_file_panel_state(self_obj) {
+                if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                    st.can_choose_dirs = (a1 as usize & 0xff) != 0;
+                }
             }
             core::ptr::null_mut()
         }
         "canChooseDirectories" => {
-            let v = FILE_PANELS
-                .lock()
-                .get(&(self_obj as usize))
-                .map(|s| s.can_choose_dirs)
-                .unwrap_or(false);
+            let v = if ensure_file_panel_state(self_obj) {
+                FILE_PANELS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .map(|s| s.can_choose_dirs)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             (if v { 1usize } else { 0usize }) as *mut c_void
         }
         "setAllowsMultipleSelection:" => {
-            if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
-                st.allows_multiple = (a1 as usize & 0xff) != 0;
+            if ensure_file_panel_state(self_obj) {
+                if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                    st.allows_multiple = (a1 as usize & 0xff) != 0;
+                }
             }
             core::ptr::null_mut()
         }
         "allowsMultipleSelection" => {
-            let v = FILE_PANELS
-                .lock()
-                .get(&(self_obj as usize))
-                .map(|s| s.allows_multiple)
-                .unwrap_or(false);
+            let v = if ensure_file_panel_state(self_obj) {
+                FILE_PANELS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .map(|s| s.allows_multiple)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             (if v { 1usize } else { 0usize }) as *mut c_void
         }
         "directoryURL" => {
-            let dir = FILE_PANELS
-                .lock()
-                .get(&(self_obj as usize))
-                .map(|s| s.initial_dir.clone())
-                .unwrap_or_default();
+            let dir = if ensure_file_panel_state(self_obj) {
+                FILE_PANELS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .map(|s| s.initial_dir.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             if dir.is_empty() {
                 core::ptr::null_mut()
             } else {
@@ -1162,25 +1189,47 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "setDirectoryURL:" => {
-            if let Some(path) = url_to_host_path(a1) {
-                if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
-                    st.initial_dir = path;
+            if ensure_file_panel_state(self_obj) {
+                if let Some(path) = url_to_host_path(a1) {
+                    if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                        st.initial_dir = path;
+                    }
                 }
             }
             core::ptr::null_mut()
         }
         "setNameFieldStringValue:" => {
-            if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
-                st.name_field = cf::read_cf_string(a1).unwrap_or_default();
+            if ensure_file_panel_state(self_obj) {
+                if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                    st.name_field = cf::read_cf_string(a1).unwrap_or_default();
+                }
             }
             core::ptr::null_mut()
         }
-        "setAllowedFileTypes:" | "setAllowedContentTypes:" | "setPrompt:" | "setMessage:" => {
+        "setMessage:" => {
+            if ensure_file_panel_state(self_obj) {
+                if let Some(msg) = cf::read_cf_string(a1) {
+                    if !msg.is_empty() {
+                        if let Some(st) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                            if st.title.is_empty() || st.title == "Open" || st.title == "Save" {
+                                st.title = msg;
+                            }
+                        }
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setAllowedFileTypes:" | "setAllowedContentTypes:" | "setPrompt:" => {
             core::ptr::null_mut()
         }
         "URLs" => {
-            let paths = FILE_PANELS.lock().get(&(self_obj as usize)).map(|st| st.urls.clone())
-                .unwrap_or_default();
+            let paths = if ensure_file_panel_state(self_obj) {
+                FILE_PANELS.lock().get(&(self_obj as usize)).map(|st| st.urls.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
             let sel_fu = sel_register_name(c"fileURLWithPath:".as_ptr());
             let mut url_ptrs: Vec<*const c_void> = Vec::with_capacity(paths.len());
@@ -1197,7 +1246,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if let Some(u) = super::foundation_ext_real::url_from_components(self_obj) {
                 return u;
             }
-            let first = FILE_PANELS.lock().get(&(self_obj as usize)).and_then(|st| st.urls.first().cloned());
+            let first = if ensure_file_panel_state(self_obj) {
+                FILE_PANELS.lock().get(&(self_obj as usize)).and_then(|st| st.urls.first().cloned())
+            } else {
+                None
+            };
             if let Some(path) = first {
                 let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *mut c_void;
                 let sel_fu = sel_register_name(c"fileURLWithPath:".as_ptr());
@@ -1225,29 +1278,71 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 }
                 return NS_ALERT_FIRST_BUTTON_RETURN as *mut c_void;
             }
-            let panel_opt = FILE_PANELS.lock().get(&(self_obj as usize)).cloned();
-            if let Some(st) = panel_opt {
-                let chosen = run_linux_file_panel(&st);
-                let resp: isize = if chosen.is_empty() { 0 } else { 1 }; // NSModalResponseCancel=0, OK=1
-                if let Some(st_mut) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
-                    st_mut.urls = chosen;
-                }
-                let blk = if sname == "beginSheetModalForWindow:completionHandler:" {
-                    a2
-                } else if sname == "beginWithCompletionHandler:" {
-                    a1 as usize
-                } else {
-                    0
-                };
-                if blk != 0 && is_valid_ptr(blk) {
-                    let inv = unsafe { *((blk + 16) as *const usize) };
-                    if inv != 0 {
-                        let f: extern "C" fn(*mut c_void, isize) = unsafe { core::mem::transmute(inv) };
-                        f(blk as *mut c_void, resp);
+            if ensure_file_panel_state(self_obj) {
+                let panel_opt = FILE_PANELS.lock().get(&(self_obj as usize)).cloned();
+                if let Some(st) = panel_opt {
+                    let is_async = sname == "beginSheetModalForWindow:completionHandler:"
+                        || sname == "beginWithCompletionHandler:";
+                    if !is_async {
+                        let chosen = run_linux_file_panel(&st);
+                        let resp: isize = if chosen.is_empty() { 0 } else { 1 }; // NSModalResponseCancel=0, OK=1
+                        if let Some(st_mut) = FILE_PANELS.lock().get_mut(&(self_obj as usize)) {
+                            st_mut.urls = chosen;
+                        }
+                        return (resp as usize) as *mut c_void;
                     }
+                    let raw_blk = if sname == "beginSheetModalForWindow:completionHandler:" {
+                        a2
+                    } else {
+                        a1 as usize
+                    };
+                    let copied_blk = if raw_blk != 0 && is_valid_ptr(raw_blk) {
+                        crate::dispatch::block_copy(raw_blk as *mut c_void) as usize
+                    } else {
+                        0
+                    };
+                    let panel_ptr = self_obj as usize;
+                    objc_retain(self_obj);
+                    struct FilePanelCompletionCtx {
+                        panel_ptr: usize,
+                        blk: usize,
+                        resp: isize,
+                    }
+                    extern "C" fn invoke_file_panel_completion(raw: *mut c_void) {
+                        if raw.is_null() {
+                            return;
+                        }
+                        let ctx = unsafe { Box::from_raw(raw as *mut FilePanelCompletionCtx) };
+                        if ctx.blk != 0 && is_valid_ptr(ctx.blk) {
+                            let inv = unsafe { *((ctx.blk + 16) as *const usize) };
+                            if inv != 0 {
+                                let f: extern "C" fn(*mut c_void, isize) =
+                                    unsafe { core::mem::transmute(inv) };
+                                f(ctx.blk as *mut c_void, ctx.resp);
+                            }
+                            crate::dispatch::block_release(ctx.blk as *mut c_void);
+                        }
+                        objc_release(ctx.panel_ptr as *mut c_void);
+                    }
+                    std::thread::spawn(move || {
+                        let chosen = run_linux_file_panel(&st);
+                        let resp: isize = if chosen.is_empty() { 0 } else { 1 };
+                        if let Some(st_mut) = FILE_PANELS.lock().get_mut(&panel_ptr) {
+                            st_mut.urls = chosen;
+                        }
+                        let ctx = Box::new(FilePanelCompletionCtx {
+                            panel_ptr,
+                            blk: copied_blk,
+                            resp,
+                        });
+                        crate::dispatch::dispatch_async_f(
+                            (&raw const crate::dispatch::DISPATCH_MAIN_Q) as *mut c_void,
+                            Box::into_raw(ctx) as *mut c_void,
+                            invoke_file_panel_completion,
+                        );
+                    });
                     return core::ptr::null_mut();
                 }
-                return (resp as usize) as *mut c_void;
             }
             core::ptr::null_mut()
         }

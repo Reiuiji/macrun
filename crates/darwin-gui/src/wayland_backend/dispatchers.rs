@@ -1079,16 +1079,21 @@ impl WaylandState {
                         .map(|pw| (pw.xdg_surface, rx, ry))
                 })
                 .or_else(|| {
-                    self.last_active_toplevel
-                        .and_then(|pid| self.windows.get(&pid))
-                        .filter(|pw| !pw.xdg_surface.is_null() && pw.visible)
-                        .map(|pw| {
-                            (
-                                pw.xdg_surface,
-                                pos.0.saturating_sub(pw.pos.0),
-                                pos.1.saturating_sub(pw.pos.1),
-                            )
-                        })
+                    let parent_id = select_popup_parent_toplevel(
+                        self.last_active_toplevel,
+                        self.windows
+                            .iter()
+                            .filter(|&(&id, _)| id != win_id)
+                            .map(|(&id, w)| {
+                                (id, !w.xdg_surface.is_null(), w.visible, w.override_redirect)
+                            }),
+                    )?;
+                    let pw = self.windows.get(&parent_id)?;
+                    Some((
+                        pw.xdg_surface,
+                        pos.0.saturating_sub(pw.pos.0),
+                        pos.1.saturating_sub(pw.pos.1),
+                    ))
                 })
         } else {
             None
@@ -1181,6 +1186,9 @@ impl WaylandState {
             if !xdg_toplevel.is_null() {
                 unsafe { self.add_dispatcher(xdg_toplevel, dispatch_xdg_toplevel) };
                 self.xdg_toplevel_to_id.insert(xdg_toplevel as usize, win_id);
+                if !override_redirect {
+                    self.last_active_toplevel = Some(win_id);
+                }
                 if let Ok(ctitle) = CString::new(title.as_str()) {
                     let mut a = [WlArgument::str(ctitle.as_ptr())];
                     unsafe {
@@ -1389,4 +1397,26 @@ pub(super) fn should_use_popup_role(
 ) -> bool {
     fullscreen_did.is_none()
         && (has_popup_parent || (override_redirect && (total_w < 640 || total_h < 360)))
+}
+
+pub(super) fn select_popup_parent_toplevel(
+    last_active: Option<u64>,
+    candidates: impl IntoIterator<Item = (u64, bool, bool, bool)>,
+) -> Option<u64> {
+    let mut fallback: Option<u64> = None;
+    let mut last_valid = false;
+    for (id, has_xdg, visible, override_redirect) in candidates {
+        if !has_xdg || !visible || override_redirect {
+            continue;
+        }
+        if last_active == Some(id) {
+            last_valid = true;
+        }
+        fallback = Some(fallback.map_or(id, |prev| prev.max(id)));
+    }
+    if last_valid {
+        last_active
+    } else {
+        fallback
+    }
 }
