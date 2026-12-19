@@ -1137,13 +1137,15 @@ pub fn cgl_update_view_rect(ctx: *mut c_void, x: i32, y: i32, w: u32, h: u32) ->
     };
     let cw = w.max(1);
     let ch = h.max(1);
-    let (child_xwin, win_id) = {
+    let (child_xwin, win_id, unchanged) = {
         let mut st = obj.state.lock().unwrap();
-        st.rect = (x, y, cw, ch);
+        let next_rect = (x, y, cw, ch);
+        let unchanged = st.rect == next_rect && st.backing_size == (cw as c_int, ch as c_int);
+        st.rect = next_rect;
         st.backing_size = (cw as c_int, ch as c_int);
-        (st.child_xwin, st.win_id)
+        (st.child_xwin, st.win_id, unchanged)
     };
-    if child_xwin != 0 && win_id != 0 {
+    if !unchanged && child_xwin != 0 && win_id != 0 {
         x11_backend::update_gl_child_window(child_xwin, win_id, x, y, cw, ch);
     }
     0

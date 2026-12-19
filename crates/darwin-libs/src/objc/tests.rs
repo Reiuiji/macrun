@@ -2412,3 +2412,58 @@ fn window_alpha_roundtrip_and_dealloc_purge() {
     cleanup_deallocated_objc_object(win as usize);
     assert!((get_alpha(win, c"alphaValue".as_ptr()) - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn nsscreen_visible_frame_insets_for_desktop_chrome() {
+    let scr = (&raw const NSSCREEN_MAIN_SINGLETON) as *mut c_void;
+    let prev = WINDOW_FRAMES.lock().insert(
+        scr as usize,
+        darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            size: darwin_gui::coregraphics::CGSize {
+                width: 3440.0,
+                height: 1440.0,
+            },
+        },
+    );
+
+    let zero_rect = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+        size: darwin_gui::coregraphics::CGSize { width: 0.0, height: 0.0 },
+    };
+    let mut frame = zero_rect;
+    let mut visible = zero_rect;
+    objc_msg_send_stret(
+        (&raw mut frame) as *mut c_void,
+        scr,
+        c"frame".as_ptr(),
+        0,
+        0,
+        0,
+        zero_rect,
+    );
+    objc_msg_send_stret(
+        (&raw mut visible) as *mut c_void,
+        scr,
+        c"visibleFrame".as_ptr(),
+        0,
+        0,
+        0,
+        zero_rect,
+    );
+
+    if let Some(old) = prev {
+        WINDOW_FRAMES.lock().insert(scr as usize, old);
+    } else {
+        WINDOW_FRAMES.lock().remove(&(scr as usize));
+    }
+
+    assert_eq!(frame.origin.y, 0.0);
+    assert_eq!(frame.size.width, 3440.0);
+    assert_eq!(frame.size.height, 1440.0);
+    assert!(visible.origin.y > 0.0, "expected bottom dock reserve, got {:?}", visible);
+    assert!(
+        visible.size.height < frame.size.height - 80.0,
+        "expected visibleFrame height inset below frame height, got frame={frame:?} visible={visible:?}"
+    );
+}

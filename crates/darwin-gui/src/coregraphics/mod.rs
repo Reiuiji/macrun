@@ -192,7 +192,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGDisplayPrimaryDisplay", cg_display_primary_display);
     reg!("_CGDisplayPixelsWide", cg_display_pixels_wide);
     reg!("_CGDisplayPixelsHigh", cg_display_pixels_high);
-    reg!("_CGDisplayIOServicePort", cg_return_zero_u32);
+    reg!("_CGDisplayIOServicePort", cg_display_io_service_port);
     reg!("_CGDisplayUsesOpenGLAcceleration", cg_return_one_i32);
     reg!("_CGDisplayCopyAllDisplayModes", cg_return_null);
     reg!("_CGDisplaySetDisplayMode", cg_return_zero_i32);
@@ -265,7 +265,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGContextBeginPath", cg_context_begin_path);
     reg!("_CGContextFillPath", cg_context_fill_path);
     reg!("_CGContextClip", cg_context_clip);
-    reg!("_CGContextEOClip", cg_context_clip);
+    reg!("_CGContextEOClip", cg_context_eo_clip);
     reg!("_CGContextClipToMask", cg_context_clip_to_mask);
     reg!("_CGContextClipToRect", cg_context_clip_to_rect);
     reg!("_CGContextClipToRects", cg_context_clip_to_rects);

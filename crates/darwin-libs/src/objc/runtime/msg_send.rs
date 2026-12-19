@@ -746,7 +746,7 @@ pub extern "C" fn objc_msg_send_stret(
                     .lock()
                     .get(&(self_obj as usize))
                     .copied();
-                let rect_val = if let Some(w) = frame_view_win {
+                let mut rect_val = if let Some(w) = frame_view_win {
                     let wf = WINDOW_FRAMES
                         .lock()
                         .get(&w)
@@ -802,6 +802,29 @@ pub extern "C" fn objc_msg_send_stret(
                         }
                     }
                 };
+                if sname == "visibleFrame" {
+                    let is_screen = self_obj as usize
+                        == (&raw const NSSCREEN_MAIN_SINGLETON) as usize
+                        || objc_opt_is_kind_of_class(
+                            self_obj as *const c_void,
+                            (&raw const OBJC_CLASS_NSSCREEN) as *const c_void,
+                        ) != 0
+                        || NSSCREEN_REGISTRY
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|list| list.iter().any(|(p, _, _)| *p == self_obj as usize));
+                    if is_screen && rect_val.size.height >= 400.0 {
+                        // Reserve space for desktop taskbar/dock (bottom in Cocoa coords)
+                        // and macrun menu bar (26px) + compositor window titlebar (top).
+                        const BOTTOM_DOCK_RESERVE: f64 = 56.0;
+                        const TOP_CHROME_RESERVE: f64 = 60.0;
+                        rect_val.origin.y += BOTTOM_DOCK_RESERVE;
+                        rect_val.size.height =
+                            (rect_val.size.height - BOTTOM_DOCK_RESERVE - TOP_CHROME_RESERVE)
+                                .max(240.0);
+                    }
+                }
                 unsafe {
                     *(sret as *mut darwin_gui::coregraphics::CGRect) = rect_val;
                 }

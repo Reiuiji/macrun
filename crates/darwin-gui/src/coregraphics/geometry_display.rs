@@ -202,6 +202,12 @@ pub extern "C" fn cg_display_unit_number(display: u32) -> u32 {
     lookup_display(display).display_id.saturating_sub(1)
 }
 
+pub const CG_DISPLAY_IO_SERVICE_BASE: u32 = 0x4449_0000;
+
+pub extern "C" fn cg_display_io_service_port(display: u32) -> u32 {
+    CG_DISPLAY_IO_SERVICE_BASE | (lookup_display(display).display_id & 0xFFFF)
+}
+
 pub extern "C" fn cg_display_primary_display(display: u32) -> u32 {
     if display == 0 { cg_main_display_id() } else { display }
 }

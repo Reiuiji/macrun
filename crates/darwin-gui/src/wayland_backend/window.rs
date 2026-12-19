@@ -573,9 +573,12 @@ pub fn set_window_top_inset(win_id: u64, top_inset: u32) {
         if !parent_surface.is_null() {
             let subs: Vec<(*mut c_void, i32, i32)> = st
                 .gl_subsurfaces
-                .values()
+                .values_mut()
                 .filter(|s| s.parent_win_id == win_id)
-                .map(|s| (s.wl_subsurface, s.x, s.y))
+                .map(|s| {
+                    s.last_top_inset = top_inset;
+                    (s.wl_subsurface, s.x, s.y)
+                })
                 .collect();
             for (sub_proxy, sx, sy) in subs {
                 let mut pos_args = [

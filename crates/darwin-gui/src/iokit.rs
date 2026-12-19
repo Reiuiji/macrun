@@ -702,7 +702,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_IORegistryEntryGetParentEntry", iokit_registry_entry_get_parent_entry);
     reg!("_IORegistryEntryGetRegistryEntryID", iokit_registry_entry_get_id);
     reg!("_IORegistryEntryIDMatching", iokit_return_null);
-    reg!("_IORegistryEntrySearchCFProperty", iokit_return_null);
+    s.entry("_IORegistryEntrySearchCFProperty")
+        .or_insert(iokit_return_null as *const () as usize);
     reg!("_IOObjectRelease", iokit_return_zero);
     reg!("_IOObjectRetain", iokit_return_zero);
     reg!("_IOObjectIsEqualTo", io_object_is_equal_to);

@@ -49,6 +49,7 @@ pub(super) struct GlSubsurface {
     pub(super) y: i32,
     pub(super) w: u32,
     pub(super) h: u32,
+    pub(super) last_top_inset: u32,
 }
 
 pub(super) struct WlWindow {

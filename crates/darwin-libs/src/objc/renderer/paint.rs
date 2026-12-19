@@ -77,7 +77,7 @@ fn record_ui_perf(
 }
 
 pub(in crate::objc) fn render_dirty_nib_windows() {
-    let dirty: Vec<(usize, Option<(usize, darwin_gui::coregraphics::CGRect)>)> = {
+    let dirty: Vec<(usize, Option<(usize, Vec<darwin_gui::coregraphics::CGRect>)>)> = {
         let wins: Vec<usize> = {
             let mut guard = NIB_WINDOWS_DIRTY.lock();
             core::mem::take(&mut *guard).into_iter().collect()
@@ -166,8 +166,8 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                 && (c.w - w as f64).abs() < 1.0
                 && (c.h - h as f64).abs() < 1.0;
             if is_full_single {
-                if let Some((dirty_view, dr)) = dirty_rect {
-                    if dirty_view == c.view {
+                if let Some((dirty_view, dr_list)) = dirty_rect {
+                    if dirty_view == c.view && !dr_list.is_empty() {
                         let imp = resolve_macho_imp(dirty_view as *mut c_void, draw_sel);
                         let has_subs = view_for_window(nswin)
                             .and_then(|rv| VIEW_LAYERS.lock().get(&rv).copied())
@@ -189,33 +189,38 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                                     false
                                 }
                             };
-                            let px0 = dr.origin.x.floor().max(0.0) as i32;
-                            let px1 = (dr.origin.x + dr.size.width).ceil().min(w as f64) as i32;
-                            let (py0, py1) = if is_flipped {
-                                (
-                                    dr.origin.y.floor().max(0.0) as i32,
-                                    (dr.origin.y + dr.size.height).ceil().min(h as f64) as i32,
-                                )
-                            } else {
-                                (
-                                    (h as f64 - (dr.origin.y + dr.size.height)).floor().max(0.0)
-                                        as i32,
-                                    (h as f64 - dr.origin.y).ceil().min(h as f64) as i32,
-                                )
-                            };
-                            let pw = (px1 - px0).max(0);
-                            let ph = (py1 - py0).max(0);
-                            if pw > 0 && ph > 0 {
-                                fill_rect_bgra(
-                                    &mut pixels,
-                                    w,
-                                    h,
-                                    px0,
-                                    py0,
-                                    pw,
-                                    ph,
-                                    [0x2C, 0x28, 0x28, 0xFF],
-                                );
+                            let mut clamped: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(dr_list.len());
+                            let mut covers_full = false;
+                            for dr in &dr_list {
+                                let px0 = dr.origin.x.floor().max(0.0) as i32;
+                                let px1 = (dr.origin.x + dr.size.width).ceil().min(w as f64) as i32;
+                                let (py0, py1) = if is_flipped {
+                                    (
+                                        dr.origin.y.floor().max(0.0) as i32,
+                                        (dr.origin.y + dr.size.height).ceil().min(h as f64) as i32,
+                                    )
+                                } else {
+                                    (
+                                        (h as f64 - (dr.origin.y + dr.size.height)).floor().max(0.0)
+                                            as i32,
+                                        (h as f64 - dr.origin.y).ceil().min(h as f64) as i32,
+                                    )
+                                };
+                                let pw = (px1 - px0).max(0);
+                                let ph = (py1 - py0).max(0);
+                                if pw > 0 && ph > 0 {
+                                    if px0 == 0 && py0 == 0 && pw == w as i32 && ph == h as i32 {
+                                        covers_full = true;
+                                        break;
+                                    }
+                                    clamped.push((px0, py0, pw, ph));
+                                }
+                            }
+                            if covers_full {
+                                clamped.clear();
+                                clamped.push((0, 0, w as i32, h as i32));
+                            }
+                            if !clamped.is_empty() {
                                 let cg_ctx = darwin_gui::coregraphics::cg_bitmap_context_create(
                                     pixels.as_mut_ptr() as *mut c_void,
                                     w,
@@ -245,59 +250,71 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                                             unsafe { core::mem::transmute(vwd_imp) };
                                         vwd_fn(dirty_view as *mut c_void, vwd_sel);
                                     }
-                                    let cg_y = (h as i32 - (py0 + ph)) as f64;
-                                    darwin_gui::coregraphics::cg_context_save_gstate(cg_ctx);
-                                    darwin_gui::coregraphics::cg_context_set_rgb_fill_color(
-                                        cg_ctx, 0.0, 0.0, 0.0, 0.0,
-                                    );
-                                    darwin_gui::coregraphics::cg_context_clip_to_rect(
-                                        cg_ctx,
-                                        darwin_gui::coregraphics::CGRect {
-                                            origin: darwin_gui::coregraphics::CGPoint {
-                                                x: px0 as f64,
-                                                y: cg_y,
-                                            },
-                                            size: darwin_gui::coregraphics::CGSize {
-                                                width: pw as f64,
-                                                height: ph as f64,
-                                            },
-                                        },
-                                    );
-                                    if is_flipped {
-                                        darwin_gui::coregraphics::cg_context_translate_ctm(
-                                            cg_ctx,
-                                            0.0,
-                                            h as f64,
-                                        );
-                                        darwin_gui::coregraphics::cg_context_scale_ctm(
-                                            cg_ctx, 1.0, -1.0,
-                                        );
-                                    }
-                                    let view_draw_rect = darwin_gui::coregraphics::CGRect {
-                                        origin: darwin_gui::coregraphics::CGPoint {
-                                            x: px0 as f64,
-                                            y: if is_flipped { py0 as f64 } else { cg_y },
-                                        },
-                                        size: darwin_gui::coregraphics::CGSize {
-                                            width: pw as f64,
-                                            height: ph as f64,
-                                        },
-                                    };
-                                    let prev_draw_rect = CURRENT_DRAW_RECT.with(|cell| unsafe {
-                                        let prev = *cell.get();
-                                        *cell.get() = view_draw_rect;
-                                        prev
-                                    });
                                     let f: extern "C" fn(
                                         *mut c_void,
                                         *const c_char,
                                         darwin_gui::coregraphics::CGRect,
                                     ) = unsafe { core::mem::transmute(imp) };
-                                    f(dirty_view as *mut c_void, draw_sel, view_draw_rect);
-                                    CURRENT_DRAW_RECT.with(|cell| unsafe {
-                                        *cell.get() = prev_draw_rect;
-                                    });
-                                    darwin_gui::coregraphics::cg_context_restore_gstate(cg_ctx);
+                                    for &(px0, py0, pw, ph) in &clamped {
+                                        fill_rect_bgra(
+                                            &mut pixels,
+                                            w,
+                                            h,
+                                            px0,
+                                            py0,
+                                            pw,
+                                            ph,
+                                            [0x2C, 0x28, 0x28, 0xFF],
+                                        );
+                                        let cg_y = (h as i32 - (py0 + ph)) as f64;
+                                        darwin_gui::coregraphics::cg_context_save_gstate(cg_ctx);
+                                        darwin_gui::coregraphics::cg_context_set_rgb_fill_color(
+                                            cg_ctx, 0.0, 0.0, 0.0, 0.0,
+                                        );
+                                        darwin_gui::coregraphics::cg_context_clip_to_rect(
+                                            cg_ctx,
+                                            darwin_gui::coregraphics::CGRect {
+                                                origin: darwin_gui::coregraphics::CGPoint {
+                                                    x: px0 as f64,
+                                                    y: cg_y,
+                                                },
+                                                size: darwin_gui::coregraphics::CGSize {
+                                                    width: pw as f64,
+                                                    height: ph as f64,
+                                                },
+                                            },
+                                        );
+                                        if is_flipped {
+                                            darwin_gui::coregraphics::cg_context_translate_ctm(
+                                                cg_ctx,
+                                                0.0,
+                                                h as f64,
+                                            );
+                                            darwin_gui::coregraphics::cg_context_scale_ctm(
+                                                cg_ctx, 1.0, -1.0,
+                                            );
+                                        }
+                                        let view_draw_rect = darwin_gui::coregraphics::CGRect {
+                                            origin: darwin_gui::coregraphics::CGPoint {
+                                                x: px0 as f64,
+                                                y: if is_flipped { py0 as f64 } else { cg_y },
+                                            },
+                                            size: darwin_gui::coregraphics::CGSize {
+                                                width: pw as f64,
+                                                height: ph as f64,
+                                            },
+                                        };
+                                        let prev_draw_rect = CURRENT_DRAW_RECT.with(|cell| unsafe {
+                                            let prev = *cell.get();
+                                            *cell.get() = view_draw_rect;
+                                            prev
+                                        });
+                                        f(dirty_view as *mut c_void, draw_sel, view_draw_rect);
+                                        CURRENT_DRAW_RECT.with(|cell| unsafe {
+                                            *cell.get() = prev_draw_rect;
+                                        });
+                                        darwin_gui::coregraphics::cg_context_restore_gstate(cg_ctx);
+                                    }
                                     CURRENT_NS_GRAPHICS_CTX.with(|cell| cell.set(prev_gctx));
                                     darwin_gui::coregraphics::cg_context_release(cg_ctx);
                                 }
@@ -309,7 +326,11 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                                 } else {
                                     None
                                 };
-                                if px0 == 0 && py0 == 0 && pw == w as i32 && ph == h as i32 {
+                                let dirty_area: usize = clamped
+                                    .iter()
+                                    .map(|&(_, _, pw, ph)| (pw as usize) * (ph as usize))
+                                    .sum();
+                                if covers_full {
                                     darwin_gui::x11_backend::present_bgra(
                                         wid,
                                         w as u32,
@@ -323,17 +344,22 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                                 } else {
                                     let top_inset =
                                         darwin_gui::x11_backend::window_top_inset(wid) as i32;
-                                    let src_off =
-                                        (py0 as usize) * w * 4 + (px0 as usize) * 4;
-                                    darwin_gui::x11_backend::present_bgra_region(
-                                        wid,
-                                        px0,
-                                        py0 + top_inset,
-                                        pw as u32,
-                                        ph as u32,
-                                        (w * 4) as u32,
-                                        unsafe { pixels.as_mut_ptr().add(src_off) },
-                                    );
+                                    let regions: Vec<(i32, i32, u32, u32, u32, *const u8)> = clamped
+                                        .iter()
+                                        .map(|&(px0, py0, pw, ph)| {
+                                            let src_off =
+                                                (py0 as usize) * w * 4 + (px0 as usize) * 4;
+                                            (
+                                                px0,
+                                                py0 + top_inset,
+                                                pw as u32,
+                                                ph as u32,
+                                                (w * 4) as u32,
+                                                unsafe { pixels.as_ptr().add(src_off) },
+                                            )
+                                        })
+                                        .collect();
+                                    darwin_gui::x11_backend::present_bgra_regions(wid, &regions);
                                 }
                                 if let Some(pt0) = present_t0 {
                                     let present_ms = pt0.elapsed().as_secs_f64() * 1000.0;
@@ -342,7 +368,7 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                                         collect_ms,
                                         draw_ms,
                                         present_ms,
-                                        (pw as usize) * (ph as usize),
+                                        dirty_area.min(w * h),
                                         w * h,
                                     );
                                 }
@@ -1667,6 +1693,46 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
     }
 }
 
+pub(in crate::objc) fn coalesce_dirty_rect(
+    rects: &mut Vec<darwin_gui::coregraphics::CGRect>,
+    r: darwin_gui::coregraphics::CGRect,
+) -> bool {
+    const PAD: f64 = 8.0;
+    const MAX_RECTS: usize = 12;
+    let mut cur = r;
+    loop {
+        let mut merged_idx = None;
+        for (i, e) in rects.iter().enumerate() {
+            let overlaps = cur.origin.x <= e.origin.x + e.size.width + PAD
+                && cur.origin.x + cur.size.width + PAD >= e.origin.x
+                && cur.origin.y <= e.origin.y + e.size.height + PAD
+                && cur.origin.y + cur.size.height + PAD >= e.origin.y;
+            if overlaps {
+                merged_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = merged_idx {
+            let e = rects.swap_remove(i);
+            let x0 = e.origin.x.min(cur.origin.x);
+            let y0 = e.origin.y.min(cur.origin.y);
+            let x1 = (e.origin.x + e.size.width).max(cur.origin.x + cur.size.width);
+            let y1 = (e.origin.y + e.size.height).max(cur.origin.y + cur.size.height);
+            cur = darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: x0, y: y0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: (x1 - x0).max(0.0),
+                    height: (y1 - y0).max(0.0),
+                },
+            };
+        } else {
+            break;
+        }
+    }
+    rects.push(cur);
+    rects.len() <= MAX_RECTS
+}
+
 pub(in crate::objc) fn mark_window_dirty_rect(
     win: usize,
     view_rect: Option<(usize, darwin_gui::coregraphics::CGRect)>,
@@ -1692,21 +1758,12 @@ pub(in crate::objc) fn mark_window_dirty_rect(
             let already_dirty = NIB_WINDOWS_DIRTY.lock().contains(&win);
             let mut rects = WINDOW_DIRTY_RECTS.lock();
             if !already_dirty {
-                rects.insert(win, Some((view, r)));
-            } else if let Some(Some((v0, r0))) = rects.get(&win).copied() {
-                if v0 == view {
-                    let x0 = r0.origin.x.min(r.origin.x);
-                    let y0 = r0.origin.y.min(r.origin.y);
-                    let x1 = (r0.origin.x + r0.size.width).max(r.origin.x + r.size.width);
-                    let y1 = (r0.origin.y + r0.size.height).max(r.origin.y + r.size.height);
-                    let u = darwin_gui::coregraphics::CGRect {
-                        origin: darwin_gui::coregraphics::CGPoint { x: x0, y: y0 },
-                        size: darwin_gui::coregraphics::CGSize {
-                            width: (x1 - x0).max(0.0),
-                            height: (y1 - y0).max(0.0),
-                        },
-                    };
-                    rects.insert(win, Some((view, u)));
+                rects.insert(win, Some((view, vec![r])));
+            } else if let Some(Some((v0, list))) = rects.get_mut(&win) {
+                if *v0 == view {
+                    if !coalesce_dirty_rect(list, r) {
+                        rects.insert(win, None);
+                    }
                 } else {
                     rects.insert(win, None);
                 }
@@ -1716,6 +1773,36 @@ pub(in crate::objc) fn mark_window_dirty_rect(
             drop(rects);
             NIB_WINDOWS_DIRTY.lock().insert(win);
         }
+    }
+}
+
+#[cfg(test)]
+mod dirty_rect_tests {
+    use super::coalesce_dirty_rect;
+    use darwin_gui::coregraphics::{CGPoint, CGRect, CGSize};
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect {
+            origin: CGPoint { x, y },
+            size: CGSize { width: w, height: h },
+        }
+    }
+
+    #[test]
+    fn coalesce_dirty_rects_keeps_disjoint_and_merges_adjacent() {
+        let mut rects = Vec::new();
+        assert!(coalesce_dirty_rect(&mut rects, rect(1700.0, 500.0, 300.0, 20.0))); // playhead
+        assert!(coalesce_dirty_rect(&mut rects, rect(0.0, 1380.0, 3400.0, 20.0))); // status bar
+        assert_eq!(rects.len(), 2, "disjoint rects must stay separate");
+
+        // Adjacent rect bridges playhead (within 8px pad)
+        assert!(coalesce_dirty_rect(&mut rects, rect(1950.0, 524.0, 100.0, 15.0)));
+        assert_eq!(rects.len(), 2);
+        let merged = rects.iter().find(|r| r.origin.y < 600.0).unwrap();
+        assert_eq!(merged.origin.x, 1700.0);
+        assert_eq!(merged.origin.y, 500.0);
+        assert_eq!(merged.size.width, 350.0);
+        assert_eq!(merged.size.height, 39.0);
     }
 }
 

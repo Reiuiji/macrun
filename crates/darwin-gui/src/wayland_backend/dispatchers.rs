@@ -832,6 +832,14 @@ impl WaylandState {
     }
 
     pub(super) unsafe fn commit_window_canvas(&mut self, win_id: u64) {
+        unsafe { self.commit_window_canvas_with_damage(win_id, None) };
+    }
+
+    pub(super) unsafe fn commit_window_canvas_with_damage(
+        &mut self,
+        win_id: u64,
+        explicit_damage: Option<&[(i32, i32, i32, i32)]>,
+    ) {
         let (wl_surface, xdg_surface, w, h, configured, visible, opaque) = {
             let Some(win) = self.windows.get_mut(&win_id) else {
                 return;
@@ -852,30 +860,43 @@ impl WaylandState {
         }
 
         // Recycle an idle buffer of matching size, or allocate a fresh one.
-        let mut chosen_idx: Option<usize> = None;
-        let mut fallback_idx: Option<usize> = None;
-        let mut to_destroy: Vec<ShmBuffer> = Vec::new();
-        let mut matching_count = 0usize;
-        if let Some(win) = self.windows.get_mut(&win_id) {
-            let mut i = 0;
-            while i < win.buffers.len() {
-                let b = &win.buffers[i];
-                if !b.busy.load(Ordering::Acquire) {
-                    if b.width == w && b.height == h {
-                        chosen_idx = Some(i);
-                        break;
-                    } else {
-                        to_destroy.push(win.buffers.remove(i));
-                        continue;
+        let pick_buffer = |st: &mut Self| -> (Option<usize>, Option<usize>, usize, Vec<ShmBuffer>) {
+            let mut chosen_idx: Option<usize> = None;
+            let mut fallback_idx: Option<usize> = None;
+            let mut to_destroy: Vec<ShmBuffer> = Vec::new();
+            let mut matching_count = 0usize;
+            if let Some(win) = st.windows.get_mut(&win_id) {
+                let mut i = 0;
+                while i < win.buffers.len() {
+                    let b = &win.buffers[i];
+                    if !b.busy.load(Ordering::Acquire) {
+                        if b.width == w && b.height == h {
+                            chosen_idx = Some(i);
+                            break;
+                        } else {
+                            to_destroy.push(win.buffers.remove(i));
+                            continue;
+                        }
+                    } else if b.width == w && b.height == h {
+                        matching_count += 1;
+                        if fallback_idx.is_none() {
+                            fallback_idx = Some(i);
+                        }
                     }
-                } else if b.width == w && b.height == h {
-                    matching_count += 1;
-                    if fallback_idx.is_none() {
-                        fallback_idx = Some(i);
-                    }
+                    i += 1;
                 }
-                i += 1;
             }
+            (chosen_idx, fallback_idx, matching_count, to_destroy)
+        };
+
+        let (mut chosen_idx, mut fallback_idx, mut matching_count, mut to_destroy) = pick_buffer(self);
+        if chosen_idx.is_none() {
+            unsafe { self.pump_nonblocking() };
+            let (c2, f2, m2, d2) = pick_buffer(self);
+            chosen_idx = c2;
+            fallback_idx = f2;
+            matching_count = m2;
+            to_destroy.extend(d2);
         }
         for old in to_destroy {
             unsafe { self.destroy_shm_buffer(old) };
@@ -902,11 +923,12 @@ impl WaylandState {
             win.buffers.len() - 1
         };
 
-        let (wl_buffer, dmg_rect) = {
+        let (wl_buffer, dmg_rect, slot_was_full) = {
             let Some(win) = self.windows.get_mut(&win_id) else {
                 return;
             };
             let slot = &mut win.buffers[buf_idx];
+            let was_full = matches!(slot.damage, SlotDamage::Full);
             match slot.damage {
                 SlotDamage::Clean => {}
                 SlotDamage::Full => {
@@ -943,7 +965,7 @@ impl WaylandState {
             slot.busy.store(true, Ordering::Release);
             let dr = win.dirty_rect.take();
             win.dirty = false;
-            (slot.wl_buffer, dr)
+            (slot.wl_buffer, dr, was_full)
         };
 
         unsafe {
@@ -958,19 +980,35 @@ impl WaylandState {
             }
             let mut aargs = [WlArgument::obj(wl_buffer), WlArgument::int(0), WlArgument::int(0)];
             self.marshal(wl_surface, WL_SURFACE_ATTACH, core::ptr::null(), 0, &mut aargs);
-            let (dx, dy, dw, dh) = dmg_rect.unwrap_or((0, 0, w as i32, h as i32));
-            let mut dargs = [
-                WlArgument::int(dx.clamp(0, w as i32)),
-                WlArgument::int(dy.clamp(0, h as i32)),
-                WlArgument::int(dw.clamp(1, w as i32)),
-                WlArgument::int(dh.clamp(1, h as i32)),
-            ];
             let dmg_op = if self.compositor_version >= 4 {
                 WL_SURFACE_DAMAGE_BUFFER
             } else {
                 WL_SURFACE_DAMAGE
             };
-            self.marshal(wl_surface, dmg_op, core::ptr::null(), 0, &mut dargs);
+            if let Some(rects) = explicit_damage.filter(|r| !slot_was_full && !r.is_empty()) {
+                for &(rx, ry, rw, rh) in rects {
+                    let mut dargs = [
+                        WlArgument::int(rx.clamp(0, w as i32)),
+                        WlArgument::int(ry.clamp(0, h as i32)),
+                        WlArgument::int(rw.clamp(1, w as i32)),
+                        WlArgument::int(rh.clamp(1, h as i32)),
+                    ];
+                    self.marshal(wl_surface, dmg_op, core::ptr::null(), 0, &mut dargs);
+                }
+            } else {
+                let (dx, dy, dw, dh) = if slot_was_full {
+                    (0, 0, w as i32, h as i32)
+                } else {
+                    dmg_rect.unwrap_or((0, 0, w as i32, h as i32))
+                };
+                let mut dargs = [
+                    WlArgument::int(dx.clamp(0, w as i32)),
+                    WlArgument::int(dy.clamp(0, h as i32)),
+                    WlArgument::int(dw.clamp(1, w as i32)),
+                    WlArgument::int(dh.clamp(1, h as i32)),
+                ];
+                self.marshal(wl_surface, dmg_op, core::ptr::null(), 0, &mut dargs);
+            }
             self.marshal(wl_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
             (self.wl_display_flush)(self.display);
         }

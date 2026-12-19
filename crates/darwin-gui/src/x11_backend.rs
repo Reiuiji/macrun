@@ -1572,6 +1572,42 @@ pub fn present_bgra_region(
     });
 }
 
+/// Blit multiple disjoint 32-bit BGRA regions into a window and commit once on Wayland.
+pub fn present_bgra_regions(
+    win_id: u64,
+    regions: &[(i32, i32, u32, u32, u32, *const u8)],
+) {
+    if regions.is_empty() {
+        return;
+    }
+    if use_wayland() {
+        wayland_backend::present_bgra_regions(win_id, regions);
+        return;
+    }
+    if active_backend() == DisplayBackend::Headless {
+        return;
+    }
+    let _ = with_x11(|api| unsafe {
+        if let Some(&win) = api.windows.get(&win_id) {
+            for &(dest_x, dest_y, width, height, bytes_per_row, pixels) in regions {
+                if pixels.is_null() || width == 0 || height == 0 {
+                    continue;
+                }
+                put_bgra_ximage(
+                    api,
+                    win,
+                    dest_x,
+                    dest_y,
+                    width,
+                    height,
+                    bytes_per_row,
+                    pixels as *mut u8,
+                );
+            }
+        }
+    });
+}
+
 /// Blit a 32-bit BGRA pixel buffer directly to a window below any top menu inset,
 /// scaling with aspect-ratio-preserving black letterbox/pillarbox when the compositor's
 /// surface size differs from `(width, height)` (e.g., fullscreen video on 3440x1440).

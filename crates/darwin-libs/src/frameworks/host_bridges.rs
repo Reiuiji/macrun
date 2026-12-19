@@ -1165,6 +1165,117 @@ pub fn default_metal_gpu_name() -> Option<String> {
     enumerate_vulkan_gpus().into_iter().next().map(|g| g.name)
 }
 
+/// Return the cleaned primary hardware GPU name and PCI device ID for IOKit display properties.
+pub fn primary_host_gpu_info() -> (String, u32) {
+    static INFO: OnceLock<(String, u32)> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let gpus = enumerate_vulkan_gpus();
+        let chosen = gpus
+            .iter()
+            .find(|g| {
+                let low = g.name.to_ascii_lowercase();
+                !low.contains("llvmpipe") && !low.contains("lavapipe") && !low.contains("swiftshader")
+            })
+            .or_else(|| gpus.first());
+        if let Some(gpu) = chosen {
+            let mut name = gpu.name.trim().to_string();
+            for tag in [" (RADV", " (ANV", " (NVK", " (INTEL", " (LLVMPIPE"] {
+                if let Some(idx) = name.to_ascii_uppercase().find(tag) {
+                    let prefix = name[..idx].trim();
+                    if !prefix.is_empty() {
+                        name = prefix.to_string();
+                        break;
+                    }
+                }
+            }
+            if !name.is_empty() {
+                return (name, gpu.device_id);
+            }
+        }
+        ("macrun GPU".to_string(), 0)
+    })
+    .clone()
+}
+
+pub extern "C" fn darwin_io_display_create_info_dictionary(
+    framebuffer: u32,
+    _options: u32,
+) -> *mut c_void {
+    let display_id = if (framebuffer & 0xFFFF_0000) == darwin_gui::coregraphics::CG_DISPLAY_IO_SERVICE_BASE {
+        (framebuffer & 0xFFFF).max(1)
+    } else {
+        1
+    };
+    let displays = darwin_gui::x11_backend::list_displays();
+    let disp = displays
+        .iter()
+        .find(|d| d.display_id == display_id)
+        .or_else(|| displays.first());
+    let monitor_name = if let Some(d) = disp {
+        let name = d.name.trim();
+        let make = d.make.trim();
+        if !make.is_empty() && !name.is_empty() && !name.to_ascii_lowercase().contains(&make.to_ascii_lowercase()) {
+            format!("{make} {name}")
+        } else if !name.is_empty() {
+            name.to_string()
+        } else if !d.model.trim().is_empty() {
+            d.model.trim().to_string()
+        } else {
+            format!("Display {display_id}")
+        }
+    } else {
+        format!("Display {display_id}")
+    };
+
+    let names_dict = crate::cf::cf_dictionary_create_mutable(
+        core::ptr::null(),
+        0,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    let k_en = crate::cf::create_cf_string_from_str("en_US");
+    let v_name = crate::cf::create_cf_string_from_str(&monitor_name);
+    crate::cf::cf_dictionary_set_value(names_dict, k_en as *const c_void, v_name as *const c_void);
+
+    let info_dict = crate::cf::cf_dictionary_create_mutable(
+        core::ptr::null(),
+        0,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    let k_prod = crate::cf::create_cf_string_from_str("DisplayProductName");
+    crate::cf::cf_dictionary_set_value(info_dict, k_prod as *const c_void, names_dict as *const c_void);
+    info_dict
+}
+
+pub extern "C" fn darwin_io_registry_entry_search_cf_property(
+    entry: u32,
+    _plane: *const c_char,
+    key: *const c_void,
+    _allocator: *const c_void,
+    _options: u32,
+) -> *mut c_void {
+    if entry == 0 || key.is_null() {
+        return core::ptr::null_mut();
+    }
+    let Some(key_str) = crate::cf::read_cf_string(key) else {
+        return core::ptr::null_mut();
+    };
+    let (gpu_name, device_id) = primary_host_gpu_info();
+    match key_str.as_str() {
+        "model" => crate::cf::cf_data_create(
+            core::ptr::null(),
+            gpu_name.as_ptr(),
+            gpu_name.len() as isize,
+        ),
+        "device-id" if device_id != 0 => {
+            let bytes = device_id.to_le_bytes();
+            crate::cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+        }
+        _ => core::ptr::null_mut(),
+    }
+}
+
 /// Opt-in `_MTLCreateSystemDefaultDevice`: returns a Vulkan-backed `MTLDevice` when
 /// `MACRUN_ENABLE_METAL_VULKAN=1`, or `NULL` by default so Qt/QLab stay on the raster path.
 pub extern "C" fn darwin_mtl_create_system_default_device() -> *mut c_void {
@@ -1633,6 +1744,8 @@ pub fn register_symbols(reg: &mut HashMap<&'static str, usize>) {
     reg.insert("_CGImageSourceCreateImageAtIndex", darwin_cg_image_source_create_image_at_index as *const () as usize);
     reg.insert("_CGImageSourceCopyPropertiesAtIndex", darwin_cg_image_source_copy_properties_at_index as *const () as usize);
     reg.insert("_MTLCreateSystemDefaultDevice", darwin_mtl_create_system_default_device as *const () as usize);
+    reg.insert("_IODisplayCreateInfoDictionary", darwin_io_display_create_info_dictionary as *const () as usize);
+    reg.insert("_IORegistryEntrySearchCFProperty", darwin_io_registry_entry_search_cf_property as *const () as usize);
 
     // Network.framework (real TCP/path-monitor implementation in `crate::net::network_fw`)
     crate::net::network_fw::register_symbols(reg);
@@ -2045,5 +2158,38 @@ mod tests {
         let audio = list_host_audio_devices();
         assert!(!audio.is_empty(), "should discover at least PipeWire or ALSA audio device");
         let _midi = list_host_midi_ports();
+    }
+
+    #[test]
+    fn iokit_display_info_and_gpu_model_properties() {
+        let port = darwin_gui::coregraphics::cg_display_io_service_port(1);
+        assert_ne!(port, 0);
+        assert_eq!(port & 0xFFFF_0000, darwin_gui::coregraphics::CG_DISPLAY_IO_SERVICE_BASE);
+
+        let dict = darwin_io_display_create_info_dictionary(port, 0);
+        assert!(!dict.is_null());
+        let k_prod = crate::cf::create_cf_string_from_str("DisplayProductName");
+        let names = crate::cf::cf_dictionary_get_value(dict, k_prod as *const c_void);
+        assert!(!names.is_null());
+        let k_en = crate::cf::create_cf_string_from_str("en_US");
+        let v_name = crate::cf::cf_dictionary_get_value(names, k_en as *const c_void);
+        let mon = crate::cf::read_cf_string(v_name).unwrap_or_default();
+        assert!(!mon.is_empty(), "DisplayProductName en_US should be non-empty");
+
+        let k_model = crate::cf::create_cf_string_from_str("model");
+        let model_data = darwin_io_registry_entry_search_cf_property(
+            port,
+            c"IOService".as_ptr(),
+            k_model as *const c_void,
+            core::ptr::null(),
+            3,
+        );
+        assert!(!model_data.is_null());
+        let len = crate::cf::cf_data_get_length(model_data);
+        let ptr = crate::cf::cf_data_get_byte_ptr(model_data);
+        assert!(len > 0 && !ptr.is_null());
+        let model_str = std::str::from_utf8(unsafe { core::slice::from_raw_parts(ptr, len as usize) })
+            .expect("UTF-8 GPU model name");
+        assert!(!model_str.is_empty());
     }
 }

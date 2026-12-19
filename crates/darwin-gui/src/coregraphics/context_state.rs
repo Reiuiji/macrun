@@ -619,7 +619,7 @@ pub extern "C" fn cg_context_clip_to_rect(ctx: *mut c_void, rect: CGRect) {
     }
 }
 
-pub extern "C" fn cg_context_clip(ctx: *mut c_void) {
+fn cg_context_clip_impl(ctx: *mut c_void, even_odd: bool) {
     let Some(c) = (unsafe { as_bitmap_ctx(ctx) }) else {
         return;
     };
@@ -678,11 +678,12 @@ pub extern "C" fn cg_context_clip(ctx: *mut c_void) {
                 let row_off = py * c.width;
                 for i in 0..xs.len().saturating_sub(1) {
                     wind += xs[i].1;
-                    if wind != 0 {
+                    let inside = if even_odd { (wind & 1) != 0 } else { wind != 0 };
+                    if inside {
                         let sx0 = (xs[i].0.floor() as isize).clamp(nx0 as isize, nx1 as isize) as usize;
                         let sx1 = (xs[i + 1].0.ceil() as isize).clamp(nx0 as isize, nx1 as isize) as usize;
                         for px in sx0..sx1 {
-                            mask[row_off + px] = 1;
+                            mask[row_off + px] = 255;
                         }
                     }
                 }
@@ -700,6 +701,14 @@ pub extern "C" fn cg_context_clip(ctx: *mut c_void) {
             }
         }
     }
+}
+
+pub extern "C" fn cg_context_clip(ctx: *mut c_void) {
+    cg_context_clip_impl(ctx, false);
+}
+
+pub extern "C" fn cg_context_eo_clip(ctx: *mut c_void) {
+    cg_context_clip_impl(ctx, true);
 }
 
 pub extern "C" fn cg_context_begin_transparency_layer_with_rect(

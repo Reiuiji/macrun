@@ -675,7 +675,7 @@ pub(super) static WINDOW_BACKING_PIXELS: crate::StateMap<usize, (usize, usize, V
     crate::StateMap::new();
 pub(super) static WINDOW_DIRTY_RECTS: crate::StateMap<
     usize,
-    Option<(usize, darwin_gui::coregraphics::CGRect)>,
+    Option<(usize, Vec<darwin_gui::coregraphics::CGRect>)>,
 > = crate::StateMap::new();
 pub(super) static WINDOW_CTRL_NIBS: crate::StateMap<usize, String> = crate::StateMap::new();
 pub(super) static WINDOW_CTRL_OWNERS: crate::StateMap<usize, usize> = crate::StateMap::new();

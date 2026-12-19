@@ -417,3 +417,60 @@ fn cg_fast_glyph_blit_and_translucent_1to1_draw_image() {
     cg_context_restore_gstate(ctx);
     cg_context_release(ctx);
 }
+
+#[test]
+fn cg_context_clip_full_opacity_and_eo_clip_cutout() {
+    let w = 16usize;
+    let h = 16usize;
+    let mut buf = vec![0u8; w * h * 4];
+    let ctx = cg_bitmap_context_create(buf.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, core::ptr::null(), 0x2002);
+
+    // 1. Non-zero clip path should produce full-opacity (255) mask, not 1/255.
+    cg_context_save_gstate(ctx);
+    cg_context_begin_path(ctx);
+    cg_context_add_rect(ctx, CGRect { origin: CGPoint { x: 2.0, y: 2.0 }, size: CGSize { width: 12.0, height: 12.0 } });
+    cg_context_clip(ctx);
+    cg_context_set_rgb_fill_color(ctx, 0.0, 0.8, 0.6, 1.0);
+    cg_context_fill_rect(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 16.0, height: 16.0 } });
+    // Center (8, 8) -> mem row 7, col 8
+    let center = &buf[(7 * w + 8) * 4..(7 * w + 8) * 4 + 4];
+    assert!(center[1] >= 200, "expected bright green channel under CGContextClip, got {center:?}");
+    assert!(center[3] >= 250, "expected full alpha under CGContextClip, got {center:?}");
+    // Outside corner (0, 0) untouched
+    assert_eq!(&buf[0..4], &[0, 0, 0, 0]);
+    cg_context_restore_gstate(ctx);
+
+    // 2. Even-odd clip with concentric rects leaves inner hole unclipped
+    buf.fill(0);
+    cg_context_save_gstate(ctx);
+    cg_context_begin_path(ctx);
+    cg_context_add_rect(ctx, CGRect { origin: CGPoint { x: 1.0, y: 1.0 }, size: CGSize { width: 14.0, height: 14.0 } });
+    cg_context_add_rect(ctx, CGRect { origin: CGPoint { x: 5.0, y: 5.0 }, size: CGSize { width: 6.0, height: 6.0 } });
+    cg_context_eo_clip(ctx);
+    cg_context_set_rgb_fill_color(ctx, 1.0, 1.0, 1.0, 1.0);
+    cg_context_fill_rect(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 16.0, height: 16.0 } });
+    let ring = &buf[(13 * w + 2) * 4..(13 * w + 2) * 4 + 4]; // CG (2, 2) inside outer, outside inner
+    let hole = &buf[(7 * w + 8) * 4..(7 * w + 8) * 4 + 4];   // CG (8, 8) inside inner hole
+    assert_eq!(ring, &[255, 255, 255, 255]);
+    assert_eq!(hole, &[0, 0, 0, 0]);
+    cg_context_restore_gstate(ctx);
+
+    cg_context_release(ctx);
+}
+
+#[test]
+fn cg_unpack_pixel_premul_supports_24bit_rgb() {
+    let px_big = [10u8, 20, 30];
+    let c_big = unpack_pixel_premul(&px_big, 3, 0);
+    assert!((c_big[0] - 10.0 / 255.0).abs() < 1e-6);
+    assert!((c_big[1] - 20.0 / 255.0).abs() < 1e-6);
+    assert!((c_big[2] - 30.0 / 255.0).abs() < 1e-6);
+    assert_eq!(c_big[3], 1.0);
+
+    let px_lit = [30u8, 20, 10];
+    let c_lit = unpack_pixel_premul(&px_lit, 3, 0x2000);
+    assert!((c_lit[0] - 10.0 / 255.0).abs() < 1e-6);
+    assert!((c_lit[1] - 20.0 / 255.0).abs() < 1e-6);
+    assert!((c_lit[2] - 30.0 / 255.0).abs() < 1e-6);
+    assert_eq!(c_lit[3], 1.0);
+}

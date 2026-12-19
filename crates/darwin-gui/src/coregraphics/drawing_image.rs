@@ -1091,6 +1091,20 @@ pub(super) fn unpack_pixel_premul(px: &[u8], bpp: usize, bitmap_info: u32) -> [f
             [v, v, v, 1.0]
         };
     }
+    if bpp == 3 && px.len() >= 3 {
+        let (_, little) = channel_layout(bitmap_info);
+        let (r_u, g_u, b_u) = if little {
+            (px[2], px[1], px[0])
+        } else {
+            (px[0], px[1], px[2])
+        };
+        return [
+            r_u as f64 / 255.0,
+            g_u as f64 / 255.0,
+            b_u as f64 / 255.0,
+            1.0,
+        ];
+    }
     if px.len() < 4 {
         return [0.0, 0.0, 0.0, 0.0];
     }

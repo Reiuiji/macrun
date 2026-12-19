@@ -115,6 +115,7 @@ pub fn create_gl_child_window(
                 y,
                 w: cw,
                 h: ch,
+                last_top_inset: top_inset,
             },
         );
         Some(handle)
@@ -175,21 +176,32 @@ pub fn update_gl_child_window(
             .unwrap_or(core::ptr::null_mut());
         let resize_fn = st.wl_egl.as_ref().map(|e| e.window_resize);
         if let Some(sub) = st.gl_subsurfaces.get_mut(&child_handle) {
+            let cw = w.max(1);
+            let ch = h.max(1);
+            if sub.parent_win_id == parent_win_id
+                && sub.x == x
+                && sub.y == y
+                && sub.w == cw
+                && sub.h == ch
+                && sub.last_top_inset == top_inset
+            {
+                return;
+            }
+            sub.parent_win_id = parent_win_id;
             sub.x = x;
             sub.y = y;
-            sub.w = w.max(1);
-            sub.h = h.max(1);
+            sub.w = cw;
+            sub.h = ch;
+            sub.last_top_inset = top_inset;
             let mut pos_args = [
                 WlArgument::int(x),
                 WlArgument::int(y.saturating_add(top_inset as i32)),
             ];
             let sub_proxy = sub.wl_subsurface;
             let egl_win = sub.wl_egl_window;
-            let cw = sub.w as c_int;
-            let ch = sub.h as c_int;
             st.marshal(sub_proxy, WL_SUBSURFACE_SET_POSITION, core::ptr::null(), 0, &mut pos_args);
             if let Some(resize) = resize_fn {
-                resize(egl_win, cw, ch, 0, 0);
+                resize(egl_win, cw as c_int, ch as c_int, 0, 0);
             }
             if !parent_surface.is_null() {
                 st.marshal(parent_surface, WL_SURFACE_COMMIT, core::ptr::null(), 0, &mut []);
@@ -292,10 +304,39 @@ pub fn present_bgra_region(
         return;
     }
     let _ = with_wayland(|st| unsafe {
+        let _ = (st.wl_display_dispatch_pending)(st.display);
         if let Some(win) = st.windows.get_mut(&win_id) {
             blit_into_canvas(win, dest_x, dest_y, width, height, bytes_per_row, pixels);
         }
         st.commit_window_canvas(win_id);
+    });
+}
+
+/// Blit multiple disjoint 32-bit BGRA regions into a Wayland window and commit once atomically.
+pub fn present_bgra_regions(
+    win_id: u64,
+    regions: &[(i32, i32, u32, u32, u32, *const u8)],
+) {
+    if regions.is_empty() {
+        return;
+    }
+    let _ = with_wayland(|st| unsafe {
+        let _ = (st.wl_display_dispatch_pending)(st.display);
+        let mut any = false;
+        let mut dmg_rects = Vec::with_capacity(regions.len());
+        if let Some(win) = st.windows.get_mut(&win_id) {
+            for &(dest_x, dest_y, width, height, bytes_per_row, pixels) in regions {
+                if pixels.is_null() || width == 0 || height == 0 {
+                    continue;
+                }
+                blit_into_canvas(win, dest_x, dest_y, width, height, bytes_per_row, pixels);
+                dmg_rects.push((dest_x, dest_y, width as i32, height as i32));
+                any = true;
+            }
+        }
+        if any {
+            st.commit_window_canvas_with_damage(win_id, Some(&dmg_rects));
+        }
     });
 }
 
