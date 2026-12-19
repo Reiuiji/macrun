@@ -362,3 +362,33 @@ fn inet_ntoa_formats_ipv4_network_order() {
         .to_string();
     assert_eq!(s2, "10.165.13.117");
 }
+
+#[test]
+fn getifaddrs_ipv4_entries_always_have_non_null_dstaddr() {
+    let mut head: *mut DarwinIfAddrs = core::ptr::null_mut();
+    assert_eq!(darwin_getifaddrs(&raw mut head), 0);
+    assert!(!head.is_null());
+
+    let mut saw_loopback = false;
+    let mut cur = head;
+    while !cur.is_null() {
+        let n = unsafe { &*cur };
+        if !n.ifa_addr.is_null() && unsafe { *n.ifa_addr.add(1) } == DARWIN_AF_INET as u8 {
+            assert!(
+                !n.ifa_dstaddr.is_null(),
+                "AF_INET entry must have non-null ifa_dstaddr"
+            );
+            let dst = unsafe { core::slice::from_raw_parts(n.ifa_dstaddr, 16) };
+            assert_eq!(dst[0], 16);
+            assert_eq!(dst[1], DARWIN_AF_INET as u8);
+            let ip = unsafe { core::slice::from_raw_parts(n.ifa_addr.add(4), 4) };
+            if ip == [127, 0, 0, 1] {
+                saw_loopback = true;
+                assert_eq!(&dst[4..8], &[127, 0, 0, 1]);
+            }
+        }
+        cur = n.ifa_next;
+    }
+    darwin_freeifaddrs(head);
+    assert!(saw_loopback, "expected 127.0.0.1 loopback entry");
+}

@@ -157,7 +157,7 @@ pub extern "C" fn darwin_getifaddrs(ifap: *mut *mut DarwinIfAddrs) -> c_int {
                     core::ptr::null_mut()
                 };
 
-                let dst_ptr = if !node.ifa_ifu.is_null() && (node.ifa_flags & (0x2 | 0x10)) != 0 {
+                let dst_ptr = if !node.ifa_ifu.is_null() {
                     let ifu_fam =
                         unsafe { u16::from_ne_bytes([*node.ifa_ifu, *node.ifa_ifu.add(1)]) };
                     if ifu_fam == LINUX_AF_INET as u16 || ifu_fam == LINUX_AF_INET6 as u16 {
@@ -174,6 +174,32 @@ pub extern "C" fn darwin_getifaddrs(ifap: *mut *mut DarwinIfAddrs) -> c_int {
                     }
                 } else {
                     core::ptr::null_mut()
+                };
+
+                // JUCE's IPAddress::findAllAddresses unconditionally reads
+                // `((sockaddr_in*)ifa->ifa_dstaddr)->sin_addr` for every AF_INET entry.
+                let dst_ptr = if dst_ptr.is_null() && f == LINUX_AF_INET as u16 {
+                    let buf = alloc_owned_bytes(vec![0u8; 16], &mut owned_blocks);
+                    unsafe {
+                        *buf = 16;
+                        *buf.add(1) = DARWIN_AF_INET as u8;
+                        if (node.ifa_flags & 0x8) != 0 {
+                            // IFF_LOOPBACK: mirror the interface address (e.g. 127.0.0.1).
+                            core::ptr::copy_nonoverlapping(addr_ptr.add(4), buf.add(4), 4);
+                        } else if !nm_ptr.is_null() {
+                            for i in 0..4 {
+                                let ip = *addr_ptr.add(4 + i);
+                                let mask = *nm_ptr.add(4 + i);
+                                *buf.add(4 + i) = ip | !mask;
+                            }
+                        } else {
+                            // INADDR_NONE fallback (explicitly checked by JUCE).
+                            core::ptr::write_bytes(buf.add(4), 0xFF, 4);
+                        }
+                    }
+                    buf
+                } else {
+                    dst_ptr
                 };
 
                 (addr_ptr, nm_ptr, dst_ptr)
