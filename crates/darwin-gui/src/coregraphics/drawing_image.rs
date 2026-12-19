@@ -1775,6 +1775,10 @@ pub extern "C" fn cg_color_get_number_of_components(_color: *const c_void) -> us
     4
 }
 
+pub extern "C" fn cg_color_get_alpha(c: *const c_void) -> f64 {
+    unsafe { as_cg_color(c) }.map(|col| col.rgba[3]).unwrap_or(1.0)
+}
+
 pub extern "C" fn cg_color_create_copy_by_matching(
     _space: *const c_void,
     _intent: i32,

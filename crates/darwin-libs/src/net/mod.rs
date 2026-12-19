@@ -271,6 +271,12 @@ unsafe extern "C" {
     ) -> *const c_char;
     #[link_name = "inet_pton"]
     fn host_inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int;
+    #[allow(clashing_extern_declarations)]
+    #[link_name = "sendmsg"]
+    fn host_sendmsg(sockfd: c_int, msg: *const LinuxMsghdr, flags: c_int) -> isize;
+    #[allow(clashing_extern_declarations)]
+    #[link_name = "recvmsg"]
+    fn host_recvmsg(sockfd: c_int, msg: *mut LinuxMsghdr, flags: c_int) -> isize;
     #[link_name = "select"]
     fn host_select(
         nfds: c_int,
@@ -313,6 +319,34 @@ unsafe extern "C" {
         buflen: usize,
         result: *mut *mut LinuxServent,
     ) -> c_int;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DarwinMsghdr {
+    pub msg_name: *mut c_void,
+    pub msg_namelen: u32,
+    pub _pad0: u32,
+    pub msg_iov: *mut c_void,
+    pub msg_iovlen: c_int,
+    pub _pad1: u32,
+    pub msg_control: *mut c_void,
+    pub msg_controllen: u32,
+    pub msg_flags: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LinuxMsghdr {
+    pub msg_name: *mut c_void,
+    pub msg_namelen: u32,
+    pub _pad0: u32,
+    pub msg_iov: *mut c_void,
+    pub msg_iovlen: usize,
+    pub msg_control: *mut c_void,
+    pub msg_controllen: usize,
+    pub msg_flags: c_int,
+    pub _pad1: u32,
 }
 
 #[inline]
@@ -575,6 +609,14 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_accept", darwin_accept);
     reg!("_sendto", darwin_sendto);
     reg!("_recvfrom", darwin_recvfrom);
+    reg!("_sendmsg", darwin_sendmsg);
+    reg!("_sendmsg$NOCANCEL", darwin_sendmsg);
+    reg!("___sendmsg", darwin_sendmsg);
+    reg!("___sendmsg_nocancel", darwin_sendmsg);
+    reg!("_recvmsg", darwin_recvmsg);
+    reg!("_recvmsg$NOCANCEL", darwin_recvmsg);
+    reg!("___recvmsg", darwin_recvmsg);
+    reg!("___recvmsg_nocancel", darwin_recvmsg);
     reg!("_send", darwin_send);
     reg!("_recv", darwin_recv);
     reg!("_listen", darwin_listen);

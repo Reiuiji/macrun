@@ -14,6 +14,7 @@ pub(super) struct CtLineObj {
     pub(super) advances: Vec<CGSize>,
     pub(super) font: *mut c_void,
     pub(super) fg_rgba: Option<[f64; 4]>,
+    pub(super) fg_cg_color: *mut c_void,
     pub(super) width: f64,
     pub(super) ascent: f64,
     pub(super) descent: f64,
@@ -81,6 +82,9 @@ pub extern "C" fn ct_line_create_with_attributed_string(attr_string: *const c_vo
         }
     }
 
+    let fg_cg_color = fg_rgba
+        .map(|[r, g, b, a]| crate::coregraphics::cg_color_create_generic_rgb(r, g, b, a))
+        .unwrap_or(core::ptr::null_mut());
     Box::into_raw(Box::new(CtLineObj {
         magic: CT_LINE_MAGIC,
         text,
@@ -89,6 +93,7 @@ pub extern "C" fn ct_line_create_with_attributed_string(attr_string: *const c_vo
         advances,
         font,
         fg_rgba,
+        fg_cg_color,
         width,
         ascent,
         descent,
@@ -256,6 +261,9 @@ fn build_ct_line_from_parts(
             pen_x += adv.width;
         }
     }
+    let fg_cg_color = fg_rgba
+        .map(|[r, g, b, a]| crate::coregraphics::cg_color_create_generic_rgb(r, g, b, a))
+        .unwrap_or(core::ptr::null_mut());
     Box::into_raw(Box::new(CtLineObj {
         magic: CT_LINE_MAGIC,
         text,
@@ -264,6 +272,7 @@ fn build_ct_line_from_parts(
         advances,
         font,
         fg_rgba,
+        fg_cg_color,
         width,
         ascent,
         descent,
@@ -705,6 +714,14 @@ pub extern "C" fn ct_run_get_attributes(run: *const c_void) -> *mut c_void {
     let Some(b) = cf_bridge() else {
         return core::ptr::null_mut();
     };
-    let key = (b.create_cf_string)("NSFont");
-    (b.create_cf_dict)(&[(key as *const c_void, l.font as *const c_void)])
+    let mut pairs: Vec<(*const c_void, *const c_void)> = Vec::with_capacity(3);
+    let font_key = (b.create_cf_string)("NSFont");
+    pairs.push((font_key as *const c_void, l.font as *const c_void));
+    if !l.fg_cg_color.is_null() {
+        let ct_fg_key = (b.create_cf_string)("CTForegroundColor");
+        pairs.push((ct_fg_key as *const c_void, l.fg_cg_color as *const c_void));
+        let ns_fg_key = (b.create_cf_string)("NSColor");
+        pairs.push((ns_fg_key as *const c_void, l.fg_cg_color as *const c_void));
+    }
+    (b.create_cf_dict)(&pairs)
 }

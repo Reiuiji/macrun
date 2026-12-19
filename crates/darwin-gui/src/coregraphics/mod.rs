@@ -302,6 +302,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CGColorCreateSRGB", cg_color_create_generic_rgb);
     reg!("_CGColorRelease", cg_noop_void);
     reg!("_CGColorGetTypeID", cg_color_get_type_id);
+    reg!("_CGColorGetAlpha", cg_color_get_alpha);
     reg!("_CGColorGetNumberOfComponents", cg_color_get_number_of_components);
     reg!("_CGColorCreateCopyByMatchingToColorSpace", cg_color_create_copy_by_matching);
     reg!("_CGColorGetColorSpace", cg_color_space_create_rgb);

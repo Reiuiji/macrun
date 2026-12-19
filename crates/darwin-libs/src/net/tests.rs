@@ -191,6 +191,7 @@ fn if_name_index_inet_addr_and_gethostbyname_work() {
 
     let lo_idx = darwin_if_nametoindex(c"lo".as_ptr());
     assert_ne!(lo_idx, 0);
+    assert_eq!(darwin_if_nametoindex(c"lo0".as_ptr()), lo_idx);
     let mut name_buf = [0 as c_char; 64];
     let out_ptr = darwin_if_indextoname(lo_idx, name_buf.as_mut_ptr());
     assert_eq!(out_ptr, name_buf.as_mut_ptr());
@@ -391,4 +392,80 @@ fn getifaddrs_ipv4_entries_always_have_non_null_dstaddr() {
     }
     darwin_freeifaddrs(head);
     assert!(saw_loopback, "expected 127.0.0.1 loopback entry");
+}
+
+#[test]
+fn sendmsg_and_recvmsg_roundtrip_udp_loopback() {
+    assert_eq!(core::mem::size_of::<DarwinMsghdr>(), 48);
+    assert_eq!(core::mem::size_of::<LinuxMsghdr>(), 56);
+
+    #[repr(C)]
+    struct IoVec {
+        iov_base: *mut c_void,
+        iov_len: usize,
+    }
+
+    let rx = darwin_socket(DARWIN_AF_INET, 2 /* SOCK_DGRAM */, 0);
+    let tx = darwin_socket(DARWIN_AF_INET, 2 /* SOCK_DGRAM */, 0);
+    assert!(rx >= 0 && tx >= 0);
+
+    let mut bind_addr = [0u8; 16];
+    bind_addr[0] = 16;
+    bind_addr[1] = DARWIN_AF_INET as u8;
+    bind_addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    assert_eq!(darwin_bind(rx, bind_addr.as_ptr(), 16), 0);
+
+    let mut dest_addr = [0u8; 16];
+    let mut dlen: u32 = 16;
+    assert_eq!(darwin_getsockname(rx, dest_addr.as_mut_ptr(), &raw mut dlen), 0);
+
+    let payload = b"artnet-test";
+    let mut tx_iov = IoVec {
+        iov_base: payload.as_ptr() as *mut c_void,
+        iov_len: payload.len(),
+    };
+    let smsg = DarwinMsghdr {
+        msg_name: dest_addr.as_mut_ptr() as *mut c_void,
+        msg_namelen: 16,
+        _pad0: 0,
+        msg_iov: (&raw mut tx_iov) as *mut c_void,
+        msg_iovlen: 1,
+        _pad1: 0,
+        msg_control: core::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    assert_eq!(darwin_sendmsg(tx, &raw const smsg, 0), payload.len() as isize);
+
+    let mut rx_buf = [0u8; 32];
+    let mut rx_iov = IoVec {
+        iov_base: rx_buf.as_mut_ptr() as *mut c_void,
+        iov_len: rx_buf.len(),
+    };
+    let mut src_addr = [0u8; 16];
+    let mut rmsg = DarwinMsghdr {
+        msg_name: src_addr.as_mut_ptr() as *mut c_void,
+        msg_namelen: 16,
+        _pad0: 0,
+        msg_iov: (&raw mut rx_iov) as *mut c_void,
+        msg_iovlen: 1,
+        _pad1: 0,
+        msg_control: core::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    let got = darwin_recvmsg(rx, &raw mut rmsg, 0);
+    assert_eq!(got, payload.len() as isize);
+    assert_eq!(&rx_buf[..payload.len()], payload);
+    assert_eq!(src_addr[0], 16);
+    assert_eq!(src_addr[1], DARWIN_AF_INET as u8);
+    assert_eq!(&src_addr[4..8], &[127, 0, 0, 1]);
+
+    unsafe extern "C" {
+        fn close(fd: c_int) -> c_int;
+    }
+    unsafe {
+        close(rx);
+        close(tx);
+    }
 }

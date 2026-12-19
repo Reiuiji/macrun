@@ -109,8 +109,11 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
             None
         };
         let frame = window_frame_or_default(nswin);
-        let w = (frame.size.width.round() as usize).clamp(100, 4096);
-        let h = (frame.size.height.round() as usize).clamp(60, 4096);
+        if frame.size.width < 1.0 || frame.size.height < 1.0 {
+            continue;
+        }
+        let w = (frame.size.width.round() as usize).clamp(1, 4096);
+        let h = (frame.size.height.round() as usize).clamp(1, 4096);
         let controls = collect_live_controls_for_window(nswin, w as f64, h as f64);
         let collect_ms = frame_t0
             .map(|t0| t0.elapsed().as_secs_f64() * 1000.0)

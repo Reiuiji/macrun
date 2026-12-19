@@ -186,6 +186,7 @@ fn ct_run_glyph_positions_advances_and_cg_show_glyphs() {
         advances: advs.to_vec(),
         font,
         fg_rgba: None,
+        fg_cg_color: core::ptr::null_mut(),
         width: advs.iter().map(|a| a.width).sum(),
         ascent: 11.0,
         descent: 3.0,

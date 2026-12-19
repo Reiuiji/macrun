@@ -814,7 +814,10 @@ pub(crate) fn read_cf_attributed_string_for_coretext(
             .iter()
             .find_map(|k| attrs.get(*k).copied())
             .filter(|&p| p != 0)
-            .and_then(|p| darwin_gui::coregraphics::read_cg_color_rgba(p as *const c_void));
+            .and_then(|p| {
+                darwin_gui::coregraphics::read_cg_color_rgba(p as *const c_void)
+                    .or_else(|| crate::objc::read_nscolor_rgba(p as *const c_void))
+            });
             return Some((Some(text.clone()), font_ptr, fg_rgba));
         }
     }

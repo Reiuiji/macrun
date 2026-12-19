@@ -787,6 +787,60 @@ fn probe_cf_attributed_string_and_ct_line_empty_null_non_attr_edge_cases() {
     assert_eq!(cf_attr_get_len(attr_non_str), 0);
     cf_release(attr_non_str);
 
+    // 7. CTRunGetAttributes exposes kCTForegroundColorAttributeName as CGColorRef
+    let cg_color_create_rgb: extern "C" fn(f64, f64, f64, f64) -> *mut c_void =
+        unsafe { resolve_fn(&res, "_CGColorCreateGenericRGB") };
+    let cg_color_get_comps: extern "C" fn(*const c_void) -> *const f64 =
+        unsafe { resolve_fn(&res, "_CGColorGetComponents") };
+    let cg_color_get_alpha: extern "C" fn(*const c_void) -> f64 =
+        unsafe { resolve_fn(&res, "_CGColorGetAlpha") };
+    let cf_dict_get_val: extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+        unsafe { resolve_fn(&res, "_CFDictionaryGetValue") };
+    let cf_arr_get_val: extern "C" fn(*const c_void, isize) -> *const c_void =
+        unsafe { resolve_fn(&res, "_CFArrayGetValueAtIndex") };
+    let cf_arr_get_cnt: extern "C" fn(*const c_void) -> isize =
+        unsafe { resolve_fn(&res, "_CFArrayGetCount") };
+    let ct_fs_create: extern "C" fn(*const c_void) -> *mut c_void =
+        unsafe { resolve_fn(&res, "_CTFramesetterCreateWithAttributedString") };
+    let ct_fs_frame: extern "C" fn(*const c_void, NsRange, *const c_void, *const c_void) -> *mut c_void =
+        unsafe { resolve_fn(&res, "_CTFramesetterCreateFrame") };
+    let ct_frame_lines: extern "C" fn(*const c_void) -> *mut c_void =
+        unsafe { resolve_fn(&res, "_CTFrameGetLines") };
+    let ct_line_runs: extern "C" fn(*const c_void) -> *mut c_void =
+        unsafe { resolve_fn(&res, "_CTLineGetGlyphRuns") };
+    let ct_run_attrs: extern "C" fn(*const c_void) -> *mut c_void =
+        unsafe { resolve_fn(&res, "_CTRunGetAttributes") };
+
+    let k_ct_fg = unsafe {
+        *(res.resolve(None, "_kCTForegroundColorAttributeName").unwrap() as *const *const c_void)
+    };
+    let color = cg_color_create_rgb(0.25, 0.5, 0.75, 0.9);
+    let fg_txt = make_cf_string(&res, "ColorTest");
+    let kc = [k_ct_fg];
+    let vc = [color as *const c_void];
+    let dc = cf_dict_create(core::ptr::null(), kc.as_ptr(), vc.as_ptr(), 1, core::ptr::null(), core::ptr::null());
+    let ac = cf_attr_create(core::ptr::null(), fg_txt, dc);
+    let fs = ct_fs_create(ac);
+    let frame = ct_fs_frame(fs, NsRange { location: 0, length: 0 }, core::ptr::null(), core::ptr::null());
+    let lines = ct_frame_lines(frame);
+    assert!(cf_arr_get_cnt(lines) >= 1);
+    let line0 = cf_arr_get_val(lines, 0);
+    let runs = ct_line_runs(line0);
+    assert!(cf_arr_get_cnt(runs) >= 1);
+    let run0 = cf_arr_get_val(runs, 0);
+    let rattrs = ct_run_attrs(run0);
+    assert!(!rattrs.is_null());
+    let out_color = cf_dict_get_val(rattrs, k_ct_fg);
+    assert!(!out_color.is_null(), "CTRunGetAttributes must include kCTForegroundColorAttributeName");
+    let comps = unsafe { core::slice::from_raw_parts(cg_color_get_comps(out_color), 4) };
+    assert!((comps[0] - 0.25).abs() < 1e-6);
+    assert!((comps[1] - 0.50).abs() < 1e-6);
+    assert!((comps[2] - 0.75).abs() < 1e-6);
+    assert!((cg_color_get_alpha(out_color) - 0.9).abs() < 1e-6);
+    cf_release(fg_txt);
+    cf_release(dc);
+    cf_release(ac);
+
     ctx_release(ctx);
 }
 

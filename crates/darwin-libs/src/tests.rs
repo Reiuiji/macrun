@@ -274,6 +274,68 @@ fn darwin_ioctl_translates_fionread_and_fionbio() {
 }
 
 #[test]
+fn darwin_ioctl_translates_network_interface_queries() {
+    unsafe extern "C" {
+        fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+    }
+    let fd = unsafe { socket(2 /* AF_INET */, 2 /* SOCK_DGRAM */, 0) };
+    assert!(fd >= 0);
+
+    // Packed 12-byte Darwin struct ifconf (0xc00c_6924)
+    #[repr(C, packed(4))]
+    struct DarwinIfConfPacked {
+        ifc_len: i32,
+        ifc_buf: *mut u8,
+    }
+    let mut query = DarwinIfConfPacked {
+        ifc_len: 0,
+        ifc_buf: core::ptr::null_mut(),
+    };
+    assert_eq!(darwin_ioctl(fd, 0xc00c_6924, (&raw mut query) as usize), 0);
+    let needed = unsafe { core::ptr::read_unaligned(&raw const query.ifc_len) };
+    assert!(needed >= 32, "expected at least one interface, got needed={needed}");
+
+    let mut buf = vec![0u8; 4096];
+    let mut ifc = DarwinIfConfPacked {
+        ifc_len: buf.len() as i32,
+        ifc_buf: buf.as_mut_ptr(),
+    };
+    assert_eq!(darwin_ioctl(fd, 0xc00c_6924, (&raw mut ifc) as usize), 0);
+    let written = unsafe { core::ptr::read_unaligned(&raw const ifc.ifc_len) } as usize;
+    assert!(written >= 32 && written % 32 == 0);
+
+    // First entry should have sa_len == 16 and AF_INET (2)
+    assert_eq!(buf[16], 16);
+    assert_eq!(buf[17], 2);
+
+    // Verify SIOCGIFCONF maps Linux "lo" to Darwin "lo0"
+    let found_lo0 = (0..written)
+        .step_by(32)
+        .any(|off| &buf[off..off + 4] == b"lo0\0");
+    assert!(found_lo0, "expected SIOCGIFCONF to report loopback interface as lo0");
+
+    // SIOCGIFFLAGS with "lo0" fallback -> "lo"
+    let mut ifr = [0u8; 32];
+    ifr[0..4].copy_from_slice(b"lo0\0");
+    assert_eq!(darwin_ioctl(fd, 0xc020_6911, ifr.as_mut_ptr() as usize), 0);
+    let flags = u16::from_ne_bytes([ifr[16], ifr[17]]);
+    assert!(flags & 0x1 != 0, "expected IFF_UP on lo");
+    assert!(flags & 0x8 != 0, "expected IFF_LOOPBACK on lo");
+
+    // SIOCGIFADDR on "lo0" -> 127.0.0.1
+    let mut addr_ifr = [0u8; 32];
+    addr_ifr[0..4].copy_from_slice(b"lo0\0");
+    assert_eq!(darwin_ioctl(fd, 0xc020_6921, addr_ifr.as_mut_ptr() as usize), 0);
+    assert_eq!(addr_ifr[16], 16);
+    assert_eq!(addr_ifr[17], 2);
+    assert_eq!(&addr_ifr[20..24], &[127, 0, 0, 1]);
+
+    unsafe {
+        close(fd);
+    }
+}
+
+#[test]
 fn darwin_proc_pidpath_returns_exe_path_and_errors() {
     let prev_path = get_executable_path();
     let prev_header = MAIN_IMAGE_HEADER.load(Ordering::Relaxed);

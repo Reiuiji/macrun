@@ -168,6 +168,182 @@ pub extern "C" fn darwin_recv(
     )
 }
 
+pub extern "C" fn darwin_sendmsg(
+    sockfd: c_int,
+    msg: *const DarwinMsghdr,
+    flags: c_int,
+) -> isize {
+    if msg.is_null() {
+        crate::set_darwin_errno(darwin_abi::errno::DARWIN_EFAULT);
+        return -1;
+    }
+    let dmsg = unsafe { &*msg };
+    let mut laddr = [0u8; 128];
+    let (msg_name, msg_namelen) = if !dmsg.msg_name.is_null() && dmsg.msg_namelen > 0 {
+        let llen = darwin_sockaddr_to_linux(dmsg.msg_name as *const u8, dmsg.msg_namelen, &mut laddr);
+        (laddr.as_mut_ptr() as *mut c_void, llen)
+    } else {
+        (core::ptr::null_mut(), 0)
+    };
+
+    let mut lcmsg = Vec::<u8>::new();
+    if !dmsg.msg_control.is_null() && dmsg.msg_controllen >= 12 {
+        let src = unsafe {
+            core::slice::from_raw_parts(dmsg.msg_control as *const u8, dmsg.msg_controllen as usize)
+        };
+        let mut off = 0usize;
+        while off + 12 <= src.len() {
+            let cmsg_len =
+                u32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]) as usize;
+            let cmsg_level =
+                i32::from_ne_bytes([src[off + 4], src[off + 5], src[off + 6], src[off + 7]]);
+            let cmsg_type =
+                i32::from_ne_bytes([src[off + 8], src[off + 9], src[off + 10], src[off + 11]]);
+            if cmsg_len < 12 || off + cmsg_len > src.len() {
+                break;
+            }
+            let payload = &src[off + 12..off + cmsg_len];
+            let mapped = match (cmsg_level, cmsg_type) {
+                (0, 26) => Some((0i32, 8i32)),      // IPPROTO_IP, IP_PKTINFO
+                (0xffff, 1) => Some((1i32, 1i32)),  // SOL_SOCKET, SCM_RIGHTS
+                _ => None,
+            };
+            if let Some((llevel, ltype)) = mapped {
+                let entry_len = 16usize + payload.len();
+                let padded = (entry_len + 7) & !7;
+                let base = lcmsg.len();
+                lcmsg.resize(base + padded, 0);
+                lcmsg[base..base + 8].copy_from_slice(&entry_len.to_ne_bytes());
+                lcmsg[base + 8..base + 12].copy_from_slice(&llevel.to_ne_bytes());
+                lcmsg[base + 12..base + 16].copy_from_slice(&ltype.to_ne_bytes());
+                lcmsg[base + 16..base + 16 + payload.len()].copy_from_slice(payload);
+            }
+            let step = (cmsg_len + 3) & !3;
+            off += step;
+        }
+    }
+
+    let lmsg = LinuxMsghdr {
+        msg_name,
+        msg_namelen,
+        _pad0: 0,
+        msg_iov: dmsg.msg_iov,
+        msg_iovlen: dmsg.msg_iovlen.max(0) as usize,
+        msg_control: if lcmsg.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            lcmsg.as_mut_ptr() as *mut c_void
+        },
+        msg_controllen: lcmsg.len(),
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let rc = unsafe { host_sendmsg(sockfd, &raw const lmsg, darwin_msg_flags_to_linux(flags)) };
+    if rc < 0 {
+        crate::sync_errno_from_host();
+    }
+    rc
+}
+
+pub extern "C" fn darwin_recvmsg(
+    sockfd: c_int,
+    msg: *mut DarwinMsghdr,
+    flags: c_int,
+) -> isize {
+    if msg.is_null() {
+        crate::set_darwin_errno(darwin_abi::errno::DARWIN_EFAULT);
+        return -1;
+    }
+    let dmsg = unsafe { &mut *msg };
+    let mut laddr = [0u8; 128];
+    let want_name = !dmsg.msg_name.is_null() && dmsg.msg_namelen > 0;
+    let mut lcmsg = if !dmsg.msg_control.is_null() && dmsg.msg_controllen > 0 {
+        vec![0u8; (dmsg.msg_controllen as usize).max(64) + 64]
+    } else {
+        Vec::new()
+    };
+    let mut lmsg = LinuxMsghdr {
+        msg_name: if want_name {
+            laddr.as_mut_ptr() as *mut c_void
+        } else {
+            core::ptr::null_mut()
+        },
+        msg_namelen: if want_name { laddr.len() as u32 } else { 0 },
+        _pad0: 0,
+        msg_iov: dmsg.msg_iov,
+        msg_iovlen: dmsg.msg_iovlen.max(0) as usize,
+        msg_control: if lcmsg.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            lcmsg.as_mut_ptr() as *mut c_void
+        },
+        msg_controllen: lcmsg.len(),
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let rc = unsafe { host_recvmsg(sockfd, &raw mut lmsg, darwin_msg_flags_to_linux(flags)) };
+    if rc < 0 {
+        crate::sync_errno_from_host();
+        return rc;
+    }
+    if want_name {
+        let mut out_len = dmsg.msg_namelen;
+        fill_darwin_addr_out(&laddr, lmsg.msg_namelen, dmsg.msg_name as *mut u8, &raw mut out_len);
+        dmsg.msg_namelen = out_len;
+    }
+    if !lcmsg.is_empty() && !dmsg.msg_control.is_null() {
+        let src = &lcmsg[..lmsg.msg_controllen.min(lcmsg.len())];
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                dmsg.msg_control as *mut u8,
+                dmsg.msg_controllen as usize,
+            )
+        };
+        let mut soff = 0usize;
+        let mut doff = 0usize;
+        while soff + 16 <= src.len() {
+            let cmsg_len = usize::from_ne_bytes(src[soff..soff + 8].try_into().unwrap());
+            let cmsg_level =
+                i32::from_ne_bytes([src[soff + 8], src[soff + 9], src[soff + 10], src[soff + 11]]);
+            let cmsg_type = i32::from_ne_bytes([
+                src[soff + 12],
+                src[soff + 13],
+                src[soff + 14],
+                src[soff + 15],
+            ]);
+            if cmsg_len < 16 || soff + cmsg_len > src.len() {
+                break;
+            }
+            let payload = &src[soff + 16..soff + cmsg_len];
+            let mapped = match (cmsg_level, cmsg_type) {
+                (0, 8) => Some((0i32, 26i32)),     // IPPROTO_IP, IP_PKTINFO
+                (1, 1) => Some((0xffffi32, 1i32)), // SOL_SOCKET, SCM_RIGHTS
+                _ => None,
+            };
+            if let Some((dlevel, dtype)) = mapped {
+                let dlen = 12usize + payload.len();
+                let dpadded = (dlen + 3) & !3;
+                if doff + dpadded > dst.len() {
+                    break;
+                }
+                dst[doff..doff + 4].copy_from_slice(&(dlen as u32).to_ne_bytes());
+                dst[doff + 4..doff + 8].copy_from_slice(&dlevel.to_ne_bytes());
+                dst[doff + 8..doff + 12].copy_from_slice(&dtype.to_ne_bytes());
+                dst[doff + 12..doff + 12 + payload.len()].copy_from_slice(payload);
+                dst[doff + 12 + payload.len()..doff + dpadded].fill(0);
+                doff += dpadded;
+            }
+            let step = (cmsg_len + 7) & !7;
+            soff += step;
+        }
+        dmsg.msg_controllen = doff as u32;
+    } else if dmsg.msg_control.is_null() {
+        dmsg.msg_controllen = 0;
+    }
+    dmsg.msg_flags = lmsg.msg_flags;
+    rc
+}
+
 pub extern "C" fn darwin_listen(sockfd: c_int, backlog: c_int) -> c_int {
     let rc = unsafe { host_listen(sockfd, backlog) };
     if rc < 0 {

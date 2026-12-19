@@ -1051,7 +1051,7 @@ pub(super) fn lookup_car_image(name: &str) -> Option<&'static crate::car::CarIma
     map.get(&lower)
 }
 
-pub(super) fn read_ns_color_rgba(obj: *const c_void) -> Option<[f64; 4]> {
+pub(crate) fn read_ns_color_rgba(obj: *const c_void) -> Option<[f64; 4]> {
     if obj.is_null() {
         return None;
     }

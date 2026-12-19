@@ -54,6 +54,7 @@ use geometry::*;
 pub use geometry::{NsPoint, NsRange, NsRect, NsSize};
 use helpers::*;
 pub use helpers::current_cg_context;
+pub(crate) use helpers::read_ns_color_rgba as read_nscolor_rgba;
 use metal::*;
 use nib_loader::*;
 use quirks::*;

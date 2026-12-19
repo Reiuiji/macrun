@@ -258,7 +258,10 @@ pub extern "C" fn darwin_if_nametoindex(ifname: *const c_char) -> u32 {
         crate::set_darwin_errno(darwin_abi::errno::DARWIN_EINVAL);
         return 0;
     }
-    let idx = unsafe { host_if_nametoindex(ifname) };
+    let mut idx = unsafe { host_if_nametoindex(ifname) };
+    if idx == 0 && unsafe { CStr::from_ptr(ifname) }.to_bytes() == b"lo0" {
+        idx = unsafe { host_if_nametoindex(c"lo".as_ptr()) };
+    }
     if idx == 0 {
         crate::sync_errno_from_host();
     }

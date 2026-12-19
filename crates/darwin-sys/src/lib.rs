@@ -591,11 +591,140 @@ fn dispatch_bsd(num: u32, args: [u64; 6]) -> SyscallResult {
             }
         }
         bsd::SYS_IOCTL => {
-            let lreq = darwin_to_linux_ioctl(args[1]);
-            from_linux(unsafe { raw_syscall3(NR_IOCTL, args[0], lreq, args[2]) })
+            let req = (args[1] & 0xffff_ffff) as u32;
+            if let Some(res) = handle_darwin_net_ioctl(args[0], req, args[2]) {
+                res
+            } else {
+                let lreq = darwin_to_linux_ioctl(args[1]);
+                from_linux(unsafe { raw_syscall3(NR_IOCTL, args[0], lreq, args[2]) })
+            }
         }
         bsd::SYS_BSDTHREAD_REGISTER => SyscallResult::BsdOk { rax: 0, rdx: None },
         _ => SyscallResult::BsdErr(DARWIN_ENOSYS),
+    }
+}
+
+fn linux_family_to_darwin(fam: u16) -> u8 {
+    match fam {
+        2 => 2,   // AF_INET
+        10 => 30, // AF_INET6
+        1 => 1,   // AF_UNIX
+        other => other as u8,
+    }
+}
+
+fn linux_iff_to_darwin_u16(flags: u16) -> u16 {
+    let mut out = flags & (0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200);
+    if flags & 0x1000 != 0 {
+        out |= 0x8000; // IFF_MULTICAST
+    }
+    out
+}
+
+fn handle_darwin_net_ioctl(fd: u64, req: u32, arg: u64) -> Option<SyscallResult> {
+    #[repr(C)]
+    struct LinuxIfConf {
+        ifc_len: i32,
+        _pad: i32,
+        ifc_buf: *mut u8,
+    }
+
+    match req {
+        // SIOCGIFCONF: Darwin x86_64 uses packed 12-byte ifconf (0xc00c_6924) or 16-byte (0xc010_6924)
+        0xc00c_6924 | 0xc010_6924 => {
+            if arg == 0 {
+                return Some(SyscallResult::BsdErr(DARWIN_EFAULT));
+            }
+            let buf_off = if req == 0xc00c_6924 { 4 } else { 8 };
+            let ptr = arg as *mut u8;
+            let cap_i32 = unsafe { core::ptr::read_unaligned(ptr as *const i32) };
+            let ifc_buf = unsafe { core::ptr::read_unaligned(ptr.add(buf_off) as *const *mut u8) };
+            let scratch_len = 4096usize.max((cap_i32.max(0) as usize / 32 + 16) * 40);
+            let mut scratch = vec![0u8; scratch_len];
+            let mut linux_ifc = LinuxIfConf {
+                ifc_len: scratch.len() as i32,
+                _pad: 0,
+                ifc_buf: scratch.as_mut_ptr(),
+            };
+            let ret = unsafe { raw_syscall3(NR_IOCTL, fd, 0x8912, (&raw mut linux_ifc) as u64) };
+            if ret < 0 {
+                return Some(from_linux(ret));
+            }
+            let count = (linux_ifc.ifc_len.max(0) as usize) / 40;
+            if ifc_buf.is_null() {
+                unsafe { core::ptr::write_unaligned(ptr as *mut i32, (count * 32) as i32) };
+                return Some(SyscallResult::BsdOk { rax: 0, rdx: None });
+            }
+            let cap = cap_i32.max(0) as usize;
+            let mut written = 0usize;
+            for i in 0..count {
+                if written + 32 > cap {
+                    break;
+                }
+                let src = &scratch[i * 40..i * 40 + 40];
+                let dst = unsafe { core::slice::from_raw_parts_mut(ifc_buf.add(written), 32) };
+                if &src[0..3] == b"lo\0" {
+                    dst[0..4].copy_from_slice(b"lo0\0");
+                    dst[4..16].fill(0);
+                } else {
+                    dst[0..16].copy_from_slice(&src[0..16]);
+                }
+                dst[16] = 16; // sa_len
+                let fam = u16::from_ne_bytes([src[16], src[17]]);
+                dst[17] = linux_family_to_darwin(fam);
+                dst[18..32].copy_from_slice(&src[18..32]);
+                written += 32;
+            }
+            unsafe { core::ptr::write_unaligned(ptr as *mut i32, written as i32) };
+            Some(SyscallResult::BsdOk { rax: 0, rdx: None })
+        }
+        // SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR, SIOCGIFNETMASK, SIOCGIFMTU
+        0xc020_6911 | 0xc020_6921 | 0xc020_6922 | 0xc020_6923 | 0xc020_6925 | 0xc020_6933 => {
+            if arg == 0 {
+                return Some(SyscallResult::BsdErr(DARWIN_EFAULT));
+            }
+            let linux_req = match req {
+                0xc020_6911 => 0x8913u64, // SIOCGIFFLAGS
+                0xc020_6921 => 0x8915u64, // SIOCGIFADDR
+                0xc020_6922 => 0x8917u64, // SIOCGIFDSTADDR
+                0xc020_6923 => 0x8919u64, // SIOCGIFBRDADDR
+                0xc020_6925 => 0x891bu64, // SIOCGIFNETMASK
+                0xc020_6933 => 0x8921u64, // SIOCGIFMTU
+                _ => unreachable!(),
+            };
+            let darwin_ifr = unsafe { core::slice::from_raw_parts_mut(arg as *mut u8, 32) };
+            let mut linux_ifr = [0u8; 40];
+            linux_ifr[0..16].copy_from_slice(&darwin_ifr[0..16]);
+            let mut ret =
+                unsafe { raw_syscall3(NR_IOCTL, fd, linux_req, linux_ifr.as_mut_ptr() as u64) };
+            if ret == -19 && &linux_ifr[0..4] == b"lo0\0" {
+                linux_ifr[0..4].copy_from_slice(b"lo\0\0");
+                ret = unsafe {
+                    raw_syscall3(NR_IOCTL, fd, linux_req, linux_ifr.as_mut_ptr() as u64)
+                };
+            }
+            if ret < 0 {
+                return Some(from_linux(ret));
+            }
+            match req {
+                0xc020_6911 => {
+                    let flags = u16::from_ne_bytes([linux_ifr[16], linux_ifr[17]]);
+                    darwin_ifr[16..18].copy_from_slice(&linux_iff_to_darwin_u16(flags).to_ne_bytes());
+                }
+                0xc020_6921 | 0xc020_6922 | 0xc020_6923 | 0xc020_6925 => {
+                    darwin_ifr[16] = 16; // sa_len
+                    let fam = u16::from_ne_bytes([linux_ifr[16], linux_ifr[17]]);
+                    darwin_ifr[17] = linux_family_to_darwin(fam);
+                    darwin_ifr[18..32].copy_from_slice(&linux_ifr[18..32]);
+                }
+                0xc020_6933 => {
+                    darwin_ifr[16..20].copy_from_slice(&linux_ifr[16..20]);
+                }
+                _ => unreachable!(),
+            }
+            Some(SyscallResult::BsdOk { rax: 0, rdx: None })
+        }
+        _ => None,
     }
 }
 
