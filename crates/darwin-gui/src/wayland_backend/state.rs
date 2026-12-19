@@ -4,6 +4,32 @@ use super::*;
 // Shared memory buffer slot for wl_shm
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotDamage {
+    Clean,
+    Rect(i32, i32, i32, i32),
+    Full,
+}
+
+impl SlotDamage {
+    pub(super) fn union_rect(&mut self, r: (i32, i32, i32, i32)) {
+        if r.2 <= 0 || r.3 <= 0 {
+            return;
+        }
+        *self = match *self {
+            SlotDamage::Clean => SlotDamage::Rect(r.0, r.1, r.2, r.3),
+            SlotDamage::Rect(ox, oy, ow, oh) => {
+                let ux0 = ox.min(r.0);
+                let uy0 = oy.min(r.1);
+                let ux1 = (ox + ow).max(r.0 + r.2);
+                let uy1 = (oy + oh).max(r.1 + r.3);
+                SlotDamage::Rect(ux0, uy0, ux1 - ux0, uy1 - uy0)
+            }
+            SlotDamage::Full => SlotDamage::Full,
+        };
+    }
+}
+
 pub(super) struct ShmBuffer {
     pub(super) wl_buffer: *mut c_void,
     pub(super) ptr: *mut u8,
@@ -11,6 +37,7 @@ pub(super) struct ShmBuffer {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) busy: Box<AtomicBool>,
+    pub(super) damage: SlotDamage,
 }
 
 pub(super) struct GlSubsurface {

@@ -5,10 +5,20 @@ struct UiPerfStats {
     full_frames: u64,
     partial_frames: u64,
     total_ms: f64,
+    collect_ms: f64,
+    draw_ms: f64,
+    present_ms: f64,
     dirty_area_pct_sum: f64,
 }
 
-fn record_ui_perf(is_partial: bool, elapsed_ms: f64, dirty_area: usize, full_area: usize) {
+fn record_ui_perf(
+    is_partial: bool,
+    collect_ms: f64,
+    draw_ms: f64,
+    present_ms: f64,
+    dirty_area: usize,
+    full_area: usize,
+) {
     static TRACE_UI_PERF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*TRACE_UI_PERF.get_or_init(|| std::env::var_os("MACRUN_TRACE_UI_PERF").is_some()) {
         return;
@@ -20,6 +30,9 @@ fn record_ui_perf(is_partial: bool, elapsed_ms: f64, dirty_area: usize, full_are
             full_frames: 0,
             partial_frames: 0,
             total_ms: 0.0,
+            collect_ms: 0.0,
+            draw_ms: 0.0,
+            present_ms: 0.0,
             dirty_area_pct_sum: 0.0,
         })
     });
@@ -29,7 +42,10 @@ fn record_ui_perf(is_partial: bool, elapsed_ms: f64, dirty_area: usize, full_are
     } else {
         st.full_frames += 1;
     }
-    st.total_ms += elapsed_ms;
+    st.total_ms += collect_ms + draw_ms + present_ms;
+    st.collect_ms += collect_ms;
+    st.draw_ms += draw_ms;
+    st.present_ms += present_ms;
     let pct = if full_area > 0 {
         (dirty_area as f64) * 100.0 / (full_area as f64)
     } else {
@@ -40,16 +56,22 @@ fn record_ui_perf(is_partial: bool, elapsed_ms: f64, dirty_area: usize, full_are
     if dt >= 1.0 {
         let total = (st.full_frames + st.partial_frames).max(1) as f64;
         eprintln!(
-            "[macrun-ui-perf] full={} partial={} avg_ms={:.2} dirty_area_pct={:.1}",
+            "[macrun-ui-perf] full={} partial={} avg_ms={:.2} (collect={:.2} draw={:.2} present={:.2}) dirty_area_pct={:.1}",
             st.full_frames,
             st.partial_frames,
             st.total_ms / total,
+            st.collect_ms / total,
+            st.draw_ms / total,
+            st.present_ms / total,
             st.dirty_area_pct_sum / total
         );
         st.window_start = std::time::Instant::now();
         st.full_frames = 0;
         st.partial_frames = 0;
         st.total_ms = 0.0;
+        st.collect_ms = 0.0;
+        st.draw_ms = 0.0;
+        st.present_ms = 0.0;
         st.dirty_area_pct_sum = 0.0;
     }
 }
@@ -90,6 +112,14 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         let w = (frame.size.width.round() as usize).clamp(100, 4096);
         let h = (frame.size.height.round() as usize).clamp(60, 4096);
         let controls = collect_live_controls_for_window(nswin, w as f64, h as f64);
+        let collect_ms = frame_t0
+            .map(|t0| t0.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let draw_t0 = if trace_ui_perf {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         if controls.is_empty() {
             continue;
         }
@@ -268,6 +298,14 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                                     CURRENT_NS_GRAPHICS_CTX.with(|cell| cell.set(prev_gctx));
                                     darwin_gui::coregraphics::cg_context_release(cg_ctx);
                                 }
+                                let draw_ms = draw_t0
+                                    .map(|dt| dt.elapsed().as_secs_f64() * 1000.0)
+                                    .unwrap_or(0.0);
+                                let present_t0 = if trace_ui_perf {
+                                    Some(std::time::Instant::now())
+                                } else {
+                                    None
+                                };
                                 if px0 == 0 && py0 == 0 && pw == w as i32 && ph == h as i32 {
                                     darwin_gui::x11_backend::present_bgra(
                                         wid,
@@ -294,10 +332,13 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                                         unsafe { pixels.as_mut_ptr().add(src_off) },
                                     );
                                 }
-                                if let Some(t0) = frame_t0 {
+                                if let Some(pt0) = present_t0 {
+                                    let present_ms = pt0.elapsed().as_secs_f64() * 1000.0;
                                     record_ui_perf(
                                         true,
-                                        t0.elapsed().as_secs_f64() * 1000.0,
+                                        collect_ms,
+                                        draw_ms,
+                                        present_ms,
                                         (pw as usize) * (ph as usize),
                                         w * h,
                                     );
@@ -1597,6 +1638,14 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
             darwin_gui::coregraphics::cg_context_release(cg_ctx);
         }
 
+        let draw_ms = draw_t0
+            .map(|dt| dt.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let present_t0 = if trace_ui_perf {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         darwin_gui::x11_backend::present_bgra(
             wid,
             w as u32,
@@ -1607,8 +1656,9 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
         if menubar::has_menubar(wid) {
             menubar::draw_menubar_for_window(wid, w as u32);
         }
-        if let Some(t0) = frame_t0 {
-            record_ui_perf(false, t0.elapsed().as_secs_f64() * 1000.0, w * h, w * h);
+        if let Some(pt0) = present_t0 {
+            let present_ms = pt0.elapsed().as_secs_f64() * 1000.0;
+            record_ui_perf(false, collect_ms, draw_ms, present_ms, w * h, w * h);
         }
         WINDOW_BACKING_PIXELS.lock().insert(nswin, (w, h, pixels));
     }

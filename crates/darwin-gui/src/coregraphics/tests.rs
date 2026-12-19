@@ -300,3 +300,73 @@ fn juce_cg_device_space_fill_rects_quad_curve_mask_and_gradient_retain() {
 
     cg_context_release(ctx);
 }
+
+#[test]
+fn cg_clipped_fill_clear_path_and_fast_1to1_draw_image() {
+    let w = 8usize;
+    let h = 8usize;
+    let mut buf = vec![0x10u8; w * h * 4];
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]); // B=16 G=32 R=48 A=255
+    }
+    let ctx = cg_bitmap_context_create(buf.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, core::ptr::null(), 0x2002);
+
+    // Clip to bottom-up (2, 2, 4, 4) => top-down rows 2..6, cols 2..6
+    cg_context_save_gstate(ctx);
+    cg_context_clip_to_rect(ctx, CGRect { origin: CGPoint { x: 2.0, y: 2.0 }, size: CGSize { width: 4.0, height: 4.0 } });
+
+    // 1. Opaque fill covers full canvas, clipped to 2..6 x 2..6
+    cg_context_set_rgb_fill_color(ctx, 1.0, 0.0, 0.0, 1.0); // Red -> BGRA [0,0,255,255]
+    cg_context_fill_rect(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 8.0, height: 8.0 } });
+    assert_eq!(&buf[0..4], &[0x10, 0x20, 0x30, 0xFF]); // outside clip untouched
+    assert_eq!(&buf[(2 * w + 2) * 4..(2 * w + 2) * 4 + 4], &[0, 0, 255, 255]); // inside clip red
+
+    // 2. Translucent SourceOver blue (a=0.5 -> sa_u=128, inv_a=127) over red -> BGRA [128, 0, 127, 255]
+    cg_context_set_rgb_fill_color(ctx, 0.0, 0.0, 1.0, 0.5);
+    cg_context_fill_rect(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 8.0, height: 8.0 } });
+    let p = &buf[(3 * w + 3) * 4..(3 * w + 3) * 4 + 4];
+    assert_eq!(p[0], 128);
+    assert_eq!(p[1], 0);
+    assert_eq!(p[2], 127);
+    assert_eq!(p[3], 255);
+
+    // 3. Clipped clear_rect zeroes inside clip, leaves outside intact
+    cg_context_clear_rect(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 8.0, height: 8.0 } });
+    assert_eq!(&buf[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+    assert_eq!(&buf[(4 * w + 4) * 4..(4 * w + 4) * 4 + 4], &[0, 0, 0, 0]);
+
+    // 4. Clipped path fill (green)
+    cg_context_set_rgb_fill_color(ctx, 0.0, 1.0, 0.0, 1.0);
+    cg_context_begin_path(ctx);
+    cg_context_add_rect(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 8.0, height: 8.0 } });
+    cg_context_fill_path(ctx);
+    assert_eq!(&buf[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+    assert_eq!(&buf[(5 * w + 5) * 4..(5 * w + 5) * 4 + 4], &[0, 255, 0, 255]);
+
+    // 5a. Fast 1:1 opaque BGRA (0x2006) draw_image -> forces A=0xFF on 0x2002 dst
+    let src_opaque: Vec<u8> = [200u8, 100, 50, 0].repeat(w * h);
+    let dp1 = cg_data_provider_create_with_data(core::ptr::null_mut(), src_opaque.as_ptr(), src_opaque.len(), core::ptr::null());
+    let img_opaque = cg_image_create(w, h, 8, 32, w * 4, core::ptr::null(), 0x2006, dp1, core::ptr::null(), false, 0);
+    cg_data_provider_release(dp1);
+    cg_context_draw_image(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 8.0, height: 8.0 } }, img_opaque);
+    assert_eq!(&buf[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+    assert_eq!(&buf[(2 * w + 2) * 4..(2 * w + 2) * 4 + 4], &[200, 100, 50, 0xFF]);
+    cg_image_release(img_opaque);
+
+    // 5b. Fast 1:1 premul BGRA (0x2002) draw_image -> blends cleanly
+    let src_pm: Vec<u8> = [0u8, 128, 0, 128].repeat(w * h); // 50% green premul over [200,100,50,255]
+    let dp2 = cg_data_provider_create_with_data(core::ptr::null_mut(), src_pm.as_ptr(), src_pm.len(), core::ptr::null());
+    let img_pm = cg_image_create(w, h, 8, 32, w * 4, core::ptr::null(), 0x2002, dp2, core::ptr::null(), false, 0);
+    cg_data_provider_release(dp2);
+    cg_context_draw_image(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 8.0, height: 8.0 } }, img_pm);
+    assert_eq!(&buf[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+    let p2 = &buf[(2 * w + 2) * 4..(2 * w + 2) * 4 + 4];
+    assert_eq!(p2[0], 100); // (200 * 127 + 127) / 255 = 100
+    assert_eq!(p2[1], 178); // 128 + (100 * 127 + 127) / 255 = 178
+    assert_eq!(p2[2], 25);  // (50 * 127 + 127) / 255 = 25
+    assert_eq!(p2[3], 255);
+    cg_image_release(img_pm);
+
+    cg_context_restore_gstate(ctx);
+    cg_context_release(ctx);
+}

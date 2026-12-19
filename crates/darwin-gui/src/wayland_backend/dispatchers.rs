@@ -791,6 +791,7 @@ impl WaylandState {
             width,
             height,
             busy,
+            damage: SlotDamage::Full,
         })
     }
 
@@ -824,6 +825,9 @@ impl WaylandState {
         win.canvas_w = w;
         win.canvas_h = h;
         win.dirty_rect = None;
+        for b in &mut win.buffers {
+            b.damage = SlotDamage::Full;
+        }
     }
 
     pub(super) unsafe fn commit_window_canvas(&mut self, win_id: u64) {
@@ -902,10 +906,39 @@ impl WaylandState {
                 return;
             };
             let slot = &mut win.buffers[buf_idx];
-            let copy_len = slot.size.min(win.canvas.len());
-            unsafe {
-                core::ptr::copy_nonoverlapping(win.canvas.as_ptr(), slot.ptr, copy_len);
+            match slot.damage {
+                SlotDamage::Clean => {}
+                SlotDamage::Full => {
+                    let copy_len = slot.size.min(win.canvas.len());
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(win.canvas.as_ptr(), slot.ptr, copy_len);
+                    }
+                }
+                SlotDamage::Rect(rx, ry, rw, rh) => {
+                    let x0 = rx.clamp(0, w as i32) as usize;
+                    let x1 = (rx + rw).clamp(0, w as i32) as usize;
+                    let y0 = ry.clamp(0, h as i32) as usize;
+                    let y1 = (ry + rh).clamp(0, h as i32) as usize;
+                    if x0 < x1 && y0 < y1 {
+                        let stride = (w as usize) * 4;
+                        let row_bytes = (x1 - x0) * 4;
+                        let x_off = x0 * 4;
+                        for row in y0..y1 {
+                            let off = row * stride + x_off;
+                            if off + row_bytes <= win.canvas.len() && off + row_bytes <= slot.size {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        win.canvas.as_ptr().add(off),
+                                        slot.ptr.add(off),
+                                        row_bytes,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            slot.damage = SlotDamage::Clean;
             slot.busy.store(true, Ordering::Release);
             let dr = win.dirty_rect.take();
             win.dirty = false;

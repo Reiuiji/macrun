@@ -1084,6 +1084,91 @@ pub(super) fn blend_ctx_pixel(c: &CGBitmapCtx, mx: usize, my: usize, cov_u8: u8)
     blend_ctx_pixel_rgba(c, mx, my, c.fill_rgba, cov_u8);
 }
 
+#[inline]
+pub(super) fn clip_bounds(
+    c: &CGBitmapCtx,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> (usize, usize, usize, usize) {
+    let mut rx0 = x0;
+    let mut ry0 = y0;
+    let mut rx1 = x1.min(c.width);
+    let mut ry1 = y1.min(c.height);
+    if let Some([cx0, cy0, cx1, cy1]) = c.clip_mem_rect {
+        rx0 = rx0.max(cx0);
+        ry0 = ry0.max(cy0);
+        rx1 = rx1.min(cx1);
+        ry1 = ry1.min(cy1);
+    }
+    (rx0, ry0, rx1, ry1)
+}
+
+/// Fill an already-clipped horizontal span `[x0, x1)` on row `my` with straight RGBA color.
+pub(super) fn fill_span_rgba(c: &CGBitmapCtx, my: usize, x0: usize, x1: usize, rgba: [f64; 4]) {
+    if x0 >= x1 || my >= c.height || c.data_ptr.is_null() {
+        return;
+    }
+    if c.clip_mask.is_some() || c.bytes_per_pixel != 4 {
+        for mx in x0..x1 {
+            blend_ctx_pixel_rgba(c, mx, my, rgba, 255);
+        }
+        return;
+    }
+    let sa = rgba[3].clamp(0.0, 1.0);
+    if sa <= 0.0 && c.blend_mode != 16 && c.blend_mode != 17 {
+        return;
+    }
+    let off = my * c.bytes_per_row + x0 * 4;
+    let span = unsafe { core::slice::from_raw_parts_mut(c.data_ptr.add(off), (x1 - x0) * 4) };
+    // Fast path A: solid overwrite (Clear, Copy, or opaque SourceOver)
+    if c.blend_mode == 16 || c.blend_mode == 17 || (c.blend_mode == 0 && sa >= 0.9999) {
+        let pm = if c.blend_mode == 16 {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [
+                rgba[0].clamp(0.0, 1.0) * sa,
+                rgba[1].clamp(0.0, 1.0) * sa,
+                rgba[2].clamp(0.0, 1.0) * sa,
+                sa,
+            ]
+        };
+        let packed = pack_pixel_from_premul(pm, 4, c.bitmap_info);
+        for px in span.chunks_exact_mut(4) {
+            px.copy_from_slice(&packed);
+        }
+        return;
+    }
+    // Fast path B: translucent SourceOver on 32Little BGRA
+    if c.blend_mode == 0 {
+        let (alpha_info, little) = channel_layout(c.bitmap_info);
+        if little && matches!(alpha_info, 2 | 6) {
+            let sr = (rgba[0].clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u32;
+            let sg = (rgba[1].clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u32;
+            let sb = (rgba[2].clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u32;
+            let sa_u = (sa * 255.0 + 0.5) as u32;
+            let inv_a = 255u32.saturating_sub(sa_u);
+            let is_opaque_dst = alpha_info == 6;
+            for px in span.chunks_exact_mut(4) {
+                px[0] = (sb + (px[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                px[1] = (sg + (px[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                px[2] = (sr + (px[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                px[3] = if is_opaque_dst {
+                    0xFF
+                } else {
+                    (sa_u + (px[3] as u32 * inv_a + 127) / 255).min(255) as u8
+                };
+            }
+            return;
+        }
+    }
+    // Fallback for exotic blend modes / pixel formats
+    for mx in x0..x1 {
+        blend_ctx_pixel_rgba(c, mx, my, rgba, 255);
+    }
+}
+
 pub(super) fn stroke_mem_segment(c: &CGBitmapCtx, x0: f64, y0: f64, x1: f64, y1: f64, half_w: f64) {
     let hw = half_w.max(0.5);
     let pad = hw + 1.0;
@@ -1091,6 +1176,10 @@ pub(super) fn stroke_mem_segment(c: &CGBitmapCtx, x0: f64, y0: f64, x1: f64, y1:
     let bx1 = ((x0.max(x1) + pad).ceil() as isize).clamp(0, c.width as isize) as usize;
     let by0 = ((y0.min(y1) - pad).floor() as isize).clamp(0, c.height as isize) as usize;
     let by1 = ((y0.max(y1) + pad).ceil() as isize).clamp(0, c.height as isize) as usize;
+    let (bx0, by0, bx1, by1) = clip_bounds(c, bx0, by0, bx1, by1);
+    if bx0 >= bx1 || by0 >= by1 {
+        return;
+    }
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len2 = dx * dx + dy * dy;
@@ -1135,6 +1224,10 @@ pub(super) fn fill_subpaths_to_ctx(c: &CGBitmapCtx, subpaths: &[(Vec<(f64, f64)>
     let x1 = (max_x.ceil() as isize).clamp(0, c.width as isize) as usize;
     let y0 = (min_y.floor() as isize).clamp(0, c.height as isize) as usize;
     let y1 = (max_y.ceil() as isize).clamp(0, c.height as isize) as usize;
+    let (x0, y0, x1, y1) = clip_bounds(c, x0, y0, x1, y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     let mut xs: Vec<(f64, i32)> = Vec::new();
     for py in y0..y1 {
         let sy = py as f64 + 0.5;
@@ -1164,9 +1257,7 @@ pub(super) fn fill_subpaths_to_ctx(c: &CGBitmapCtx, subpaths: &[(Vec<(f64, f64)>
             while idx + 1 < xs.len() {
                 let sx0 = (xs[idx].0.floor() as isize).clamp(x0 as isize, x1 as isize) as usize;
                 let sx1 = (xs[idx + 1].0.ceil() as isize).clamp(x0 as isize, x1 as isize) as usize;
-                for px in sx0..sx1 {
-                    blend_ctx_pixel_rgba(c, px, py, c.fill_rgba, 255);
-                }
+                fill_span_rgba(c, py, sx0, sx1, c.fill_rgba);
                 idx += 2;
             }
         } else {
@@ -1176,9 +1267,7 @@ pub(super) fn fill_subpaths_to_ctx(c: &CGBitmapCtx, subpaths: &[(Vec<(f64, f64)>
                 if wind != 0 {
                     let sx0 = (xs[i].0.floor() as isize).clamp(x0 as isize, x1 as isize) as usize;
                     let sx1 = (xs[i + 1].0.ceil() as isize).clamp(x0 as isize, x1 as isize) as usize;
-                    for px in sx0..sx1 {
-                        blend_ctx_pixel_rgba(c, px, py, c.fill_rgba, 255);
-                    }
+                    fill_span_rgba(c, py, sx0, sx1, c.fill_rgba);
                 }
             }
         }

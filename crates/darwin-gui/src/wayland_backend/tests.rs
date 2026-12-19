@@ -153,3 +153,17 @@ fn blit_into_canvas_tracks_and_unions_dirty_rect() {
     blit_into_canvas(&mut win, 8, 8, 5, 5, 8, px.as_ptr());
     assert_eq!(win.dirty_rect, Some((8, 8, 2, 2)));
 }
+
+#[test]
+fn shm_slot_damage_accumulates_independently_across_slots() {
+    let mut slot0 = SlotDamage::Clean;
+    let mut slot1 = SlotDamage::Full;
+    slot0.union_rect((1, 2, 3, 4));
+    assert_eq!(slot0, SlotDamage::Rect(1, 2, 3, 4));
+    slot0.union_rect((2, 0, 5, 3));
+    assert_eq!(slot0, SlotDamage::Rect(1, 0, 6, 6));
+    slot0.union_rect((0, 0, 0, 5)); // empty ignored
+    assert_eq!(slot0, SlotDamage::Rect(1, 0, 6, 6));
+    slot1.union_rect((1, 1, 2, 2)); // Full stays Full
+    assert_eq!(slot1, SlotDamage::Full);
+}

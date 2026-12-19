@@ -541,11 +541,30 @@ pub extern "C" fn cg_context_clear_rect(ctx: *mut c_void, rect: CGRect) {
     let x1 = ((tr.origin.x + tr.size.width).ceil() as isize).min(c.width as isize).max(0) as usize;
     let mem_y0 = ((c.height as f64 - (tr.origin.y + tr.size.height)).floor() as isize).max(0) as usize;
     let mem_y1 = ((c.height as f64 - tr.origin.y).ceil() as isize).min(c.height as isize).max(0) as usize;
-    for y in mem_y0..mem_y1 {
-        let row_off = y * c.bytes_per_row;
-        for x in x0..x1 {
+    let (x0, mem_y0, x1, mem_y1) = clip_bounds(c, x0, mem_y0, x1, mem_y1);
+    if x0 >= x1 || mem_y0 >= mem_y1 {
+        return;
+    }
+    if let Some(ref mask) = c.clip_mask {
+        for y in mem_y0..mem_y1 {
+            let row_off = y * c.bytes_per_row;
+            for x in x0..x1 {
+                let idx = y * c.width + x;
+                if idx < mask.len() && mask[idx] == 0 {
+                    continue;
+                }
+                unsafe {
+                    core::ptr::write_bytes(c.data_ptr.add(row_off + x * c.bytes_per_pixel), 0, c.bytes_per_pixel);
+                }
+            }
+        }
+    } else {
+        let span_bytes = (x1 - x0) * c.bytes_per_pixel;
+        let x_off = x0 * c.bytes_per_pixel;
+        for y in mem_y0..mem_y1 {
+            let row_off = y * c.bytes_per_row;
             unsafe {
-                core::ptr::write_bytes(c.data_ptr.add(row_off + x * c.bytes_per_pixel), 0, c.bytes_per_pixel);
+                core::ptr::write_bytes(c.data_ptr.add(row_off + x_off), 0, span_bytes);
             }
         }
     }
@@ -563,6 +582,10 @@ pub extern "C" fn cg_context_fill_rect(ctx: *mut c_void, rect: CGRect) {
     let x1 = ((tr.origin.x + tr.size.width).ceil() as isize).min(c.width as isize).max(0) as usize;
     let mem_y0 = ((c.height as f64 - (tr.origin.y + tr.size.height)).floor() as isize).max(0) as usize;
     let mem_y1 = ((c.height as f64 - tr.origin.y).ceil() as isize).min(c.height as isize).max(0) as usize;
+    let (x0, mem_y0, x1, mem_y1) = clip_bounds(c, x0, mem_y0, x1, mem_y1);
+    if x0 >= x1 || mem_y0 >= mem_y1 {
+        return;
+    }
     if let Some(ref pat) = c.fill_pattern {
         let pw = pat.width.max(1);
         let ph = pat.height.max(1);
@@ -589,9 +612,7 @@ pub extern "C" fn cg_context_fill_rect(ctx: *mut c_void, rect: CGRect) {
         return;
     }
     for y in mem_y0..mem_y1 {
-        for x in x0..x1 {
-            blend_ctx_pixel(c, x, y, 255);
-        }
+        fill_span_rgba(c, y, x0, x1, c.fill_rgba);
     }
 }
 
@@ -1279,6 +1300,10 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
     let y1 = ((dst_mem_y0_f + dst_h_f).ceil() as isize)
         .min(c.height as isize)
         .max(0) as usize;
+    let (x0, y0, x1, y1) = clip_bounds(c, x0, y0, x1, y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
 
     let is_rotated = c.ctm.b.abs() > 1e-6 || c.ctm.c.abs() > 1e-6;
     let det = c.ctm.a * c.ctm.d - c.ctm.b * c.ctm.c;
@@ -1302,14 +1327,117 @@ pub extern "C" fn cg_context_draw_image(ctx: *mut c_void, rect: CGRect, image: *
     let src_w_f = img.width as f64;
     let src_h_f = img.height as f64;
 
+    // Fast path: 1:1 unrotated unscaled integer-aligned 32Little BGRA blit
+    if !is_rotated
+        && !flip_x
+        && !flip_y
+        && c.clip_mask.is_none()
+        && c.bytes_per_pixel == 4
+        && (img.bits_per_pixel / 8) == 4
+        && g_alpha >= 0.9999
+        && (dst_w_f - src_w_f).abs() < 1e-3
+        && (dst_h_f - src_h_f).abs() < 1e-3
+        && (dst_x0_f - dst_x0_f.round()).abs() < 1e-3
+        && (dst_mem_y0_f - dst_mem_y0_f.round()).abs() < 1e-3
+    {
+        let (src_ai, src_little) = channel_layout(img.bitmap_info);
+        let (dst_ai, dst_little) = channel_layout(c.bitmap_info);
+        if src_little && dst_little && matches!(src_ai, 2 | 6) && matches!(dst_ai, 2 | 6) {
+            let dst_ox = dst_x0_f.round() as isize;
+            let dst_oy = dst_mem_y0_f.round() as isize;
+            let count = x1 - x0;
+            let row_bytes = count * 4;
+            let is_opaque_src = src_ai == 6;
+            let is_opaque_dst = dst_ai == 6;
+            if is_copy || is_opaque_src {
+                for y in y0..y1 {
+                    let sy_i = y as isize - dst_oy;
+                    let sx0_i = x0 as isize - dst_ox;
+                    if sy_i < 0 || sx0_i < 0 {
+                        continue;
+                    }
+                    let sy = sy_i as usize;
+                    let sx0 = sx0_i as usize;
+                    if sy >= img.height || sx0 + count > img.width {
+                        continue;
+                    }
+                    let src_off = sy * img.bytes_per_row + sx0 * 4;
+                    if src_off + row_bytes > img.pixels.len() {
+                        continue;
+                    }
+                    let dst_off = y * c.bytes_per_row + x0 * 4;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            img.pixels.as_ptr().add(src_off),
+                            c.data_ptr.add(dst_off),
+                            row_bytes,
+                        );
+                        if is_opaque_src && !is_opaque_dst {
+                            let dst_slice = core::slice::from_raw_parts_mut(
+                                c.data_ptr.add(dst_off),
+                                row_bytes,
+                            );
+                            for px in dst_slice.chunks_exact_mut(4) {
+                                px[3] = 0xFF;
+                            }
+                        }
+                    }
+                }
+                return;
+            } else if c.blend_mode == 0 && src_ai == 2 {
+                for y in y0..y1 {
+                    let sy_i = y as isize - dst_oy;
+                    let sx0_i = x0 as isize - dst_ox;
+                    if sy_i < 0 || sx0_i < 0 {
+                        continue;
+                    }
+                    let sy = sy_i as usize;
+                    let sx0 = sx0_i as usize;
+                    if sy >= img.height || sx0 + count > img.width {
+                        continue;
+                    }
+                    let src_off = sy * img.bytes_per_row + sx0 * 4;
+                    if src_off + row_bytes > img.pixels.len() {
+                        continue;
+                    }
+                    let dst_off = y * c.bytes_per_row + x0 * 4;
+                    let src_slice = &img.pixels[src_off..src_off + row_bytes];
+                    let dst_slice = unsafe {
+                        core::slice::from_raw_parts_mut(c.data_ptr.add(dst_off), row_bytes)
+                    };
+                    for (s, d) in src_slice
+                        .chunks_exact(4)
+                        .zip(dst_slice.chunks_exact_mut(4))
+                    {
+                        let sa = s[3] as u32;
+                        if sa == 0 {
+                            continue;
+                        } else if sa == 255 {
+                            d[0] = s[0];
+                            d[1] = s[1];
+                            d[2] = s[2];
+                            d[3] = 0xFF;
+                        } else {
+                            let inv_a = 255 - sa;
+                            d[0] = (s[0] as u32 + (d[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                            d[1] = (s[1] as u32 + (d[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                            d[2] = (s[2] as u32 + (d[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                            d[3] = if is_opaque_dst {
+                                0xFF
+                            } else {
+                                (sa + (d[3] as u32 * inv_a + 127) / 255).min(255) as u8
+                            };
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     for y in y0..y1 {
         let row_off = y * c.bytes_per_row;
         for x in x0..x1 {
-            if let Some([cx0, cy0, cx1, cy1]) = c.clip_mem_rect {
-                if x < cx0 || x >= cx1 || y < cy0 || y >= cy1 {
-                    continue;
-                }
-            }
             let mut mask_scale = 1.0f64;
             if let Some(ref mask) = c.clip_mask {
                 let idx = y * c.width + x;

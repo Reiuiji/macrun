@@ -271,6 +271,9 @@ pub(super) fn blit_into_canvas(
             let uy1 = (oy + oh).max(rect.1 + rect.3);
             win.dirty_rect = Some((ux0, uy0, ux1 - ux0, uy1 - uy0));
         }
+        for b in &mut win.buffers {
+            b.damage.union_rect(rect);
+        }
         win.dirty = true;
     }
 }
@@ -367,6 +370,9 @@ pub(super) fn blit_fit_into_canvas(
                 win.canvas[d + 3] = 0xFF;
             }
         }
+    }
+    for b in &mut win.buffers {
+        b.damage = SlotDamage::Full;
     }
     win.dirty_rect = None;
     win.dirty = true;
