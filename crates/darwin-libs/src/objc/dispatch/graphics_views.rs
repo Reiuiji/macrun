@@ -1433,8 +1433,23 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         | "setAppearance:"
         | "setContentsFormat:"
         | "setDrawsAsynchronously:"
-        | "setAlphaValue:"
         | "setAccessibilityParent:" => core::ptr::null_mut(),
+        "setAlphaValue:" => {
+            WINDOW_ALPHA.lock().insert(self_obj as usize, xmm0);
+            if let Some(wid) = win_id_for_window(self_obj as usize) {
+                if xmm0 <= 0.001 {
+                    darwin_gui::x11_backend::hide_window(wid);
+                } else if WINDOW_VISIBLE
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    darwin_gui::x11_backend::show_window(wid);
+                }
+            }
+            core::ptr::null_mut()
+        }
         "trackingAreas" => {
             cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
         }

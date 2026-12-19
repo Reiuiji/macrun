@@ -1025,8 +1025,13 @@ impl WaylandState {
         let mut xdg_popup = core::ptr::null_mut();
         let mut decoration = core::ptr::null_mut();
 
-        let is_popup_role = fullscreen_did.is_none()
-            && (popup_parent.is_some() || (override_redirect && total_w < 640));
+        let is_popup_role = should_use_popup_role(
+            fullscreen_did,
+            popup_parent.is_some(),
+            override_redirect,
+            total_w,
+            total_h,
+        );
         let parent_xdg = if is_popup_role {
             popup_parent
                 .and_then(|(pid, rx, ry)| {
@@ -1335,4 +1340,15 @@ pub(super) fn evdev_fallback_keysym(evdev_key: u32, shift: bool) -> (u64, String
     } else {
         (0, String::new())
     }
+}
+
+pub(super) fn should_use_popup_role(
+    fullscreen_did: Option<u32>,
+    has_popup_parent: bool,
+    override_redirect: bool,
+    total_w: i32,
+    total_h: i32,
+) -> bool {
+    fullscreen_did.is_none()
+        && (has_popup_parent || (override_redirect && (total_w < 640 || total_h < 360)))
 }

@@ -4,6 +4,10 @@ pub(super) extern "C" fn objc_return_one_f64() -> f64 {
     1.0
 }
 
+pub(super) extern "C" fn objc_window_alpha_value(self_obj: *mut c_void, _sel: *const c_char) -> f64 {
+    WINDOW_ALPHA.lock().get(&(self_obj as usize)).copied().unwrap_or(1.0)
+}
+
 pub(super) extern "C" fn objc_identity_cgsize(
     _self_obj: *mut c_void,
     _sel: *const c_char,

@@ -1,6 +1,11 @@
 use crate::objc::*;
 use super::MsgArgs;
 
+#[inline]
+fn window_is_transparent(win: usize) -> bool {
+    WINDOW_ALPHA.lock().get(&win).is_some_and(|&a| a <= 0.001)
+}
+
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
     let MsgArgs {
@@ -791,7 +796,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 sync_primary_menubar_on_hide(self_obj as usize);
             }
             if let Some(wid) = win_id_for_window(self_obj as usize) {
-                if show {
+                if show && !window_is_transparent(self_obj as usize) {
                     let r = window_frame_or_default(self_obj as usize);
                     let style_mask = window_style_mask(self_obj as usize);
                     if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
@@ -799,7 +804,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     } else {
                         darwin_gui::x11_backend::show_window(wid);
                     }
-                } else {
+                } else if !show {
                     darwin_gui::x11_backend::hide_window(wid);
                 }
             }
@@ -826,13 +831,15 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             WINDOW_VISIBLE.lock()
                 .insert(self_obj as usize, true);
             sync_primary_menubar_on_show(self_obj as usize);
-            if let Some(wid) = win_id_for_window(self_obj as usize) {
-                let r = window_frame_or_default(self_obj as usize);
-                let style_mask = window_style_mask(self_obj as usize);
-                if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
-                    darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
-                } else {
-                    darwin_gui::x11_backend::show_window(wid);
+            if !window_is_transparent(self_obj as usize) {
+                if let Some(wid) = win_id_for_window(self_obj as usize) {
+                    let r = window_frame_or_default(self_obj as usize);
+                    let style_mask = window_style_mask(self_obj as usize);
+                    if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                        darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
+                    } else {
+                        darwin_gui::x11_backend::show_window(wid);
+                    }
                 }
             }
             if window_can_become_key(self_obj as usize) {
@@ -846,13 +853,15 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             WINDOW_VISIBLE.lock()
                 .insert(self_obj as usize, true);
             sync_primary_menubar_on_show(self_obj as usize);
-            if let Some(wid) = win_id_for_window(self_obj as usize) {
-                let r = window_frame_or_default(self_obj as usize);
-                let style_mask = window_style_mask(self_obj as usize);
-                if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
-                    darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
-                } else {
-                    darwin_gui::x11_backend::show_window(wid);
+            if !window_is_transparent(self_obj as usize) {
+                if let Some(wid) = win_id_for_window(self_obj as usize) {
+                    let r = window_frame_or_default(self_obj as usize);
+                    let style_mask = window_style_mask(self_obj as usize);
+                    if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                        darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
+                    } else {
+                        darwin_gui::x11_backend::show_window(wid);
+                    }
                 }
             }
             if KEY_WINDOW.load(Ordering::Acquire) == 0 && window_can_become_key(self_obj as usize)

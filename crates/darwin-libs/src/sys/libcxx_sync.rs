@@ -1268,23 +1268,19 @@ pub extern "C" fn darwin_cpp_promise_void_dtor(this: *mut DarwinFutureVoid) {
 }
 
 pub extern "C" fn darwin_cpp_promise_void_get_future(
+    sret: *mut DarwinFutureVoid,
     this: *mut DarwinFutureVoid,
-) -> *mut DarwinAssocSubState {
-    if this.is_null() {
+) -> *mut DarwinFutureVoid {
+    if sret.is_null() {
         return core::ptr::null_mut();
     }
-    unsafe {
-        let st = (*this).state;
-        if !st.is_null() {
-            let (mut_ptr, _) = assoc_ptrs(st);
-            if darwin_pthread_mutex_lock(mut_ptr) == 0 {
-                (*st).state |= ASSOC_FUTURE_ATTACHED;
-                assoc_add_shared(st);
-                let _ = darwin_pthread_mutex_unlock(mut_ptr);
-            }
-        }
-        st
-    }
+    let st = if this.is_null() {
+        core::ptr::null_mut()
+    } else {
+        unsafe { (*this).state }
+    };
+    darwin_cpp_future_void_ctor(sret, st);
+    sret
 }
 
 pub extern "C" fn darwin_cpp_promise_void_set_value(this: *mut DarwinFutureVoid) {
@@ -1431,9 +1427,13 @@ mod tests {
             state: core::ptr::null_mut(),
         };
         darwin_cpp_promise_void_ctor(&raw mut prom);
-        let fut_state = darwin_cpp_promise_void_get_future(&raw mut prom);
-        assert!(!fut_state.is_null());
-        let mut fut = DarwinFutureVoid { state: fut_state };
+        let mut fut = DarwinFutureVoid {
+            state: 0xdead_beefusize as *mut DarwinAssocSubState,
+        };
+        let ret = darwin_cpp_promise_void_get_future(&raw mut fut, &raw mut prom);
+        assert_eq!(ret, &raw mut fut);
+        assert!(!fut.state.is_null());
+        assert_eq!(fut.state, prom.state);
 
         let prom_addr = prom.state as usize;
         let producer = std::thread::spawn(move || {

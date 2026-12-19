@@ -206,3 +206,14 @@ fn normalize_displays_shifts_main_to_origin_and_deduplicates_collisions() {
     assert_eq!((dedup[1].x, dedup[1].y), (1920, 0));
     assert_eq!((dedup[2].x, dedup[2].y), (3840, 0));
 }
+
+#[test]
+fn popup_role_heuristic_keeps_large_windowed_output_toplevel() {
+    use super::dispatchers::should_use_popup_role;
+    assert!(!should_use_popup_role(None, false, true, 1280, 720));
+    assert!(should_use_popup_role(None, false, true, 801, 52));
+    assert!(should_use_popup_role(None, false, true, 834, 52));
+    assert!(should_use_popup_role(None, false, true, 751, 323));
+    assert!(should_use_popup_role(None, false, true, 287, 24));
+    assert!(!should_use_popup_role(Some(1), true, true, 287, 24));
+}

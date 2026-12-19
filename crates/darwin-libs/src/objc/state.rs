@@ -309,6 +309,7 @@ pub(super) static NSDATES: crate::StateMap<usize, f64> = crate::StateMap::new();
 pub(super) static NSRUNLOOPS: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static MAIN_NSRUNLOOP: AtomicUsize = AtomicUsize::new(0);
 pub(super) static WINDOW_VISIBLE: crate::StateMap<usize, bool> = crate::StateMap::new();
+pub(super) static WINDOW_ALPHA: crate::StateMap<usize, f64> = crate::StateMap::new();
 pub(super) static WINDOW_DELEGATES: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static DIRTY_LAYERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub(super) static FLUSHING_LAYERS: AtomicBool = AtomicBool::new(false);
@@ -813,6 +814,7 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     WINDOW_STYLE_MASKS.lock().remove(&ptr);
     WINDOW_LEVELS.lock().remove(&ptr);
     WINDOW_VISIBLE.lock().remove(&ptr);
+    WINDOW_ALPHA.lock().remove(&ptr);
     WINDOW_DELEGATES.lock().remove(&ptr);
     WINDOW_FIRST_RESPONDER.lock().remove(&ptr);
     WINDOW_VIEWS.lock().remove(&ptr);

@@ -2392,3 +2392,23 @@ fn nsview_frame_did_change_notification_fires_on_post() {
         token,
     );
 }
+
+#[test]
+fn window_alpha_roundtrip_and_dealloc_purge() {
+    let win = objc_alloc_init((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    assert!(!win.is_null());
+
+    let get_alpha: extern "C" fn(*mut c_void, *const c_char) -> f64 =
+        unsafe { core::mem::transmute(objc_msg_send_fpret as *const ()) };
+    let set_alpha: extern "C" fn(*mut c_void, *const c_char, f64) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+
+    assert!((get_alpha(win, c"alphaValue".as_ptr()) - 1.0).abs() < 1e-6);
+    set_alpha(win, c"setAlphaValue:".as_ptr(), 0.0);
+    assert!((get_alpha(win, c"alphaValue".as_ptr()) - 0.0).abs() < 1e-6);
+    set_alpha(win, c"setAlphaValue:".as_ptr(), 0.5);
+    assert!((get_alpha(win, c"alphaValue".as_ptr()) - 0.5).abs() < 1e-6);
+
+    cleanup_deallocated_objc_object(win as usize);
+    assert!((get_alpha(win, c"alphaValue".as_ptr()) - 1.0).abs() < 1e-6);
+}

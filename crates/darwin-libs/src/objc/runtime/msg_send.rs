@@ -6,9 +6,10 @@ pub(in crate::objc) fn builtin_float_imp(sname: &str) -> usize {
         "rangeOfString:" | "rangeOfString:options:" => {
             objc_string_range_of_string as *const () as usize
         }
-        "backingScaleFactor" | "contentsScale" | "userSpaceScaleFactor" | "alphaValue" | "dividerThickness" => {
+        "backingScaleFactor" | "contentsScale" | "userSpaceScaleFactor" | "dividerThickness" => {
             objc_return_one_f64 as *const () as usize
         }
+        "alphaValue" => objc_window_alpha_value as *const () as usize,
         "minPossiblePositionOfDividerAtIndex:" => objc_split_min_possible_pos as *const () as usize,
         "maxPossiblePositionOfDividerAtIndex:" => objc_split_max_possible_pos as *const () as usize,
         "constant" => objc_constraint_constant as *const () as usize,
@@ -824,6 +825,7 @@ pub(in crate::objc) extern "C" fn objc_event_pressure(
 pub extern "C" fn objc_msg_send_fpret(self_obj: *mut c_void, sel: *const c_char) -> f64 {
     match sel_str(sel) {
         "backingScaleFactor" | "userSpaceScaleFactor" => 1.0,
+        "alphaValue" => objc_window_alpha_value(self_obj, sel),
         "systemUptime" => objc_system_uptime(self_obj, sel),
         "timeIntervalSinceNow" => ns_date_abs_time(self_obj as usize)
             .map(|t| t - current_cf_absolute_time())
