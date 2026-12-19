@@ -6,8 +6,9 @@ use darwin_dyld::SymbolResolver;
 use crate::sys::*;
 use crate::{
     appkit_ext, audio, cf, cf_ext, cg_ext, dispatch, foundation_ext, framework_keys,
-    frameworks_tier1_ext, frameworks_tier2_ext, host_bridges, kqueue, launchd, libcxx_sync,
-    libsystem_ext, mach, mdns, media, net, objc, objc_extra, objc_runtime_ext, swift, vdsp,
+    frameworks_tier1_ext, frameworks_tier2_ext, host_bridges, kqueue, launchd, libcxx_fs,
+    libcxx_sync, libsystem_ext, mach, mdns, media, net, objc, objc_extra, objc_runtime_ext, swift,
+    vdsp,
 };
 
 // ============================================================================
@@ -864,6 +865,8 @@ impl LibSystemResolver {
         let host_libcxxabi = try_dlopen_bundled_or_system("libc++abi.so.1", true);
         let host_libcxx = try_dlopen_bundled_or_system("libc++.so.1", true);
         libcxx_sync::init_host_libcxx_locale(host_libcxx);
+        libcxx_fs::init_host_libcxx_fs(host_libcxx);
+        libcxx_fs::register_symbols(&mut s);
         let host_libgcc_s = try_dlopen(c"libgcc_s.so.1");
         let host_libc = try_dlopen(c"libc.so.6");
         // Forward x87 long double routines directly to host libm/libc to preserve exact 80-bit ABI.

@@ -469,3 +469,57 @@ fn sendmsg_and_recvmsg_roundtrip_udp_loopback() {
         close(tx);
     }
 }
+
+#[test]
+fn unix_socket_translates_vfs_and_exceeds_sun_path_limit() {
+    let base = std::env::temp_dir().join(format!(
+        "macrun_uds_long_prefix_path_exceeding_108_byte_sun_path_limit_{}",
+        std::process::id()
+    ));
+    let app_sup = base.join("Users/user/Library/Application Support/Resolume Arena");
+    std::fs::create_dir_all(&app_sup).unwrap();
+
+    let prev_root = darwin_sys::vfs::get_prefix_macos_root();
+    darwin_sys::vfs::set_prefix_macos_root(Some(base.to_str().unwrap()));
+
+    let virt_sock = "/Users/user/Library/Application Support/Resolume Arena/rest-api.sock";
+    let expected_host = app_sup.join("rest-api.sock");
+    assert!(
+        expected_host.to_string_lossy().len() > 115,
+        "expected translated path > 115 bytes, got {}: {}",
+        expected_host.to_string_lossy().len(),
+        expected_host.display()
+    );
+    let _ = std::fs::remove_file(&expected_host);
+
+    let mut addr = [0u8; 106];
+    let vb = virt_sock.as_bytes();
+    assert!(vb.len() < 104);
+    addr[0] = (2 + vb.len() + 1) as u8;
+    addr[1] = DARWIN_AF_UNIX as u8;
+    addr[2..2 + vb.len()].copy_from_slice(vb);
+    let addrlen = (2 + vb.len() + 1) as u32;
+
+    let srv = darwin_socket(DARWIN_AF_UNIX, 1 /* SOCK_STREAM */, 0);
+    let cli = darwin_socket(DARWIN_AF_UNIX, 1 /* SOCK_STREAM */, 0);
+    assert!(srv >= 0 && cli >= 0);
+
+    let brc = darwin_bind(srv, addr.as_ptr(), addrlen);
+    assert_eq!(brc, 0, "darwin_bind failed for long VFS AF_UNIX path");
+    assert!(expected_host.exists(), "socket inode must exist at translated path");
+
+    unsafe extern "C" {
+        fn listen(fd: c_int, backlog: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+    assert_eq!(unsafe { listen(srv, 1) }, 0);
+    let crc = darwin_connect(cli, addr.as_ptr(), addrlen);
+    assert_eq!(crc, 0, "darwin_connect failed for long VFS AF_UNIX path");
+
+    unsafe {
+        close(cli);
+        close(srv);
+    }
+    darwin_sys::vfs::set_prefix_macos_root(prev_root.as_deref());
+    let _ = std::fs::remove_dir_all(&base);
+}

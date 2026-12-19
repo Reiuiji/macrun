@@ -4,6 +4,7 @@ mod asl;
 pub mod compression;
 pub mod kqueue;
 pub mod launchd;
+pub mod libcxx_fs;
 pub mod libcxx_sync;
 pub mod libsystem_ext;
 mod locale_jmp;

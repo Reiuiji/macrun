@@ -385,6 +385,85 @@ pub fn darwin_sockaddr_to_linux(src: *const u8, len: u32, dst: &mut [u8; 128]) -
     n as u32
 }
 
+/// Translated Linux `sockaddr` that keeps an optional parent directory FD alive for
+/// `AF_UNIX` socket paths exceeding Linux's 108-byte `sun_path` limit via
+/// `/proc/self/fd/<dirfd>/<basename>`.
+pub(super) struct TranslatedSockaddr {
+    buf: [u8; 128],
+    len: u32,
+    _parent_dir: Option<std::fs::File>,
+    pub(super) is_ro_unix: bool,
+}
+
+impl TranslatedSockaddr {
+    pub(super) fn from_darwin(src: *const u8, addrlen: u32) -> Self {
+        let mut out = Self {
+            buf: [0u8; 128],
+            len: 0,
+            _parent_dir: None,
+            is_ro_unix: false,
+        };
+        if src.is_null() || addrlen < 2 {
+            return out;
+        }
+        let darwin_af = unsafe { *src.add(1) } as c_int;
+        if darwin_af == DARWIN_AF_UNIX && addrlen > 2 {
+            let max_raw = (addrlen as usize - 2).min(108);
+            let raw_slice = unsafe { core::slice::from_raw_parts(src.add(2), max_raw) };
+            let nul_pos = raw_slice.iter().position(|&b| b == 0).unwrap_or(raw_slice.len());
+            if nul_pos > 0 {
+                if let Ok(raw_path) = core::str::from_utf8(&raw_slice[..nul_pos]) {
+                    out.is_ro_unix = darwin_sys::vfs::is_path_read_only(raw_path);
+                    let host_path = darwin_sys::vfs::translate_path_str(raw_path);
+                    let linux_af = LINUX_AF_UNIX as u16;
+                    out.buf[0..2].copy_from_slice(&linux_af.to_ne_bytes());
+                    let hb = host_path.as_bytes();
+                    if hb.len() < 108 {
+                        out.buf[2..2 + hb.len()].copy_from_slice(hb);
+                        out.buf[2 + hb.len()] = 0;
+                        out.len = (2 + hb.len() + 1) as u32;
+                        return out;
+                    }
+                    let hp = std::path::Path::new(&host_path);
+                    if let (Some(parent), Some(fname)) =
+                        (hp.parent(), hp.file_name().and_then(|n| n.to_str()))
+                    {
+                        if let Ok(dir) = std::fs::File::open(parent) {
+                            use std::os::unix::io::AsRawFd;
+                            let short_path = format!("/proc/self/fd/{}/{fname}", dir.as_raw_fd());
+                            let sb = short_path.as_bytes();
+                            if sb.len() < 108 {
+                                out.buf[2..2 + sb.len()].copy_from_slice(sb);
+                                out.buf[2 + sb.len()] = 0;
+                                out.len = (2 + sb.len() + 1) as u32;
+                                out._parent_dir = Some(dir);
+                                return out;
+                            }
+                        }
+                    }
+                    let copy_n = hb.len().min(107);
+                    out.buf[2..2 + copy_n].copy_from_slice(&hb[..copy_n]);
+                    out.buf[2 + copy_n] = 0;
+                    out.len = (2 + copy_n + 1) as u32;
+                    return out;
+                }
+            }
+        }
+        out.len = darwin_sockaddr_to_linux(src, addrlen, &mut out.buf);
+        out
+    }
+
+    #[inline]
+    pub(super) fn as_ptr(&self) -> *const u8 {
+        self.buf.as_ptr()
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> u32 {
+        self.len
+    }
+}
+
 pub fn linux_sockaddr_to_darwin(src: *const u8, len: u32, dst: *mut u8, dst_cap: usize) -> u32 {
     if src.is_null() || dst.is_null() || dst_cap == 0 {
         return 0;

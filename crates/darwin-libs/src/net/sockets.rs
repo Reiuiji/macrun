@@ -9,10 +9,13 @@ pub extern "C" fn darwin_socket(domain: c_int, sock_type: c_int, protocol: c_int
 }
 
 pub extern "C" fn darwin_bind(sockfd: c_int, addr: *const u8, addrlen: u32) -> c_int {
-    let mut lbuf = [0u8; 128];
-    let llen = darwin_sockaddr_to_linux(addr, addrlen, &mut lbuf);
-    let rc = if llen > 0 {
-        unsafe { host_bind(sockfd, lbuf.as_ptr(), llen) }
+    let translated = TranslatedSockaddr::from_darwin(addr, addrlen);
+    if translated.is_ro_unix {
+        crate::sys::set_darwin_errno(darwin_abi::errno::DARWIN_EROFS);
+        return -1;
+    }
+    let rc = if translated.len() > 0 {
+        unsafe { host_bind(sockfd, translated.as_ptr(), translated.len()) }
     } else {
         unsafe { host_bind(sockfd, addr, addrlen) }
     };
@@ -23,10 +26,9 @@ pub extern "C" fn darwin_bind(sockfd: c_int, addr: *const u8, addrlen: u32) -> c
 }
 
 pub extern "C" fn darwin_connect(sockfd: c_int, addr: *const u8, addrlen: u32) -> c_int {
-    let mut lbuf = [0u8; 128];
-    let llen = darwin_sockaddr_to_linux(addr, addrlen, &mut lbuf);
-    let rc = if llen > 0 {
-        unsafe { host_connect(sockfd, lbuf.as_ptr(), llen) }
+    let translated = TranslatedSockaddr::from_darwin(addr, addrlen);
+    let rc = if translated.len() > 0 {
+        unsafe { host_connect(sockfd, translated.as_ptr(), translated.len()) }
     } else {
         unsafe { host_connect(sockfd, addr, addrlen) }
     };
@@ -103,10 +105,13 @@ pub extern "C" fn darwin_sendto(
     addrlen: u32,
 ) -> isize {
     let lflags = darwin_msg_flags_to_linux(flags);
-    let mut lbuf = [0u8; 128];
     let rc = if !dest_addr.is_null() && addrlen > 0 {
-        let llen = darwin_sockaddr_to_linux(dest_addr, addrlen, &mut lbuf);
-        unsafe { host_sendto(sockfd, buf, len, lflags, lbuf.as_ptr(), llen) }
+        let translated = TranslatedSockaddr::from_darwin(dest_addr, addrlen);
+        if translated.len() > 0 {
+            unsafe { host_sendto(sockfd, buf, len, lflags, translated.as_ptr(), translated.len()) }
+        } else {
+            unsafe { host_sendto(sockfd, buf, len, lflags, dest_addr, addrlen) }
+        }
     } else {
         unsafe { host_sendto(sockfd, buf, len, lflags, dest_addr, addrlen) }
     };

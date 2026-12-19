@@ -48,5 +48,5 @@ pub(crate) use state_map::{StateMap, StateSet};
 pub(crate) use sys::*;
 pub use sys::{
     darwin_pread, darwin_pwrite, darwin_read, darwin_write, get_executable_path, init_thread_tsd,
-    kqueue, launchd, libcxx_sync, libsystem_ext, lzfse, set_darwin_argc_argv, set_process_metadata,
+    kqueue, launchd, libcxx_fs, libcxx_sync, libsystem_ext, lzfse, set_darwin_argc_argv, set_process_metadata,
 };
