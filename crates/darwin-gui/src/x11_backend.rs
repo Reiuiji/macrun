@@ -541,6 +541,8 @@ struct X11Api {
     windows: HashMap<u64, c_ulong>,
     xwin_to_id: HashMap<c_ulong, u64>,
     win_sizes: HashMap<u64, (u32, u32)>,
+    win_total_sizes: HashMap<u64, (u32, u32)>,
+    win_stale_total_size: HashMap<u64, (u32, u32)>,
     win_top_inset: HashMap<u64, u32>,
     win_override_redirect: HashMap<u64, bool>,
     win_pos: HashMap<u64, (i32, i32)>,
@@ -638,6 +640,8 @@ fn init_x11() -> Option<X11Api> {
             windows: HashMap::new(),
             xwin_to_id: HashMap::new(),
             win_sizes: HashMap::new(),
+            win_total_sizes: HashMap::new(),
+            win_stale_total_size: HashMap::new(),
             win_top_inset: HashMap::new(),
             win_override_redirect: HashMap::new(),
             win_pos: HashMap::new(),
@@ -858,6 +862,7 @@ pub fn create_window_ex(
         api.windows.insert(id, win);
         api.xwin_to_id.insert(win, id);
         api.win_sizes.insert(id, (cw, ch));
+        api.win_total_sizes.insert(id, (cw, total_h));
         api.win_top_inset.insert(id, top_inset);
         api.win_override_redirect.insert(id, override_redirect);
         api.win_pos.insert(id, (x, y));
@@ -934,8 +939,15 @@ pub fn resize_window(win_id: u64, w: u32, h: u32) {
             }
             let cw = w.max(1);
             let ch = h.max(1);
+            let total_h = ch.saturating_add(inset);
+            if api.win_sizes.get(&win_id) == Some(&(cw, ch))
+                && api.win_total_sizes.get(&win_id) == Some(&(cw, total_h))
+            {
+                return;
+            }
             api.win_sizes.insert(win_id, (cw, ch));
-            (api.x_resize_window)(api.display, win, cw, ch.saturating_add(inset));
+            api.win_total_sizes.insert(win_id, (cw, total_h));
+            (api.x_resize_window)(api.display, win, cw, total_h);
             (api.x_flush)(api.display);
         }
     });
@@ -955,9 +967,17 @@ pub fn set_window_frame(win_id: u64, x: i32, y: i32, content_w: u32, content_h: 
             let cw = content_w.max(1);
             let ch = content_h.max(1);
             let total_h = ch.saturating_add(inset);
-            api.win_sizes.insert(win_id, (cw, ch));
-            api.win_pos.insert(win_id, (x, y));
             let is_or = api.win_override_redirect.get(&win_id).copied() == Some(true);
+            if !is_or
+                && api.win_pos.get(&win_id) == Some(&(x, y))
+                && api.win_sizes.get(&win_id) == Some(&(cw, ch))
+                && api.win_total_sizes.get(&win_id) == Some(&(cw, total_h))
+            {
+                return;
+            }
+            api.win_sizes.insert(win_id, (cw, ch));
+            api.win_total_sizes.insert(win_id, (cw, total_h));
+            api.win_pos.insert(win_id, (x, y));
             if !is_or {
                 apply_position_hints(api, win, x, y, cw, total_h);
             }
@@ -1016,7 +1036,11 @@ pub fn set_window_top_inset(win_id: u64, top_inset: u32) {
             let old = api.win_top_inset.insert(win_id, top_inset).unwrap_or(0);
             if old != top_inset {
                 let (cw, ch) = api.win_sizes.get(&win_id).copied().unwrap_or((640, 480));
-                (api.x_resize_window)(api.display, win, cw, ch.saturating_add(top_inset));
+                let old_total = (cw, ch.saturating_add(old));
+                let new_total = (cw, ch.saturating_add(top_inset));
+                api.win_stale_total_size.insert(win_id, old_total);
+                api.win_total_sizes.insert(win_id, new_total);
+                (api.x_resize_window)(api.display, win, cw, new_total.1);
                 (api.x_flush)(api.display);
             }
         }
@@ -1108,6 +1132,8 @@ pub fn destroy_window(win_id: u64) {
         if let Some(win) = api.windows.remove(&win_id) {
             api.xwin_to_id.remove(&win);
             api.win_sizes.remove(&win_id);
+            api.win_total_sizes.remove(&win_id);
+            api.win_stale_total_size.remove(&win_id);
             api.win_top_inset.remove(&win_id);
             api.win_override_redirect.remove(&win_id);
             api.win_pos.remove(&win_id);
@@ -1620,6 +1646,8 @@ pub fn pump_events() -> Vec<X11Event> {
     }
     with_x11(|api| unsafe {
         let mut events = Vec::new();
+        let mut latest_move: HashMap<u64, (i32, i32)> = HashMap::new();
+        let mut latest_resize: HashMap<u64, (u32, u32)> = HashMap::new();
         let mut ev_buf = [0u64; 24]; // sizeof(XEvent) on x86_64 is 192 bytes, 8-byte aligned
         while (api.x_pending)(api.display) > 0 {
             (api.x_next_event)(api.display, ev_buf.as_mut_ptr() as *mut u8);
@@ -1750,28 +1778,15 @@ pub fn pump_events() -> Vec<X11Event> {
                         &raw mut child,
                     ) != 0
                     {
-                        let old_pos = api.win_pos.get(&win_id).copied();
-                        if old_pos != Some((rx, ry)) {
-                            api.win_pos.insert(win_id, (rx, ry));
-                            events.push(X11Event::Moved {
-                                win_id,
-                                x: rx,
-                                y: ry,
-                            });
-                        }
+                        latest_move.insert(win_id, (rx, ry));
                     }
-                    let inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
                     if cev.width > 0 && cev.height > 0 {
-                        let content_h = (cev.height as u32).saturating_sub(inset).max(1);
-                        let new_sz = (cev.width as u32, content_h);
-                        let old_sz = api.win_sizes.get(&win_id).copied();
-                        if old_sz != Some(new_sz) {
-                            api.win_sizes.insert(win_id, new_sz);
-                            events.push(X11Event::Resize {
-                                win_id,
-                                width: new_sz.0,
-                                height: new_sz.1,
-                            });
+                        let tot = (cev.width as u32, cev.height as u32);
+                        if api.win_stale_total_size.get(&win_id) != Some(&tot) {
+                            if api.win_total_sizes.get(&win_id) == Some(&tot) {
+                                api.win_stale_total_size.remove(&win_id);
+                            }
+                            latest_resize.insert(win_id, tot);
                         }
                     }
                 }
@@ -1789,6 +1804,30 @@ pub fn pump_events() -> Vec<X11Event> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (win_id, (rx, ry)) in latest_move {
+            if api.win_pos.get(&win_id).copied() != Some((rx, ry)) {
+                api.win_pos.insert(win_id, (rx, ry));
+                events.push(X11Event::Moved {
+                    win_id,
+                    x: rx,
+                    y: ry,
+                });
+            }
+        }
+        for (win_id, (tw, th)) in latest_resize {
+            let inset = api.win_top_inset.get(&win_id).copied().unwrap_or(0);
+            let content_h = th.saturating_sub(inset).max(1);
+            let new_sz = (tw, content_h);
+            api.win_total_sizes.insert(win_id, (tw, th));
+            if api.win_sizes.get(&win_id).copied() != Some(new_sz) {
+                api.win_sizes.insert(win_id, new_sz);
+                events.push(X11Event::Resize {
+                    win_id,
+                    width: new_sz.0,
+                    height: new_sz.1,
+                });
             }
         }
         events
