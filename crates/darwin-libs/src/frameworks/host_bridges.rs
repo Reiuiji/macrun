@@ -812,12 +812,27 @@ pub fn decode_audio_pcm_f32(
     Some(samples)
 }
 
-/// Spawn a live host audio output sink (`pw-play` -> `paplay` -> `aplay`) accepting raw `f32le` PCM on stdin.
-pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::process::Child> {
+/// Spawn a live host audio output sink (`pw-play` -> `pw-cat` -> `paplay` -> `aplay`) accepting raw `f32le` PCM on stdin.
+/// When `target_node` is provided (and not the placeholder default name), route directly to that PipeWire/PulseAudio sink.
+pub fn spawn_host_audio_sink_for_target(
+    sample_rate: u32,
+    channels: u32,
+    target_node: Option<&str>,
+) -> Option<std::process::Child> {
+    if cfg!(test) || std::env::var_os("MACRUN_NO_AUDIO_SINK").is_some() {
+        return None;
+    }
     let sr_s = sample_rate.max(8000).to_string();
     let ch_s = channels.clamp(1, 32).to_string();
-    if let Ok(child) = std::process::Command::new("pw-play")
-        .args(["--raw", "--rate", &sr_s, "--channels", &ch_s, "--format", "f32", "-"])
+    let target = target_node.filter(|t| !t.is_empty() && *t != "macrun-default-audio-device");
+
+    let mut pw_play = std::process::Command::new("pw-play");
+    pw_play.args(["--raw", "--rate", &sr_s, "--channels", &ch_s, "--format", "f32"]);
+    if let Some(t) = target {
+        pw_play.args(["--target", t]);
+    }
+    pw_play.arg("-");
+    if let Ok(child) = pw_play
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -825,13 +840,14 @@ pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::pro
     {
         return Some(child);
     }
-    if let Ok(child) = std::process::Command::new("paplay")
-        .args([
-            "--raw",
-            "--format=float32le",
-            &format!("--rate={sr_s}"),
-            &format!("--channels={ch_s}"),
-        ])
+
+    let mut pw_cat = std::process::Command::new("pw-cat");
+    pw_cat.args(["--playback", "--raw", "--rate", &sr_s, "--channels", &ch_s, "--format", "f32"]);
+    if let Some(t) = target {
+        pw_cat.args(["--target", t]);
+    }
+    pw_cat.arg("-");
+    if let Ok(child) = pw_cat
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -839,6 +855,26 @@ pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::pro
     {
         return Some(child);
     }
+
+    let mut paplay = std::process::Command::new("paplay");
+    paplay.args([
+        "--raw",
+        "--format=float32le",
+        &format!("--rate={sr_s}"),
+        &format!("--channels={ch_s}"),
+    ]);
+    if let Some(t) = target {
+        paplay.arg(format!("--device={t}"));
+    }
+    if let Ok(child) = paplay
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Some(child);
+    }
+
     std::process::Command::new("aplay")
         .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", &sr_s, "-c", &ch_s, "-"])
         .stdin(std::process::Stdio::piped())
@@ -846,6 +882,11 @@ pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::pro
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()
+}
+
+/// Spawn a live host audio output sink targeting the default output device.
+pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::process::Child> {
+    spawn_host_audio_sink_for_target(sample_rate, channels, None)
 }
 
 /// Probe media duration/streams using host `ffprobe` / `ffmpeg` (reliable across libavformat ABI versions).

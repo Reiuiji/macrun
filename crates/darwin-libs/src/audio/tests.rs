@@ -231,3 +231,15 @@ fn coreaudio_hal_stream_ids_and_settable_properties_persist() {
     );
     assert_eq!(read_sr, 44100.0);
 }
+
+#[test]
+fn lookup_hal_device_preserves_channels_and_node_name() {
+    let devs = crate::host_bridges::enumerate_host_audio_devices();
+    assert!(!devs.is_empty());
+    let first = &devs[0];
+    let found = lookup_hal_device(first.device_id);
+    assert_eq!(found.device_id, first.device_id);
+    assert_eq!(found.node_name, first.node_name);
+    assert_eq!(found.output_channels, first.output_channels);
+    assert_eq!(found.input_channels, first.input_channels);
+}

@@ -484,11 +484,15 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
     }
     let _ = std::thread::Builder::new().name("coreaudio-hal".into()).spawn(move || {
         crate::init_thread_tsd();
+        let dev_info = lookup_hal_device(entry.dev);
         let frames = hal_device_buffer_size(entry.dev) as usize;
-        const CH: usize = 2;
-        let sr = hal_device_sample_rate(entry.dev, 48000.0).round().clamp(8000.0, 192000.0) as u32;
-        let mut sink = crate::host_bridges::spawn_host_audio_sink(sr, CH as u32);
-        let mut out_pcm = vec![0.0_f32; frames * CH];
+        let ch = dev_info.output_channels.clamp(1, 32) as usize;
+        let sr = hal_device_sample_rate(entry.dev, dev_info.sample_rate)
+            .round()
+            .clamp(8000.0, 192000.0) as u32;
+        let target = (dev_info.output_channels > 0).then_some(dev_info.node_name.as_str());
+        let mut sink = crate::host_bridges::spawn_host_audio_sink_for_target(sr, ch as u32, target);
+        let mut out_pcm = vec![0.0_f32; frames * ch];
         let mut sample_pos: f64 = 0.0;
         let period = std::time::Duration::from_nanos((frames as u64 * 1_000_000_000) / (sr as u64));
         let mut next_tick = Instant::now();
@@ -525,8 +529,8 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
             let mut out_abl = AudioBufListC {
                 m_number_buffers: 1,
                 m_buffers: [AudioBufC {
-                    m_number_channels: CH as u32,
-                    m_data_byte_size: (frames * CH * 4) as u32,
+                    m_number_channels: ch as u32,
+                    m_data_byte_size: (frames * ch * 4) as u32,
                     m_data: out_pcm.as_mut_ptr() as *mut c_void,
                 }],
             };

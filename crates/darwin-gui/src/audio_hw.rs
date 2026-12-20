@@ -314,6 +314,20 @@ fn spawn_au_pcm_sink(sample_rate: u32, channels: u32) -> Option<std::process::Ch
         .spawn()
         .ok()
         .or_else(|| {
+            Command::new("paplay")
+                .args([
+                    "--raw",
+                    "--format=float32le",
+                    &format!("--rate={sr}"),
+                    &format!("--channels={ch}"),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        })
+        .or_else(|| {
             Command::new("aplay")
                 .args(["-t", "raw", "-f", "FLOAT_LE", "-r", &sr, "-c", &ch, "-q", "-"])
                 .stdin(Stdio::piped())
@@ -726,15 +740,23 @@ pub extern "C" fn io_bluetooth_preference_set_controller_power_state(_state: c_i
 
 pub extern "C" fn midi_object_get_integer_property(
     obj: u32,
-    _prop: *const c_void,
+    prop: *const c_void,
     out_val: *mut i32,
 ) -> i32 {
     if obj == 0 {
         write_out(out_val, 0);
         return K_MIDI_UNKNOWN_PROPERTY;
     }
-    write_out(out_val, obj as i32);
-    0
+    if !prop.is_null() {
+        if let Some(val) = crate::coremidi::lookup_midi_int_property(obj, prop) {
+            write_out(out_val, val);
+            return 0;
+        }
+        write_out(out_val, 0);
+        return K_MIDI_UNKNOWN_PROPERTY;
+    }
+    write_out(out_val, 0);
+    K_MIDI_UNKNOWN_PROPERTY
 }
 
 // ============================================================================

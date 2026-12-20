@@ -29,6 +29,10 @@ pub use audiotoolbox::*;
 pub use hal::*;
 
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
+    darwin_gui::coremidi::set_cf_string_bridge(
+        crate::cf::create_cf_string_from_str,
+        crate::cf::read_cf_string,
+    );
     macro_rules! reg {
         ($name:expr, $fn:expr) => {
             s.insert($name, $fn as *const () as usize);
