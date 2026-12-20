@@ -939,16 +939,23 @@ pub struct StreamingVideoDecoder {
     path: String,
     width: u32,
     height: u32,
+    total_frames: Option<i64>,
+    looping: bool,
     last_delivered: i64,
     shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
     child: std::process::Child,
     reader_thread: Option<std::thread::JoinHandle<()>>,
 }
 
+fn loop_max_forward(total_frames: i64) -> i64 {
+    (total_frames / 2).clamp(1, 30)
+}
+
 fn spawn_ffmpeg_and_reader(
     path: &str,
     start_secs: f64,
     start_frame_idx: i64,
+    loop_frames: Option<i64>,
     width: u32,
     height: u32,
     src_size: Option<(u32, u32)>,
@@ -956,16 +963,14 @@ fn spawn_ffmpeg_and_reader(
     shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
 ) -> Option<(std::process::Child, std::thread::JoinHandle<()>)> {
     let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args([
-        "-v",
-        "error",
-        "-threads",
-        "2",
-        "-ss",
-        &format!("{:.6}", start_secs.max(0.0)),
-        "-i",
-        path,
-    ]);
+    cmd.args(["-v", "error", "-threads", "2"]);
+    let wrap_n = loop_frames.filter(|&n| n > 1);
+    if wrap_n.is_some() {
+        cmd.args(["-stream_loop", "-1"]);
+    } else {
+        cmd.args(["-ss", &format!("{:.6}", start_secs.max(0.0))]);
+    }
+    cmd.args(["-i", path]);
     if src_size != Some((width, height)) {
         cmd.args(["-vf", &format!("scale={width}:{height}")]);
     }
@@ -982,7 +987,7 @@ fn spawn_ffmpeg_and_reader(
         .name("macrun-avf-dec".to_string())
         .spawn(move || {
             let (lock, cv) = &*shared;
-            let mut next_idx = start_frame_idx;
+            let mut next_idx = if wrap_n.is_some() { 0 } else { start_frame_idx };
             loop {
                 let mut buf = {
                     let mut st = lock.lock().unwrap();
@@ -1008,7 +1013,11 @@ fn spawn_ffmpeg_and_reader(
                     break;
                 }
                 st.ready.push_back((next_idx, buf));
-                next_idx += 1;
+                if let Some(n) = wrap_n {
+                    next_idx = (next_idx + 1) % n;
+                } else {
+                    next_idx += 1;
+                }
                 cv.notify_all();
             }
         })
@@ -1029,11 +1038,15 @@ impl StreamingVideoDecoder {
         width: u32,
         height: u32,
         src_size: Option<(u32, u32)>,
+        total_frames: Option<i64>,
     ) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let total_frames = total_frames.filter(|&n| n > 1);
+        let loop_frames =
+            total_frames.filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n));
         let free_bufs = (0..4).map(|_| vec![0u8; expected]).collect();
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(VideoRingState {
@@ -1048,6 +1061,7 @@ impl StreamingVideoDecoder {
             path,
             start_secs,
             start_frame_idx,
+            loop_frames,
             width,
             height,
             src_size,
@@ -1058,7 +1072,9 @@ impl StreamingVideoDecoder {
             path: path.to_string(),
             width,
             height,
-            last_delivered: start_frame_idx - 1,
+            total_frames,
+            looping: loop_frames.is_some(),
+            last_delivered: if loop_frames.is_some() { -1 } else { start_frame_idx - 1 },
             shared,
             child,
             reader_thread: Some(reader_thread),
@@ -1096,10 +1112,14 @@ impl StreamingVideoDecoder {
         if expected == 0 {
             return false;
         }
+        let loop_frames = self
+            .total_frames
+            .filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n));
         let Some((child, reader_thread)) = spawn_ffmpeg_and_reader(
             &self.path,
             start_secs,
             start_frame_idx,
+            loop_frames,
             self.width,
             self.height,
             src_size,
@@ -1110,7 +1130,8 @@ impl StreamingVideoDecoder {
         };
         self.child = child;
         self.reader_thread = Some(reader_thread);
-        self.last_delivered = start_frame_idx - 1;
+        self.looping = loop_frames.is_some();
+        self.last_delivered = if self.looping { -1 } else { start_frame_idx - 1 };
         true
     }
 
@@ -1118,16 +1139,44 @@ impl StreamingVideoDecoder {
         self.width == width && self.height == height && self.path == path
     }
 
+    pub fn child_id(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn copy_frame_into(&mut self, target_idx: i64, dst: &mut [u8]) -> bool {
-        if target_idx <= self.last_delivered || target_idx > self.last_delivered + 12 {
+        let loop_n = self.looping.then_some(self.total_frames).flatten();
+        if let Some(n) = loop_n {
+            if target_idx < 0 || target_idx >= n {
+                return false;
+            }
+            let max_fwd = loop_max_forward(n);
+            let valid = if self.last_delivered < 0 {
+                (0..=max_fwd).contains(&target_idx)
+            } else {
+                let d = (target_idx - self.last_delivered).rem_euclid(n);
+                (1..=max_fwd).contains(&d)
+            };
+            if !valid {
+                return false;
+            }
+        } else if target_idx <= self.last_delivered || target_idx > self.last_delivered + 12 {
             return false;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
         loop {
-            while let Some((idx, _)) = st.ready.front() {
-                if *idx < target_idx {
+            while let Some(&(idx, _)) = st.ready.front() {
+                let is_behind = if let Some(n) = loop_n {
+                    let max_fwd = loop_max_forward(n);
+                    idx != target_idx && {
+                        let d = (target_idx - idx).rem_euclid(n);
+                        (1..=max_fwd).contains(&d)
+                    }
+                } else {
+                    idx < target_idx
+                };
+                if is_behind {
                     if let Some((_, old_buf)) = st.ready.pop_front() {
                         st.free_bufs.push(old_buf);
                     }
@@ -2413,6 +2462,68 @@ mod tests {
         let audio = list_host_audio_devices();
         assert!(!audio.is_empty(), "should discover at least PipeWire or ALSA audio device");
         let _midi = list_host_midi_ports();
+    }
+
+    #[test]
+    fn streaming_video_decoder_loops_without_respawn() {
+        let tmp = std::env::temp_dir().join(format!("macrun_loop_test_{}.mp4", std::process::id()));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=s=32x24:r=30:d=0.2",
+                "-pix_fmt", "yuv420p",
+                tmp.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                let mut dec = StreamingVideoDecoder::open(
+                    tmp.to_str().unwrap(),
+                    0.0,
+                    0,
+                    32,
+                    24,
+                    Some((32, 24)),
+                    Some(6),
+                )
+                .expect("open looping StreamingVideoDecoder");
+                let initial_pid = dec.child_id();
+                let mut buf = vec![0u8; 32 * 24 * 4];
+                for frame_idx in [0, 1, 2, 3, 4, 5, 0, 1, 2] {
+                    assert!(
+                        dec.copy_frame_into(frame_idx, &mut buf),
+                        "expected looping frame {frame_idx} without reopen"
+                    );
+                }
+                assert_eq!(dec.child_id(), initial_pid, "ffmpeg must not respawn on loop wrap");
+
+                // Also verify opening slightly past frame 0 (<= loop_max_forward(6) == 3)
+                // still uses clean `-stream_loop -1` without `-ss` and wraps without respawn.
+                let mut dec2 = StreamingVideoDecoder::open(
+                    tmp.to_str().unwrap(),
+                    0.066,
+                    2,
+                    32,
+                    24,
+                    Some((32, 24)),
+                    Some(6),
+                )
+                .expect("open looping StreamingVideoDecoder at frame 2");
+                let initial_pid2 = dec2.child_id();
+                for frame_idx in [2, 3, 4, 5, 0, 1, 2] {
+                    assert!(
+                        dec2.copy_frame_into(frame_idx, &mut buf),
+                        "expected looping frame {frame_idx} without reopen from start_frame_idx=2"
+                    );
+                }
+                assert_eq!(
+                    dec2.child_id(),
+                    initial_pid2,
+                    "ffmpeg must not respawn on loop wrap when opened near start"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

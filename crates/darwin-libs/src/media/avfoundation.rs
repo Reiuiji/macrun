@@ -925,6 +925,21 @@ pub extern "C" fn av_player_seek_to_time_tolerance_completion(
     }
 }
 
+fn video_frame_index_and_total(req_secs: f64, fps: f64, dur: f64) -> (f64, i64, Option<i64>) {
+    let req = req_secs.max(0.0);
+    let clamped = if dur > 0.0 { req.min(dur) } else { req };
+    let total_frames = (dur > 0.0 && fps > 0.0)
+        .then(|| (dur * fps).round() as i64)
+        .filter(|&n| n > 1);
+    let mut frame_idx = (clamped * fps).floor() as i64;
+    if let Some(n) = total_frames {
+        if frame_idx >= n {
+            frame_idx = n - 1;
+        }
+    }
+    (clamped, frame_idx, total_frames)
+}
+
 /// System V x86-64 ABI: `rdi=self, rsi=sel`, 24-byte `CMTime` on stack.
 pub extern "C" fn av_video_output_has_new_pixel_buffer(
     self_obj: *mut c_void,
@@ -941,9 +956,8 @@ pub extern "C" fn av_video_output_has_new_pixel_buffer(
     let Some((_path, _trk_w, _trk_h, fps, dur)) = find_video_track_for_item(vo.item_ptr) else {
         return 0;
     };
-    let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0).max(0.0);
-    let clamped = if dur > 0.0 { req_secs.min(dur) } else { req_secs };
-    let frame_idx = (clamped * fps).floor() as i64;
+    let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0);
+    let (_clamped, frame_idx, _total_frames) = video_frame_index_and_total(req_secs, fps, dur);
     if vo.last_frame_key == Some((vo.item_ptr as u64, frame_idx)) {
         0
     } else {
@@ -965,9 +979,8 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
     let Some((path, trk_w, trk_h, fps, dur)) = find_video_track_for_item(vo.item_ptr) else {
         return core::ptr::null_mut();
     };
-    let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0).max(0.0);
-    let clamped = if dur > 0.0 { req_secs.min(dur) } else { req_secs };
-    let frame_idx = (clamped * fps).floor() as i64;
+    let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0);
+    let (clamped, frame_idx, total_frames) = video_frame_index_and_total(req_secs, fps, dur);
     let w = if vo.width > 0 { vo.width } else { trk_w };
     let h = if vo.height > 0 { vo.height } else { trk_h };
 
@@ -1013,6 +1026,7 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
                 w,
                 h,
                 Some((trk_w, trk_h)),
+                total_frames,
             );
             *slot = opened;
             if let Some(d) = slot.as_mut() {
@@ -2402,5 +2416,15 @@ mod tests {
             "cleanup_objc_object on last asset should remove temp file"
         );
         let _ = std::fs::remove_file(&mp4_path);
+    }
+
+    #[test]
+    fn video_frame_index_clamps_end_of_clip_to_last_frame() {
+        assert_eq!(video_frame_index_and_total(0.0, 30.0, 3.0), (0.0, 0, Some(90)));
+        assert_eq!(video_frame_index_and_total(2.99, 30.0, 3.0), (2.99, 89, Some(90)));
+        assert_eq!(video_frame_index_and_total(3.0, 30.0, 3.0), (3.0, 89, Some(90)));
+        assert_eq!(video_frame_index_and_total(3.5, 30.0, 3.0), (3.0, 89, Some(90)));
+        assert_eq!(video_frame_index_and_total(-0.5, 30.0, 3.0), (0.0, 0, Some(90)));
+        assert_eq!(video_frame_index_and_total(1.0, 30.0, 0.0), (1.0, 30, None));
     }
 }
