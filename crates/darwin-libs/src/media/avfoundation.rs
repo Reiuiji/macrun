@@ -124,6 +124,7 @@ struct AvVideoOutputRecord {
     height: u32,
     item_ptr: usize,
     last_frame_key: Option<(u64, i64)>,
+    explicit_seek: bool,
 }
 
 static AV_ASSETS: crate::StateMap<usize, AvAssetRecord> = crate::StateMap::new();
@@ -685,7 +686,7 @@ fn is_image_generator_receiver(obj: *mut c_void) -> bool {
         || crate::objc::objc_opt_is_kind_of_class(obj as *const c_void, cls) != 0
 }
 
-fn find_video_track_for_item(item_u: usize) -> Option<(String, u32, u32, f64, f64)> {
+fn find_video_track_for_item(item_u: usize) -> Option<(String, u32, u32, f64, f64, String)> {
     let asset_u = AV_PLAYER_ITEMS.lock().get(&item_u).map(|it| it.asset_ptr)?;
     ensure_asset_loaded(asset_u);
     let trks = AV_ASSETS.lock().get(&asset_u)?.tracks.clone();
@@ -699,6 +700,7 @@ fn find_video_track_for_item(item_u: usize) -> Option<(String, u32, u32, f64, f6
                 t.info.height.max(1),
                 t.info.fps.max(1.0),
                 t.duration_secs.max(0.0),
+                t.info.codec_name.clone(),
             ))
         } else {
             None
@@ -853,14 +855,16 @@ pub extern "C" fn av_player_set_rate(self_obj: *mut c_void, _sel: *const c_char,
     }
 }
 
-fn reset_video_outputs_for_item(item_ptr: usize) {
+fn reset_video_outputs_for_item(item_ptr: usize, seek_secs: f64) {
     if item_ptr == 0 {
         return;
     }
+    let is_explicit = seek_secs > 0.25;
     let mut g = AV_VIDEO_OUTPUTS.lock();
     for vo in g.values_mut() {
         if vo.item_ptr == item_ptr {
             vo.last_frame_key = None;
+            vo.explicit_seek = is_explicit;
         }
     }
 }
@@ -870,14 +874,15 @@ pub extern "C" fn av_player_seek_to_time(
     _sel: *const c_char,
     time: CMTime,
 ) {
+    let seek_secs = cmtime_to_secs(time).unwrap_or(0.0).max(0.0);
     let item_ptr = if let Some(p) = AV_PLAYERS.lock().get_mut(&(self_obj as usize)) {
-        p.base_time_secs = cmtime_to_secs(time).unwrap_or(0.0).max(0.0);
+        p.base_time_secs = seek_secs;
         p.anchor = Instant::now();
         p.item_ptr
     } else {
         0
     };
-    reset_video_outputs_for_item(item_ptr);
+    reset_video_outputs_for_item(item_ptr, seek_secs);
 }
 
 /// System V x86-64 ABI: `rdi=self, rsi=sel`, three 24-byte `CMTime` structs on stack.
@@ -888,14 +893,15 @@ pub extern "C" fn av_player_seek_to_time_tolerance(
     _tol_before: CMTime,
     _tol_after: CMTime,
 ) {
+    let seek_secs = cmtime_to_secs(time).unwrap_or(0.0).max(0.0);
     let item_ptr = if let Some(p) = AV_PLAYERS.lock().get_mut(&(self_obj as usize)) {
-        p.base_time_secs = cmtime_to_secs(time).unwrap_or(0.0).max(0.0);
+        p.base_time_secs = seek_secs;
         p.anchor = Instant::now();
         p.item_ptr
     } else {
         0
     };
-    reset_video_outputs_for_item(item_ptr);
+    reset_video_outputs_for_item(item_ptr, seek_secs);
 }
 
 /// System V x86-64 ABI: `rdi=self, rsi=sel, rdx=completion`, three 24-byte `CMTime` structs on stack.
@@ -907,14 +913,15 @@ pub extern "C" fn av_player_seek_to_time_tolerance_completion(
     _tol_before: CMTime,
     _tol_after: CMTime,
 ) {
+    let seek_secs = cmtime_to_secs(time).unwrap_or(0.0).max(0.0);
     let item_ptr = if let Some(p) = AV_PLAYERS.lock().get_mut(&(self_obj as usize)) {
-        p.base_time_secs = cmtime_to_secs(time).unwrap_or(0.0).max(0.0);
+        p.base_time_secs = seek_secs;
         p.anchor = Instant::now();
         p.item_ptr
     } else {
         0
     };
-    reset_video_outputs_for_item(item_ptr);
+    reset_video_outputs_for_item(item_ptr, seek_secs);
     let blk = completion as usize;
     if is_valid_ptr(blk) {
         let invoke = unsafe { *((blk + 16) as *const usize) };
@@ -953,15 +960,77 @@ pub extern "C" fn av_video_output_has_new_pixel_buffer(
     if vo.item_ptr == 0 {
         return 0;
     }
-    let Some((_path, _trk_w, _trk_h, fps, dur)) = find_video_track_for_item(vo.item_ptr) else {
+    let Some((path, trk_w, trk_h, fps, dur, _codec_name)) = find_video_track_for_item(vo.item_ptr) else {
         return 0;
     };
     let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0);
     let (_clamped, frame_idx, _total_frames) = video_frame_index_and_total(req_secs, fps, dur);
     if vo.last_frame_key == Some((vo.item_ptr as u64, frame_idx)) {
-        0
-    } else {
-        1
+        return 0;
+    }
+    let w = if vo.width > 0 { vo.width } else { trk_w };
+    let h = if vo.height > 0 { vo.height } else { trk_h };
+    let dec_arc = AV_VIDEO_DECODERS.lock().get(&self_u).cloned();
+    if let Some(arc) = dec_arc {
+        if let Ok(slot) = arc.try_lock() {
+            if let Some(d) = slot.as_ref().filter(|d| d.matches(&path, w, h)) {
+                let non_seeking_loop = d.is_looping() && !vo.explicit_seek;
+                if (non_seeking_loop || d.is_within_forward_window(frame_idx))
+                    && !d.has_ready_frame(frame_idx)
+                {
+                    return 0;
+                }
+            }
+        }
+    }
+    1
+}
+
+fn record_av_copy_pb_trace(t0: Instant, produced_frame: bool, not_ready: bool) {
+    struct CopyPbStats {
+        calls: u64,
+        frames: u64,
+        not_ready: u64,
+        sum_us: u64,
+        max_us: u64,
+        last_report: Option<Instant>,
+    }
+    static STATS: std::sync::Mutex<CopyPbStats> = std::sync::Mutex::new(CopyPbStats {
+        calls: 0,
+        frames: 0,
+        not_ready: 0,
+        sum_us: 0,
+        max_us: 0,
+        last_report: None,
+    });
+    let us = t0.elapsed().as_micros() as u64;
+    if let Ok(mut st) = STATS.lock() {
+        st.calls += 1;
+        if produced_frame {
+            st.frames += 1;
+        }
+        if not_ready {
+            st.not_ready += 1;
+        }
+        st.sum_us += us;
+        if us > st.max_us {
+            st.max_us = us;
+        }
+        let now = Instant::now();
+        let last = *st.last_report.get_or_insert(now);
+        if now.duration_since(last) >= std::time::Duration::from_secs(2) {
+            let avg_us = st.sum_us / st.calls.max(1);
+            eprintln!(
+                "[macrun-cv-upload] av_copy_pb calls={} frames={} not_ready={} avg_us={} max_us={}",
+                st.calls, st.frames, st.not_ready, avg_us, st.max_us
+            );
+            st.calls = 0;
+            st.frames = 0;
+            st.not_ready = 0;
+            st.sum_us = 0;
+            st.max_us = 0;
+            st.last_report = Some(now);
+        }
     }
 }
 
@@ -972,11 +1041,12 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
     out_item_time: *mut CMTime,
     item_time: CMTime,
 ) -> *mut c_void {
+    let trace_t0 = super::corevideo::trace_cv_upload_enabled().then(Instant::now);
     let self_u = self_obj as usize;
     let Some(vo) = AV_VIDEO_OUTPUTS.lock().get(&self_u).cloned() else {
         return core::ptr::null_mut();
     };
-    let Some((path, trk_w, trk_h, fps, dur)) = find_video_track_for_item(vo.item_ptr) else {
+    let Some((path, trk_w, trk_h, fps, dur, codec_name)) = find_video_track_for_item(vo.item_ptr) else {
         return core::ptr::null_mut();
     };
     let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0);
@@ -990,32 +1060,51 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
         .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None)))
         .clone();
 
-    let mut pb: *mut c_void = core::ptr::null_mut();
-    if cv_pixel_buffer_create(
-        core::ptr::null(),
-        w as usize,
-        h as usize,
-        u32::from_be_bytes(*b"BGRA"),
-        core::ptr::null(),
-        &raw mut pb,
-    ) != 0
-        || pb.is_null()
-    {
-        return core::ptr::null_mut();
+    let explicit_seek = vo.explicit_seek;
+    if explicit_seek {
+        if let Some(vo_mut) = AV_VIDEO_OUTPUTS.lock().get_mut(&self_u) {
+            vo_mut.explicit_seek = false;
+        }
     }
 
-    let mut decoded_ok = false;
-    cv_pixel_buffer_lock_base_address(pb, 0);
-    let dst = cv_pixel_buffer_get_base_address(pb) as *mut u8;
-    let dst_sz = cv_pixel_buffer_get_data_size(pb);
-    if !dst.is_null() && dst_sz > 0 {
-        let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, dst_sz) };
+    let mut frame_vec: Option<Vec<u8>> = None;
+    let mut frame_is_nv12 = false;
+    let mut decoder_spawned = false;
+    {
         let mut slot = decoder_arc.lock().unwrap();
         if let Some(d) = slot.as_mut().filter(|d| d.matches(&path, w, h)) {
-            if d.copy_frame_into(frame_idx, dst_slice) {
-                decoded_ok = true;
-            } else if d.reopen(clamped, frame_idx, Some((trk_w, trk_h))) {
-                decoded_ok = d.copy_frame_into(frame_idx, dst_slice);
+            decoder_spawned = true;
+            match d.take_frame_buf(frame_idx, explicit_seek) {
+                host_bridges::FrameTakeResult::Frame(v) => {
+                    frame_is_nv12 = d.is_nv12();
+                    frame_vec = Some(v);
+                }
+                host_bridges::FrameTakeResult::NotReady => {
+                    if let Some(t0) = trace_t0 {
+                        record_av_copy_pb_trace(t0, false, true);
+                    }
+                    return core::ptr::null_mut();
+                }
+                host_bridges::FrameTakeResult::NeedReopen => {
+                    if d.reopen(clamped, frame_idx, Some((trk_w, trk_h)), explicit_seek) {
+                        if let host_bridges::FrameTakeResult::Frame(v) =
+                            d.take_frame_buf(frame_idx, false)
+                        {
+                            frame_is_nv12 = d.is_nv12();
+                            frame_vec = Some(v);
+                        } else {
+                            if let Some(t0) = trace_t0 {
+                                record_av_copy_pb_trace(t0, false, true);
+                            }
+                            return core::ptr::null_mut();
+                        }
+                    } else {
+                        if let Some(t0) = trace_t0 {
+                            record_av_copy_pb_trace(t0, false, false);
+                        }
+                        return core::ptr::null_mut();
+                    }
+                }
             }
         } else {
             *slot = None;
@@ -1027,28 +1116,83 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
                 h,
                 Some((trk_w, trk_h)),
                 total_frames,
+                Some(&codec_name),
+                explicit_seek,
             );
             *slot = opened;
             if let Some(d) = slot.as_mut() {
-                decoded_ok = d.copy_frame_into(frame_idx, dst_slice);
+                decoder_spawned = true;
+                match d.take_frame_buf(frame_idx, explicit_seek) {
+                    host_bridges::FrameTakeResult::Frame(v) => {
+                        frame_is_nv12 = d.is_nv12();
+                        frame_vec = Some(v);
+                    }
+                    host_bridges::FrameTakeResult::NotReady => {
+                        if let Some(t0) = trace_t0 {
+                            record_av_copy_pb_trace(t0, false, true);
+                        }
+                        return core::ptr::null_mut();
+                    }
+                    host_bridges::FrameTakeResult::NeedReopen => {
+                        if d.reopen(clamped, frame_idx, Some((trk_w, trk_h)), explicit_seek) {
+                            if let host_bridges::FrameTakeResult::Frame(v) =
+                                d.take_frame_buf(frame_idx, false)
+                            {
+                                frame_is_nv12 = d.is_nv12();
+                                frame_vec = Some(v);
+                            } else {
+                                if let Some(t0) = trace_t0 {
+                                    record_av_copy_pb_trace(t0, false, true);
+                                }
+                                return core::ptr::null_mut();
+                            }
+                        } else {
+                            if let Some(t0) = trace_t0 {
+                                record_av_copy_pb_trace(t0, false, false);
+                            }
+                            return core::ptr::null_mut();
+                        }
+                    }
+                }
             }
         }
     }
-    cv_pixel_buffer_unlock_base_address(pb, 0);
 
-    if !decoded_ok {
+    let pb = if let Some(vec) = frame_vec {
+        if frame_is_nv12 {
+            super::corevideo::cv_pixel_buffer_create_from_nv12_vec(w as usize, h as usize, vec)
+        } else {
+            super::corevideo::cv_pixel_buffer_create_from_vec(
+                w as usize,
+                h as usize,
+                u32::from_be_bytes(*b"BGRA"),
+                vec,
+            )
+        }
+    } else if !decoder_spawned {
         let Some(bgra) = host_bridges::decode_video_frame_bgra(&path, clamped, w, h) else {
-            cf::cf_release(pb);
+            if let Some(t0) = trace_t0 {
+                record_av_copy_pb_trace(t0, false, false);
+            }
             return core::ptr::null_mut();
         };
-        cv_pixel_buffer_lock_base_address(pb, 0);
-        let dst = cv_pixel_buffer_get_base_address(pb) as *mut u8;
-        let dst_sz = cv_pixel_buffer_get_data_size(pb);
-        if !dst.is_null() && dst_sz > 0 {
-            let copy_len = dst_sz.min(bgra.len());
-            unsafe { core::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, copy_len) };
+        super::corevideo::cv_pixel_buffer_create_from_vec(
+            w as usize,
+            h as usize,
+            u32::from_be_bytes(*b"BGRA"),
+            bgra,
+        )
+    } else {
+        if let Some(t0) = trace_t0 {
+            record_av_copy_pb_trace(t0, false, false);
         }
-        cv_pixel_buffer_unlock_base_address(pb, 0);
+        return core::ptr::null_mut();
+    };
+    if pb.is_null() {
+        if let Some(t0) = trace_t0 {
+            record_av_copy_pb_trace(t0, false, false);
+        }
+        return core::ptr::null_mut();
     }
 
     if !out_item_time.is_null() {
@@ -1056,6 +1200,9 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
     }
     if let Some(vo_mut) = AV_VIDEO_OUTPUTS.lock().get_mut(&self_u) {
         vo_mut.last_frame_key = Some((vo.item_ptr as u64, frame_idx));
+    }
+    if let Some(t0) = trace_t0 {
+        record_av_copy_pb_trace(t0, true, false);
     }
     pb
 }
@@ -1750,6 +1897,14 @@ pub fn try_dispatch_selector(
         "initWithPixelBufferAttributes:" => {
             let w = read_dict_u32(a1 as *const c_void, "Width").unwrap_or(0);
             let h = read_dict_u32(a1 as *const c_void, "Height").unwrap_or(0);
+            if super::corevideo::trace_cv_upload_enabled() {
+                let fmt = read_dict_u32(a1 as *const c_void, "PixelFormatType").unwrap_or(0);
+                let fourcc_bytes = fmt.to_be_bytes();
+                let fourcc = std::str::from_utf8(&fourcc_bytes).unwrap_or("????");
+                eprintln!(
+                    "[macrun-cv-upload] initWithPixelBufferAttributes w={w} h={h} fmt=0x{fmt:08x} ({fourcc})"
+                );
+            }
             AV_VIDEO_OUTPUTS.lock().insert(
                 self_u,
                 AvVideoOutputRecord {
@@ -1757,6 +1912,7 @@ pub fn try_dispatch_selector(
                     height: h,
                     item_ptr: 0,
                     last_frame_key: None,
+                    explicit_seek: false,
                 },
             );
             Some(self_obj)
@@ -2314,13 +2470,23 @@ mod tests {
 
         let copy_pb: extern "C" fn(*mut c_void, *const c_char, *mut CMTime, CMTime) -> *mut c_void =
             unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let wait_copy_pb = |time: CMTime, out_t: *mut CMTime| -> *mut c_void {
+            for _ in 0..100 {
+                let p = copy_pb(
+                    vo,
+                    sel_register_name(c"copyPixelBufferForItemTime:itemTimeForDisplay:".as_ptr()),
+                    out_t,
+                    time,
+                );
+                if !p.is_null() {
+                    return p;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            core::ptr::null_mut()
+        };
         let mut display_time = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
-        let pb = copy_pb(
-            vo,
-            sel_register_name(c"copyPixelBufferForItemTime:itemTimeForDisplay:".as_ptr()),
-            &raw mut display_time,
-            t_target,
-        );
+        let pb = wait_copy_pb(t_target, &raw mut display_time);
         assert!(!pb.is_null(), "expected decoded CVPixelBuffer from resourceLoader mp4");
         assert_eq!(media::cv_pixel_buffer_get_width(pb), 320);
         assert_eq!(media::cv_pixel_buffer_get_height(pb), 180);
@@ -2342,36 +2508,34 @@ mod tests {
             zero_t,
             zero_t,
         );
-        assert_eq!(
-            has_new(
+        let mut got_new_after_seek = false;
+        for _ in 0..100 {
+            if has_new(
                 vo,
                 sel_register_name(c"hasNewPixelBufferForItemTime:".as_ptr()),
-                t_target
-            ),
-            1,
+                t_target,
+            ) == 1
+            {
+                got_new_after_seek = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            got_new_after_seek,
             "expected hasNewPixelBufferForItemTime: == 1 after seek"
         );
 
         // Decode 3 sequential frames via streaming decoder + backward seek + release via cv_pixel_buffer_release
         for t_s in [0.04, 0.08, 0.12] {
             let t_seq = cm_time_make_with_seconds(t_s, 600);
-            let pb_seq = copy_pb(
-                vo,
-                sel_register_name(c"copyPixelBufferForItemTime:itemTimeForDisplay:".as_ptr()),
-                &raw mut display_time,
-                t_seq,
-            );
+            let pb_seq = wait_copy_pb(t_seq, &raw mut display_time);
             assert!(!pb_seq.is_null(), "expected sequential CVPixelBuffer at {t_s}s");
             assert_eq!(media::cv_pixel_buffer_get_width(pb_seq), 320);
             assert_eq!(media::cv_pixel_buffer_get_height(pb_seq), 180);
             media::cv_pixel_buffer_release(pb_seq);
         }
-        let pb_back = copy_pb(
-            vo,
-            sel_register_name(c"copyPixelBufferForItemTime:itemTimeForDisplay:".as_ptr()),
-            &raw mut display_time,
-            cm_time_make_with_seconds(0.0, 600),
-        );
+        let pb_back = wait_copy_pb(cm_time_make_with_seconds(0.0, 600), &raw mut display_time);
         assert!(!pb_back.is_null(), "expected backward-seek CVPixelBuffer at 0.0s");
         media::cv_pixel_buffer_release(pb_back);
         assert!(AV_VIDEO_DECODERS.lock().contains_key(&(vo as usize)));

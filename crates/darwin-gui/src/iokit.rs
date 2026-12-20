@@ -219,6 +219,20 @@ pub extern "C" fn cv_display_link_set_output_handler(
     K_CV_RETURN_SUCCESS
 }
 
+fn display_refresh_hz(display_id: u32) -> f64 {
+    if cfg!(test) {
+        return 60.0;
+    }
+    let list = crate::x11_backend::list_displays();
+    list.iter()
+        .find(|d| d.display_id == display_id)
+        .or_else(|| list.first())
+        .map(|d| d.refresh_hz)
+        .filter(|hz| hz.is_finite() && *hz > 1.0)
+        .unwrap_or(60.0)
+        .clamp(24.0, 240.0)
+}
+
 pub extern "C" fn cv_display_link_start(link: *mut c_void) -> c_int {
     let Some(st) = get_display_link(link) else {
         return K_CV_RETURN_INVALID_ARGUMENT;
@@ -244,8 +258,9 @@ pub extern "C" fn cv_display_link_start(link: *mut c_void) -> c_int {
                 init();
             }
             const SCALE: i32 = 60_000;
-            const PERIOD_TICKS: i64 = 1_000; // 60.0 Hz
-            const PERIOD_NS: u64 = 16_666_667;
+            let hz = display_refresh_hz(st_thread.display_id.load(Ordering::Relaxed));
+            let period_ticks = (SCALE as f64 / hz).round().max(1.0) as i64;
+            let period_ns = (1_000_000_000.0 / hz).round().max(1_000_000.0) as u64;
             let mut next_tick = std::time::Instant::now();
             while st_thread.running.load(Ordering::Acquire) {
                 let now_ns = cv_get_current_host_time();
@@ -256,14 +271,14 @@ pub extern "C" fn cv_display_link_start(link: *mut c_void) -> c_int {
                     video_time: video_ticks,
                     host_time: now_ns,
                     rate_scalar: 1.0,
-                    video_refresh_period: PERIOD_TICKS,
+                    video_refresh_period: period_ticks,
                     smpte_time: CVSMPTETime::default(),
                     flags: K_CV_TIMESTAMP_VIDEO_HOST_RATE_PERIOD_VALID,
                     reserved: 0,
                 };
                 let in_out = CVTimeStamp {
-                    video_time: video_ticks + PERIOD_TICKS,
-                    host_time: now_ns.saturating_add(PERIOD_NS),
+                    video_time: video_ticks + period_ticks,
+                    host_time: now_ns.saturating_add(period_ns),
                     ..in_now
                 };
                 let mut flags_out: u64 = 0;
@@ -304,7 +319,7 @@ pub extern "C" fn cv_display_link_start(link: *mut c_void) -> c_int {
                         }
                     }
                 }
-                next_tick += Duration::from_nanos(PERIOD_NS);
+                next_tick += Duration::from_nanos(period_ns);
                 let now_inst = std::time::Instant::now();
                 if next_tick > now_inst {
                     std::thread::sleep(next_tick - now_inst);
@@ -357,25 +372,28 @@ pub extern "C" fn cv_display_link_release(link: *mut c_void) {
     }
 }
 
-pub extern "C" fn cv_display_link_get_nominal_refresh_period(_link: *mut c_void) -> CVTime {
+pub extern "C" fn cv_display_link_get_nominal_refresh_period(link: *mut c_void) -> CVTime {
+    let did = get_display_link(link)
+        .map(|s| s.display_id.load(Ordering::Relaxed))
+        .unwrap_or(1);
+    let hz = display_refresh_hz(did);
     CVTime {
-        time_value: 1_000,
+        time_value: (60_000.0 / hz).round().max(1.0) as i64,
         time_scale: 60_000,
         flags: 0,
     }
 }
 
-pub extern "C" fn cv_display_link_get_output_latency(_link: *mut c_void) -> CVTime {
-    CVTime {
-        time_value: 1_000,
-        time_scale: 60_000,
-        flags: 0,
-    }
+pub extern "C" fn cv_display_link_get_output_latency(link: *mut c_void) -> CVTime {
+    cv_display_link_get_nominal_refresh_period(link)
 }
 
 pub extern "C" fn cv_display_link_get_actual_refresh_period(link: *mut c_void) -> f64 {
     if cv_display_link_is_running(link) != 0 {
-        1.0 / 60.0
+        let did = get_display_link(link)
+            .map(|s| s.display_id.load(Ordering::Relaxed))
+            .unwrap_or(1);
+        1.0 / display_refresh_hz(did)
     } else {
         0.0
     }

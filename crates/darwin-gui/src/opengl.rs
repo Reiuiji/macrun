@@ -421,14 +421,31 @@ unsafe fn as_cgl_ctx<'a>(ptr: *mut c_void) -> Option<&'a CglContextObj> {
 
 #[inline]
 fn has_current_real_egl_context() -> bool {
-    let cur = CURRENT_CGL_CONTEXT.with(|c| c.get());
-    if cur == 0 {
-        return false;
-    }
-    let Some(egl) = egl_api() else {
-        return false;
-    };
-    unsafe { !(egl.egl_get_current_context)().is_null() }
+    CURRENT_CGL_CONTEXT.with(|c| c.get() != 0) && CURRENT_EGL_BOUND.with(|b| b.get().0 != 0)
+}
+
+fn cached_host_vram_mb() -> c_int {
+    static VRAM_MB: OnceLock<c_int> = OnceLock::new();
+    *VRAM_MB.get_or_init(|| {
+        let mut best_bytes: u64 = 0;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for ent in entries.flatten() {
+                let p = ent.path().join("device/mem_info_vram_total");
+                if let Ok(txt) = std::fs::read_to_string(p) {
+                    if let Ok(val) = txt.trim().parse::<u64>() {
+                        if val > best_bytes {
+                            best_bytes = val;
+                        }
+                    }
+                }
+            }
+        }
+        if best_bytes == 0 {
+            4096
+        } else {
+            ((best_bytes / (1024 * 1024)).clamp(512, 65_536)) as c_int
+        }
+    })
 }
 
 #[derive(Default)]
@@ -1341,15 +1358,20 @@ pub extern "C" fn cgl_flush_drawable(ctx: *mut c_void) -> c_int {
     };
     if active_surface != 0 {
         if let Some(egl) = egl_api() {
-            if (cached_trace_gl_fps() || cached_dump_frames_dir().is_some())
+            let need_trace = (cached_trace_gl_fps() || cached_dump_frames_dir().is_some())
                 && window_surface != 0
-                && egl_ctx != 0
+                && egl_ctx != 0;
+            let bound_here = CURRENT_EGL_BOUND.with(|b| b.get().0 == egl_ctx);
+            if need_trace
+                && bound_here
                 && unsafe { (egl.egl_get_current_context)() } == egl_ctx as *mut c_void
             {
                 maybe_dump_gl_frame(win_id, w, h);
             }
             unsafe {
-                let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
+                if !bound_here {
+                    let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
+                }
                 let _ = (egl.egl_swap_buffers)(egl.display, active_surface as *mut c_void);
             }
         }
@@ -1567,8 +1589,9 @@ pub extern "C" fn gl_get_string(name: u32) -> *const c_char {
 }
 
 pub extern "C" fn gl_load_identity() {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
     if has_current_real_egl_context() {
-        if let Some(addr) = resolve_gl_proc("glLoadIdentity") {
+        if let Some(addr) = *P.get_or_init(|| resolve_gl_proc("glLoadIdentity")) {
             type Fn = unsafe extern "C" fn();
             let f: Fn = unsafe { core::mem::transmute(addr) };
             unsafe { f() };
@@ -1577,8 +1600,9 @@ pub extern "C" fn gl_load_identity() {
 }
 
 pub extern "C" fn gl_load_matrixf(m: *const f32) {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
     if has_current_real_egl_context() {
-        if let Some(addr) = resolve_gl_proc("glLoadMatrixf") {
+        if let Some(addr) = *P.get_or_init(|| resolve_gl_proc("glLoadMatrixf")) {
             type Fn = unsafe extern "C" fn(*const f32);
             let f: Fn = unsafe { core::mem::transmute(addr) };
             unsafe { f(m) };
@@ -1587,8 +1611,9 @@ pub extern "C" fn gl_load_matrixf(m: *const f32) {
 }
 
 pub extern "C" fn gl_matrix_mode(mode: u32) {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
     if has_current_real_egl_context() {
-        if let Some(addr) = resolve_gl_proc("glMatrixMode") {
+        if let Some(addr) = *P.get_or_init(|| resolve_gl_proc("glMatrixMode")) {
             type Fn = unsafe extern "C" fn(u32);
             let f: Fn = unsafe { core::mem::transmute(addr) };
             unsafe { f(mode) };
@@ -1597,8 +1622,9 @@ pub extern "C" fn gl_matrix_mode(mode: u32) {
 }
 
 pub extern "C" fn gl_ortho(l: f64, r: f64, b: f64, t: f64, n: f64, f_far: f64) {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
     if has_current_real_egl_context() {
-        if let Some(addr) = resolve_gl_proc("glOrtho") {
+        if let Some(addr) = *P.get_or_init(|| resolve_gl_proc("glOrtho")) {
             type Fn = unsafe extern "C" fn(f64, f64, f64, f64, f64, f64);
             let f: Fn = unsafe { core::mem::transmute(addr) };
             unsafe { f(l, r, b, t, n, f_far) };
@@ -1720,12 +1746,12 @@ pub extern "C" fn cgl_describe_renderer(
         109 => 8,                       // kCGLRPMaxSamples
         110 => 1,                       // kCGLRPSampleModes
         111 => 1,                       // kCGLRPSampleAlpha
-        120 | 121 => 1024 * 1024 * 1024,// kCGLRPVideoMemory / kCGLRPTextureMemory
+        120 | 121 => ((cached_host_vram_mb() as u64) * 1024 * 1024).min(i32::MAX as u64) as c_int, // kCGLRPVideoMemory / kCGLRPTextureMemory
         122 | 123 => 1,                 // kCGLRPGPUVertProcCapable / kCGLRPGPUFragProcCapable
         128 => 1,                       // kCGLRPRendererCount
         129 => 1,                       // kCGLRPOnline
         130 => 1,                       // kCGLRPAcceleratedCompute
-        131 | 132 => 4096,              // kCGLRPVideoMemoryMegabytes / kCGLRPTextureMemoryMegabytes
+        131 | 132 => cached_host_vram_mb(), // kCGLRPVideoMemoryMegabytes / kCGLRPTextureMemoryMegabytes
         133 => 4,                       // kCGLRPMajorGLVersion
         _ => 0,
     };
@@ -1939,6 +1965,9 @@ mod tests {
         assert_eq!(val, 0x3); // kCGLRPDisplayMask
         assert_eq!(cgl_describe_renderer(rend, 0, 128, &raw mut val), 0);
         assert_eq!(val, 1); // kCGLRPRendererCount
+        assert_eq!(cgl_describe_renderer(rend, 0, 131, &raw mut val), 0);
+        assert_eq!(val, cached_host_vram_mb());
+        assert!(val >= 512);
         assert_eq!(cgl_destroy_renderer_info(rend), 0);
 
         let attribs = [99, 0x4100, 0];

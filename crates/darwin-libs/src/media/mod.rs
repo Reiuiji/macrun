@@ -108,10 +108,12 @@ pub(crate) fn try_cf_release(ptr: *mut c_void) -> bool {
                     }
                 }
                 K_CV_PIXEL_BUFFER_MAGIC => {
-                    let pb = Box::from_raw(ptr as *mut CvPixelBufferObj);
+                    let mut pb = Box::from_raw(ptr as *mut CvPixelBufferObj);
                     if !pb.io_surface.is_null() {
                         cf::cf_release(pb.io_surface);
                     }
+                    let pixels = core::mem::take(&mut pb.pixels);
+                    corevideo::recycle_pixel_vec(pixels);
                 }
                 K_CV_PIXEL_POOL_MAGIC => drop(Box::from_raw(ptr as *mut CvPixelBufferPoolObj)),
                 K_CV_GL_TEXTURE_CACHE_MAGIC => {
@@ -120,6 +122,16 @@ pub(crate) fn try_cf_release(ptr: *mut c_void) -> bool {
                         for (tex_name, _, _, _) in pool.drain(..) {
                             delete_gl_texture_if_current(tex_name);
                         }
+                    }
+                    if let Ok(mut pbo) = cache.pbo_state.lock() {
+                        corevideo::delete_gl_buffers_if_current(&pbo.pbos);
+                        pbo.pbos.fill(0);
+                        pbo.sizes.fill(0);
+                        pbo.mapped_addr.fill(0);
+                        pbo.persistent.fill(false);
+                    }
+                    if let Ok(mut nv12) = cache.nv12_gpu.lock() {
+                        corevideo::destroy_nv12_gpu_if_current(&mut nv12);
                     }
                 }
                 K_CV_GL_TEXTURE_MAGIC => {

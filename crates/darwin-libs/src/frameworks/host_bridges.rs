@@ -968,10 +968,93 @@ pub fn decode_video_frame_bgra(path: &str, time_secs: f64, width: u32, height: u
     Some(out.stdout[..expected].to_vec())
 }
 
+/// GPU hardware video decode backend selected for `StreamingVideoDecoder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoHwAccel {
+    Vulkan,
+    Vaapi,
+    Cpu,
+}
+
+fn codec_supports_hwaccel(codec_name: Option<&str>) -> bool {
+    let Some(name) = codec_name else {
+        return false;
+    };
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "h264" | "avc1" | "hevc" | "h265" | "hvc1" | "hev1" | "vp9" | "av1" | "av01" | "mpeg2video" | "vc1"
+    )
+}
+
+pub fn detect_video_hwaccel() -> VideoHwAccel {
+    static HWACCEL: OnceLock<VideoHwAccel> = OnceLock::new();
+    *HWACCEL.get_or_init(|| {
+        if let Ok(v) = std::env::var("MACRUN_VIDEO_HWACCEL") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "vulkan" => return VideoHwAccel::Vulkan,
+                "vaapi" => return VideoHwAccel::Vaapi,
+                "cpu" | "none" | "sw" => return VideoHwAccel::Cpu,
+                _ => {}
+            }
+        }
+        if cfg!(test) {
+            return VideoHwAccel::Cpu;
+        }
+        if !std::path::Path::new("/dev/dri/renderD128").exists() {
+            return VideoHwAccel::Cpu;
+        }
+        let Ok(out) = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-hwaccels"])
+            .output()
+        else {
+            return VideoHwAccel::Cpu;
+        };
+        if !out.status.success() {
+            return VideoHwAccel::Cpu;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let has_vulkan = txt.lines().any(|l| l.trim() == "vulkan");
+        let has_vaapi = txt.lines().any(|l| l.trim() == "vaapi");
+        if has_vulkan && !enumerate_vulkan_gpus().is_empty() {
+            VideoHwAccel::Vulkan
+        } else if has_vaapi {
+            VideoHwAccel::Vaapi
+        } else {
+            VideoHwAccel::Cpu
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn enlarge_pipe_buffer(stdout: &std::process::ChildStdout) {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+    const F_SETPIPE_SZ: c_int = 1031;
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        if fcntl(fd, F_SETPIPE_SZ, 1024 * 1024 as c_int) < 0 {
+            let _ = fcntl(fd, F_SETPIPE_SZ, 512 * 1024 as c_int);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enlarge_pipe_buffer(_stdout: &std::process::ChildStdout) {}
+
+pub enum FrameTakeResult {
+    Frame(Vec<u8>),
+    NotReady,
+    NeedReopen,
+}
+
 /// Persistent async-prefetching `ffmpeg` rawvideo BGRA decoder backed by a 4-frame ring buffer.
 struct VideoRingState {
     ready: std::collections::VecDeque<(i64, Vec<u8>)>,
     free_bufs: Vec<Vec<u8>>,
+    produced_count: u64,
     eof: bool,
     stopped: bool,
 }
@@ -980,12 +1063,25 @@ pub struct StreamingVideoDecoder {
     path: String,
     width: u32,
     height: u32,
+    expected: usize,
     total_frames: Option<i64>,
     looping: bool,
+    use_hwaccel: bool,
+    use_nv12: bool,
+    delivered_any: bool,
+    waited_initial: bool,
     last_delivered: i64,
     shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
     child: std::process::Child,
     reader_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn should_use_nv12(width: u32, height: u32) -> bool {
+    width >= 64
+        && height >= 64
+        && width % 2 == 0
+        && height % 2 == 0
+        && std::env::var("MACRUN_VIDEO_NV12").ok().as_deref() != Some("0")
 }
 
 fn loop_max_forward(total_frames: i64) -> i64 {
@@ -1000,11 +1096,35 @@ fn spawn_ffmpeg_and_reader(
     width: u32,
     height: u32,
     src_size: Option<(u32, u32)>,
+    use_hwaccel: bool,
+    use_nv12: bool,
     expected: usize,
     shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
 ) -> Option<(std::process::Child, std::thread::JoinHandle<()>)> {
     let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-threads", "2"]);
+    cmd.args(["-v", "error"]);
+    if use_hwaccel {
+        match detect_video_hwaccel() {
+            VideoHwAccel::Vulkan => {
+                cmd.args(["-hwaccel", "vulkan", "-threads", "0"]);
+            }
+            VideoHwAccel::Vaapi => {
+                cmd.args([
+                    "-hwaccel",
+                    "vaapi",
+                    "-hwaccel_device",
+                    "/dev/dri/renderD128",
+                    "-threads",
+                    "0",
+                ]);
+            }
+            VideoHwAccel::Cpu => {
+                cmd.args(["-threads", "0"]);
+            }
+        }
+    } else {
+        cmd.args(["-threads", "0"]);
+    }
     let wrap_n = loop_frames.filter(|&n| n > 1);
     if wrap_n.is_some() {
         cmd.args(["-stream_loop", "-1"]);
@@ -1015,7 +1135,13 @@ fn spawn_ffmpeg_and_reader(
     if src_size != Some((width, height)) {
         cmd.args(["-vf", &format!("scale={width}:{height}")]);
     }
-    cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]);
+    cmd.args([
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        if use_nv12 { "nv12" } else { "bgra" },
+        "pipe:1",
+    ]);
     let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1023,23 +1149,28 @@ fn spawn_ffmpeg_and_reader(
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let mut reader = std::io::BufReader::with_capacity(expected.min(1024 * 1024), stdout);
+    enlarge_pipe_buffer(&stdout);
+    let mut reader = std::io::BufReader::with_capacity(expected.min(2 * 1024 * 1024), stdout);
     let reader_thread = std::thread::Builder::new()
         .name("macrun-avf-dec".to_string())
         .spawn(move || {
             let (lock, cv) = &*shared;
             let mut next_idx = if wrap_n.is_some() { 0 } else { start_frame_idx };
             loop {
-                let mut buf = {
+                let maybe_buf = {
                     let mut st = lock.lock().unwrap();
-                    while !st.stopped && st.free_bufs.is_empty() {
+                    while !st.stopped && st.ready.len() >= 4 {
                         st = cv.wait(st).unwrap();
                     }
                     if st.stopped {
                         break;
                     }
-                    st.free_bufs.pop().unwrap()
+                    st.free_bufs.pop()
                 };
+                let mut buf = maybe_buf.unwrap_or_else(|| {
+                    crate::media::try_pop_pooled_pixel_vec(expected)
+                        .unwrap_or_else(|| vec![0u8; expected])
+                });
                 if std::io::Read::read_exact(&mut reader, &mut buf).is_err() {
                     let mut st = lock.lock().unwrap();
                     st.free_bufs.push(buf);
@@ -1054,6 +1185,7 @@ fn spawn_ffmpeg_and_reader(
                     break;
                 }
                 st.ready.push_back((next_idx, buf));
+                st.produced_count = st.produced_count.saturating_add(1);
                 if let Some(n) = wrap_n {
                     next_idx = (next_idx + 1) % n;
                 } else {
@@ -1080,19 +1212,37 @@ impl StreamingVideoDecoder {
         height: u32,
         src_size: Option<(u32, u32)>,
         total_frames: Option<i64>,
+        codec_name: Option<&str>,
+        explicit_seek: bool,
     ) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
-        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let use_nv12 = should_use_nv12(width, height);
+        let expected = if use_nv12 {
+            (width as usize).checked_mul(height as usize)?.checked_mul(3)? / 2
+        } else {
+            (width as usize).checked_mul(height as usize)?.checked_mul(4)?
+        };
         let total_frames = total_frames.filter(|&n| n > 1);
-        let loop_frames =
-            total_frames.filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n));
-        let free_bufs = (0..4).map(|_| vec![0u8; expected]).collect();
+        let loop_frames = if explicit_seek {
+            total_frames.filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n))
+        } else {
+            total_frames
+        };
+        let use_hwaccel =
+            codec_supports_hwaccel(codec_name) && detect_video_hwaccel() != VideoHwAccel::Cpu;
+        let free_bufs = (0..4)
+            .map(|_| {
+                crate::media::try_pop_pooled_pixel_vec(expected)
+                    .unwrap_or_else(|| vec![0u8; expected])
+            })
+            .collect();
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(VideoRingState {
                 ready: std::collections::VecDeque::with_capacity(4),
                 free_bufs,
+                produced_count: 0,
                 eof: false,
                 stopped: false,
             }),
@@ -1106,6 +1256,8 @@ impl StreamingVideoDecoder {
             width,
             height,
             src_size,
+            use_hwaccel,
+            use_nv12,
             expected,
             std::sync::Arc::clone(&shared),
         )?;
@@ -1113,8 +1265,13 @@ impl StreamingVideoDecoder {
             path: path.to_string(),
             width,
             height,
+            expected,
             total_frames,
             looping: loop_frames.is_some(),
+            use_hwaccel,
+            use_nv12,
+            delivered_any: false,
+            waited_initial: false,
             last_delivered: if loop_frames.is_some() { -1 } else { start_frame_idx - 1 },
             shared,
             child,
@@ -1127,6 +1284,7 @@ impl StreamingVideoDecoder {
         start_secs: f64,
         start_frame_idx: i64,
         src_size: Option<(u32, u32)>,
+        explicit_seek: bool,
     ) -> bool {
         {
             let (lock, cv) = &*self.shared;
@@ -1146,16 +1304,23 @@ impl StreamingVideoDecoder {
             while let Some((_, buf)) = st.ready.pop_front() {
                 st.free_bufs.push(buf);
             }
+            if st.free_bufs.len() < 4 && self.expected > 0 {
+                st.free_bufs.push(vec![0u8; self.expected]);
+            }
+            st.produced_count = 0;
             st.eof = false;
             st.stopped = false;
-            st.free_bufs.first().map(Vec::len).unwrap_or(0)
+            self.expected
         };
         if expected == 0 {
             return false;
         }
-        let loop_frames = self
-            .total_frames
-            .filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n));
+        let loop_frames = if explicit_seek {
+            self.total_frames
+                .filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n))
+        } else {
+            self.total_frames
+        };
         let Some((child, reader_thread)) = spawn_ffmpeg_and_reader(
             &self.path,
             start_secs,
@@ -1164,6 +1329,8 @@ impl StreamingVideoDecoder {
             self.width,
             self.height,
             src_size,
+            self.use_hwaccel,
+            self.use_nv12,
             expected,
             std::sync::Arc::clone(&self.shared),
         ) else {
@@ -1172,8 +1339,18 @@ impl StreamingVideoDecoder {
         self.child = child;
         self.reader_thread = Some(reader_thread);
         self.looping = loop_frames.is_some();
+        self.delivered_any = false;
+        self.waited_initial = false;
         self.last_delivered = if self.looping { -1 } else { start_frame_idx - 1 };
         true
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping
+    }
+
+    pub fn is_nv12(&self) -> bool {
+        self.use_nv12
     }
 
     pub fn matches(&self, path: &str, width: u32, height: u32) -> bool {
@@ -1184,23 +1361,143 @@ impl StreamingVideoDecoder {
         self.child.id()
     }
 
-    pub fn copy_frame_into(&mut self, target_idx: i64, dst: &mut [u8]) -> bool {
-        let loop_n = self.looping.then_some(self.total_frames).flatten();
-        if let Some(n) = loop_n {
+    pub fn expected_bytes(&self) -> usize {
+        self.expected
+    }
+
+    pub fn is_within_forward_window(&self, target_idx: i64) -> bool {
+        if let Some(n) = self.looping.then_some(self.total_frames).flatten() {
             if target_idx < 0 || target_idx >= n {
                 return false;
             }
             let max_fwd = loop_max_forward(n);
-            let valid = if self.last_delivered < 0 {
+            if self.last_delivered < 0 {
                 (0..=max_fwd).contains(&target_idx)
             } else {
                 let d = (target_idx - self.last_delivered).rem_euclid(n);
                 (1..=max_fwd).contains(&d)
-            };
-            if !valid {
-                return false;
             }
-        } else if target_idx <= self.last_delivered || target_idx > self.last_delivered + 12 {
+        } else {
+            target_idx > self.last_delivered && target_idx <= self.last_delivered + 30
+        }
+    }
+
+    pub fn has_ready_frame(&self, _target_idx: i64) -> bool {
+        let st = self.shared.0.lock().unwrap();
+        !st.ready.is_empty() || st.eof || st.stopped
+    }
+
+    /// Non-blocking zero-copy frame acquisition (waits up to 50ms once on initial open, 0ms thereafter).
+    /// In non-seeking loop mode, never returns `NeedReopen` due to forward drift so slow 4K decode
+    /// never triggers a respawn storm.
+    pub fn take_frame_buf(
+        &mut self,
+        target_idx: i64,
+        explicit_seek: bool,
+    ) -> FrameTakeResult {
+        let non_seeking_loop = self.looping && !explicit_seek;
+        let in_window = self.is_within_forward_window(target_idx);
+        if !non_seeking_loop && !in_window {
+            return FrameTakeResult::NeedReopen;
+        }
+        let loop_n = self.looping.then_some(self.total_frames).flatten();
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        loop {
+            while st.ready.len() > 1 {
+                let Some(&(idx, _)) = st.ready.front() else {
+                    break;
+                };
+                let drop_front = if non_seeking_loop {
+                    if in_window {
+                        if let Some(n) = loop_n {
+                            let max_fwd = loop_max_forward(n);
+                            idx != target_idx
+                                && (1..=max_fwd).contains(&(target_idx - idx).rem_euclid(n))
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    idx < target_idx
+                };
+                if drop_front {
+                    if let Some((_, old_buf)) = st.ready.pop_front() {
+                        st.free_bufs.push(old_buf);
+                    }
+                    cv.notify_all();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&(front_idx, _)) = st.ready.front() {
+                if non_seeking_loop {
+                    if let Some((idx, buf)) = st.ready.pop_front() {
+                        cv.notify_all();
+                        self.last_delivered = idx;
+                        self.delivered_any = true;
+                        self.waited_initial = true;
+                        return FrameTakeResult::Frame(buf);
+                    }
+                } else {
+                    let can_deliver = if front_idx == target_idx {
+                        true
+                    } else if let Some(n) = loop_n {
+                        let max_fwd = loop_max_forward(n);
+                        let behind =
+                            (1..=max_fwd).contains(&(target_idx - front_idx).rem_euclid(n));
+                        behind && st.ready.len() == 1
+                    } else {
+                        front_idx < target_idx && st.ready.len() == 1
+                    };
+                    if can_deliver {
+                        if let Some((idx, buf)) = st.ready.pop_front() {
+                            cv.notify_all();
+                            self.last_delivered = idx;
+                            self.delivered_any = true;
+                            self.waited_initial = true;
+                            return FrameTakeResult::Frame(buf);
+                        }
+                    } else if !self.delivered_any {
+                        return FrameTakeResult::NeedReopen;
+                    } else {
+                        return FrameTakeResult::NotReady;
+                    }
+                }
+            }
+            if st.eof {
+                if self.use_hwaccel && st.produced_count == 0 {
+                    self.use_hwaccel = false;
+                }
+                return FrameTakeResult::NeedReopen;
+            }
+            if st.stopped {
+                return FrameTakeResult::NeedReopen;
+            }
+            if self.delivered_any || self.waited_initial {
+                return FrameTakeResult::NotReady;
+            }
+            self.waited_initial = true;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            while st.ready.is_empty() && !st.eof && !st.stopped {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return FrameTakeResult::NotReady;
+                }
+                let (guard, timed_out) = cv.wait_timeout(st, deadline - now).unwrap();
+                st = guard;
+                if timed_out.timed_out() && st.ready.is_empty() {
+                    return FrameTakeResult::NotReady;
+                }
+            }
+        }
+    }
+
+    pub fn copy_frame_into(&mut self, target_idx: i64, dst: &mut [u8]) -> bool {
+        let loop_n = self.looping.then_some(self.total_frames).flatten();
+        if !self.is_within_forward_window(target_idx) {
             return false;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
@@ -1234,6 +1531,7 @@ impl StreamingVideoDecoder {
                         st.free_bufs.push(buf);
                         cv.notify_all();
                         self.last_delivered = idx;
+                        self.delivered_any = true;
                         return true;
                     }
                 } else {
@@ -2526,6 +2824,8 @@ mod tests {
                     24,
                     Some((32, 24)),
                     Some(6),
+                    Some("h264"),
+                    false,
                 )
                 .expect("open looping StreamingVideoDecoder");
                 let initial_pid = dec.child_id();
@@ -2548,20 +2848,151 @@ mod tests {
                     24,
                     Some((32, 24)),
                     Some(6),
+                    Some("h264"),
+                    false,
                 )
                 .expect("open looping StreamingVideoDecoder at frame 2");
                 let initial_pid2 = dec2.child_id();
                 for frame_idx in [2, 3, 4, 5, 0, 1, 2] {
-                    assert!(
-                        dec2.copy_frame_into(frame_idx, &mut buf),
-                        "expected looping frame {frame_idx} without reopen from start_frame_idx=2"
-                    );
+                    let mut got = None;
+                    for _ in 0..100 {
+                        match dec2.take_frame_buf(frame_idx, false) {
+                            FrameTakeResult::Frame(f) => {
+                                got = Some(f);
+                                break;
+                            }
+                            FrameTakeResult::NotReady => {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            FrameTakeResult::NeedReopen => panic!("unexpected NeedReopen on frame {frame_idx}"),
+                        }
+                    }
+                    let _ = got.expect("expected looping frame via take_frame_buf");
                 }
                 assert_eq!(
                     dec2.child_id(),
                     initial_pid2,
                     "ffmpeg must not respawn on loop wrap when opened near start"
                 );
+
+                // Verify 8 consecutive frames without manual recycling never starve/deadlock or respawn.
+                for i in 0..8 {
+                    let frame_idx = (3 + i) % 6;
+                    let mut got = None;
+                    for _ in 0..100 {
+                        match dec2.take_frame_buf(frame_idx, false) {
+                            FrameTakeResult::Frame(f) => {
+                                got = Some(f);
+                                break;
+                            }
+                            FrameTakeResult::NotReady => {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            FrameTakeResult::NeedReopen => panic!("unexpected NeedReopen on unrecycled frame {i}"),
+                        }
+                    }
+                    assert!(got.is_some(), "expected unrecycled frame {i} without deadlock");
+                }
+                assert_eq!(
+                    dec2.child_id(),
+                    initial_pid2,
+                    "ffmpeg must not respawn across 8 unrecycled frames"
+                );
+
+                // Opening past loop_max_forward(6)==3 with explicit_seek=false still loops,
+                // never returns NeedReopen on out-of-window forward drift, and honors explicit_seek=true.
+                let mut dec3 = StreamingVideoDecoder::open(
+                    tmp.to_str().unwrap(),
+                    0.166,
+                    5,
+                    32,
+                    24,
+                    Some((32, 24)),
+                    Some(6),
+                    Some("h264"),
+                    false,
+                )
+                .expect("open looping StreamingVideoDecoder late at frame 5");
+                assert!(dec3.is_looping(), "late non-seeking open must still loop");
+                let mut got_late = false;
+                for _ in 0..100 {
+                    match dec3.take_frame_buf(5, false) {
+                        FrameTakeResult::Frame(_) => {
+                            got_late = true;
+                            break;
+                        }
+                        FrameTakeResult::NotReady => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        FrameTakeResult::NeedReopen => {
+                            panic!("unexpected NeedReopen on late non-seeking open");
+                        }
+                    }
+                }
+                assert!(got_late, "expected frame on late non-seeking open");
+                assert!(
+                    !matches!(dec3.take_frame_buf(100, false), FrameTakeResult::NeedReopen),
+                    "non-seeking loop must never return NeedReopen on out-of-window target_idx"
+                );
+                assert!(
+                    matches!(dec3.take_frame_buf(100, true), FrameTakeResult::NeedReopen),
+                    "explicit_seek=true must return NeedReopen on out-of-window target_idx"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn streaming_video_decoder_nv12_and_cpu_bgra_fallback() {
+        let tmp = std::env::temp_dir().join(format!("macrun_nv12_test_{}.mp4", std::process::id()));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=s=64x64:r=30:d=0.2",
+                "-pix_fmt", "yuv420p",
+                tmp.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                let mut dec = StreamingVideoDecoder::open(
+                    tmp.to_str().unwrap(),
+                    0.0,
+                    0,
+                    64,
+                    64,
+                    Some((64, 64)),
+                    Some(6),
+                    Some("h264"),
+                    false,
+                )
+                .expect("open NV12 StreamingVideoDecoder");
+                assert!(dec.is_nv12(), "64x64 decoder should select NV12");
+                let mut nv12_frame = None;
+                for _ in 0..100 {
+                    match dec.take_frame_buf(0, false) {
+                        FrameTakeResult::Frame(f) => {
+                            nv12_frame = Some(f);
+                            break;
+                        }
+                        FrameTakeResult::NotReady => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        FrameTakeResult::NeedReopen => panic!("unexpected NeedReopen in NV12 test"),
+                    }
+                }
+                let nv12 = nv12_frame.expect("expected decoded NV12 frame");
+                assert_eq!(nv12.len(), 64 * 64 * 3 / 2);
+
+                let pb = crate::media::cv_pixel_buffer_create_from_nv12_vec(64, 64, nv12);
+                assert!(!pb.is_null(), "expected NV12-backed CVPixelBuffer");
+                let base = crate::media::cv_pixel_buffer_get_base_address(pb);
+                assert!(!base.is_null(), "CPU base address should lazily convert NV12->BGRA");
+                assert_eq!(crate::media::cv_pixel_buffer_get_data_size(pb), 64 * 64 * 4);
+                let alpha = unsafe { *(base as *const u8).add(3) };
+                assert_eq!(alpha, 255, "converted BGRA pixel should be opaque");
+                crate::media::cv_pixel_buffer_release(pb);
             }
         }
         let _ = std::fs::remove_file(&tmp);

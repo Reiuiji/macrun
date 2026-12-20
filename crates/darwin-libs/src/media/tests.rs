@@ -304,3 +304,28 @@ fn cm_format_desc_extensions_report_format_name_and_depth() {
     cf::cf_release(k_name);
     cf::cf_release(k_depth);
 }
+
+#[test]
+fn cv_pixel_buffer_recycles_backing_vec_zero_copy() {
+    let w = 256usize;
+    let h = 128usize;
+    let len = w * h * 4;
+    let src = vec![0x5Au8; len];
+    let src_ptr = src.as_ptr() as usize;
+
+    let pb = super::corevideo::cv_pixel_buffer_create_from_vec(
+        w,
+        h,
+        u32::from_be_bytes(*b"BGRA"),
+        src,
+    );
+    assert!(!pb.is_null());
+    assert_eq!(cv_pixel_buffer_get_bytes_per_row(pb), w * 4);
+    assert_eq!(cv_pixel_buffer_get_base_address(pb) as usize, src_ptr);
+    cv_pixel_buffer_release(pb);
+
+    let reused = super::corevideo::try_pop_pooled_pixel_vec(len)
+        .expect("expected released pixel buffer vec to return to pool");
+    assert_eq!(reused.len(), len);
+    assert_eq!(reused.as_ptr() as usize, src_ptr);
+}

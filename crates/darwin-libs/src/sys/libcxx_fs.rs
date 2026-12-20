@@ -550,6 +550,18 @@ extern "C" fn fs_rename(p1: *const c_void, p2: *const c_void, ec: *mut c_void) {
     let f: extern "C" fn(*const c_void, *const c_void, *mut c_void) =
         unsafe { core::mem::transmute(sym) };
     with_translated_path(p1, |tp1| with_translated_path(p2, |tp2| f(tp1, tp2, ec)));
+    if !ec.is_null() && unsafe { *(ec as *const i32) } == 18 /* EXDEV */ {
+        if let (Some(raw1), Some(raw2)) = (read_libcxx_path(p1), read_libcxx_path(p2)) {
+            let h1 = vfs::translate_path_str(&raw1);
+            let h2 = vfs::translate_path_str(&raw2);
+            if std::fs::copy(&h1, &h2).is_ok() && std::fs::remove_file(&h1).is_ok() {
+                unsafe {
+                    *(ec as *mut i32) = 0;
+                    *((ec as *mut usize).add(1)) = 0;
+                }
+            }
+        }
+    }
 }
 
 extern "C" fn fs_equivalent(p1: *const c_void, p2: *const c_void, ec: *mut c_void) -> u8 {
