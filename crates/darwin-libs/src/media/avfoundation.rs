@@ -992,14 +992,18 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
     }
 
     let mut decoded_ok = false;
-    {
+    cv_pixel_buffer_lock_base_address(pb, 0);
+    let dst = cv_pixel_buffer_get_base_address(pb) as *mut u8;
+    let dst_sz = cv_pixel_buffer_get_data_size(pb);
+    if !dst.is_null() && dst_sz > 0 {
+        let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, dst_sz) };
         let mut slot = decoder_arc.lock().unwrap();
-        let reuse_hit = slot
-            .as_mut()
-            .filter(|d| d.matches(&path, w, h))
-            .and_then(|d| d.read_frame(frame_idx));
-        let streamed = if let Some(bytes) = reuse_hit {
-            Some(bytes)
+        if let Some(d) = slot.as_mut().filter(|d| d.matches(&path, w, h)) {
+            if d.copy_frame_into(frame_idx, dst_slice) {
+                decoded_ok = true;
+            } else if d.reopen(clamped, frame_idx, Some((trk_w, trk_h))) {
+                decoded_ok = d.copy_frame_into(frame_idx, dst_slice);
+            }
         } else {
             *slot = None;
             let opened = host_bridges::StreamingVideoDecoder::open(
@@ -1011,20 +1015,12 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
                 Some((trk_w, trk_h)),
             );
             *slot = opened;
-            slot.as_mut().and_then(|d| d.read_frame(frame_idx))
-        };
-        if let Some(bgra) = streamed {
-            cv_pixel_buffer_lock_base_address(pb, 0);
-            let dst = cv_pixel_buffer_get_base_address(pb) as *mut u8;
-            let dst_sz = cv_pixel_buffer_get_data_size(pb);
-            if !dst.is_null() && dst_sz > 0 {
-                let copy_len = dst_sz.min(bgra.len());
-                unsafe { core::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, copy_len) };
-                decoded_ok = true;
+            if let Some(d) = slot.as_mut() {
+                decoded_ok = d.copy_frame_into(frame_idx, dst_slice);
             }
-            cv_pixel_buffer_unlock_base_address(pb, 0);
         }
     }
+    cv_pixel_buffer_unlock_base_address(pb, 0);
 
     if !decoded_ok {
         let Some(bgra) = host_bridges::decode_video_frame_bgra(&path, clamped, w, h) else {

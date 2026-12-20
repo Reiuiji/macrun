@@ -927,15 +927,98 @@ pub fn decode_video_frame_bgra(path: &str, time_secs: f64, width: u32, height: u
     Some(out.stdout[..expected].to_vec())
 }
 
-/// Persistent streaming `ffmpeg` rawvideo BGRA decoder for sequential video playback.
+/// Persistent async-prefetching `ffmpeg` rawvideo BGRA decoder backed by a 4-frame ring buffer.
+struct VideoRingState {
+    ready: std::collections::VecDeque<(i64, Vec<u8>)>,
+    free_bufs: Vec<Vec<u8>>,
+    eof: bool,
+    stopped: bool,
+}
+
 pub struct StreamingVideoDecoder {
     path: String,
     width: u32,
     height: u32,
-    next_frame_idx: i64,
+    last_delivered: i64,
+    shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
     child: std::process::Child,
-    stdout: std::io::BufReader<std::process::ChildStdout>,
-    scratch: Vec<u8>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn spawn_ffmpeg_and_reader(
+    path: &str,
+    start_secs: f64,
+    start_frame_idx: i64,
+    width: u32,
+    height: u32,
+    src_size: Option<(u32, u32)>,
+    expected: usize,
+    shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
+) -> Option<(std::process::Child, std::thread::JoinHandle<()>)> {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-threads",
+        "2",
+        "-ss",
+        &format!("{:.6}", start_secs.max(0.0)),
+        "-i",
+        path,
+    ]);
+    if src_size != Some((width, height)) {
+        cmd.args(["-vf", &format!("scale={width}:{height}")]);
+    }
+    cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]);
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = std::io::BufReader::with_capacity(expected.min(1024 * 1024), stdout);
+    let reader_thread = std::thread::Builder::new()
+        .name("macrun-avf-dec".to_string())
+        .spawn(move || {
+            let (lock, cv) = &*shared;
+            let mut next_idx = start_frame_idx;
+            loop {
+                let mut buf = {
+                    let mut st = lock.lock().unwrap();
+                    while !st.stopped && st.free_bufs.is_empty() {
+                        st = cv.wait(st).unwrap();
+                    }
+                    if st.stopped {
+                        break;
+                    }
+                    st.free_bufs.pop().unwrap()
+                };
+                if std::io::Read::read_exact(&mut reader, &mut buf).is_err() {
+                    let mut st = lock.lock().unwrap();
+                    st.free_bufs.push(buf);
+                    st.eof = true;
+                    cv.notify_all();
+                    break;
+                }
+                let mut st = lock.lock().unwrap();
+                if st.stopped {
+                    st.free_bufs.push(buf);
+                    cv.notify_all();
+                    break;
+                }
+                st.ready.push_back((next_idx, buf));
+                next_idx += 1;
+                cv.notify_all();
+            }
+        })
+        .ok();
+    let Some(handle) = reader_thread else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    Some((child, handle))
 }
 
 impl StreamingVideoDecoder {
@@ -951,59 +1034,150 @@ impl StreamingVideoDecoder {
             return None;
         }
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-        let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args([
-            "-v",
-            "error",
-            "-threads",
-            "2",
-            "-ss",
-            &format!("{:.6}", start_secs.max(0.0)),
-            "-i",
+        let free_bufs = (0..4).map(|_| vec![0u8; expected]).collect();
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(VideoRingState {
+                ready: std::collections::VecDeque::with_capacity(4),
+                free_bufs,
+                eof: false,
+                stopped: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let (child, reader_thread) = spawn_ffmpeg_and_reader(
             path,
-        ]);
-        if src_size != Some((width, height)) {
-            cmd.args(["-vf", &format!("scale={width}:{height}")]);
-        }
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]);
-        let mut child = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        let reader = std::io::BufReader::with_capacity(expected.min(1024 * 1024), stdout);
+            start_secs,
+            start_frame_idx,
+            width,
+            height,
+            src_size,
+            expected,
+            std::sync::Arc::clone(&shared),
+        )?;
         Some(Self {
             path: path.to_string(),
             width,
             height,
-            next_frame_idx: start_frame_idx,
+            last_delivered: start_frame_idx - 1,
+            shared,
             child,
-            stdout: reader,
-            scratch: vec![0u8; expected],
+            reader_thread: Some(reader_thread),
         })
+    }
+
+    pub fn reopen(
+        &mut self,
+        start_secs: f64,
+        start_frame_idx: i64,
+        src_size: Option<(u32, u32)>,
+    ) -> bool {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.stopped = true;
+            cv.notify_all();
+        }
+        let _ = self.child.kill();
+        if let Some(h) = self.reader_thread.take() {
+            let _ = h.join();
+        }
+        let _ = self.child.wait();
+
+        let expected = {
+            let (lock, _cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            while let Some((_, buf)) = st.ready.pop_front() {
+                st.free_bufs.push(buf);
+            }
+            st.eof = false;
+            st.stopped = false;
+            st.free_bufs.first().map(Vec::len).unwrap_or(0)
+        };
+        if expected == 0 {
+            return false;
+        }
+        let Some((child, reader_thread)) = spawn_ffmpeg_and_reader(
+            &self.path,
+            start_secs,
+            start_frame_idx,
+            self.width,
+            self.height,
+            src_size,
+            expected,
+            std::sync::Arc::clone(&self.shared),
+        ) else {
+            return false;
+        };
+        self.child = child;
+        self.reader_thread = Some(reader_thread);
+        self.last_delivered = start_frame_idx - 1;
+        true
     }
 
     pub fn matches(&self, path: &str, width: u32, height: u32) -> bool {
         self.width == width && self.height == height && self.path == path
     }
 
-    pub fn read_frame(&mut self, target_idx: i64) -> Option<&[u8]> {
-        if target_idx < self.next_frame_idx || target_idx > self.next_frame_idx + 12 {
-            return None;
+    pub fn copy_frame_into(&mut self, target_idx: i64, dst: &mut [u8]) -> bool {
+        if target_idx <= self.last_delivered || target_idx > self.last_delivered + 12 {
+            return false;
         }
-        while self.next_frame_idx <= target_idx {
-            std::io::Read::read_exact(&mut self.stdout, &mut self.scratch).ok()?;
-            self.next_frame_idx += 1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        loop {
+            while let Some((idx, _)) = st.ready.front() {
+                if *idx < target_idx {
+                    if let Some((_, old_buf)) = st.ready.pop_front() {
+                        st.free_bufs.push(old_buf);
+                    }
+                    cv.notify_all();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&(front_idx, _)) = st.ready.front() {
+                if front_idx == target_idx {
+                    if let Some((idx, buf)) = st.ready.pop_front() {
+                        let copy_len = dst.len().min(buf.len());
+                        dst[..copy_len].copy_from_slice(&buf[..copy_len]);
+                        st.free_bufs.push(buf);
+                        cv.notify_all();
+                        self.last_delivered = idx;
+                        return true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            if st.eof || st.stopped {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, timed_out) = cv.wait_timeout(st, deadline - now).unwrap();
+            st = guard;
+            if timed_out.timed_out() && st.ready.is_empty() {
+                return false;
+            }
         }
-        Some(&self.scratch)
     }
 }
 
 impl Drop for StreamingVideoDecoder {
     fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.stopped = true;
+            cv.notify_all();
+        }
         let _ = self.child.kill();
+        if let Some(h) = self.reader_thread.take() {
+            let _ = h.join();
+        }
         let _ = self.child.wait();
     }
 }
