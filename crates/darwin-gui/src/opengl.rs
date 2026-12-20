@@ -1341,7 +1341,8 @@ pub extern "C" fn cgl_flush_drawable(ctx: *mut c_void) -> c_int {
     };
     if active_surface != 0 {
         if let Some(egl) = egl_api() {
-            if window_surface != 0
+            if (cached_trace_gl_fps() || cached_dump_frames_dir().is_some())
+                && window_surface != 0
                 && egl_ctx != 0
                 && unsafe { (egl.egl_get_current_context)() } == egl_ctx as *mut c_void
             {

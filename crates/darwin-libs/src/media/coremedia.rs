@@ -804,12 +804,74 @@ pub extern "C" fn cm_format_description_get_extension(
     let Some(fd) = (unsafe { as_format_desc(desc) }) else {
         return core::ptr::null();
     };
-    fd.extensions
-        .lock()
-        .unwrap()
-        .get(&(extension_key as usize))
-        .copied()
-        .unwrap_or(0) as *const c_void
+    if let Some(&val) = fd.extensions.lock().unwrap().get(&(extension_key as usize)) {
+        if val != 0 {
+            return val as *const c_void;
+        }
+    }
+    if fd.audio_asbd.is_some() || extension_key.is_null() {
+        return core::ptr::null();
+    }
+    let Some(key_name) = cf::read_cf_string(extension_key) else {
+        return core::ptr::null();
+    };
+    match key_name.as_str() {
+        "FormatName" => {
+            static FORMAT_NAME_CACHE: std::sync::LazyLock<Mutex<HashMap<u32, usize>>> =
+                std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+            let mut cache = FORMAT_NAME_CACHE.lock().unwrap();
+            if let Some(&cached) = cache.get(&fd.codec_type) {
+                return cached as *const c_void;
+            }
+            let bytes = fd.codec_type.to_be_bytes();
+            let owned_fallback;
+            let name = match &bytes {
+                b"avc1" => "H.264",
+                b"hvc1" | b"hev1" => "HEVC",
+                b"av01" => "AV1",
+                b"vp09" => "VP9",
+                b"vp08" => "VP8",
+                b"mp4v" => "MPEG-4 Video",
+                b"apch" => "Apple ProRes 422 HQ",
+                b"ap4h" => "Apple ProRes 4444",
+                b"Hap1" => "HAP",
+                b"Hap5" => "HAP Alpha",
+                b"BGRA" => "BGRA",
+                b"RGBA" => "RGBA",
+                _ if fd.codec_type != 0 && bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') => {
+                    owned_fallback = std::str::from_utf8(&bytes).unwrap_or("").trim().to_string();
+                    if owned_fallback.is_empty() {
+                        return core::ptr::null();
+                    }
+                    &owned_fallback
+                }
+                _ => return core::ptr::null(),
+            };
+            let cf_name = cf::create_cf_string_from_str(name);
+            cache.insert(fd.codec_type, cf_name as usize);
+            cf_name as *const c_void
+        }
+        "Depth" => {
+            let bytes = fd.codec_type.to_be_bytes();
+            let has_alpha = matches!(&bytes, b"BGRA" | b"RGBA" | b"ap4h" | b"Hap5");
+            if has_alpha {
+                static DEPTH_32: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let ptr = *DEPTH_32.get_or_init(|| {
+                    let v: i64 = 32;
+                    cf::cf_number_create(core::ptr::null(), 4, (&raw const v) as *const c_void) as usize
+                });
+                ptr as *const c_void
+            } else {
+                static DEPTH_24: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let ptr = *DEPTH_24.get_or_init(|| {
+                    let v: i64 = 24;
+                    cf::cf_number_create(core::ptr::null(), 4, (&raw const v) as *const c_void) as usize
+                });
+                ptr as *const c_void
+            }
+        }
+        _ => core::ptr::null(),
+    }
 }
 
 pub extern "C" fn cm_copy_dictionary_of_attachments(

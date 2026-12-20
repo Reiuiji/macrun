@@ -266,3 +266,41 @@ fn cv_opengl_texture_cache_lifecycle_from_pixel_buffer() {
     cv_opengl_texture_cache_release(cache);
     cv_pixel_buffer_release(pb);
 }
+
+#[test]
+fn cm_format_desc_extensions_report_format_name_and_depth() {
+    let k_name = cf::create_cf_string_from_str("FormatName");
+    let k_depth = cf::create_cf_string_from_str("Depth");
+
+    for (fourcc, expected_name, expected_depth) in [
+        (*b"avc1", "H.264", 24i64),
+        (*b"hvc1", "HEVC", 24i64),
+        (*b"BGRA", "BGRA", 32i64),
+    ] {
+        let mut fd: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            cm_video_format_description_create(
+                core::ptr::null(),
+                u32::from_be_bytes(fourcc),
+                1280,
+                720,
+                core::ptr::null(),
+                &raw mut fd,
+            ),
+            0
+        );
+        let name_cf = cm_format_description_get_extension(fd, k_name);
+        assert_eq!(cf::read_cf_string(name_cf).as_deref(), Some(expected_name));
+        let depth_cf = cm_format_description_get_extension(fd, k_depth);
+        let mut depth: i64 = 0;
+        assert_ne!(
+            cf::cf_number_get_value(depth_cf, 4, (&raw mut depth) as *mut c_void),
+            0
+        );
+        assert_eq!(depth, expected_depth);
+        cf::cf_release(fd);
+    }
+
+    cf::cf_release(k_name);
+    cf::cf_release(k_depth);
+}
