@@ -28,11 +28,26 @@ pub use clock::*;
 pub use audiotoolbox::*;
 pub use hal::*;
 
+fn init_midi_thread_tsd() {
+    let _ = crate::init_thread_tsd();
+}
+
+fn midi_block_copy(block: *mut c_void) -> *mut c_void {
+    crate::dispatch::block_copy(block)
+}
+
+fn midi_block_release(block: *mut c_void) {
+    crate::dispatch::block_release(block);
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
-    darwin_gui::coremidi::set_cf_string_bridge(
-        crate::cf::create_cf_string_from_str,
-        crate::cf::read_cf_string,
-    );
+    darwin_gui::coremidi::set_coremidi_bridge(darwin_gui::coremidi::CoreMidiBridge {
+        create_cf_str: crate::cf::create_cf_string_from_str,
+        read_cf_str: crate::cf::read_cf_string,
+        block_copy: midi_block_copy,
+        block_release: midi_block_release,
+        init_thread_tsd: init_midi_thread_tsd,
+    });
     macro_rules! reg {
         ($name:expr, $fn:expr) => {
             s.insert($name, $fn as *const () as usize);
