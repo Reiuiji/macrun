@@ -318,6 +318,26 @@ fn fast_gl_tex_image_2d() -> Option<usize> {
 }
 
 #[inline]
+fn fast_gl_tex_sub_image_2d() -> Option<usize> {
+    static P: OnceLock<Option<usize>> = OnceLock::new();
+    *P.get_or_init(|| resolve_gl_proc("glTexSubImage2D"))
+}
+
+static IOSURFACE_TEX_STORAGE: std::sync::LazyLock<
+    Mutex<HashMap<(usize, u32, u32), (c_int, c_int, u32)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn clear_iosurface_tex_storage_for_ctx(egl_ctx: usize) {
+    if egl_ctx == 0 {
+        return;
+    }
+    IOSURFACE_TEX_STORAGE
+        .lock()
+        .unwrap()
+        .retain(|&(ctx, _, _), _| ctx != egl_ctx);
+}
+
+#[inline]
 fn fast_gl_get_integerv() -> Option<usize> {
     static P: OnceLock<Option<usize>> = OnceLock::new();
     *P.get_or_init(|| resolve_gl_proc("glGetIntegerv"))
@@ -980,6 +1000,7 @@ pub extern "C" fn cgl_release_context(ctx: *mut c_void) {
                             );
                         }
                         if egl_ctx != 0 {
+                            clear_iosurface_tex_storage_for_ctx(egl_ctx);
                             let _ = (egl.egl_destroy_context)(egl.display, egl_ctx as *mut c_void);
                         }
                     }
@@ -1617,32 +1638,83 @@ pub extern "C" fn cgl_tex_image_iosurface_2d(
     type FnGlPixelStorei = unsafe extern "C" fn(u32, c_int);
     type FnGlTexImage2D =
         unsafe extern "C" fn(u32, c_int, c_int, c_int, c_int, c_int, u32, u32, *const c_void);
+    type FnGlTexSubImage2D =
+        unsafe extern "C" fn(u32, c_int, c_int, c_int, c_int, c_int, u32, u32, *const c_void);
     let gl_pixel_storei: FnGlPixelStorei = unsafe { core::mem::transmute(pixel_store_addr) };
     let gl_tex_image_2d: FnGlTexImage2D = unsafe { core::mem::transmute(tex_image_addr) };
 
     const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
+    const GL_TEXTURE_2D: u32 = 0x0DE1;
+    const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+    const GL_TEXTURE_RECTANGLE: u32 = 0x84F5;
+    const GL_TEXTURE_BINDING_RECTANGLE: u32 = 0x84F6;
+
     let mut prev_row_len: c_int = 0;
+    let mut bound_tex: u32 = 0;
+    let binding_pname = match target {
+        GL_TEXTURE_2D => Some(GL_TEXTURE_BINDING_2D),
+        GL_TEXTURE_RECTANGLE => Some(GL_TEXTURE_BINDING_RECTANGLE),
+        _ => None,
+    };
     if let Some(get_int_addr) = fast_gl_get_integerv() {
         type FnGlGetIntegerv = unsafe extern "C" fn(u32, *mut c_int);
         let gl_get_integerv_host: FnGlGetIntegerv = unsafe { core::mem::transmute(get_int_addr) };
         unsafe { gl_get_integerv_host(GL_UNPACK_ROW_LENGTH, &raw mut prev_row_len) };
+        if let Some(pname) = binding_pname {
+            let mut tex_i: c_int = 0;
+            unsafe { gl_get_integerv_host(pname, &raw mut tex_i) };
+            bound_tex = tex_i.max(0) as u32;
+        }
     }
+
+    let egl_ctx_addr = CURRENT_EGL_BOUND.with(|b| b.get().0);
+    let use_sub = bound_tex != 0
+        && egl_ctx_addr != 0
+        && fast_gl_tex_sub_image_2d().is_some()
+        && IOSURFACE_TEX_STORAGE
+            .lock()
+            .unwrap()
+            .get(&(egl_ctx_addr, target, bound_tex))
+            == Some(&(width, height, internal_format));
 
     unsafe {
         if row_len > 0 {
             gl_pixel_storei(GL_UNPACK_ROW_LENGTH, row_len);
         }
-        gl_tex_image_2d(
-            target,
-            0,
-            internal_format as c_int,
-            width,
-            height,
-            0,
-            format,
-            type_,
-            base_addr as *const c_void,
-        );
+        if use_sub {
+            let gl_tex_sub_image_2d: FnGlTexSubImage2D =
+                core::mem::transmute(fast_gl_tex_sub_image_2d().unwrap());
+            gl_tex_sub_image_2d(
+                target,
+                0,
+                0,
+                0,
+                width,
+                height,
+                format,
+                type_,
+                base_addr as *const c_void,
+            );
+        } else {
+            gl_tex_image_2d(
+                target,
+                0,
+                internal_format as c_int,
+                width,
+                height,
+                0,
+                format,
+                type_,
+                base_addr as *const c_void,
+            );
+            if bound_tex != 0 && egl_ctx_addr != 0 {
+                let mut map = IOSURFACE_TEX_STORAGE.lock().unwrap();
+                if map.len() >= 256 && !map.contains_key(&(egl_ctx_addr, target, bound_tex)) {
+                    map.clear();
+                }
+                map.insert((egl_ctx_addr, target, bound_tex), (width, height, internal_format));
+            }
+        }
         if row_len > 0 {
             gl_pixel_storei(GL_UNPACK_ROW_LENGTH, prev_row_len);
         }

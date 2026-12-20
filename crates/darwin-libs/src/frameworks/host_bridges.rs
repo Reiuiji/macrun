@@ -1089,6 +1089,81 @@ pub fn spawn_host_audio_sink(sample_rate: u32, channels: u32) -> Option<std::pro
     spawn_host_audio_sink_for_target(sample_rate, channels, None)
 }
 
+/// Spawn a live host audio input source (`pw-record` -> `pw-cat --record` -> `parec` -> `arecord`)
+/// emitting raw `f32le` PCM on stdout.
+pub fn spawn_host_audio_source_for_target(
+    sample_rate: u32,
+    channels: u32,
+    target_node: Option<&str>,
+) -> Option<std::process::Child> {
+    if cfg!(test)
+        || std::env::var_os("MACRUN_NO_AUDIO_SOURCE").is_some()
+        || std::env::var_os("MACRUN_NO_AUDIO_SINK").is_some()
+    {
+        return None;
+    }
+    let sr_s = sample_rate.max(8000).to_string();
+    let ch_s = channels.clamp(1, 32).to_string();
+    let target = target_node.filter(|t| !t.is_empty() && *t != "macrun-default-audio-device");
+
+    let mut pw_rec = std::process::Command::new("pw-record");
+    pw_rec.args(["--raw", "--rate", &sr_s, "--channels", &ch_s, "--format", "f32"]);
+    if let Some(t) = target {
+        pw_rec.args(["--target", t]);
+    }
+    pw_rec.arg("-");
+    if let Ok(child) = pw_rec
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Some(child);
+    }
+
+    let mut pw_cat = std::process::Command::new("pw-cat");
+    pw_cat.args(["--record", "--raw", "--rate", &sr_s, "--channels", &ch_s, "--format", "f32"]);
+    if let Some(t) = target {
+        pw_cat.args(["--target", t]);
+    }
+    pw_cat.arg("-");
+    if let Ok(child) = pw_cat
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Some(child);
+    }
+
+    let mut parec = std::process::Command::new("parec");
+    parec.args([
+        "--raw",
+        "--format=float32le",
+        &format!("--rate={sr_s}"),
+        &format!("--channels={ch_s}"),
+    ]);
+    if let Some(t) = target {
+        parec.arg(format!("--device={t}"));
+    }
+    if let Ok(child) = parec
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Some(child);
+    }
+
+    std::process::Command::new("arecord")
+        .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", &sr_s, "-c", &ch_s, "-"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
 /// Probe media duration/streams using host `ffprobe` / `ffmpeg` (reliable across libavformat ABI versions).
 pub fn probe_media_file(path: &str) -> Option<HostMediaProbe> {
     let out = std::process::Command::new("ffprobe")

@@ -243,3 +243,29 @@ fn lookup_hal_device_preserves_channels_and_node_name() {
     assert_eq!(found.output_channels, first.output_channels);
     assert_eq!(found.input_channels, first.input_channels);
 }
+
+#[test]
+fn audio_input_ring_decodes_f32le_handles_split_bytes_underrun_and_overflow() {
+    let mut ring = AudioInputRing::new(3);
+    let s1 = 0.25_f32.to_le_bytes();
+    let s2 = (-0.5_f32).to_le_bytes();
+    let s3 = 0.75_f32.to_le_bytes();
+    let s4 = 1.0_f32.to_le_bytes();
+
+    // Feed split byte boundaries across pushes.
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&s1);
+    stream.extend_from_slice(&s2);
+    stream.extend_from_slice(&s3);
+    stream.extend_from_slice(&s4);
+
+    ring.push_f32le_bytes(&stream[..3]);
+    ring.push_f32le_bytes(&stream[3..9]);
+    ring.push_f32le_bytes(&stream[9..]);
+
+    // Capacity is 3, so oldest sample (0.25) was evicted.
+    let mut out = [9.0_f32; 5];
+    let copied = ring.pop_into(&mut out);
+    assert_eq!(copied, 3);
+    assert_eq!(out, [-0.5, 0.75, 1.0, 0.0, 0.0]);
+}

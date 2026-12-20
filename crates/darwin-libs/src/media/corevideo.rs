@@ -660,7 +660,8 @@ const GL_MAP_PERSISTENT_BIT: u32 = 0x0040;
 const GL_MAP_COHERENT_BIT: u32 = 0x0080;
 const GL_CLIENT_STORAGE_BIT: u32 = 0x0200;
 const PBO_MIN_UPLOAD_BYTES: usize = 256 * 1024;
-pub(super) const PBO_RING_LEN: usize = 6;
+pub(super) const PBO_RING_LEN: usize = 8;
+pub(super) const NV12_PLANE_CACHE_MAX: usize = 16;
 
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_TEXTURE1: u32 = 0x84C1;
@@ -697,11 +698,40 @@ pub(super) struct Nv12GpuState {
     pub(super) program: u32,
     pub(super) vao: u32,
     pub(super) fbo: u32,
-    pub(super) y_tex: u32,
-    pub(super) uv_tex: u32,
-    pub(super) y_w: usize,
-    pub(super) y_h: usize,
+    pub(super) plane_cache: Vec<((usize, usize), u32, u32)>,
     pub(super) init_failed: bool,
+}
+
+impl Nv12GpuState {
+    /// Look up `(w, h)` in the LRU plane cache, promoting hits to the back (MRU).
+    pub(super) fn lookup_plane_pair(&mut self, w: usize, h: usize) -> Option<(u32, u32)> {
+        let pos = self.plane_cache.iter().position(|&((cw, ch), _, _)| cw == w && ch == h)?;
+        let entry = self.plane_cache.remove(pos);
+        self.plane_cache.push(entry);
+        Some((entry.1, entry.2))
+    }
+
+    /// Insert a new `(y_tex, uv_tex)` pair for `(w, h)` and return any evicted LRU pair
+    /// (or the newly passed pair if `(w, h)` was concurrently inserted).
+    pub(super) fn insert_plane_pair(
+        &mut self,
+        w: usize,
+        h: usize,
+        y_tex: u32,
+        uv_tex: u32,
+    ) -> ((u32, u32), bool, Option<(u32, u32)>) {
+        if let Some(existing) = self.lookup_plane_pair(w, h) {
+            return (existing, false, Some((y_tex, uv_tex)));
+        }
+        let evicted = if self.plane_cache.len() >= NV12_PLANE_CACHE_MAX {
+            let old = self.plane_cache.remove(0);
+            Some((old.1, old.2))
+        } else {
+            None
+        };
+        self.plane_cache.push(((w, h), y_tex, uv_tex));
+        ((y_tex, uv_tex), true, evicted)
+    }
 }
 
 pub(super) fn trace_cv_upload_enabled() -> bool {
@@ -849,8 +879,15 @@ pub(super) fn destroy_nv12_gpu_if_current(st: &mut Nv12GpuState) {
                 (np.delete_framebuffers)(1, &raw const st.fbo);
             }
         }
-        let texs = [st.y_tex, st.uv_tex];
-        let nz: Vec<u32> = texs.into_iter().filter(|&t| t != 0).collect();
+        let mut nz = Vec::with_capacity(st.plane_cache.len() * 2);
+        for &(_, y_tex, uv_tex) in &st.plane_cache {
+            if y_tex != 0 {
+                nz.push(y_tex);
+            }
+            if uv_tex != 0 {
+                nz.push(uv_tex);
+            }
+        }
         if !nz.is_empty() {
             if let Some(procs) = gl_upload_procs() {
                 if let Some(del_tex) = procs.delete_textures {
@@ -975,7 +1012,7 @@ pub(super) fn recycle_or_delete_gl_texture(
     if let Some(cache) = unsafe { as_gl_tex_cache(cache_ptr) } {
         let evicted = {
             let mut pool = cache.recycled_textures.lock().unwrap();
-            let old = if pool.len() >= 8 {
+            let old = if pool.len() >= 32 {
                 Some(pool.remove(0).0)
             } else {
                 None
@@ -1192,7 +1229,7 @@ fn try_upload_nv12_to_rgba_texture(
         return None;
     }
 
-    let (program, vao, fbo, y_tex, uv_tex, need_alloc) = {
+    let (program, vao, fbo, hit_pair) = {
         let mut st = cache.nv12_gpu.lock().unwrap();
         if st.init_failed {
             return None;
@@ -1219,20 +1256,30 @@ fn try_upload_nv12_to_rgba_texture(
             (np.gen_vertex_arrays)(1, &raw mut vao);
             let mut fbo = 0u32;
             (np.gen_framebuffers)(1, &raw mut fbo);
-            let mut texs = [0u32; 2];
-            (procs.gen_textures)(2, texs.as_mut_ptr());
             st.program = prog;
             st.vao = vao;
             st.fbo = fbo;
-            st.y_tex = texs[0];
-            st.uv_tex = texs[1];
         }
-        let alloc = st.y_w != w || st.y_h != h;
-        if alloc {
-            st.y_w = w;
-            st.y_h = h;
+        let hit = st.lookup_plane_pair(w, h);
+        (st.program, st.vao, st.fbo, hit)
+    };
+
+    let (y_tex, uv_tex, need_alloc) = if let Some((yt, uvt)) = hit_pair {
+        (yt, uvt, false)
+    } else {
+        let mut texs = [0u32; 2];
+        (procs.gen_textures)(2, texs.as_mut_ptr());
+        let ((yt, uvt), allocated, evicted) = {
+            let mut st = cache.nv12_gpu.lock().unwrap();
+            st.insert_plane_pair(w, h, texs[0], texs[1])
+        };
+        if let Some((old_y, old_uv)) = evicted {
+            if let Some(del_tex) = procs.delete_textures {
+                let pair = [old_y, old_uv];
+                del_tex(2, pair.as_ptr());
+            }
         }
-        (st.program, st.vao, st.fbo, st.y_tex, st.uv_tex, alloc)
+        (yt, uvt, allocated)
     };
 
     if !reused {

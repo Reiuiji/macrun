@@ -2348,17 +2348,28 @@ fn nsview_frame_did_change_notification_fires_on_post() {
         HIT_OBJ.store(obj as usize, Ordering::Release);
     }
     #[repr(C)]
+    struct BlockDesc {
+        reserved: usize,
+        size: usize,
+    }
+    #[repr(C)]
     struct BlockLiteral {
         isa: *const c_void,
         flags: i32,
         reserved: i32,
         invoke: extern "C" fn(*mut c_void, *mut c_void),
+        descriptor: *const BlockDesc,
     }
+    static DESC: BlockDesc = BlockDesc {
+        reserved: 0,
+        size: core::mem::size_of::<BlockLiteral>(),
+    };
     let mut stack_blk = BlockLiteral {
         isa: core::ptr::null(),
         flags: 0,
         reserved: 0,
         invoke: on_notif,
+        descriptor: &raw const DESC,
     };
     let target_view = 0x55AA_1234usize as *mut c_void;
     let notif_name = cf::create_cf_string_from_str("NSViewFrameDidChangeNotification");

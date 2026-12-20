@@ -329,3 +329,38 @@ fn cv_pixel_buffer_recycles_backing_vec_zero_copy() {
     assert_eq!(reused.len(), len);
     assert_eq!(reused.as_ptr() as usize, src_ptr);
 }
+
+#[test]
+fn nv12_plane_cache_caches_multiple_resolutions_and_evicts_lru() {
+    let mut state = super::corevideo::Nv12GpuState::default();
+    let max = super::corevideo::NV12_PLANE_CACHE_MAX;
+
+    // Alternating 1920x1080 and 1280x720 must hit cache without reallocating.
+    let (p1080, alloc1, ev1) = state.insert_plane_pair(1920, 1080, 10, 11);
+    assert_eq!((p1080, alloc1, ev1), ((10, 11), true, None));
+    let (p720, alloc2, ev2) = state.insert_plane_pair(1280, 720, 20, 21);
+    assert_eq!((p720, alloc2, ev2), ((20, 21), true, None));
+    assert_eq!(state.lookup_plane_pair(1920, 1080), Some((10, 11)));
+    assert_eq!(state.lookup_plane_pair(1280, 720), Some((20, 21)));
+
+    // Duplicate insert returns existing pair and hands back newly allocated pair for deletion.
+    let (dup_pair, dup_alloc, dup_ev) = state.insert_plane_pair(1920, 1080, 99, 100);
+    assert_eq!((dup_pair, dup_alloc, dup_ev), ((10, 11), false, Some((99, 100))));
+
+    // Fill cache to capacity; 1280x720 is now LRU (since 1920x1080 was just promoted above).
+    for i in 2..max {
+        let tex_base = (i as u32 + 1) * 100;
+        let (_, alloc, ev) = state.insert_plane_pair(640 + i, 360, tex_base, tex_base + 1);
+        assert!(alloc);
+        assert!(ev.is_none());
+    }
+    assert_eq!(state.plane_cache.len(), max);
+
+    // One more distinct resolution must evict the LRU pair (1280x720 -> (20, 21)).
+    let (_, alloc_extra, ev_extra) = state.insert_plane_pair(3840, 2160, 9000, 9001);
+    assert!(alloc_extra);
+    assert_eq!(ev_extra, Some((20, 21)));
+    assert_eq!(state.lookup_plane_pair(1280, 720), None);
+    assert_eq!(state.lookup_plane_pair(1920, 1080), Some((10, 11)));
+    assert_eq!(state.lookup_plane_pair(3840, 2160), Some((9000, 9001)));
+}

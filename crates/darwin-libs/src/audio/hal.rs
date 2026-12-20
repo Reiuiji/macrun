@@ -474,6 +474,67 @@ pub extern "C" fn audio_device_destroy_io_proc_id(_dev: u32, proc_id: *mut c_voi
     NO_ERR
 }
 
+pub(super) struct AudioInputRing {
+    samples: std::collections::VecDeque<f32>,
+    max_samples: usize,
+    carry: [u8; 4],
+    carry_len: usize,
+}
+
+impl AudioInputRing {
+    pub(super) fn new(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        Self {
+            samples: std::collections::VecDeque::with_capacity(cap),
+            max_samples: cap,
+            carry: [0u8; 4],
+            carry_len: 0,
+        }
+    }
+
+    pub(super) fn push_f32le_bytes(&mut self, mut bytes: &[u8]) {
+        if self.carry_len > 0 {
+            let need = 4 - self.carry_len;
+            let take = need.min(bytes.len());
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&bytes[..take]);
+            self.carry_len += take;
+            bytes = &bytes[take..];
+            if self.carry_len == 4 {
+                self.push_sample(f32::from_le_bytes(self.carry));
+                self.carry_len = 0;
+            }
+        }
+        let mut chunks = bytes.chunks_exact(4);
+        for ch in &mut chunks {
+            self.push_sample(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.carry[..rem.len()].copy_from_slice(rem);
+            self.carry_len = rem.len();
+        }
+    }
+
+    #[inline]
+    fn push_sample(&mut self, s: f32) {
+        if self.samples.len() >= self.max_samples {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(s);
+    }
+
+    pub(super) fn pop_into(&mut self, dst: &mut [f32]) -> usize {
+        let take = dst.len().min(self.samples.len());
+        for slot in &mut dst[..take] {
+            *slot = self.samples.pop_front().unwrap_or(0.0);
+        }
+        if take < dst.len() {
+            dst[take..].fill(0.0);
+        }
+        take
+    }
+}
+
 pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
     let entry_opt = IO_PROCS.lock().get(&(proc_id as usize)).cloned();
     let Some(entry) = entry_opt else {
@@ -486,13 +547,52 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
         crate::init_thread_tsd();
         let dev_info = lookup_hal_device(entry.dev);
         let frames = hal_device_buffer_size(entry.dev) as usize;
-        let ch = dev_info.output_channels.clamp(1, 32) as usize;
+        let in_ch = dev_info.input_channels.min(32) as usize;
+        let mut out_ch = dev_info.output_channels.min(32) as usize;
+        if in_ch == 0 && out_ch == 0 {
+            out_ch = 2;
+        }
         let sr = hal_device_sample_rate(entry.dev, dev_info.sample_rate)
             .round()
             .clamp(8000.0, 192000.0) as u32;
-        let target = (dev_info.output_channels > 0).then_some(dev_info.node_name.as_str());
-        let mut sink = crate::host_bridges::spawn_host_audio_sink_for_target(sr, ch as u32, target);
-        let mut out_pcm = vec![0.0_f32; frames * ch];
+        let target = (!dev_info.node_name.is_empty()).then_some(dev_info.node_name.as_str());
+        let mut sink = if out_ch > 0 {
+            crate::host_bridges::spawn_host_audio_sink_for_target(sr, out_ch as u32, target)
+        } else {
+            None
+        };
+        let mut source = if in_ch > 0 {
+            crate::host_bridges::spawn_host_audio_source_for_target(sr, in_ch as u32, target)
+        } else {
+            None
+        };
+        let in_ring = (in_ch > 0)
+            .then(|| Arc::new(Mutex::new(AudioInputRing::new((frames * in_ch * 4).max(4096)))));
+        let in_reader = if let (Some(child), Some(ring)) = (&mut source, &in_ring) {
+            child.stdout.take().and_then(|mut stdout| {
+                let ring_cl = Arc::clone(ring);
+                let run_cl = Arc::clone(&entry.running);
+                let read_sz = (frames * in_ch * 4).max(1024);
+                std::thread::Builder::new()
+                    .name("coreaudio-hal-in".into())
+                    .spawn(move || {
+                        let mut buf = vec![0u8; read_sz];
+                        while run_cl.load(Ordering::Acquire) {
+                            match std::io::Read::read(&mut stdout, &mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    ring_cl.lock().unwrap().push_f32le_bytes(&buf[..n]);
+                                }
+                            }
+                        }
+                    })
+                    .ok()
+            })
+        } else {
+            None
+        };
+        let mut in_pcm = if in_ch > 0 { vec![0.0_f32; frames * in_ch] } else { Vec::new() };
+        let mut out_pcm = if out_ch > 0 { vec![0.0_f32; frames * out_ch] } else { Vec::new() };
         let mut sample_pos: f64 = 0.0;
         let period = std::time::Duration::from_nanos((frames as u64 * 1_000_000_000) / (sr as u64));
         let mut next_tick = Instant::now();
@@ -507,7 +607,12 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
         ) -> i32 = unsafe { core::mem::transmute(entry.proc_ptr) };
 
         while entry.running.load(Ordering::Acquire) {
-            out_pcm.fill(0.0);
+            if let Some(ref ring) = in_ring {
+                let _ = ring.lock().unwrap().pop_into(&mut in_pcm);
+            }
+            if out_ch > 0 {
+                out_pcm.fill(0.0);
+            }
             let now_ns = current_host_time_ns();
             let ts = AudioTimeStampC {
                 m_sample_time: sample_pos,
@@ -518,21 +623,43 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
                 m_flags: 7,
                 m_reserved: 0,
             };
-            let in_abl = AudioBufListC {
-                m_number_buffers: 0,
-                m_buffers: [AudioBufC {
-                    m_number_channels: 0,
-                    m_data_byte_size: 0,
-                    m_data: core::ptr::null_mut(),
-                }],
+            let in_abl = if in_ch > 0 {
+                AudioBufListC {
+                    m_number_buffers: 1,
+                    m_buffers: [AudioBufC {
+                        m_number_channels: in_ch as u32,
+                        m_data_byte_size: (frames * in_ch * 4) as u32,
+                        m_data: in_pcm.as_mut_ptr() as *mut c_void,
+                    }],
+                }
+            } else {
+                AudioBufListC {
+                    m_number_buffers: 0,
+                    m_buffers: [AudioBufC {
+                        m_number_channels: 0,
+                        m_data_byte_size: 0,
+                        m_data: core::ptr::null_mut(),
+                    }],
+                }
             };
-            let mut out_abl = AudioBufListC {
-                m_number_buffers: 1,
-                m_buffers: [AudioBufC {
-                    m_number_channels: ch as u32,
-                    m_data_byte_size: (frames * ch * 4) as u32,
-                    m_data: out_pcm.as_mut_ptr() as *mut c_void,
-                }],
+            let mut out_abl = if out_ch > 0 {
+                AudioBufListC {
+                    m_number_buffers: 1,
+                    m_buffers: [AudioBufC {
+                        m_number_channels: out_ch as u32,
+                        m_data_byte_size: (frames * out_ch * 4) as u32,
+                        m_data: out_pcm.as_mut_ptr() as *mut c_void,
+                    }],
+                }
+            } else {
+                AudioBufListC {
+                    m_number_buffers: 0,
+                    m_buffers: [AudioBufC {
+                        m_number_channels: 0,
+                        m_data_byte_size: 0,
+                        m_data: core::ptr::null_mut(),
+                    }],
+                }
             };
             let _ = io_fn(
                 entry.dev,
@@ -543,13 +670,18 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
                 &raw const ts,
                 entry.client_data as *mut c_void,
             );
-            if let Some(ref mut child) = sink {
-                if let Some(ref mut stdin) = child.stdin {
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(out_pcm.as_ptr() as *const u8, out_pcm.len() * 4)
-                    };
-                    if stdin.write_all(bytes).is_err() {
-                        sink = None;
+            if out_ch > 0 {
+                if let Some(ref mut child) = sink {
+                    if let Some(ref mut stdin) = child.stdin {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                out_pcm.as_ptr() as *const u8,
+                                out_pcm.len() * 4,
+                            )
+                        };
+                        if stdin.write_all(bytes).is_err() {
+                            sink = None;
+                        }
                     }
                 }
             }
@@ -561,6 +693,14 @@ pub extern "C" fn audio_device_start(_dev: u32, proc_id: *mut c_void) -> i32 {
             } else {
                 next_tick = now;
             }
+        }
+        // Kill capture child before joining reader thread so blocking read() unblocks immediately.
+        if let Some(mut child) = source {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = in_reader {
+            let _ = handle.join();
         }
         if let Some(mut child) = sink {
             drop(child.stdin.take());
