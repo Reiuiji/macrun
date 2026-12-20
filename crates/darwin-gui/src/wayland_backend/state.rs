@@ -68,6 +68,8 @@ pub(super) struct WlWindow {
     pub(super) pos: (i32, i32),
     pub(super) content_size: (u32, u32),
     pub(super) pending_config_size: Option<(u32, u32)>,
+    pub(super) pending_config_forced: bool,
+    pub(super) recent_committed_sizes: Vec<(u32, u32)>,
     pub(super) top_inset: u32,
     pub(super) title: String,
     pub(super) fullscreen_display_id: Option<u32>,

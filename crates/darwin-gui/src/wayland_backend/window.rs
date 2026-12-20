@@ -429,6 +429,8 @@ pub fn create_window_ex(
             pos: (x, y),
             content_size: (cw, ch),
             pending_config_size: None,
+            pending_config_forced: false,
+            recent_committed_sizes: Vec::new(),
             top_inset,
             title: title.to_string(),
             fullscreen_display_id: None,

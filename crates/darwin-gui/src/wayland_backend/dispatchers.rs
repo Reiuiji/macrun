@@ -50,6 +50,35 @@ def_dispatcher!(dispatch_xdg_toplevel, on_xdg_toplevel_event);
 def_dispatcher!(dispatch_xdg_popup, on_xdg_popup_event);
 def_dispatcher!(dispatch_decoration, on_decoration_event);
 
+#[repr(C)]
+struct WlArray {
+    size: usize,
+    alloc: usize,
+    data: *const u32,
+}
+
+pub(super) fn should_ignore_stale_configure(
+    cfg_total: (u32, u32),
+    cur_total: (u32, u32),
+    forced: bool,
+    recent_committed_sizes: &[(u32, u32)],
+) -> bool {
+    !forced && cfg_total != cur_total && recent_committed_sizes.contains(&cfg_total)
+}
+
+unsafe fn toplevel_states_force_size(arr_ptr: *mut c_void) -> bool {
+    if arr_ptr.is_null() {
+        return false;
+    }
+    let arr = unsafe { &*(arr_ptr as *const WlArray) };
+    if arr.data.is_null() || arr.size == 0 || arr.size % 4 != 0 || arr.size > 1024 {
+        return false;
+    }
+    let count = arr.size / 4;
+    let states = unsafe { core::slice::from_raw_parts(arr.data, count) };
+    states.iter().any(|&s| matches!(s, 1 | 2 | 3 | 5 | 6 | 7 | 8))
+}
+
 impl WaylandState {
     pub(super) fn self_ptr(&mut self) -> *const c_void {
         self as *mut WaylandState as *const c_void
@@ -624,13 +653,26 @@ impl WaylandState {
         let mut should_commit = false;
         if let Some(win) = self.windows.get_mut(&win_id) {
             win.configured = true;
+            let forced = win.pending_config_forced;
+            win.pending_config_forced = false;
             if let Some((cfg_w, cfg_h)) = win.pending_config_size.take() {
                 if cfg_w > 0 && cfg_h > 0 {
-                    let content_h = cfg_h.saturating_sub(win.top_inset).max(1);
-                    let new_sz = (cfg_w, content_h);
-                    if win.content_size != new_sz {
-                        win.content_size = new_sz;
-                        emit_resize = Some(new_sz);
+                    let cur_total = (
+                        win.content_size.0,
+                        win.content_size.1.saturating_add(win.top_inset),
+                    );
+                    if !should_ignore_stale_configure(
+                        (cfg_w, cfg_h),
+                        cur_total,
+                        forced,
+                        &win.recent_committed_sizes,
+                    ) {
+                        let content_h = cfg_h.saturating_sub(win.top_inset).max(1);
+                        let new_sz = (cfg_w, content_h);
+                        if win.content_size != new_sz {
+                            win.content_size = new_sz;
+                            emit_resize = Some(new_sz);
+                        }
                     }
                 }
             }
@@ -661,9 +703,12 @@ impl WaylandState {
                 // configure(width, height, states)
                 let w = unsafe { (*args.add(0)).i };
                 let h = unsafe { (*args.add(1)).i };
+                let states_ptr = unsafe { (*args.add(2)).a };
+                let forced = unsafe { toplevel_states_force_size(states_ptr) };
                 if w > 0 && h > 0 {
                     if let Some(win) = self.windows.get_mut(&win_id) {
                         win.pending_config_size = Some((w as u32, h as u32));
+                        win.pending_config_forced = forced;
                     }
                 }
             }
@@ -890,8 +935,17 @@ impl WaylandState {
         };
 
         let (mut chosen_idx, mut fallback_idx, mut matching_count, mut to_destroy) = pick_buffer(self);
-        if chosen_idx.is_none() {
+        if chosen_idx.is_none() && matching_count > 0 {
             unsafe { self.pump_nonblocking() };
+            let still_matches = self.windows.get(&win_id).is_some_and(|win| {
+                win.visible && win.configured && win.canvas_w == w && win.canvas_h == h
+            });
+            if !still_matches {
+                for old in to_destroy {
+                    unsafe { self.destroy_shm_buffer(old) };
+                }
+                return;
+            }
             let (c2, f2, m2, d2) = pick_buffer(self);
             chosen_idx = c2;
             fallback_idx = f2;
@@ -965,6 +1019,11 @@ impl WaylandState {
             slot.busy.store(true, Ordering::Release);
             let dr = win.dirty_rect.take();
             win.dirty = false;
+            win.recent_committed_sizes.retain(|&s| s != (w, h));
+            win.recent_committed_sizes.push((w, h));
+            if win.recent_committed_sizes.len() > 2 {
+                win.recent_committed_sizes.remove(0);
+            }
             (slot.wl_buffer, dr, was_full)
         };
 

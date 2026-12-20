@@ -30,6 +30,8 @@ fn blit_fit_into_canvas_pillarboxes_16_9_on_21_9_display() {
         pos: (0, 0),
         content_size: (21, 9),
         pending_config_size: None,
+        pending_config_forced: false,
+        recent_committed_sizes: Vec::new(),
         top_inset: 0,
         title: String::new(),
         fullscreen_display_id: Some(2),
@@ -85,6 +87,8 @@ fn canvas_blit_handles_inset_and_clipping() {
         pos: (0, 0),
         content_size: (4, 4),
         pending_config_size: None,
+        pending_config_forced: false,
+        recent_committed_sizes: Vec::new(),
         top_inset: 2,
         title: String::new(),
         fullscreen_display_id: None,
@@ -126,6 +130,8 @@ fn blit_into_canvas_tracks_and_unions_dirty_rect() {
         pos: (0, 0),
         content_size: (10, 10),
         pending_config_size: None,
+        pending_config_forced: false,
+        recent_committed_sizes: Vec::new(),
         top_inset: 0,
         title: String::new(),
         fullscreen_display_id: None,
@@ -241,4 +247,13 @@ fn select_popup_parent_toplevel_prefers_valid_active_and_falls_back_to_highest_v
     let after_hide = vec![(9, true, true, false), (10, true, true, true)];
     assert_eq!(select_popup_parent_toplevel(None, after_hide.iter().copied()), Some(9));
     assert_eq!(select_popup_parent_toplevel(Some(13), after_hide.iter().copied()), Some(9));
+}
+
+#[test]
+fn stale_configure_filter_preserves_programmatic_resize_but_honors_forced_states() {
+    let recent = [(120, 100), (120, 102)];
+    assert!(should_ignore_stale_configure((120, 100), (160, 122), false, &recent));
+    assert!(!should_ignore_stale_configure((120, 100), (160, 122), true, &recent));
+    assert!(!should_ignore_stale_configure((800, 600), (160, 122), false, &recent));
+    assert!(!should_ignore_stale_configure((160, 122), (160, 122), false, &recent));
 }
