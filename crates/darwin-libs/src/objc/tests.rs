@@ -2854,3 +2854,978 @@ fn file_panel_portal_uri_decoding_and_options() {
         Some("preset.avc".to_string())
     );
 }
+
+#[test]
+fn url_session_delegate_post_and_download_against_local_http_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+    let addr = listener.local_addr().unwrap();
+    let captured_post = Arc::new(Mutex::new(None::<(String, Vec<(String, String)>, String)>));
+    let captured_post_srv = Arc::clone(&captured_post);
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let he = header_end.unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..he]).to_string();
+            let body = String::from_utf8_lossy(&buf[he..]).to_string();
+            let mut lines = head.lines();
+            let req_line = lines.next().unwrap_or("").to_string();
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+
+            if req_line.starts_with("POST /register/") {
+                *captured_post_srv.lock().unwrap() = Some((req_line, headers, body));
+                let payload = r#"{"status":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Reg-Reply: accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if req_line.starts_with("GET /update/appcast.xml") {
+                let payload = "<rss><channel><title>LocalTest</title></channel></rss>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+
+    #[derive(Default)]
+    struct DelState {
+        status_code: i64,
+        expected_len: i64,
+        reply_hdr: String,
+        resp_url: String,
+        mime: String,
+        data: Vec<u8>,
+        downloaded: String,
+        err_domain: Option<String>,
+        done: bool,
+    }
+    static DEL_STATE: Mutex<Option<(DelState, Arc<(Mutex<bool>, Condvar)>)>> = Mutex::new(None);
+
+    extern "C" fn did_recv_resp(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _task: *mut c_void,
+        resp: *mut c_void,
+        completion: *mut c_void,
+    ) {
+        let code = msg_send0(resp, c"statusCode") as isize as i64;
+        let exp_len = msg_send0(resp, c"expectedContentLength") as isize as i64;
+        let hdrs = msg_send0(resp, c"allHeaderFields");
+        let reply = if !hdrs.is_null() {
+            let k = cf::create_cf_string_from_str("X-Reg-Reply");
+            cf::read_cf_string(cf::cf_dictionary_get_value(hdrs, k)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let u = msg_send0(resp, c"URL");
+        let resp_url = cf::read_cf_string(cf::cf_url_get_string(u)).unwrap_or_default();
+        let mime = cf::read_cf_string(msg_send0(resp, c"MIMEType")).unwrap_or_default();
+
+        if let Some((ref mut st, _)) = *DEL_STATE.lock().unwrap() {
+            st.status_code = code;
+            st.expected_len = exp_len;
+            st.reply_hdr = reply;
+            st.resp_url = resp_url;
+            st.mime = mime;
+        }
+        // Invoke completionHandler(NSURLSessionResponseAllow = 1)
+        let invoke = unsafe { *((completion as usize + 16) as *const usize) };
+        let f: extern "C" fn(*mut c_void, isize) = unsafe { core::mem::transmute(invoke) };
+        f(completion, 1);
+    }
+
+    extern "C" fn did_recv_data(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _task: *mut c_void,
+        data: *mut c_void,
+    ) {
+        let len = cf::cf_data_get_length(data).max(0) as usize;
+        let ptr = cf::cf_data_get_byte_ptr(data);
+        if !ptr.is_null() && len > 0 {
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+            if let Some((ref mut st, _)) = *DEL_STATE.lock().unwrap() {
+                st.data.extend_from_slice(bytes);
+            }
+        }
+    }
+
+    extern "C" fn did_finish_dl(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        task: *mut c_void,
+        location: *mut c_void,
+    ) {
+        let path_cf = cf::cf_url_copy_file_system_path(location, 0);
+        let path = cf::read_cf_string(path_cf).unwrap_or_default();
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let resp = msg_send0(task, c"response");
+        let mime = if !resp.is_null() {
+            cf::read_cf_string(msg_send0(resp, c"MIMEType")).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if let Some((ref mut st, _)) = *DEL_STATE.lock().unwrap() {
+            st.downloaded = content;
+            st.mime = mime;
+        }
+    }
+
+    extern "C" fn did_complete(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _task: *mut c_void,
+        err: *mut c_void,
+    ) {
+        let dom = if !err.is_null() {
+            cf::read_cf_string(msg_send0(err, c"domain"))
+        } else {
+            None
+        };
+        let signal = {
+            let mut g = DEL_STATE.lock().unwrap();
+            if let Some((ref mut st, ref sig)) = *g {
+                st.err_domain = dom;
+                st.done = true;
+                Some(Arc::clone(sig))
+            } else {
+                None
+            }
+        };
+        if let Some(sig) = signal {
+            let mut d = sig.0.lock().unwrap();
+            *d = true;
+            sig.1.notify_all();
+        }
+    }
+
+    let cls = objc_allocate_class_pair(
+        &raw const OBJC_CLASS_NSOBJECT,
+        c"MacrunTestURLSessionDelegate".as_ptr(),
+        0,
+    ) as *mut c_void;
+    assert!(!cls.is_null());
+    assert_eq!(
+        objc_class_add_method(
+            cls,
+            sel_register_name(c"URLSession:dataTask:didReceiveResponse:completionHandler:".as_ptr()),
+            did_recv_resp as *const () as *const c_void,
+            c"v@:@@@@".as_ptr(),
+        ),
+        1
+    );
+    assert_eq!(
+        objc_class_add_method(
+            cls,
+            sel_register_name(c"URLSession:dataTask:didReceiveData:".as_ptr()),
+            did_recv_data as *const () as *const c_void,
+            c"v@:@@@".as_ptr(),
+        ),
+        1
+    );
+    assert_eq!(
+        objc_class_add_method(
+            cls,
+            sel_register_name(c"URLSession:downloadTask:didFinishDownloadingToURL:".as_ptr()),
+            did_finish_dl as *const () as *const c_void,
+            c"v@:@@@".as_ptr(),
+        ),
+        1
+    );
+    assert_eq!(
+        objc_class_add_method(
+            cls,
+            sel_register_name(c"URLSession:task:didCompleteWithError:".as_ptr()),
+            did_complete as *const () as *const c_void,
+            c"v@:@@@".as_ptr(),
+        ),
+        1
+    );
+    objc_register_class_pair(cls);
+    let delegate = objc_alloc(cls);
+
+    // 1. Configure session with additional header
+    let cfg = msg_send0(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSURLSESSIONCONFIGURATION) as *mut c_void,
+        c"defaultSessionConfiguration",
+    );
+    let hk = cf::create_cf_string_from_str("X-Session-Hdr") as *const c_void;
+    let hv = cf::create_cf_string_from_str("macrun-local") as *const c_void;
+    let add_hdrs = cf::cf_dictionary_create(
+        core::ptr::null(),
+        &raw const hk,
+        &raw const hv,
+        1,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    msg_send1(cfg, sel_register_name(c"setHTTPAdditionalHeaders:".as_ptr()), add_hdrs);
+
+    let send3: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let session = send3(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSURLSESSION) as *mut c_void,
+        sel_register_name(c"sessionWithConfiguration:delegate:delegateQueue:".as_ptr()),
+        cfg,
+        delegate,
+        core::ptr::null_mut(),
+    );
+
+    // 2. JUCE-style Registration POST
+    let reg_url_str = cf::create_cf_string_from_str(&format!("http://{addr}/register/"));
+    let reg_url = cf::cf_url_create_with_string(core::ptr::null(), reg_url_str, core::ptr::null());
+    let send_req: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize, f64) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let req = send_req(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEURLREQUEST) as *mut c_void,
+        sel_register_name(c"requestWithURL:cachePolicy:timeoutInterval:".as_ptr()),
+        reg_url,
+        0,
+        5.0,
+    );
+    msg_send1(req, sel_register_name(c"setHTTPMethod:".as_ptr()), cf::create_cf_string_from_str("POST"));
+    msg_send2(
+        req,
+        sel_register_name(c"setValue:forHTTPHeaderField:".as_ptr()),
+        cf::create_cf_string_from_str("application/x-www-form-urlencoded"),
+        cf::create_cf_string_from_str("Content-Type"),
+    );
+    msg_send2(
+        req,
+        sel_register_name(c"addValue:forHTTPHeaderField:".as_ptr()),
+        cf::create_cf_string_from_str("ArenaLocalTest/7.29"),
+        cf::create_cf_string_from_str("User-Agent"),
+    );
+    let body_bytes = b"serial=LOCAL-TEST-123";
+    let body_data = cf::cf_data_create(core::ptr::null(), body_bytes.as_ptr(), body_bytes.len() as isize);
+    msg_send1(req, sel_register_name(c"setHTTPBody:".as_ptr()), body_data);
+
+    let sig1 = Arc::new((Mutex::new(false), Condvar::new()));
+    *DEL_STATE.lock().unwrap() = Some((DelState::default(), Arc::clone(&sig1)));
+    let task1 = msg_send1(session, sel_register_name(c"dataTaskWithRequest:".as_ptr()), req);
+    msg_send0(task1, c"resume");
+    {
+        let g = sig1.0.lock().unwrap();
+        let (g, _) = sig1.1.wait_timeout_while(g, std::time::Duration::from_secs(5), |d| !*d).unwrap();
+        assert!(*g, "POST dataTask timed out");
+    }
+    let st1 = DEL_STATE.lock().unwrap().take().unwrap().0;
+    assert_eq!(st1.status_code, 200);
+    assert_eq!(st1.expected_len, r#"{"status":"ok"}"#.len() as i64);
+    assert_eq!(st1.reply_hdr, "accepted");
+    assert_eq!(st1.mime, "application/json");
+    assert!(st1.resp_url.contains("/register/"));
+    assert_eq!(String::from_utf8_lossy(&st1.data), r#"{"status":"ok"}"#);
+    assert!(st1.err_domain.is_none());
+
+    let (req_line, srv_hdrs, srv_body) = captured_post.lock().unwrap().take().expect("server captured POST");
+    assert!(req_line.starts_with("POST /register/"), "{req_line}");
+    assert_eq!(srv_body, "serial=LOCAL-TEST-123");
+    assert!(srv_hdrs.iter().any(|(k, v)| k == "x-session-hdr" && v == "macrun-local"));
+    assert!(srv_hdrs.iter().any(|(k, v)| k == "content-type" && v == "application/x-www-form-urlencoded"));
+    assert!(srv_hdrs.iter().any(|(k, v)| k == "user-agent" && v == "ArenaLocalTest/7.29"));
+
+    // 3. Sparkle-style Download task
+    let dl_url_str = cf::create_cf_string_from_str(&format!("http://{addr}/update/appcast.xml"));
+    let dl_url = cf::cf_url_create_with_string(core::ptr::null(), dl_url_str, core::ptr::null());
+    let dl_req = msg_send1(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEURLREQUEST) as *mut c_void,
+        sel_register_name(c"requestWithURL:".as_ptr()),
+        dl_url,
+    );
+    let sig2 = Arc::new((Mutex::new(false), Condvar::new()));
+    *DEL_STATE.lock().unwrap() = Some((DelState::default(), Arc::clone(&sig2)));
+    let task2 = msg_send1(session, sel_register_name(c"downloadTaskWithRequest:".as_ptr()), dl_req);
+    msg_send0(task2, c"resume");
+    {
+        let g = sig2.0.lock().unwrap();
+        let (g, _) = sig2.1.wait_timeout_while(g, std::time::Duration::from_secs(5), |d| !*d).unwrap();
+        assert!(*g, "downloadTask timed out");
+    }
+    let st2 = DEL_STATE.lock().unwrap().take().unwrap().0;
+    assert_eq!(st2.downloaded, "<rss><channel><title>LocalTest</title></channel></rss>");
+    assert_eq!(st2.mime, "application/xml");
+    assert!(st2.err_domain.is_none());
+    srv.join().expect("server thread");
+
+    // 4. Connection refused error path against closed local port
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let bad_url_str = cf::create_cf_string_from_str(&format!("http://127.0.0.1:{closed_port}/fail"));
+    let bad_url = cf::cf_url_create_with_string(core::ptr::null(), bad_url_str, core::ptr::null());
+    let bad_req = msg_send1(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEURLREQUEST) as *mut c_void,
+        sel_register_name(c"requestWithURL:".as_ptr()),
+        bad_url,
+    );
+    let sig3 = Arc::new((Mutex::new(false), Condvar::new()));
+    *DEL_STATE.lock().unwrap() = Some((DelState::default(), Arc::clone(&sig3)));
+    let task3 = msg_send1(session, sel_register_name(c"dataTaskWithRequest:".as_ptr()), bad_req);
+    msg_send0(task3, c"resume");
+    {
+        let g = sig3.0.lock().unwrap();
+        let (g, _) = sig3.1.wait_timeout_while(g, std::time::Duration::from_secs(5), |d| !*d).unwrap();
+        assert!(*g, "error task timed out");
+    }
+    let st3 = DEL_STATE.lock().unwrap().take().unwrap().0;
+    assert_eq!(st3.err_domain.as_deref(), Some("NSURLErrorDomain"));
+}
+
+#[test]
+fn framework_bundle_resources_info_plist_and_nib_lookup() {
+    let base = std::env::temp_dir().join(format!("macrun_fw_bundle_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let fw = base.join("Mini.app/Contents/Frameworks/MiniSparkle.framework");
+    let ver_b = fw.join("Versions/B");
+    let res = ver_b.join("Resources");
+    let nib_dir = res.join("SUUpdatePermissionPrompt.nib");
+    std::fs::create_dir_all(&nib_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("B", fw.join("Versions/Current")).unwrap();
+    std::fs::write(
+        res.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.sparkle-project.Sparkle</string>
+  <key>CFBundleShortVersionString</key><string>2.6.0</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    std::fs::write(nib_dir.join("keyedobjects-110000.nib"), b"NIBArchive\x01").unwrap();
+
+    let fw_path_str = fw.to_string_lossy().into_owned();
+    let bundle = msg_send1(
+        (&raw const OBJC_CLASS_NSBUNDLE) as *mut c_void,
+        sel_register_name(c"bundleWithPath:".as_ptr()),
+        cf::create_cf_string_from_str(&fw_path_str),
+    );
+    assert!(!bundle.is_null());
+    assert_eq!(cf::read_cf_string(msg_send0(bundle, c"bundlePath")).as_deref(), Some(fw_path_str.as_str()));
+    assert_eq!(
+        cf::read_cf_string(msg_send0(bundle, c"resourcePath")).as_deref(),
+        Some(fw.join("Versions/Current/Resources").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        cf::read_cf_string(msg_send0(bundle, c"bundleIdentifier")).as_deref(),
+        Some("org.sparkle-project.Sparkle")
+    );
+    assert_eq!(
+        cf::read_cf_string(msg_send1(
+            bundle,
+            sel_register_name(c"objectForInfoDictionaryKey:".as_ptr()),
+            cf::create_cf_string_from_str("CFBundleShortVersionString"),
+        ))
+        .as_deref(),
+        Some("2.6.0")
+    );
+    let nib_path = msg_send2(
+        bundle,
+        sel_register_name(c"pathForResource:ofType:".as_ptr()),
+        cf::create_cf_string_from_str("SUUpdatePermissionPrompt"),
+        cf::create_cf_string_from_str("nib"),
+    );
+    assert!(cf::read_cf_string(nib_path).is_some_and(|p| p.ends_with("SUUpdatePermissionPrompt.nib")));
+
+    let img_path = fw.join("Versions/B/Sparkle").to_string_lossy().into_owned();
+    assert_eq!(bundle_root_from_image_path(&img_path).as_deref(), Some(fw.as_path()));
+    let located = crate::nib::locate_nib(&bundle_resources_dir_for(&fw), "SUUpdatePermissionPrompt", "en");
+    assert_eq!(
+        located,
+        Some(fw.join("Versions/Current/Resources/SUUpdatePermissionPrompt.nib/keyedobjects-110000.nib"))
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn format_ns_string_supports_positional_specifiers() {
+    let app_name = cf::create_cf_string_from_str("Resolume Arena") as usize;
+    let out = format_ns_string(
+        "Should %1$@ automatically check for updates? You can always check for updates manually from the %1$@ menu.",
+        &[app_name],
+        &[],
+    );
+    assert_eq!(
+        out,
+        "Should Resolume Arena automatically check for updates? You can always check for updates manually from the Resolume Arena menu."
+    );
+
+    let first = cf::create_cf_string_from_str("first") as usize;
+    let second = cf::create_cf_string_from_str("second") as usize;
+    let out2 = format_ns_string("%2$@ before %1$@ (%3$d)", &[first, second, 42], &[]);
+    assert_eq!(out2, "second before first (42)");
+
+    let cstr = c"ok";
+    let out3 = format_ns_string("%s %d %.1f", &[cstr.as_ptr() as usize, 7], &[3.5]);
+    assert_eq!(out3, "ok 7 3.5");
+}
+
+#[test]
+fn nsstackview_vertical_layout_stacks_visible_rows_and_skips_hidden() {
+    use darwin_gui::coregraphics::{CGPoint, CGRect, CGSize};
+    let make_rect = |w: f64, h: f64| CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: w, height: h },
+    };
+
+    let win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let cv = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let stack = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let row1 = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let row2 = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let row3 = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+
+    WINDOW_FRAMES.lock().insert(win as usize, make_rect(488.0, 379.0));
+    WINDOW_FRAMES.lock().insert(cv as usize, make_rect(488.0, 379.0));
+    WINDOW_FRAMES.lock().insert(stack as usize, make_rect(437.0, 379.0));
+    WINDOW_FRAMES.lock().insert(row1 as usize, make_rect(437.0, 78.0));
+    WINDOW_FRAMES.lock().insert(row2 as usize, make_rect(437.0, 205.0));
+    WINDOW_FRAMES.lock().insert(row3 as usize, make_rect(437.0, 55.0));
+
+    WINDOW_VIEWS.lock().insert(win as usize, cv as usize);
+    VIEW_TO_WINDOW.lock().insert(cv as usize, win as usize);
+    add_subview_impl(cv as usize, stack as usize, None);
+    attach_subtree_to_window(cv as usize, win as usize);
+
+    STACK_VIEW_PROPS.lock().insert(
+        stack as usize,
+        StackViewProps {
+            is_vertical: true,
+            spacing: 0.0,
+            detaches_hidden: true,
+        },
+    );
+    VIEW_HIDDEN.lock().insert(row2 as usize, true);
+
+    let sel_add = sel_register_name(c"addArrangedSubview:".as_ptr());
+    msg_send1(stack, sel_add, row1);
+    msg_send1(stack, sel_add, row2);
+    msg_send1(stack, sel_add, row3);
+
+    let (win_h, r1, r3) = {
+        let frames = WINDOW_FRAMES.lock();
+        (
+            frames.get(&(win as usize)).unwrap().size.height,
+            *frames.get(&(row1 as usize)).unwrap(),
+            *frames.get(&(row3 as usize)).unwrap(),
+        )
+    };
+    assert_eq!(win_h, 78.0 + 55.0 + 16.0);
+    assert!(
+        r1.origin.y > r3.origin.y + r3.size.height - 1.0,
+        "row1 ({:?}) should sit above row3 ({:?})",
+        r1,
+        r3
+    );
+
+    // Unhiding row2 re-layouts all 3 rows and grows the window height cleanly.
+    msg_send1(row2, sel_register_name(c"setHidden:".as_ptr()), core::ptr::null_mut());
+    let (win_h2, r1_2, r2_2, r3_2) = {
+        let frames = WINDOW_FRAMES.lock();
+        (
+            frames.get(&(win as usize)).unwrap().size.height,
+            *frames.get(&(row1 as usize)).unwrap(),
+            *frames.get(&(row2 as usize)).unwrap(),
+            *frames.get(&(row3 as usize)).unwrap(),
+        )
+    };
+    assert_eq!(win_h2, 78.0 + 205.0 + 55.0 + 16.0);
+    assert!(r1_2.origin.y >= r2_2.origin.y + r2_2.size.height - 1.0);
+    assert!(r2_2.origin.y >= r3_2.origin.y + r3_2.size.height - 1.0);
+}
+
+#[test]
+fn stack_block_copy_and_set_property_copy_move_block_to_heap() {
+    #[repr(C)]
+    struct Desc {
+        reserved: usize,
+        size: usize,
+    }
+    #[repr(C)]
+    struct StackBlk {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut c_void) -> u64,
+        descriptor: *const Desc,
+        magic: u64,
+    }
+    extern "C" fn invoke_fn(blk: *mut c_void) -> u64 {
+        unsafe { (*(blk as *const StackBlk)).magic }
+    }
+    static DESC: Desc = Desc {
+        reserved: 0,
+        size: core::mem::size_of::<StackBlk>(),
+    };
+
+    let (heap_copy, heap_zone, heap_prop, stack_addr) = {
+        let mut blk = StackBlk {
+            isa: (&raw const NS_CONCRETE_STACK_BLOCK) as *const c_void,
+            flags: 0,
+            reserved: 0,
+            invoke: invoke_fn,
+            descriptor: &raw const DESC,
+            magic: 0xCAFE_BABE,
+        };
+        let ptr = (&raw mut blk) as *mut c_void;
+        let saddr = ptr as usize;
+
+        let c1 = msg_send0(ptr, c"copy");
+        let c2 = msg_send1(ptr, sel_register_name(c"copyWithZone:".as_ptr()), core::ptr::null_mut());
+        let mut owner = [0usize; 2];
+        objc_set_property_copy(owner.as_mut_ptr() as *mut c_void, core::ptr::null(), ptr, 8);
+        let c3 = owner[1] as *mut c_void;
+
+        // Wipe the stack frame copy before returning.
+        unsafe { core::ptr::write_bytes(&raw mut blk, 0, 1) };
+        (c1, c2, c3, saddr)
+    };
+
+    let malloc_isa = (&raw const NS_CONCRETE_MALLOC_BLOCK) as *const c_void;
+    for copy_ptr in [heap_copy, heap_zone, heap_prop] {
+        assert!(!copy_ptr.is_null());
+        assert_ne!(copy_ptr as usize, stack_addr);
+        let b = unsafe { &*(copy_ptr as *const StackBlk) };
+        assert_eq!(b.isa, malloc_isa);
+        assert_eq!((b.invoke)(copy_ptr), 0xCAFE_BABE);
+        crate::dispatch::block_release(copy_ptr);
+    }
+}
+
+#[test]
+fn sparkle_permission_prompt_nib_decodes_button_tags_if_present() {
+    let fw_res = std::path::Path::new(
+        "/home/okuu/distroshelf/archeon/.local/share/macrun/prefixes/streaming/Applications/Resolume Arena/Arena.app/Contents/Frameworks/Sparkle.framework/Versions/B/Resources",
+    );
+    let Some(path) = crate::nib::locate_nib(fw_res, "SUUpdatePermissionPrompt", "en") else {
+        return;
+    };
+    let data = std::fs::read(&path).expect("read SUUpdatePermissionPrompt nib");
+    let nib = crate::nib::NibArchive::parse(&data).expect("parse SUUpdatePermissionPrompt nib");
+    let plan = nib.main_plan();
+    let mut found_check = false;
+    let mut found_dont = false;
+    for (_, role) in &plan.roles {
+        if let crate::nib::NibRole::View(spec) = role {
+            if spec.kind == crate::nib::NibViewKind::Button {
+                if spec.title.contains("Check Automatically") {
+                    assert_eq!(spec.tag, 1, "Check Automatically button should have tag 1");
+                    found_check = true;
+                } else if spec.title.contains("Don") && spec.title.contains("Check") {
+                    assert_eq!(spec.tag, 0, "Don't Check button should have tag 0");
+                    found_dont = true;
+                }
+            }
+        }
+    }
+    assert!(found_check, "did not find 'Check Automatically' button in nib");
+    assert!(found_dont, "did not find 'Don't Check' button in nib");
+}
+
+#[test]
+fn window_controller_close_hides_owned_window() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WILL_CLOSE_FIRED: AtomicBool = AtomicBool::new(false);
+    WILL_CLOSE_FIRED.store(false, Ordering::Release);
+
+    #[repr(C)]
+    struct Desc {
+        reserved: usize,
+        size: usize,
+    }
+    #[repr(C)]
+    struct NotifBlk {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut c_void, *mut c_void),
+        descriptor: *const Desc,
+    }
+    extern "C" fn on_close(_blk: *mut c_void, _notif: *mut c_void) {
+        WILL_CLOSE_FIRED.store(true, Ordering::Release);
+    }
+    static DESC: Desc = Desc {
+        reserved: 0,
+        size: core::mem::size_of::<NotifBlk>(),
+    };
+
+    let win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let wc = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSWINDOWCONTROLLER) as *mut c_void);
+    msg_send1(wc, sel_register_name(c"setWindow:".as_ptr()), win);
+    WINDOW_VISIBLE.lock().insert(win as usize, true);
+
+    let mut blk = NotifBlk {
+        isa: (&raw const NS_CONCRETE_GLOBAL_BLOCK) as *const c_void,
+        flags: 1 << 28,
+        reserved: 0,
+        invoke: on_close,
+        descriptor: &raw const DESC,
+    };
+    let notif_name = cf::create_cf_string_from_str("NSWindowWillCloseNotification");
+    let add_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let token = add_fn(
+        (&raw const NSNOTIFICATIONCENTER_SINGLETON) as *mut c_void,
+        sel_register_name(c"addObserverForName:object:queue:usingBlock:".as_ptr()),
+        notif_name,
+        win,
+        core::ptr::null_mut(),
+        (&raw mut blk) as *mut c_void,
+    );
+
+    msg_send0(wc, c"close");
+    assert_eq!(
+        WINDOW_VISIBLE.lock().get(&(win as usize)).copied(),
+        Some(false)
+    );
+    assert!(WILL_CLOSE_FIRED.load(Ordering::Acquire));
+
+    msg_send1(
+        (&raw const NSNOTIFICATIONCENTER_SINGLETON) as *mut c_void,
+        sel_register_name(c"removeObserver:".as_ptr()),
+        token,
+    );
+}
+
+#[test]
+fn nsxpc_connection_resume_fires_invalidation_handler_asynchronously() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[repr(C)]
+    struct Desc {
+        reserved: usize,
+        size: usize,
+    }
+    #[repr(C)]
+    struct InvBlk {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut c_void),
+        descriptor: *const Desc,
+        counter: *const AtomicUsize,
+    }
+    extern "C" fn on_inv(raw: *mut c_void) {
+        let b = unsafe { &*(raw as *const InvBlk) };
+        unsafe { (*b.counter).fetch_add(1, Ordering::AcqRel) };
+    }
+    static DESC: Desc = Desc {
+        reserved: 0,
+        size: core::mem::size_of::<InvBlk>(),
+    };
+
+    // Case 1: resume fires invalidationHandler asynchronously exactly once.
+    let fired = AtomicUsize::new(0);
+    let conn = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSXPCCONNECTION) as *mut c_void);
+    let svc = cf::create_cf_string_from_str("org.sparkle-project.InstallerStatus");
+    let init_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    init_fn(conn, sel_register_name(c"initWithMachServiceName:options:".as_ptr()), svc, 0);
+    let mut blk = InvBlk {
+        isa: (&raw const NS_CONCRETE_STACK_BLOCK) as *const c_void,
+        flags: 0,
+        reserved: 0,
+        invoke: on_inv,
+        descriptor: &raw const DESC,
+        counter: &raw const fired,
+    };
+    msg_send1(
+        conn,
+        sel_register_name(c"setInvalidationHandler:".as_ptr()),
+        (&raw mut blk) as *mut c_void,
+    );
+    let proxy = msg_send0(conn, c"remoteObjectProxy");
+    assert!(!proxy.is_null());
+    msg_send0(conn, c"resume");
+    // Must not fire synchronously inside resume.
+    assert_eq!(fired.load(Ordering::Acquire), 0);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while fired.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        crate::dispatch::drain_main_queue();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(fired.load(Ordering::Acquire), 1);
+
+    // Case 2: invalidate before timer fires suppresses the handler.
+    let suppressed = AtomicUsize::new(0);
+    let conn2 =
+        objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSXPCCONNECTION) as *mut c_void);
+    init_fn(conn2, sel_register_name(c"initWithMachServiceName:options:".as_ptr()), svc, 0);
+    let mut blk2 = InvBlk {
+        isa: (&raw const NS_CONCRETE_STACK_BLOCK) as *const c_void,
+        flags: 0,
+        reserved: 0,
+        invoke: on_inv,
+        descriptor: &raw const DESC,
+        counter: &raw const suppressed,
+    };
+    msg_send1(
+        conn2,
+        sel_register_name(c"setInvalidationHandler:".as_ptr()),
+        (&raw mut blk2) as *mut c_void,
+    );
+    msg_send0(conn2, c"resume");
+    msg_send0(conn2, c"invalidate");
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while std::time::Instant::now() < wait_until {
+        crate::dispatch::drain_main_queue();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(suppressed.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn nsxml_document_parses_sparkle_appcast_rss_namespaces_and_xpath() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Resolume Arena</title>
+    <item>
+      <title>Version 7.30.0</title>
+      <enclosure url="https://example.com/Arena.dmg" sparkle:version="33100" sparkle:shortVersionString="7.30.0" length="12345" type="application/octet-stream"/>
+    </item>
+  </channel>
+</rss>"#;
+    let data = cf::cf_data_create(core::ptr::null(), xml.as_ptr(), xml.len() as isize);
+    let doc = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSXMLDOCUMENT) as *mut c_void);
+    let mut err: *mut c_void = core::ptr::null_mut();
+    let init_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        usize,
+        *mut *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let ret = init_fn(
+        doc,
+        sel_register_name(c"initWithData:options:error:".as_ptr()),
+        data,
+        0,
+        &raw mut err,
+    );
+    assert_eq!(ret, doc);
+    assert!(err.is_null());
+
+    let xpath = cf::create_cf_string_from_str("/rss/channel/item");
+    let xpath_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let items = xpath_fn(
+        doc,
+        sel_register_name(c"nodesForXPath:error:".as_ptr()),
+        xpath,
+        &raw mut err,
+    );
+    assert_eq!(cf::cf_array_get_count(items), 1);
+    let item = cf::cf_array_get_value_at_index(items, 0) as *mut c_void;
+
+    let titles = msg_send1(
+        item,
+        sel_register_name(c"elementsForName:".as_ptr()),
+        cf::create_cf_string_from_str("title"),
+    );
+    assert_eq!(cf::cf_array_get_count(titles), 1);
+    let title_node = cf::cf_array_get_value_at_index(titles, 0) as *mut c_void;
+    assert_eq!(
+        cf::read_cf_string(msg_send0(title_node, c"stringValue")).as_deref(),
+        Some("Version 7.30.0")
+    );
+
+    let encs = msg_send1(
+        item,
+        sel_register_name(c"elementsForName:".as_ptr()),
+        cf::create_cf_string_from_str("enclosure"),
+    );
+    assert_eq!(cf::cf_array_get_count(encs), 1);
+    let enc = cf::cf_array_get_value_at_index(encs, 0) as *mut c_void;
+
+    let ver_attr = msg_send1(
+        enc,
+        sel_register_name(c"attributeForName:".as_ptr()),
+        cf::create_cf_string_from_str("sparkle:version"),
+    );
+    assert!(!ver_attr.is_null());
+    assert_eq!(
+        cf::read_cf_string(msg_send0(ver_attr, c"localName")).as_deref(),
+        Some("version")
+    );
+    assert_eq!(
+        cf::read_cf_string(msg_send0(ver_attr, c"URI")).as_deref(),
+        Some("http://www.andymatuschak.org/xml-namespaces/sparkle")
+    );
+    assert_eq!(
+        cf::read_cf_string(msg_send0(ver_attr, c"stringValue")).as_deref(),
+        Some("33100")
+    );
+
+    let url_attr = msg_send1(
+        enc,
+        sel_register_name(c"attributeForName:".as_ptr()),
+        cf::create_cf_string_from_str("url"),
+    );
+    assert!(!url_attr.is_null());
+    assert_eq!(
+        cf::read_cf_string(msg_send0(url_attr, c"stringValue")).as_deref(),
+        Some("https://example.com/Arena.dmg")
+    );
+    assert!(msg_send0(url_attr, c"URI").is_null());
+
+    // Sparkle SUAppcast traversal: childCount, childAtIndex:, parent, nextSibling, previousSibling,
+    // and nil name/localName on text nodes.
+    assert_eq!(msg_send0(item, c"childCount") as usize, 2);
+    let first = msg_send1(item, sel_register_name(c"childAtIndex:".as_ptr()), core::ptr::null_mut());
+    assert_eq!(first, title_node);
+    assert_eq!(msg_send0(first, c"parent"), item);
+    assert!(msg_send0(first, c"previousSibling").is_null());
+    let second = msg_send0(first, c"nextSibling");
+    assert_eq!(second, enc);
+    assert_eq!(msg_send0(second, c"previousSibling"), title_node);
+    assert!(msg_send0(second, c"nextSibling").is_null());
+    assert_eq!(msg_send0(second, c"parent"), item);
+
+    let text_node = msg_send1(
+        title_node,
+        sel_register_name(c"childAtIndex:".as_ptr()),
+        core::ptr::null_mut(),
+    );
+    assert!(!text_node.is_null());
+    assert!(msg_send0(text_node, c"name").is_null());
+    assert!(msg_send0(text_node, c"localName").is_null());
+    assert_eq!(
+        cf::read_cf_string(msg_send0(text_node, c"stringValue")).as_deref(),
+        Some("Version 7.30.0")
+    );
+}
+
+#[test]
+fn nsalert_alert_with_error_extracts_fields_and_runs_headless() {
+    let k_desc = cf::create_cf_string_from_str("NSLocalizedDescription") as *const c_void;
+    let v_desc = cf::create_cf_string_from_str("You're up to date!") as *const c_void;
+    let k_sugg = cf::create_cf_string_from_str("NSLocalizedRecoverySuggestion") as *const c_void;
+    let v_sugg = cf::create_cf_string_from_str("Arena 7.29.0 is currently the newest version available.")
+        as *const c_void;
+    let k_opts = cf::create_cf_string_from_str("NSLocalizedRecoveryOptions") as *const c_void;
+    let opt_ok = cf::create_cf_string_from_str("OK") as *const c_void;
+    let v_opts = cf::cf_array_create(core::ptr::null(), &raw const opt_ok, 1, core::ptr::null())
+        as *const c_void;
+
+    let keys = [k_desc, k_sugg, k_opts];
+    let vals = [v_desc, v_sugg, v_opts];
+    let ui = cf::cf_dictionary_create(
+        core::ptr::null(),
+        keys.as_ptr(),
+        vals.as_ptr(),
+        3,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    let err = crate::objc::doc_pasteboard::create_ns_error(
+        core::ptr::null_mut(),
+        true,
+        cf::create_cf_string_from_str("SUSparkleErrorDomain"),
+        1001,
+        ui,
+    );
+
+    let alert = msg_send1(
+        (&raw const OBJC_CLASS_NSALERT) as *mut c_void,
+        sel_register_name(c"alertWithError:".as_ptr()),
+        err,
+    );
+    assert!(!alert.is_null());
+    assert_eq!(
+        cf::read_cf_string(msg_send0(alert, c"messageText")).as_deref(),
+        Some("You're up to date!")
+    );
+    assert_eq!(
+        cf::read_cf_string(msg_send0(alert, c"informativeText")).as_deref(),
+        Some("Arena 7.29.0 is currently the newest version available.")
+    );
+
+    let btn2 = msg_send1(
+        alert,
+        sel_register_name(c"addButtonWithTitle:".as_ptr()),
+        cf::create_cf_string_from_str("Version History"),
+    );
+    assert!(!btn2.is_null());
+    let btns = msg_send0(alert, c"buttons");
+    assert_eq!(cf::cf_array_get_count(btns), 2);
+
+    // Ensure headless modal run returns NSAlertFirstButtonReturn without blocking.
+    let res = msg_send0(alert, c"runModal") as isize;
+    assert_eq!(res, 1000);
+
+    // Button click action sets MODAL_STOP_CODE / MODAL_STOPPED from VIEW_TAGS.
+    MODAL_STOPPED.store(false, Ordering::Release);
+    MODAL_STOP_CODE.store(0, Ordering::Release);
+    msg_send1(
+        nsapp_ptr(),
+        sel_register_name(c"_macrunAlertButtonClicked:".as_ptr()),
+        btn2,
+    );
+    assert!(MODAL_STOPPED.swap(false, Ordering::AcqRel));
+    assert_eq!(MODAL_STOP_CODE.load(Ordering::Acquire), 1001);
+}

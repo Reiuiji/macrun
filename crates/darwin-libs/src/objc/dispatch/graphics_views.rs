@@ -1121,6 +1121,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "addSubview:" | "addArrangedSubview:" => {
             add_subview_impl(self_obj as usize, a1 as usize, None);
+            layout_stack_view(self_obj as usize);
             if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied()
             {
                 mark_window_dirty(win);
@@ -1142,6 +1143,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .is_some_and(|m| m.class_name.contains("SplitView"));
             if is_split {
                 let _ = msg_send0(self_obj, c"adjustSubviews");
+            } else {
+                layout_stack_view(self_obj as usize);
             }
             if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied()
             {
@@ -1159,6 +1162,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .is_some_and(|m| m.class_name.contains("SplitView"));
             if is_split {
                 let _ = msg_send0(self_obj, c"adjustSubviews");
+            } else {
+                layout_stack_view(self_obj as usize);
             }
             if let Some(win) = win_opt {
                 mark_window_dirty(win);
@@ -1505,6 +1510,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "copy" => {
             if self_obj.is_null() {
                 return core::ptr::null_mut();
+            }
+            if is_objc_block(self_obj) {
+                return crate::dispatch::block_copy(self_obj);
             }
             if is_ns_menu(self_obj) {
                 let dst = objc_alloc((&raw const OBJC_CLASS_NSMENU) as *mut c_void);

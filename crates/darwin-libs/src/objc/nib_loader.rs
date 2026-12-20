@@ -291,7 +291,21 @@ pub(super) fn load_main_nib_with_top_level(
         .and_then(|l| l.split(['_', '.', '-']).next().map(str::to_string))
         .filter(|l| !l.is_empty() && l != "C" && l != "POSIX")
         .unwrap_or_else(|| "en".to_string());
-    let Some(path) = crate::nib::locate_nib(resources, nib_name, &lang) else {
+    let path = crate::nib::locate_nib(resources, nib_name, &lang).or_else(|| {
+        let fw_dir = main_bundle_root().join("Contents/Frameworks");
+        let rd = std::fs::read_dir(&fw_dir).ok()?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("framework") {
+                let fw_res = bundle_resources_dir_for(&p);
+                if let Some(found) = crate::nib::locate_nib(&fw_res, nib_name, &lang) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    });
+    let Some(path) = path else {
         eprintln!(
             "[macrun] NSApplicationMain: main nib '{nib_name}' not found under {}",
             resources.display()
@@ -414,10 +428,8 @@ fn instantiate_nib_archive_bytes_named(
                         1,
                     );
                     if !win.is_null() {
-                        if !spec.title.is_empty() {
-                            let cf_title = cf::create_cf_string_from_str(&spec.title);
-                            msg_send1(win, sel_register_name(c"setTitle:".as_ptr()), cf_title);
-                        }
+                        let cf_title = cf::create_cf_string_from_str(&spec.title);
+                        msg_send1(win, sel_register_name(c"setTitle:".as_ptr()), cf_title);
                         live.insert(*idx, win);
                         created.push(win);
                         win_count += 1;
@@ -639,6 +651,19 @@ fn instantiate_nib_archive_bytes_named(
                     VIEW_HIDDEN.lock()
                         .insert(v, true);
                 }
+                if spec.tag != 0 {
+                    VIEW_TAGS.lock().insert(v, spec.tag);
+                }
+                if spec.class_name == "NSStackView" {
+                    STACK_VIEW_PROPS.lock().insert(
+                        v,
+                        StackViewProps {
+                            is_vertical: spec.is_vertical,
+                            spacing: spec.stack_spacing,
+                            detaches_hidden: spec.detaches_hidden,
+                        },
+                    );
+                }
                 crate::layout::set_view_layout_props(
                     v,
                     crate::layout::ViewLayoutProps {
@@ -824,6 +849,15 @@ fn instantiate_nib_archive_bytes_named(
                     WINDOW_VIEWS.lock()
                         .insert(win_ptr as usize, cv_ptr as usize);
                     attach_subtree_to_window(cv_ptr as usize, win_ptr as usize);
+                }
+                for (v_idx, v_role) in &plan.roles {
+                    if let crate::nib::NibRole::View(vspec) = v_role {
+                        if vspec.class_name == "NSStackView" {
+                            if let Some(&sv_ptr) = live.get(v_idx) {
+                                layout_stack_view(sv_ptr as usize);
+                            }
+                        }
+                    }
                 }
                 let mut ctrls = Vec::new();
                 collect_nib_controls(&plan, &live, &view_actions, cv, 0.0, 0.0, &mut ctrls, 0);

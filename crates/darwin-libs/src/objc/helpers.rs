@@ -1104,6 +1104,96 @@ pub(super) fn default_document_type_and_class() -> (Option<String>, Option<Strin
     )
 }
 
+pub(super) fn bundle_root_for(receiver: *mut c_void) -> std::path::PathBuf {
+    if !receiver.is_null() {
+        if let Some(custom) = NSBUNDLE_PATHS.lock().get(&(receiver as usize)).cloned() {
+            let translated = darwin_sys::vfs::translate_path_str(&custom);
+            let pb = std::path::PathBuf::from(&translated);
+            if pb.exists() {
+                return pb;
+            }
+            return std::path::PathBuf::from(custom);
+        }
+    }
+    main_bundle_root()
+}
+
+pub(super) fn bundle_resources_dir_for(bundle_root: &std::path::Path) -> std::path::PathBuf {
+    for rel in ["Contents/Resources", "Versions/Current/Resources", "Resources"] {
+        let p = bundle_root.join(rel);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    bundle_root.join("Contents/Resources")
+}
+
+pub(super) fn bundle_info_plist_for(bundle_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    for rel in [
+        "Contents/Info.plist",
+        "Versions/Current/Resources/Info.plist",
+        "Resources/Info.plist",
+        "Info.plist",
+    ] {
+        let p = bundle_root.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub(super) fn bundle_root_from_image_path(image_path: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(image_path);
+    for anc in p.ancestors() {
+        let Some(name) = anc.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".framework")
+            || name.ends_with(".app")
+            || name.ends_with(".bundle")
+            || name.ends_with(".xpc")
+            || name.ends_with(".vst")
+            || name.ends_with(".vst3")
+            || name.ends_with(".component")
+            || name.ends_with(".plugin")
+        {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+pub(super) fn bundle_for_macho_class(cls: *mut c_void) -> *mut c_void {
+    if cls.is_null() {
+        return (&raw const NSBUNDLE_MAIN_SINGLETON) as *mut c_void;
+    }
+    let mut info = darwin_dyld::DarwinDlInfo {
+        dli_fname: core::ptr::null(),
+        dli_fbase: core::ptr::null_mut(),
+        dli_sname: core::ptr::null(),
+        dli_saddr: core::ptr::null_mut(),
+    };
+    let rc = darwin_dyld::rt_dladdr(cls as usize, &raw mut info);
+    if rc != 0 && !info.dli_fname.is_null() {
+        let fname = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+        if let Some(root) = bundle_root_from_image_path(&fname) {
+            let main = main_bundle_root();
+            if root != main {
+                let key = root.to_string_lossy().into_owned();
+                if let Some(&cached) = NSBUNDLE_CLASS_CACHE.lock().get(&key) {
+                    return cached as *mut c_void;
+                }
+                let inst = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                NSBUNDLE_PATHS.lock().insert(inst as usize, key.clone());
+                NSBUNDLE_CLASS_CACHE.lock().insert(key, inst as usize);
+                return inst;
+            }
+        }
+    }
+    (&raw const NSBUNDLE_MAIN_SINGLETON) as *mut c_void
+}
+
 pub(super) fn ensure_window_controller_loaded(ctrl: *mut c_void) -> *mut c_void {
     if ctrl.is_null() {
         return core::ptr::null_mut();
@@ -1132,7 +1222,9 @@ pub(super) fn ensure_window_controller_loaded(ctrl: *mut c_void) -> *mut c_void 
         if resolve_macho_imp(ctrl, will_load) != 0 {
             msg_send0(ctrl, c"windowWillLoad");
         }
-        let res_dir = main_bundle_root().join("Contents/Resources");
+        let cls = unsafe { *(ctrl as *const *mut c_void) };
+        let bundle = bundle_for_macho_class(cls);
+        let res_dir = bundle_resources_dir_for(&bundle_root_for(bundle));
         let first_win = load_main_nib(&res_dir, &name, owner);
         let resolved_win = WINDOW_CTRL_WINDOWS.lock().get(&(ctrl as usize)).copied()
             .filter(|&w| w != 0)
@@ -1192,7 +1284,9 @@ pub(super) fn ensure_view_controller_loaded(ctrl: *mut c_void) -> *mut c_void {
             }
         });
     if let Some(name) = nib_name.filter(|s| !s.is_empty()) {
-        let res_dir = main_bundle_root().join("Contents/Resources");
+        let cls = unsafe { *(ctrl as *const *mut c_void) };
+        let bundle = bundle_for_macho_class(cls);
+        let res_dir = bundle_resources_dir_for(&bundle_root_for(bundle));
         let _ = load_main_nib(&res_dir, &name, ctrl);
         let did_load = sel_register_name(c"viewDidLoad".as_ptr());
         if resolve_macho_imp(ctrl, did_load) != 0 {
@@ -1227,6 +1321,25 @@ pub(super) fn format_ns_string(fmt: &str, args: &[usize], fargs: &[f64]) -> Stri
             out.push('%');
             i += 1;
             continue;
+        }
+        // Optional POSIX positional argument index: `%1$@`, `%2$d`, etc.
+        let mut pos_idx: Option<usize> = None;
+        {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i && j < bytes.len() && bytes[j] == b'$' {
+                if let Some(n) = std::str::from_utf8(&bytes[i..j])
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if n >= 1 {
+                        pos_idx = Some(n - 1);
+                    }
+                }
+                i = j + 1;
+            }
         }
         // Parse flags, width, precision, length modifiers
         let mut zero_pad = false;
@@ -1272,6 +1385,8 @@ pub(super) fn format_ns_string(fmt: &str, args: &[usize], fargs: &[f64]) -> Stri
         let is_float_spec = matches!(spec, b'f' | b'F' | b'g' | b'G' | b'e' | b'E');
         let arg = if is_float_spec {
             0
+        } else if let Some(p) = pos_idx {
+            args.get(p).copied().unwrap_or(0)
         } else {
             let v = args.get(ai).copied().unwrap_or(0);
             ai += 1;
@@ -1357,8 +1472,13 @@ pub(super) fn format_ns_string(fmt: &str, args: &[usize], fargs: &[f64]) -> Stri
                 }
             }
             b'f' | b'F' | b'g' | b'G' | b'e' | b'E' => {
-                let v = fargs.get(fai).copied().unwrap_or(0.0);
-                fai += 1;
+                let v = if let Some(p) = pos_idx {
+                    fargs.get(p).copied().unwrap_or(0.0)
+                } else {
+                    let x = fargs.get(fai).copied().unwrap_or(0.0);
+                    fai += 1;
+                    x
+                };
                 if matches!(spec, b'g' | b'G') && prec.is_none() {
                     if (v - v.round()).abs() < 1e-6 {
                         out.push_str(&format!("{:.0}", v));
@@ -1387,6 +1507,155 @@ pub(super) fn format_ns_string(fmt: &str, args: &[usize], fargs: &[f64]) -> Stri
 
 
 
+
+pub(super) fn layout_stack_view(stack_ptr: usize) {
+    if stack_ptr == 0 || !is_valid_ptr(stack_ptr) {
+        return;
+    }
+    let has_props = STACK_VIEW_PROPS.lock().contains_key(&stack_ptr);
+    let is_stack = has_props
+        || NIB_VIEW_META
+            .lock()
+            .get(&stack_ptr)
+            .is_some_and(|m| m.class_name.contains("StackView"))
+        || is_class_named_obj(stack_ptr as *mut c_void, "NSStackView");
+    if !is_stack {
+        return;
+    }
+    let props = STACK_VIEW_PROPS
+        .lock()
+        .get(&stack_ptr)
+        .copied()
+        .unwrap_or(StackViewProps {
+            is_vertical: true,
+            spacing: 0.0,
+            detaches_hidden: true,
+        });
+    let children = VIEW_SUBVIEWS
+        .lock()
+        .get(&stack_ptr)
+        .cloned()
+        .unwrap_or_default();
+    let visible_children: Vec<usize> = if props.detaches_hidden {
+        let hidden_g = VIEW_HIDDEN.lock();
+        children
+            .into_iter()
+            .filter(|ch| !hidden_g.get(ch).copied().unwrap_or(false))
+            .collect()
+    } else {
+        children
+    };
+    if visible_children.is_empty() {
+        return;
+    }
+    let child_sizes: Vec<(usize, f64, f64)> = {
+        let frames = WINDOW_FRAMES.lock();
+        visible_children
+            .into_iter()
+            .map(|ch| {
+                let r = frames.get(&ch).copied().unwrap_or_default();
+                (ch, r.size.width.max(0.0), r.size.height.max(0.0))
+            })
+            .collect()
+    };
+    let mut stack_rect = WINDOW_FRAMES
+        .lock()
+        .get(&stack_ptr)
+        .copied()
+        .unwrap_or_default();
+    let max_child_w = child_sizes.iter().fold(0.0f64, |acc, &(_, w, _)| acc.max(w));
+
+    let mut is_sole_root_stack = false;
+    if props.is_vertical {
+        let total_h: f64 = child_sizes.iter().map(|&(_, _, h)| h).sum::<f64>()
+            + props.spacing * (child_sizes.len().saturating_sub(1) as f64);
+        let parent_opt = VIEW_TO_SUPER.lock().get(&stack_ptr).copied();
+        let owner_win_opt = VIEW_TO_WINDOW.lock().get(&stack_ptr).copied();
+        if let (Some(parent), Some(win_ptr)) = (parent_opt, owner_win_opt) {
+            let is_cv = WINDOW_VIEWS.lock().get(&win_ptr).copied() == Some(parent);
+            let sole_child = VIEW_SUBVIEWS
+                .lock()
+                .get(&parent)
+                .is_some_and(|v| v.len() == 1 && v[0] == stack_ptr);
+            if is_cv && sole_child && total_h >= 40.0 {
+                is_sole_root_stack = true;
+                let pad_y = 16.0;
+                let target_h = (total_h + pad_y).round();
+                let target_w = stack_rect.size.width.max(max_child_w).max(240.0).round();
+                stack_rect.origin.x = 0.0;
+                stack_rect.origin.y = 0.0;
+                stack_rect.size.width = target_w;
+                stack_rect.size.height = target_h;
+                let new_win_frame = {
+                    let mut frames = WINDOW_FRAMES.lock();
+                    frames.insert(stack_ptr, stack_rect);
+                    frames.insert(parent, stack_rect);
+                    let mut wf = frames.get(&win_ptr).copied().unwrap_or(stack_rect);
+                    let top_y = wf.origin.y + wf.size.height;
+                    wf.size.width = target_w;
+                    wf.size.height = target_h;
+                    wf.origin.y = top_y - target_h;
+                    frames.insert(win_ptr, wf);
+                    wf
+                };
+                if let Some(native_id) = WINDOW_IDS.lock().get(&win_ptr).copied() {
+                    if native_id != 0 {
+                        let (x11_x, x11_y) = cocoa_rect_to_x11_pos(new_win_frame, 0);
+                        darwin_gui::x11_backend::set_window_frame(
+                            native_id,
+                            x11_x,
+                            x11_y,
+                            target_w as u32,
+                            target_h as u32,
+                        );
+                    }
+                }
+            }
+        }
+        let top_pad = if is_sole_root_stack { 8.0 } else { 0.0 };
+        let mut cursor_y = stack_rect.size.height - top_pad;
+        let mut frames = WINDOW_FRAMES.lock();
+        for (ch, ch_w, ch_h) in child_sizes {
+            cursor_y -= ch_h;
+            frames.insert(
+                ch,
+                darwin_gui::coregraphics::CGRect {
+                    origin: darwin_gui::coregraphics::CGPoint {
+                        x: 0.0,
+                        y: cursor_y.max(0.0),
+                    },
+                    size: darwin_gui::coregraphics::CGSize {
+                        width: ch_w,
+                        height: ch_h,
+                    },
+                },
+            );
+            cursor_y -= props.spacing;
+        }
+    } else {
+        let mut cursor_x = 0.0;
+        let mut frames = WINDOW_FRAMES.lock();
+        for (ch, ch_w, ch_h) in child_sizes {
+            frames.insert(
+                ch,
+                darwin_gui::coregraphics::CGRect {
+                    origin: darwin_gui::coregraphics::CGPoint {
+                        x: cursor_x,
+                        y: 0.0,
+                    },
+                    size: darwin_gui::coregraphics::CGSize {
+                        width: ch_w,
+                        height: ch_h,
+                    },
+                },
+            );
+            cursor_x += ch_w + props.spacing;
+        }
+    }
+    if let Some(win) = VIEW_TO_WINDOW.lock().get(&stack_ptr).copied() {
+        mark_window_dirty(win);
+    }
+}
 
 pub fn trace_objc() -> bool {
     pub(super) static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

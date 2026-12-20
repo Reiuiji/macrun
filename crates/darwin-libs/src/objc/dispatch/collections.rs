@@ -33,7 +33,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "operatingSystemVersionString" => {
             cf::create_cf_string_from_str(darwin_sys::os_version::active_os_strings().os_version_str())
         }
-        "mainBundle" | "bundleForClass:" => (&raw const NSBUNDLE_MAIN_SINGLETON) as *mut c_void,
+        "mainBundle" => (&raw const NSBUNDLE_MAIN_SINGLETON) as *mut c_void,
+        "bundleForClass:" => bundle_for_macho_class(a1),
         "localizedStringForKey:value:table:" => {
             let val_ptr = a2 as *mut c_void;
             if let Some(s) = cf::read_cf_string(val_ptr) {
@@ -47,23 +48,26 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "standardUserDefaults" => (&raw const NSUSERDEFAULTS_SINGLETON) as *mut c_void,
         "defaultManager" => (&raw const NSFILEMANAGER_SINGLETON) as *mut c_void,
         "bundlePath" => {
-            let exe = crate::get_executable_path();
-            let root = exe
-                .rfind("/Contents/MacOS/")
-                .map(|i| &exe[..i])
-                .unwrap_or("/");
-            cf::create_cf_string_from_str(root)
+            let root = bundle_root_for(self_obj);
+            cf::create_cf_string_from_str(&root.to_string_lossy())
         }
         "bundleIdentifier" => {
-            let root = main_bundle_root();
-            let info = std::fs::read_to_string(root.join("Contents/Info.plist")).unwrap_or_default();
+            let root = bundle_root_for(self_obj);
+            let info = bundle_info_plist_for(&root)
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
             let id = info_plist_string(&info, "CFBundleIdentifier")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "dev.macrun.app".to_string());
             cf::create_cf_string_from_str(&id)
         }
         "infoDictionary" => {
-            let url = cf::cf_bundle_copy_bundle_url(self_obj);
+            let url = if NSBUNDLE_PATHS.lock().contains_key(&(self_obj as usize)) {
+                let s = cf::create_cf_string_from_str(&bundle_root_for(self_obj).to_string_lossy());
+                cf::cf_url_create_with_file_system_path(core::ptr::null(), s, 0, 1)
+            } else {
+                cf::cf_bundle_copy_bundle_url(self_obj)
+            };
             let dict = cf::cf_bundle_copy_info_dictionary_in_directory(url);
             if dict.is_null() {
                 cf::cf_dictionary_create(
@@ -79,7 +83,12 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "objectForInfoDictionaryKey:" => {
-            let url = cf::cf_bundle_copy_bundle_url(self_obj);
+            let url = if NSBUNDLE_PATHS.lock().contains_key(&(self_obj as usize)) {
+                let s = cf::create_cf_string_from_str(&bundle_root_for(self_obj).to_string_lossy());
+                cf::cf_url_create_with_file_system_path(core::ptr::null(), s, 0, 1)
+            } else {
+                cf::cf_bundle_copy_bundle_url(self_obj)
+            };
             let dict = cf::cf_bundle_copy_info_dictionary_in_directory(url);
             if !dict.is_null() {
                 let v = cf::cf_dictionary_get_value(dict, a1);
@@ -87,20 +96,31 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     return v as *mut c_void;
                 }
             }
-            cf::cf_bundle_get_value_for_info_key(self_obj, a1) as *mut c_void
+            if !NSBUNDLE_PATHS.lock().contains_key(&(self_obj as usize)) {
+                cf::cf_bundle_get_value_for_info_key(self_obj, a1) as *mut c_void
+            } else {
+                core::ptr::null_mut()
+            }
         }
         "executablePath" => cf::create_cf_string_from_str(&crate::get_executable_path()),
         "resourcePath" => {
-            let exe = crate::get_executable_path();
-            let root = exe
-                .rfind("/Contents/MacOS/")
-                .map(|i| &exe[..i])
-                .unwrap_or("/");
-            cf::create_cf_string_from_str(&format!("{root}/Contents/Resources"))
+            let res = bundle_resources_dir_for(&bundle_root_for(self_obj));
+            cf::create_cf_string_from_str(&res.to_string_lossy())
         }
-        "bundleURL" => cf::cf_bundle_copy_bundle_url(self_obj),
+        "bundleURL" => {
+            if NSBUNDLE_PATHS.lock().contains_key(&(self_obj as usize)) {
+                let s = cf::create_cf_string_from_str(&bundle_root_for(self_obj).to_string_lossy());
+                cf::cf_url_create_with_file_system_path(core::ptr::null(), s, 0, 1)
+            } else {
+                cf::cf_bundle_copy_bundle_url(self_obj)
+            }
+        }
         "executableURL" => cf::cf_bundle_copy_executable_url(self_obj),
-        "resourceURL" => cf::cf_bundle_copy_resources_url(self_obj),
+        "resourceURL" => {
+            let res = bundle_resources_dir_for(&bundle_root_for(self_obj));
+            let s = cf::create_cf_string_from_str(&res.to_string_lossy());
+            cf::cf_url_create_with_file_system_path(core::ptr::null(), s, 0, 1)
+        }
         "path" => cf::cf_url_copy_file_system_path(self_obj, 0),
         "absoluteString" => cf::cf_url_get_string(self_obj),
         "fileSystemRepresentation" => {

@@ -123,11 +123,75 @@ pub(super) struct LayoutConstraintSpec {
 pub(super) static LAYOUT_CONSTRAINTS: crate::StateMap<usize, LayoutConstraintSpec> = crate::StateMap::new();
 
 #[derive(Clone)]
-pub(super) struct UrlSessionTaskSpec {
+pub(super) struct UrlRequestState {
     pub(super) url: String,
-    pub(super) completion_block: usize,
+    pub(super) method: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
+    pub(super) timeout_secs: f64,
+    pub(super) cache_policy: usize,
 }
-pub(super) static URL_SESSION_TASKS: crate::StateMap<usize, UrlSessionTaskSpec> = crate::StateMap::new();
+
+#[derive(Clone)]
+pub(super) struct UrlSessionConfigState {
+    pub(super) additional_headers: Vec<(String, String)>,
+    pub(super) timeout_secs: f64,
+}
+
+#[derive(Clone)]
+pub(super) struct UrlSessionState {
+    pub(super) delegate: usize,
+    pub(super) delegate_queue: usize,
+    pub(super) additional_headers: Vec<(String, String)>,
+    pub(super) timeout_secs: f64,
+    pub(super) invalidated: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct HttpUrlResponseState {
+    pub(super) status_code: i64,
+    pub(super) url: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) expected_content_length: i64,
+    pub(super) mime_type: String,
+}
+
+#[derive(Clone)]
+pub(super) struct UrlSessionTaskSpec {
+    pub(super) session: usize,
+    pub(super) request: usize,
+    pub(super) url: String,
+    pub(super) method: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
+    pub(super) timeout_secs: f64,
+    pub(super) is_download: bool,
+    pub(super) completion_block: usize,
+    pub(super) delegate: usize,
+    pub(super) delegate_queue: usize,
+    pub(super) response: usize,
+    pub(super) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) started: bool,
+}
+
+pub(super) static URL_REQUESTS: crate::StateMap<usize, UrlRequestState> = crate::StateMap::new();
+pub(super) static URL_SESSION_CONFIGS: crate::StateMap<usize, UrlSessionConfigState> =
+    crate::StateMap::new();
+pub(super) static URL_SESSIONS: crate::StateMap<usize, UrlSessionState> = crate::StateMap::new();
+pub(super) static HTTP_URL_RESPONSES: crate::StateMap<usize, HttpUrlResponseState> =
+    crate::StateMap::new();
+pub(super) static URL_SESSION_TASKS: crate::StateMap<usize, UrlSessionTaskSpec> =
+    crate::StateMap::new();
+#[derive(Clone, Copy)]
+pub(super) struct StackViewProps {
+    pub(super) is_vertical: bool,
+    pub(super) spacing: f64,
+    pub(super) detaches_hidden: bool,
+}
+pub(super) static STACK_VIEW_PROPS: crate::StateMap<usize, StackViewProps> =
+    crate::StateMap::new();
+pub(super) static NSBUNDLE_PATHS: crate::StateMap<usize, String> = crate::StateMap::new();
+pub(super) static NSBUNDLE_CLASS_CACHE: crate::StateMap<String, usize> = crate::StateMap::new();
 pub(super) static NSIMAGE_CGIMAGES: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static TAB_VIEW_ITEMS: crate::StateMap<usize, Vec<usize>> = crate::StateMap::new();
 pub(super) static TAB_VIEW_SELECTED: crate::StateMap<usize, usize> = crate::StateMap::new();
@@ -141,6 +205,20 @@ pub fn create_vulkan_mtl_device(gpu_name: &str) -> *mut c_void {
         .insert(dev as usize, gpu_name.to_string());
     dev
 }
+#[derive(Clone, Default)]
+pub(in crate::objc) struct XpcConnectionState {
+    #[allow(dead_code)]
+    pub service_name: String,
+    pub invalidation_handler: usize,
+    pub interruption_handler: usize,
+    pub proxy_obj: usize,
+    pub resumed: bool,
+    pub invalidated: bool,
+}
+
+pub(in crate::objc) static XPC_CONNECTIONS: crate::StateMap<usize, XpcConnectionState> =
+    crate::StateMap::new();
+
 pub(super) static WK_WEBVIEW_HTML: crate::StateMap<usize, String> = crate::StateMap::new();
 
 
@@ -894,7 +972,15 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     INDEX_SETS.lock().remove(&ptr);
     PREDICATE_BLOCKS.lock().remove(&ptr);
     LAYOUT_CONSTRAINTS.lock().remove(&ptr);
+    URL_REQUESTS.lock().remove(&ptr);
+    URL_SESSION_CONFIGS.lock().remove(&ptr);
+    URL_SESSIONS.lock().remove(&ptr);
+    HTTP_URL_RESPONSES.lock().remove(&ptr);
     URL_SESSION_TASKS.lock().remove(&ptr);
+    XPC_CONNECTIONS.lock().remove(&ptr);
+    XML_NODES.lock().remove(&ptr);
+    STACK_VIEW_PROPS.lock().remove(&ptr);
+    NSBUNDLE_PATHS.lock().remove(&ptr);
     NSDATES.lock().remove(&ptr);
     NSRUNLOOPS.lock().remove(&ptr);
     ATTRIBUTED_STRINGS.lock().remove(&ptr);

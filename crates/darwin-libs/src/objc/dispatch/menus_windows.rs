@@ -926,21 +926,35 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "close" => {
-            WINDOW_VISIBLE.lock()
-                .insert(self_obj as usize, false);
-            if KEY_WINDOW.load(Ordering::Acquire) == self_obj as usize {
-                set_key_window(0);
-            } else if !window_can_become_key(self_obj as usize) {
+            let target_win = WINDOW_CTRL_WINDOWS
+                .lock()
+                .get(&(self_obj as usize))
+                .copied()
+                .unwrap_or(self_obj as usize);
+            post_ns_notification("NSWindowWillCloseNotification", target_win as *mut c_void);
+            invoke_window_delegate_sel(target_win, c"windowWillClose:");
+            WINDOW_VISIBLE.lock().insert(target_win, false);
+            sync_primary_menubar_on_hide(target_win);
+            let owned_by_ctrl = WINDOW_TO_CTRL.with(|m| m.contains_key(&target_win));
+            if owned_by_ctrl {
+                if let Some(wid) = win_id_for_window(target_win) {
+                    darwin_gui::x11_backend::hide_window(wid);
+                }
+            } else {
+                let wid = WINDOW_IDS.lock().remove(&target_win);
+                if let Some(wid) = wid {
+                    menubar::unmark_window_menubar(wid);
+                    darwin_gui::x11_backend::destroy_window(wid);
+                    attach_menubar_to_eligible_windows();
+                }
+            }
+            if KEY_WINDOW.load(Ordering::Acquire) == target_win {
+                restore_key_window_after_hide(target_win);
+            } else if !window_can_become_key(target_win) {
                 let kw = KEY_WINDOW.load(Ordering::Acquire);
                 if kw != 0 {
                     mark_window_dirty(kw);
                 }
-            }
-            let wid = WINDOW_IDS.lock().remove(&(self_obj as usize));
-            if let Some(wid) = wid {
-                menubar::unmark_window_menubar(wid);
-                darwin_gui::x11_backend::destroy_window(wid);
-                attach_menubar_to_eligible_windows();
             }
             core::ptr::null_mut()
         }
@@ -1267,9 +1281,45 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 }
                 VIEW_SUBVIEWS.lock().insert(obj as usize, subs);
             }
+            STACK_VIEW_PROPS.lock().insert(
+                obj as usize,
+                StackViewProps {
+                    is_vertical: false,
+                    spacing: 8.0,
+                    detaches_hidden: true,
+                },
+            );
+            layout_stack_view(obj as usize);
             obj
         }
-        "setOrientation:" | "setSpacing:" => core::ptr::null_mut(),
+        "setOrientation:" => {
+            let is_vertical = (a1 as usize) != 0;
+            {
+                let mut g = STACK_VIEW_PROPS.lock();
+                let entry = g.entry(self_obj as usize).or_insert(StackViewProps {
+                    is_vertical,
+                    spacing: 0.0,
+                    detaches_hidden: true,
+                });
+                entry.is_vertical = is_vertical;
+            }
+            layout_stack_view(self_obj as usize);
+            core::ptr::null_mut()
+        }
+        "setSpacing:" => {
+            let spacing = if xmm0.is_finite() && xmm0 >= 0.0 { xmm0 } else { 0.0 };
+            {
+                let mut g = STACK_VIEW_PROPS.lock();
+                let entry = g.entry(self_obj as usize).or_insert(StackViewProps {
+                    is_vertical: false,
+                    spacing,
+                    detaches_hidden: true,
+                });
+                entry.spacing = spacing;
+            }
+            layout_stack_view(self_obj as usize);
+            core::ptr::null_mut()
+        }
         "setColor:" => {
             COLOR_WELL_COLORS.lock().insert(self_obj as usize, a1 as usize);
             core::ptr::null_mut()

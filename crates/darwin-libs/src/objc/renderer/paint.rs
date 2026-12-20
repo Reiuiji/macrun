@@ -1276,7 +1276,10 @@ pub(in crate::objc) fn render_dirty_nib_windows() {
                             car_img.width,
                             car_img.height,
                         );
-                    } else if rw >= 100 && rh >= 100 {
+                    } else if c.image_name == "NSApplicationIcon"
+                        || (c.image_name.is_empty() && rw >= 48 && rh >= 48)
+                        || (rw >= 100 && rh >= 100)
+                    {
                         if let Some((iw, ih, ibgra)) = cached_app_icon_bgra() {
                             darwin_gui::coregraphics::blit_bgra_scaled_alpha(
                                 &mut pixels,

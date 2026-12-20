@@ -349,10 +349,13 @@ pub struct NibViewSpec {
     pub class_name: String,
     pub identifier: String,
     pub title: String,
+    pub tag: isize,
     pub image_name: String,
     pub bordered: bool,
     pub is_default: bool,
     pub is_vertical: bool,
+    pub stack_spacing: f64,
+    pub detaches_hidden: bool,
     pub segments: Vec<String>,
     pub columns: Vec<(String, f64)>,
     pub column_ids: Vec<String>,
@@ -686,7 +689,23 @@ impl NibArchive {
                     let mut text_color: Option<[f64; 4]> = None;
                     let mut bg_color: Option<[f64; 4]> = None;
                     let mut placeholder = String::new();
-                    let is_vertical = nib.bool_field(idx, "NSIsVertical").unwrap_or(false);
+                    let mut tag = nib.int_field(idx, "NSTag").unwrap_or(0) as isize;
+                    let mut is_vertical = nib.bool_field(idx, "NSIsVertical").unwrap_or(false);
+                    let mut stack_spacing = 0.0f64;
+                    let mut detaches_hidden = true;
+                    if class_name == "NSStackView" {
+                        is_vertical = nib
+                            .int_field(idx, "NSStackViewOrientation")
+                            .map(|v| v != 0)
+                            .unwrap_or(false);
+                        stack_spacing = nib
+                            .float_field(idx, "NSStackViewSpacing")
+                            .or_else(|| nib.int_field(idx, "NSStackViewSpacing").map(|v| v as f64))
+                            .unwrap_or(0.0);
+                        detaches_hidden = nib
+                            .bool_field(idx, "NSStackViewDetachesHiddenViews")
+                            .unwrap_or(true);
+                    }
                     let mut segments: Vec<String> = Vec::new();
                     let mut columns: Vec<(String, f64)> = Vec::new();
                     let mut column_ids: Vec<String> = Vec::new();
@@ -772,6 +791,11 @@ impl NibArchive {
                             .string_field(cell_idx, "NSContents")
                             .or_else(|| nib.string_field(cell_idx, "NSTitle"))
                             .unwrap_or_default();
+                        if tag == 0 {
+                            if let Some(ct) = nib.int_field(cell_idx, "NSTag") {
+                                tag = ct as isize;
+                            }
+                        }
                         if let Some(img_idx) = nib
                             .obj_field(cell_idx, "NSNormalImage")
                             .or_else(|| nib.obj_field(cell_idx, "NSContents"))
@@ -952,10 +976,13 @@ impl NibArchive {
                             class_name,
                             identifier,
                             title,
+                            tag,
                             image_name,
                             bordered,
                             is_default,
                             is_vertical,
+                            stack_spacing,
+                            detaches_hidden,
                             segments,
                             columns,
                             column_ids,

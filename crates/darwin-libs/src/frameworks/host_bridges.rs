@@ -397,13 +397,36 @@ pub fn keychain_delete(service: &str, account: &str) -> bool {
 // Tier 0: libcurl (`libcurl.so.4`) — CFNetwork / NSURLSession HTTP(S)
 // ============================================================================
 
+#[derive(Debug, Clone)]
+pub struct HostHttpRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout_secs: i64,
+    pub follow_redirects: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostHttpResponse {
+    pub status_code: i64,
+    pub final_url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 struct LibCurlApi {
     easy_init: unsafe extern "C" fn() -> *mut c_void,
     easy_cleanup: unsafe extern "C" fn(*mut c_void),
     easy_setopt_ptr: unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int,
     easy_setopt_long: unsafe extern "C" fn(*mut c_void, c_int, c_long) -> c_int,
+    easy_setopt_off: unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int,
     easy_perform: unsafe extern "C" fn(*mut c_void) -> c_int,
     easy_getinfo_long: unsafe extern "C" fn(*mut c_void, c_int, *mut c_long) -> c_int,
+    easy_getinfo_ptr: unsafe extern "C" fn(*mut c_void, c_int, *mut *const c_char) -> c_int,
+    easy_strerror: unsafe extern "C" fn(c_int) -> *const c_char,
+    slist_append: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    slist_free_all: unsafe extern "C" fn(*mut c_void),
 }
 
 unsafe impl Send for LibCurlApi {}
@@ -422,8 +445,13 @@ fn libcurl_api() -> Option<&'static LibCurlApi> {
                 easy_cleanup: load_sym(h, c"curl_easy_cleanup")?,
                 easy_setopt_ptr: load_sym(h, c"curl_easy_setopt")?,
                 easy_setopt_long: load_sym(h, c"curl_easy_setopt")?,
+                easy_setopt_off: load_sym(h, c"curl_easy_setopt")?,
                 easy_perform: load_sym(h, c"curl_easy_perform")?,
                 easy_getinfo_long: load_sym(h, c"curl_easy_getinfo")?,
+                easy_getinfo_ptr: load_sym(h, c"curl_easy_getinfo")?,
+                easy_strerror: load_sym(h, c"curl_easy_strerror")?,
+                slist_append: load_sym(h, c"curl_slist_append")?,
+                slist_free_all: load_sym(h, c"curl_slist_free_all")?,
             })
         }
     })
@@ -432,6 +460,11 @@ fn libcurl_api() -> Option<&'static LibCurlApi> {
 
 pub fn libcurl_available() -> bool {
     libcurl_api().is_some()
+}
+
+fn trace_http_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("MACRUN_TRACE_HTTP").is_some())
 }
 
 extern "C" fn curl_write_cb(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
@@ -444,39 +477,175 @@ extern "C" fn curl_write_cb(ptr: *const u8, size: usize, nmemb: usize, userdata:
     total
 }
 
-/// Perform a real HTTP/HTTPS GET via host `libcurl.so.4`.
-pub fn host_http_get(url: &str, timeout_secs: i64) -> Option<(i64, Vec<u8>)> {
-    let api = libcurl_api()?;
-    let c_url = std::ffi::CString::new(url).ok()?;
+extern "C" fn curl_header_cb(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
+    let total = size.saturating_mul(nmemb);
+    if !ptr.is_null() && !userdata.is_null() && total > 0 {
+        let headers = unsafe { &mut *(userdata as *mut Vec<(String, String)>) };
+        let slice = unsafe { core::slice::from_raw_parts(ptr, total) };
+        let line = String::from_utf8_lossy(slice);
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.starts_with("HTTP/") {
+            headers.clear();
+        } else if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            if !key.is_empty() {
+                headers.push((key.to_string(), v.trim().to_string()));
+            }
+        }
+    }
+    total
+}
+
+/// Perform a real HTTP/HTTPS request via host `libcurl.so.4`.
+pub fn host_http_request(req: &HostHttpRequest) -> Result<HostHttpResponse, (i32, String)> {
+    let Some(api) = libcurl_api() else {
+        return Err((-1, "libcurl.so.4 not available".to_string()));
+    };
+    let c_url = std::ffi::CString::new(req.url.as_str())
+        .map_err(|_| (-1, "invalid URL (contains NUL byte)".to_string()))?;
     let easy = unsafe { (api.easy_init)() };
     if easy.is_null() {
-        return None;
+        return Err((-1, "curl_easy_init failed".to_string()));
     }
+
+    let method = if req.method.is_empty() {
+        "GET".to_string()
+    } else {
+        req.method.to_ascii_uppercase()
+    };
+    let c_method = std::ffi::CString::new(method.as_str()).ok();
+
     let mut body = Vec::<u8>::new();
+    let mut resp_headers = Vec::<(String, String)>::new();
+    let mut slist: *mut c_void = core::ptr::null_mut();
+
     const CURLOPT_URL: c_int = 10002;
     const CURLOPT_WRITEDATA: c_int = 10001;
     const CURLOPT_WRITEFUNCTION: c_int = 20011;
-    const CURLOPT_FOLLOWLOCATION: c_int = 52;
+    const CURLOPT_HEADERDATA: c_int = 10029;
+    const CURLOPT_HEADERFUNCTION: c_int = 20079;
+    const CURLOPT_HTTPHEADER: c_int = 10023;
+    const CURLOPT_POSTFIELDS: c_int = 10015;
+    const CURLOPT_CUSTOMREQUEST: c_int = 10036;
     const CURLOPT_TIMEOUT: c_int = 13;
+    const CURLOPT_NOBODY: c_int = 44;
+    const CURLOPT_POST: c_int = 47;
+    const CURLOPT_FOLLOWLOCATION: c_int = 52;
+    const CURLOPT_MAXREDIRS: c_int = 68;
+    const CURLOPT_NOSIGNAL: c_int = 99;
+    const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
+    const CURLINFO_EFFECTIVE_URL: c_int = 0x100001;
     const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
 
-    let mut status: c_long = 0;
-    let ok = unsafe {
+    let result = unsafe {
         (api.easy_setopt_ptr)(easy, CURLOPT_URL, c_url.as_ptr() as *const c_void);
         (api.easy_setopt_ptr)(easy, CURLOPT_WRITEFUNCTION, curl_write_cb as *const c_void);
         (api.easy_setopt_ptr)(easy, CURLOPT_WRITEDATA, (&raw mut body) as *const c_void);
-        (api.easy_setopt_long)(easy, CURLOPT_FOLLOWLOCATION, 1);
-        (api.easy_setopt_long)(easy, CURLOPT_TIMEOUT, timeout_secs as c_long);
-        let rc = (api.easy_perform)(easy);
-        if rc == 0 {
-            (api.easy_getinfo_long)(easy, CURLINFO_RESPONSE_CODE, &raw mut status);
-            true
-        } else {
-            false
+        (api.easy_setopt_ptr)(easy, CURLOPT_HEADERFUNCTION, curl_header_cb as *const c_void);
+        (api.easy_setopt_ptr)(easy, CURLOPT_HEADERDATA, (&raw mut resp_headers) as *const c_void);
+        (api.easy_setopt_long)(easy, CURLOPT_FOLLOWLOCATION, if req.follow_redirects { 1 } else { 0 });
+        (api.easy_setopt_long)(easy, CURLOPT_MAXREDIRS, 10);
+        (api.easy_setopt_long)(easy, CURLOPT_NOSIGNAL, 1);
+        if req.timeout_secs > 0 {
+            (api.easy_setopt_long)(easy, CURLOPT_TIMEOUT, req.timeout_secs as c_long);
         }
+
+        if method == "HEAD" {
+            (api.easy_setopt_long)(easy, CURLOPT_NOBODY, 1);
+        } else if method == "POST" {
+            (api.easy_setopt_long)(easy, CURLOPT_POST, 1);
+            (api.easy_setopt_off)(easy, CURLOPT_POSTFIELDSIZE_LARGE, req.body.len() as i64);
+            let data_ptr = if req.body.is_empty() {
+                b"\0".as_ptr()
+            } else {
+                req.body.as_ptr()
+            };
+            (api.easy_setopt_ptr)(easy, CURLOPT_POSTFIELDS, data_ptr as *const c_void);
+        } else if method != "GET" {
+            if let Some(ref cm) = c_method {
+                (api.easy_setopt_ptr)(easy, CURLOPT_CUSTOMREQUEST, cm.as_ptr() as *const c_void);
+            }
+            if !req.body.is_empty() {
+                (api.easy_setopt_off)(easy, CURLOPT_POSTFIELDSIZE_LARGE, req.body.len() as i64);
+                (api.easy_setopt_ptr)(easy, CURLOPT_POSTFIELDS, req.body.as_ptr() as *const c_void);
+            }
+        }
+
+        for (k, v) in &req.headers {
+            if k.is_empty() {
+                continue;
+            }
+            let line = format!("{k}: {v}");
+            if let Ok(c_line) = std::ffi::CString::new(line) {
+                let next = (api.slist_append)(slist, c_line.as_ptr());
+                if !next.is_null() {
+                    slist = next;
+                }
+            }
+        }
+        if !slist.is_null() {
+            (api.easy_setopt_ptr)(easy, CURLOPT_HTTPHEADER, slist as *const c_void);
+        }
+
+        let rc = (api.easy_perform)(easy);
+        let res = if rc == 0 {
+            let mut status: c_long = 0;
+            (api.easy_getinfo_long)(easy, CURLINFO_RESPONSE_CODE, &raw mut status);
+            let mut eff_ptr: *const c_char = core::ptr::null();
+            (api.easy_getinfo_ptr)(easy, CURLINFO_EFFECTIVE_URL, &raw mut eff_ptr);
+            let final_url = if !eff_ptr.is_null() {
+                CStr::from_ptr(eff_ptr).to_string_lossy().into_owned()
+            } else {
+                req.url.clone()
+            };
+            Ok(HostHttpResponse {
+                status_code: status as i64,
+                final_url,
+                headers: resp_headers,
+                body,
+            })
+        } else {
+            let msg_ptr = (api.easy_strerror)(rc);
+            let msg = if !msg_ptr.is_null() {
+                CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
+            } else {
+                format!("curl error {rc}")
+            };
+            Err((rc, msg))
+        };
+
+        if !slist.is_null() {
+            (api.slist_free_all)(slist);
+        }
+        (api.easy_cleanup)(easy);
+        res
     };
-    unsafe { (api.easy_cleanup)(easy) };
-    if ok { Some((status as i64, body)) } else { None }
+
+    if trace_http_enabled() {
+        match &result {
+            Ok(r) => eprintln!(
+                "[macrun-http] {method} {} -> {} ({} bytes)",
+                req.url,
+                r.status_code,
+                r.body.len()
+            ),
+            Err((rc, msg)) => eprintln!("[macrun-http] {method} {} -> ERR({rc}): {msg}", req.url),
+        }
+    }
+    result
+}
+
+/// Perform a real HTTP/HTTPS GET via host `libcurl.so.4`.
+pub fn host_http_get(url: &str, timeout_secs: i64) -> Option<(i64, Vec<u8>)> {
+    let req = HostHttpRequest {
+        url: url.to_string(),
+        method: "GET".to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_secs,
+        follow_redirects: true,
+    };
+    host_http_request(&req).ok().map(|r| (r.status_code, r.body))
 }
 
 // ============================================================================
@@ -2270,6 +2439,11 @@ static IMAGE_SOURCES: crate::StateMap<usize, ImageSourceObj> = crate::StateMap::
 pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         return darwin_gui::coregraphics::decode_png_bgra(bytes);
+    }
+    if (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0cjP  \r\n\x87\n")
+        || (bytes.len() >= 4 && &bytes[0..4] == b"\xFF\x4F\xFF\x51")
+    {
+        return darwin_gui::coregraphics::decode_jp2_bgra(bytes);
     }
     if bytes.len() >= 8 && &bytes[0..4] == b"icns" {
         return darwin_gui::coregraphics::decode_icns_bgra(bytes);

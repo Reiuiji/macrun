@@ -307,6 +307,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if let Some(gpu_name) = MTL_DEVICE_NAMES.lock().get(&(self_obj as usize)).cloned()
             {
                 cf::create_cf_string_from_str(&gpu_name)
+            } else if let Some(xml_name) = XML_NODES
+                .lock()
+                .get(&(self_obj as usize))
+                .filter(|n| !n.name.is_empty())
+                .map(|n| n.name.clone())
+            {
+                cf::create_cf_string_from_str(&xml_name)
             } else if is_ns_notification(self_obj) {
                 unsafe { (*(self_obj as *const NsNotificationObj)).name }
             } else {
@@ -1389,8 +1396,14 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "forwardingTargetForSelector:" => core::ptr::null_mut(),
-        "copyWithZone:"
-        | "replacementObjectForCoder:"
+        "copyWithZone:" => {
+            if is_objc_block(self_obj) {
+                crate::dispatch::block_copy(self_obj)
+            } else {
+                objc_retain(self_obj)
+            }
+        }
+        "replacementObjectForCoder:"
         | "replacementObjectForKeyedArchiver:"
         | "awakeAfterUsingCoder:"
         | "autoContentAccessingProxy" => objc_retain(self_obj),
@@ -1621,6 +1634,35 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "frontmostApplication" => (&raw const NSAPP_SINGLETON) as *mut c_void,
         "iconForFile:" | "iconForContentType:" => {
+            if sname == "iconForFile:" {
+                if let Some(path) = cf::read_cf_string(a1) {
+                    let main_str = main_bundle_root().to_string_lossy().into_owned();
+                    if path.ends_with(".app") || path == main_str {
+                        let img = objc_alloc((&raw const OBJC_CLASS_NSIMAGE) as *mut c_void);
+                        if !img.is_null() {
+                            NSIMAGE_NAMES
+                                .lock()
+                                .insert(img as usize, "NSApplicationIcon".to_string());
+                            if let Some((iw, ih, ibgra)) = cached_app_icon_bgra() {
+                                let cg = darwin_gui::coregraphics::cg_image_create_from_bgra(
+                                    *iw, *ih, ibgra,
+                                );
+                                if !cg.is_null() {
+                                    NSIMAGE_CGIMAGES.lock().insert(img as usize, cg as usize);
+                                }
+                                IMAGE_SIZES.lock().insert(
+                                    img as usize,
+                                    darwin_gui::coregraphics::CGSize {
+                                        width: *iw as f64,
+                                        height: *ih as f64,
+                                    },
+                                );
+                            }
+                            return img;
+                        }
+                    }
+                }
+            }
             ns_image_system_symbol(cf::create_cf_string_from_str("doc"))
         }
         "currentNotificationCenter" => {

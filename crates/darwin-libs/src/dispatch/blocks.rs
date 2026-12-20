@@ -32,7 +32,9 @@ pub extern "C" fn block_copy(block: *mut c_void) -> *mut c_void {
     }
     let blk = unsafe { &*(block as *const BlockLiteral) };
     let flags = blk.flags.load(Ordering::Acquire);
-    if (flags & BLOCK_IS_GLOBAL) != 0 {
+    if (flags & BLOCK_IS_GLOBAL) != 0
+        || blk.isa == (&raw const crate::objc::NS_CONCRETE_GLOBAL_BLOCK) as *const c_void
+    {
         return block;
     }
     if (flags & BLOCK_NEEDS_FREE) != 0 {
@@ -67,7 +69,8 @@ pub extern "C" fn block_copy(block: *mut c_void) -> *mut c_void {
     }
     unsafe {
         core::ptr::copy_nonoverlapping(block as *const u8, heap as *mut u8, size);
-        let hblk = &*(heap as *const BlockLiteral);
+        let hblk = &mut *(heap as *mut BlockLiteral);
+        hblk.isa = (&raw const crate::objc::NS_CONCRETE_MALLOC_BLOCK) as *const c_void;
         let new_flags =
             (flags & !(BLOCK_IS_NOESCAPE | BLOCK_REFCOUNT_MASK)) | BLOCK_NEEDS_FREE | 2;
         hblk.flags.store(new_flags, Ordering::Release);

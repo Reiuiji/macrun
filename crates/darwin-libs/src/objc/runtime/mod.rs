@@ -14,6 +14,7 @@ pub use msg_send::{
     objc_msg_send_fpret, objc_msg_send_stret, objc_msg_send_super2, objc_opt_class,
     objc_opt_is_kind_of_class, objc_opt_new, objc_opt_responds_to_selector,
     objc_register_class_pair, objc_release, objc_retain, objc_retain_autoreleased_return_value,
-    objc_set_associated_object, objc_set_property, objc_set_property_simple, objc_store_strong,
+    objc_set_associated_object, objc_set_property, objc_set_property_copy,
+    objc_set_property_simple, objc_store_strong,
     object_get_class, object_get_class_name, sel_register_name,
 };

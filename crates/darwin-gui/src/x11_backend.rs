@@ -729,6 +729,13 @@ pub fn unset_window_fullscreen(win_id: u64) {
     }
 }
 
+pub fn is_window_visible_and_configured(win_id: u64) -> bool {
+    if use_wayland() {
+        return wayland_backend::is_window_visible_and_configured(win_id);
+    }
+    true
+}
+
 pub fn create_window(x: i32, y: i32, w: u32, h: u32, title: &str) -> u64 {
     create_window_ex(x, y, w, h, title, false, 0)
 }

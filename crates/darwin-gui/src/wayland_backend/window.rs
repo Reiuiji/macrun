@@ -386,6 +386,17 @@ pub fn unset_window_fullscreen(win_id: u64) {
     });
 }
 
+/// Returns `true` when `win_id` is visible and has a configured `xdg_surface`.
+/// Used by the OpenGL backend to avoid presenting to hidden/unmapped Wayland subsurfaces.
+pub fn is_window_visible_and_configured(win_id: u64) -> bool {
+    with_wayland(|st| {
+        st.windows
+            .get(&win_id)
+            .is_some_and(|w| w.visible && !w.xdg_surface.is_null() && w.configured)
+    })
+    .unwrap_or(false)
+}
+
 pub fn create_window(x: i32, y: i32, w: u32, h: u32, title: &str) -> u64 {
     create_window_ex(x, y, w, h, title, false, 0)
 }
@@ -663,7 +674,12 @@ pub fn destroy_window(win_id: u64) {
                 st.keyboard_focus_win = None;
             }
             if st.last_active_toplevel == Some(win_id) {
-                st.last_active_toplevel = None;
+                st.last_active_toplevel = super::dispatchers::select_popup_parent_toplevel(
+                    None,
+                    st.windows
+                        .iter()
+                        .map(|(&id, w)| (id, !w.xdg_surface.is_null(), w.visible, w.override_redirect)),
+                );
             }
             for buf in win.buffers {
                 st.destroy_shm_buffer(buf);

@@ -435,7 +435,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "loadNibNamed:owner:topLevelObjects:" => {
             if let Some(nib_name) = cf::read_cf_string(a1) {
-                let res_dir = main_bundle_root().join("Contents/Resources");
+                let res_dir = bundle_resources_dir_for(&bundle_root_for(self_obj));
                 let owner = a2 as *mut c_void;
                 let (_, top_objs) = load_main_nib_with_top_level(&res_dir, &nib_name, owner);
                 if a3 != 0 && is_valid_ptr(a3) {
@@ -939,6 +939,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 VIEW_HIDDEN.lock()
                     .insert(self_obj as usize, hide);
                 sync_subtree_gl_hidden(self_obj as usize);
+                let sup_opt = VIEW_TO_SUPER.lock().get(&(self_obj as usize)).copied();
+                if let Some(sup) = sup_opt {
+                    layout_stack_view(sup);
+                }
                 if let Some(win) = VIEW_TO_WINDOW.lock().get(&(self_obj as usize)).copied()
                 {
                     mark_window_dirty(win);
@@ -1058,18 +1062,159 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             mark_window_dirty(a1 as usize);
             session_id as *mut c_void
         }
+        "alertWithError:" => {
+            let alert = objc_alloc((&raw const OBJC_CLASS_NSALERT) as *mut c_void);
+            if alert.is_null() {
+                return core::ptr::null_mut();
+            }
+            let err_ptr = a1;
+            let msg;
+            let mut info = String::new();
+            let mut btns: Vec<String> = Vec::new();
+            if !err_ptr.is_null() {
+                let ui = NS_ERRORS
+                    .lock()
+                    .get(&(err_ptr as usize))
+                    .map(|e| e.user_info as *const c_void)
+                    .filter(|p| !p.is_null())
+                    .unwrap_or_else(|| msg_send0(err_ptr, c"userInfo") as *const c_void);
+                let dict_str = |key: &str| -> Option<String> {
+                    if ui.is_null() {
+                        return None;
+                    }
+                    let k = cf::create_cf_string_from_str(key);
+                    let v = cf::cf_dictionary_get_value(ui, k as *const c_void);
+                    cf::read_cf_string(v)
+                };
+                msg = dict_str("NSLocalizedDescription")
+                    .or_else(|| cf::read_cf_string(msg_send0(err_ptr, c"localizedDescription")))
+                    .unwrap_or_else(|| "Error".to_string());
+                info = dict_str("NSLocalizedRecoverySuggestion")
+                    .or_else(|| dict_str("NSLocalizedFailureReason"))
+                    .or_else(|| {
+                        cf::read_cf_string(msg_send0(err_ptr, c"localizedRecoverySuggestion"))
+                    })
+                    .or_else(|| cf::read_cf_string(msg_send0(err_ptr, c"localizedFailureReason")))
+                    .unwrap_or_default();
+                if !ui.is_null() {
+                    let k = cf::create_cf_string_from_str("NSLocalizedRecoveryOptions");
+                    let arr = cf::cf_dictionary_get_value(ui, k as *const c_void);
+                    if !arr.is_null() {
+                        let n = cf::cf_array_get_count(arr).max(0) as usize;
+                        for i in 0..n {
+                            let item = cf::cf_array_get_value_at_index(arr, i as isize);
+                            if let Some(s) = cf::read_cf_string(item) {
+                                if !s.is_empty() {
+                                    btns.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                msg = "Error".to_string();
+            }
+            if btns.is_empty() {
+                btns.push("OK".to_string());
+            }
+            NS_ALERTS.lock().insert(alert as usize, (msg, info, btns));
+            alert
+        }
+        "setAlertStyle:" => core::ptr::null_mut(),
+        "buttons" => {
+            let titles = if is_class_named_obj(self_obj, "NSAlert") {
+                NS_ALERTS
+                    .lock()
+                    .get(&(self_obj as usize))
+                    .map(|e| e.2.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut ptrs: Vec<*const c_void> = Vec::with_capacity(titles.len());
+            for (idx, title) in titles.into_iter().enumerate() {
+                let btn = objc_alloc((&raw const OBJC_CLASS_NSBUTTON) as *mut c_void);
+                if !btn.is_null() {
+                    NIB_VIEW_META.lock().insert(
+                        btn as usize,
+                        NibViewMeta {
+                            kind: crate::nib::NibViewKind::Button,
+                            class_name: "NSButton".to_string(),
+                            title,
+                            image_name: String::new(),
+                            bordered: true,
+                            is_default: idx == 0,
+                            is_vertical: false,
+                            segments: Vec::new(),
+                            columns: Vec::new(),
+                            font_size: 13.0,
+                            alignment: 2,
+                            action: 0,
+                            target: 0,
+                        },
+                    );
+                    VIEW_TAGS.lock().insert(btn as usize, 1000 + idx as isize);
+                    ptrs.push(btn as *const c_void);
+                }
+            }
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "_macrunAlertButtonClicked:" => {
+            let code = VIEW_TAGS
+                .lock()
+                .get(&(a1 as usize))
+                .copied()
+                .unwrap_or(1000);
+            MODAL_STOP_CODE.store(code, Ordering::Release);
+            MODAL_STOPPED.store(true, Ordering::Release);
+            core::ptr::null_mut()
+        }
         "setMessageText:" | "setInformativeText:" | "addButtonWithTitle:" => {
             if is_class_named_obj(self_obj, "NSAlert") {
                 let t = cf::read_cf_string(a1).unwrap_or_default();
-                let mut g = NS_ALERTS.lock();
-                let e = g.entry(self_obj as usize).or_default();
-                if sname == "setMessageText:" {
-                    e.0 = t;
-                } else if sname == "setInformativeText:" {
-                    e.1 = t;
-                } else {
-                    e.2.push(t);
+                let btn_idx;
+                {
+                    let mut g = NS_ALERTS.lock();
+                    let e = g.entry(self_obj as usize).or_default();
+                    if sname == "setMessageText:" {
+                        e.0 = t;
+                        return core::ptr::null_mut();
+                    } else if sname == "setInformativeText:" {
+                        e.1 = t;
+                        return core::ptr::null_mut();
+                    } else {
+                        btn_idx = e.2.len();
+                        e.2.push(t.clone());
+                    }
                 }
+                let btn = objc_alloc((&raw const OBJC_CLASS_NSBUTTON) as *mut c_void);
+                if !btn.is_null() {
+                    NIB_VIEW_META.lock().insert(
+                        btn as usize,
+                        NibViewMeta {
+                            kind: crate::nib::NibViewKind::Button,
+                            class_name: "NSButton".to_string(),
+                            title: t,
+                            image_name: String::new(),
+                            bordered: true,
+                            is_default: btn_idx == 0,
+                            is_vertical: false,
+                            segments: Vec::new(),
+                            columns: Vec::new(),
+                            font_size: 13.0,
+                            alignment: 2,
+                            action: 0,
+                            target: 0,
+                        },
+                    );
+                    VIEW_TAGS.lock().insert(btn as usize, 1000 + btn_idx as isize);
+                }
+                return btn;
             }
             core::ptr::null_mut()
         }
@@ -1246,6 +1391,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if let Some(u) = super::foundation_ext_real::url_from_components(self_obj) {
                 return u;
             }
+            if let Some(u) = super::kvo_archiver::url_for_http_request_or_response(self_obj) {
+                return u;
+            }
             let first = if ensure_file_panel_state(self_obj) {
                 FILE_PANELS.lock().get(&(self_obj as usize)).and_then(|st| st.urls.first().cloned())
             } else {
@@ -1263,8 +1411,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if is_class_named_obj(self_obj, "NSAlert") {
                 let (msg, info, btns) = NS_ALERTS.lock().get(&(self_obj as usize)).cloned()
                     .unwrap_or_default();
-                eprintln!("[macrun] NSAlert: {msg:?} — {info:?} buttons={btns:?}");
-                const NS_ALERT_FIRST_BUTTON_RETURN: usize = 1000;
+                let code = present_ns_alert_modal(&msg, &info, &btns);
                 if sname == "beginSheetModalForWindow:completionHandler:" && a2 != 0 {
                     #[repr(C)]
                     struct Blk { _isa: *const c_void, _f: i32, _r: i32, invoke: usize }
@@ -1272,11 +1419,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     let inv = unsafe { (*b).invoke };
                     if inv != 0 {
                         let f: extern "C" fn(*mut c_void, isize) = unsafe { core::mem::transmute(inv) };
-                        f(a2 as *mut c_void, NS_ALERT_FIRST_BUTTON_RETURN as isize);
+                        f(a2 as *mut c_void, code);
                     }
                     return core::ptr::null_mut();
                 }
-                return NS_ALERT_FIRST_BUTTON_RETURN as *mut c_void;
+                return code as usize as *mut c_void;
             }
             if ensure_file_panel_state(self_obj) {
                 let panel_opt = FILE_PANELS.lock().get(&(self_obj as usize)).cloned();
@@ -1559,6 +1706,10 @@ pub(super) const SELECTORS: &[&str] = &[
     "endSheet:",
     "endSheet:returnCode:",
     "beginModalSessionForWindow:",
+    "alertWithError:",
+    "setAlertStyle:",
+    "buttons",
+    "_macrunAlertButtonClicked:",
     "setMessageText:",
     "setInformativeText:",
     "addButtonWithTitle:",
@@ -1602,3 +1753,273 @@ pub(super) const SELECTORS: &[&str] = &[
     "makeMainWindow",
     "setShouldCascadeWindows:",
 ];
+
+fn present_ns_alert_modal(msg: &str, info: &str, btns: &[String]) -> isize {
+    eprintln!("[macrun] NSAlert: {msg:?} — {info:?} buttons={btns:?}");
+    const NS_ALERT_FIRST_BUTTON_RETURN: isize = 1000;
+    if WINDOW_IDS.lock().is_empty() || std::env::var_os("MACRUN_HEADLESS_ALERTS").is_some() {
+        return NS_ALERT_FIRST_BUTTON_RETURN;
+    }
+
+    let eff_btns: Vec<String> = if btns.is_empty() {
+        vec!["OK".to_string()]
+    } else {
+        btns.to_vec()
+    };
+    let btn_widths: Vec<f64> = eff_btns
+        .iter()
+        .map(|t| ((t.chars().count() as f64) * 8.0 + 28.0).clamp(84.0, 200.0))
+        .collect();
+    let btn_gap = 10.0f64;
+    let btn_row_w = btn_widths.iter().sum::<f64>()
+        + btn_gap * (btn_widths.len().saturating_sub(1) as f64);
+    let win_w = (btn_row_w + 48.0).clamp(440.0, 640.0);
+
+    let info_lines = if info.is_empty() {
+        0usize
+    } else {
+        let max_chars = 48usize;
+        info.split('\n')
+            .map(|line| {
+                let n = line.chars().count();
+                if n == 0 { 1 } else { n.div_ceil(max_chars) }
+            })
+            .sum::<usize>()
+    };
+    let msg_h = 26.0f64;
+    let btn_h = 26.0f64;
+    let info_h = if info_lines == 0 {
+        0.0
+    } else {
+        (info_lines as f64) * 18.0 + 8.0
+    };
+    let win_h = (20.0 + msg_h + if info_h > 0.0 { 8.0 + info_h } else { 0.0 } + 18.0 + btn_h + 18.0)
+        .clamp(136.0, 420.0);
+
+    let (sw, sh) = darwin_gui::x11_backend::screen_dimensions();
+    let sw = if sw > 0.0 { sw } else { 1440.0 };
+    let sh = if sh > 0.0 { sh } else { 900.0 };
+    let x11_x = ((sw - win_w) * 0.5).round().max(0.0) as i32;
+    let x11_y = ((sh - win_h) * 0.5).round().max(0.0) as i32;
+    let cocoa_rect = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint {
+            x: x11_x as f64,
+            y: (sh - win_h - x11_y as f64).max(0.0),
+        },
+        size: darwin_gui::coregraphics::CGSize {
+            width: win_w,
+            height: win_h,
+        },
+    };
+
+    let alert_win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    if alert_win.is_null() {
+        return NS_ALERT_FIRST_BUTTON_RETURN;
+    }
+    let aw = alert_win as usize;
+    WINDOW_STYLE_MASKS.lock().insert(aw, 0x3);
+    WINDOW_FRAMES.lock().insert(aw, cocoa_rect);
+
+    let win_id = darwin_gui::x11_backend::create_window_ex(
+        x11_x,
+        x11_y,
+        win_w as u32,
+        win_h as u32,
+        "",
+        false,
+        0,
+    );
+    if win_id == 0 {
+        return NS_ALERT_FIRST_BUTTON_RETURN;
+    }
+    WINDOW_IDS.lock().insert(aw, win_id);
+
+    let content_view = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let cv = content_view as usize;
+    let cv_rect = darwin_gui::coregraphics::CGRect {
+        origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+        size: darwin_gui::coregraphics::CGSize {
+            width: win_w,
+            height: win_h,
+        },
+    };
+    WINDOW_VIEWS.lock().insert(aw, cv);
+    VIEW_TO_WINDOW.lock().insert(cv, aw);
+    WINDOW_FRAMES.lock().insert(cv, cv_rect);
+
+    let add_child = |cls: *const ObjcClass,
+                     rect: darwin_gui::coregraphics::CGRect,
+                     meta: NibViewMeta|
+     -> usize {
+        let view = objc_alloc(cls as *mut c_void) as usize;
+        if view != 0 {
+            WINDOW_FRAMES.lock().insert(view, rect);
+            VIEW_TO_SUPER.lock().insert(view, cv);
+            VIEW_TO_WINDOW.lock().insert(view, aw);
+            VIEW_SUBVIEWS.lock().entry(cv).or_default().push(view);
+            NIB_VIEW_META.lock().insert(view, meta);
+        }
+        view
+    };
+
+    // 64x64 application icon on the left
+    add_child(
+        &raw const crate::objc_extra::OBJC_CLASS_NSIMAGEVIEW,
+        darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint {
+                x: 22.0,
+                y: win_h - 86.0,
+            },
+            size: darwin_gui::coregraphics::CGSize {
+                width: 64.0,
+                height: 64.0,
+            },
+        },
+        NibViewMeta {
+            kind: crate::nib::NibViewKind::ImageView,
+            class_name: "NSImageView".to_string(),
+            title: String::new(),
+            image_name: "NSApplicationIcon".to_string(),
+            bordered: false,
+            is_default: false,
+            is_vertical: false,
+            segments: Vec::new(),
+            columns: Vec::new(),
+            font_size: 0.0,
+            alignment: 0,
+            action: 0,
+            target: 0,
+        },
+    );
+
+    // Heading
+    add_child(
+        &raw const OBJC_CLASS_NSTEXTFIELD,
+        darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint {
+                x: 104.0,
+                y: win_h - 20.0 - msg_h,
+            },
+            size: darwin_gui::coregraphics::CGSize {
+                width: (win_w - 124.0).max(120.0),
+                height: msg_h,
+            },
+        },
+        NibViewMeta {
+            kind: crate::nib::NibViewKind::TextField,
+            class_name: "NSTextField".to_string(),
+            title: msg.to_string(),
+            image_name: String::new(),
+            bordered: false,
+            is_default: false,
+            is_vertical: false,
+            segments: Vec::new(),
+            columns: Vec::new(),
+            font_size: 14.0,
+            alignment: 0,
+            action: 0,
+            target: 0,
+        },
+    );
+
+    // Informative text
+    if info_h > 0.0 {
+        add_child(
+            &raw const OBJC_CLASS_NSTEXTFIELD,
+            darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint {
+                    x: 104.0,
+                    y: 18.0 + btn_h + 16.0,
+                },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: (win_w - 124.0).max(120.0),
+                    height: info_h,
+                },
+            },
+            NibViewMeta {
+                kind: crate::nib::NibViewKind::TextField,
+                class_name: "NSTextField".to_string(),
+                title: info.to_string(),
+                image_name: String::new(),
+                bordered: false,
+                is_default: false,
+                is_vertical: false,
+                segments: Vec::new(),
+                columns: Vec::new(),
+                font_size: 12.0,
+                alignment: 0,
+                action: 0,
+                target: 0,
+            },
+        );
+    }
+
+    // Right-aligned button row: button 0 rightmost (default), button 1 to its left, etc.
+    let click_sel = sel_register_name(c"_macrunAlertButtonClicked:".as_ptr()) as usize;
+    let target = nsapp_ptr() as usize;
+    let mut right_edge = win_w - 20.0;
+    for (idx, (title, &bw)) in eff_btns.iter().zip(btn_widths.iter()).enumerate() {
+        let bx = right_edge - bw;
+        right_edge = bx - btn_gap;
+        let btn = add_child(
+            &raw const OBJC_CLASS_NSBUTTON,
+            darwin_gui::coregraphics::CGRect {
+                origin: darwin_gui::coregraphics::CGPoint { x: bx, y: 18.0 },
+                size: darwin_gui::coregraphics::CGSize {
+                    width: bw,
+                    height: btn_h,
+                },
+            },
+            NibViewMeta {
+                kind: crate::nib::NibViewKind::Button,
+                class_name: "NSButton".to_string(),
+                title: title.clone(),
+                image_name: String::new(),
+                bordered: true,
+                is_default: idx == 0,
+                is_vertical: false,
+                segments: Vec::new(),
+                columns: Vec::new(),
+                font_size: 13.0,
+                alignment: 2,
+                action: click_sel,
+                target,
+            },
+        );
+        if btn != 0 {
+            VIEW_TAGS.lock().insert(btn, NS_ALERT_FIRST_BUTTON_RETURN + idx as isize);
+        }
+    }
+
+    let session_id = NEXT_MODAL_SESSION.fetch_add(1, Ordering::Relaxed);
+    MODAL_SESSIONS.lock().unwrap().push((session_id, aw));
+    MODAL_STOP_CODE.store(NS_ALERT_FIRST_BUTTON_RETURN, Ordering::Release);
+    MODAL_STOPPED.store(false, Ordering::Release);
+    attach_transient_parent_if_dialog(aw);
+    WINDOW_VISIBLE.lock().insert(aw, true);
+    darwin_gui::x11_backend::show_window(win_id);
+    set_key_window(aw);
+    mark_window_dirty(aw);
+
+    loop {
+        let xcnt = pump_x11_events();
+        let fired = cf::pump_main_runloop();
+        let dq = crate::dispatch::drain_main_queue();
+        flush_dirty_layers();
+        if MODAL_STOPPED.swap(false, Ordering::AcqRel) {
+            break;
+        }
+        if xcnt == 0 && fired == 0 && dq == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
+    let code = MODAL_STOP_CODE.load(Ordering::Acquire);
+    MODAL_SESSIONS.lock().unwrap().retain(|&(s, _)| s != session_id);
+    msg_send0(alert_win, c"close");
+    if code >= NS_ALERT_FIRST_BUTTON_RETURN {
+        code
+    } else {
+        NS_ALERT_FIRST_BUTTON_RETURN
+    }
+}

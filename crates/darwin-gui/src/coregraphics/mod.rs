@@ -917,13 +917,13 @@ pub fn decode_png_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((img.width, img.height, out))
 }
 
-/// Extract and decode the largest embedded PNG chunk from a macOS `.icns` file into BGRA pixels.
+/// Extract and decode the largest embedded PNG, JP2, or J2K chunk from a macOS `.icns` file into BGRA pixels.
 pub fn decode_icns_bgra(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if data.len() < 16 || &data[0..4] != b"icns" {
         return None;
     }
     let mut off = 8usize;
-    let mut best_png: Option<&[u8]> = None;
+    let mut candidates: Vec<(&[u8], bool)> = Vec::new();
     while off + 8 <= data.len() {
         let sz = u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
             as usize;
@@ -932,16 +932,387 @@ pub fn decode_icns_bgra(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
         let payload = &data[off + 8..off + sz];
         if payload.len() >= 8 && &payload[0..8] == b"\x89PNG\r\n\x1a\n" {
-            if best_png.map_or(true, |b| payload.len() > b.len()) {
-                best_png = Some(payload);
-            }
+            candidates.push((payload, true));
+        } else if (payload.len() >= 12 && &payload[0..12] == b"\x00\x00\x00\x0cjP  \r\n\x87\n")
+            || (payload.len() >= 4 && &payload[0..4] == b"\xFF\x4F\xFF\x51")
+        {
+            candidates.push((payload, false));
         }
         off += sz;
     }
-    decode_png_bgra(best_png?)
+    candidates.sort_by_key(|(payload, _)| core::cmp::Reverse(payload.len()));
+    for (payload, is_png) in candidates {
+        let decoded = if is_png {
+            decode_png_bgra(payload)
+        } else {
+            decode_jp2_bgra(payload)
+        };
+        if decoded.is_some() {
+            return decoded;
+        }
+    }
+    None
 }
 
-/// Bilinear-scaled alpha-blended BGRA blit into a destination BGRA framebuffer.
+#[repr(C)]
+struct OpjImageComp {
+    dx: u32,
+    dy: u32,
+    w: u32,
+    h: u32,
+    x0: u32,
+    y0: u32,
+    prec: u32,
+    bpp: u32,
+    sgnd: u32,
+    resno_decoded: u32,
+    factor: u32,
+    data: *mut i32,
+    alpha: u16,
+}
+
+#[repr(C)]
+struct OpjImage {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    numcomps: u32,
+    color_space: i32,
+    comps: *mut OpjImageComp,
+    icc_profile_buf: *mut u8,
+    icc_profile_len: u32,
+}
+
+struct LibOpenJp2Fns {
+    stream_default_create: unsafe extern "C" fn(i32) -> *mut c_void,
+    stream_destroy: unsafe extern "C" fn(*mut c_void),
+    stream_set_read_function:
+        unsafe extern "C" fn(*mut c_void, unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> usize),
+    stream_set_skip_function:
+        unsafe extern "C" fn(*mut c_void, unsafe extern "C" fn(i64, *mut c_void) -> i64),
+    stream_set_seek_function:
+        unsafe extern "C" fn(*mut c_void, unsafe extern "C" fn(i64, *mut c_void) -> i32),
+    stream_set_user_data: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void),
+    stream_set_user_data_length: unsafe extern "C" fn(*mut c_void, u64),
+    create_decompress: unsafe extern "C" fn(i32) -> *mut c_void,
+    set_default_decoder_parameters: unsafe extern "C" fn(*mut c_void),
+    setup_decoder: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    read_header: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut OpjImage) -> i32,
+    decode: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut OpjImage) -> i32,
+    end_decompress: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    destroy_codec: unsafe extern "C" fn(*mut c_void),
+    image_destroy: unsafe extern "C" fn(*mut OpjImage),
+}
+
+fn load_libopenjp2() -> Option<&'static LibOpenJp2Fns> {
+    static LIBOPJ: std::sync::OnceLock<Option<LibOpenJp2Fns>> = std::sync::OnceLock::new();
+    LIBOPJ
+        .get_or_init(|| unsafe {
+            unsafe extern "C" {
+                fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            }
+            let h = dlopen(c"libopenjp2.so.7".as_ptr(), 1);
+            let h = if h.is_null() {
+                dlopen(c"libopenjp2.so".as_ptr(), 1)
+            } else {
+                h
+            };
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal) => {{
+                    let p = dlsym(h, $name.as_ptr());
+                    if p.is_null() {
+                        return None;
+                    }
+                    core::mem::transmute(p)
+                }};
+            }
+            Some(LibOpenJp2Fns {
+                stream_default_create: sym!(c"opj_stream_default_create"),
+                stream_destroy: sym!(c"opj_stream_destroy"),
+                stream_set_read_function: sym!(c"opj_stream_set_read_function"),
+                stream_set_skip_function: sym!(c"opj_stream_set_skip_function"),
+                stream_set_seek_function: sym!(c"opj_stream_set_seek_function"),
+                stream_set_user_data: sym!(c"opj_stream_set_user_data"),
+                stream_set_user_data_length: sym!(c"opj_stream_set_user_data_length"),
+                create_decompress: sym!(c"opj_create_decompress"),
+                set_default_decoder_parameters: sym!(c"opj_set_default_decoder_parameters"),
+                setup_decoder: sym!(c"opj_setup_decoder"),
+                read_header: sym!(c"opj_read_header"),
+                decode: sym!(c"opj_decode"),
+                end_decompress: sym!(c"opj_end_decompress"),
+                destroy_codec: sym!(c"opj_destroy_codec"),
+                image_destroy: sym!(c"opj_image_destroy"),
+            })
+        })
+        .as_ref()
+}
+
+struct OpjMemStream {
+    data: *const u8,
+    len: usize,
+    pos: usize,
+}
+
+unsafe extern "C" fn opj_mem_read(
+    buf: *mut c_void,
+    nb_bytes: usize,
+    user_data: *mut c_void,
+) -> usize {
+    if buf.is_null() || user_data.is_null() {
+        return usize::MAX;
+    }
+    let st = unsafe { &mut *(user_data as *mut OpjMemStream) };
+    if st.pos >= st.len {
+        return usize::MAX;
+    }
+    let n = nb_bytes.min(st.len - st.pos);
+    if n == 0 {
+        return 0;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(st.data.add(st.pos), buf as *mut u8, n);
+    }
+    st.pos += n;
+    n
+}
+
+unsafe extern "C" fn opj_mem_skip(nb_bytes: i64, user_data: *mut c_void) -> i64 {
+    if user_data.is_null() {
+        return -1;
+    }
+    let st = unsafe { &mut *(user_data as *mut OpjMemStream) };
+    let new_pos = (st.pos as i128) + (nb_bytes as i128);
+    if new_pos < 0 {
+        st.pos = 0;
+        return -1;
+    }
+    if new_pos > st.len as i128 {
+        st.pos = st.len;
+        return -1;
+    }
+    st.pos = new_pos as usize;
+    nb_bytes
+}
+
+unsafe extern "C" fn opj_mem_seek(nb_bytes: i64, user_data: *mut c_void) -> i32 {
+    if user_data.is_null() || nb_bytes < 0 {
+        return 0;
+    }
+    let st = unsafe { &mut *(user_data as *mut OpjMemStream) };
+    if (nb_bytes as u128) > (st.len as u128) {
+        return 0;
+    }
+    st.pos = nb_bytes as usize;
+    1
+}
+
+fn opj_sample_to_u8(val: i32, prec: u32, sgnd: u32) -> u8 {
+    let mut v = val as i64;
+    if sgnd != 0 && prec > 0 && prec < 32 {
+        v += 1i64 << (prec - 1);
+    }
+    if prec == 8 {
+        v.clamp(0, 255) as u8
+    } else if prec > 8 {
+        let shift = (prec - 8).min(31);
+        (v >> shift).clamp(0, 255) as u8
+    } else if prec > 0 {
+        let max = ((1i64 << prec) - 1).max(1);
+        ((v.clamp(0, max) * 255 + max / 2) / max).clamp(0, 255) as u8
+    } else {
+        0
+    }
+}
+
+/// Decode a JPEG 2000 (`.jp2` or `.j2k`) image from memory into `(width, height, bgra_pixels)`
+/// using dynamically loaded host `libopenjp2`.
+pub fn decode_jp2_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let format = if bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0cjP  \r\n\x87\n" {
+        2 // OPJ_CODEC_JP2
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"\xFF\x4F\xFF\x51" {
+        0 // OPJ_CODEC_J2K
+    } else {
+        return None;
+    };
+    let fns = load_libopenjp2()?;
+
+    struct CodecGuard<'a> {
+        fns: &'a LibOpenJp2Fns,
+        ptr: *mut c_void,
+    }
+    impl Drop for CodecGuard<'_> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.fns.destroy_codec)(self.ptr) };
+            }
+        }
+    }
+
+    struct StreamGuard<'a> {
+        fns: &'a LibOpenJp2Fns,
+        ptr: *mut c_void,
+    }
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.fns.stream_destroy)(self.ptr) };
+            }
+        }
+    }
+
+    struct ImageGuard<'a> {
+        fns: &'a LibOpenJp2Fns,
+        ptr: *mut OpjImage,
+    }
+    impl Drop for ImageGuard<'_> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.fns.image_destroy)(self.ptr) };
+            }
+        }
+    }
+
+    // 16 KiB, 8-byte aligned buffer safely accommodates opj_dparameters_t across OpenJPEG 2.x.
+    let mut params = vec![0u64; 2048];
+    let mut mem = OpjMemStream {
+        data: bytes.as_ptr(),
+        len: bytes.len(),
+        pos: 0,
+    };
+
+    unsafe {
+        (fns.set_default_decoder_parameters)(params.as_mut_ptr() as *mut c_void);
+        let codec = CodecGuard {
+            fns,
+            ptr: (fns.create_decompress)(format),
+        };
+        if codec.ptr.is_null() {
+            return None;
+        }
+        let stream = StreamGuard {
+            fns,
+            ptr: (fns.stream_default_create)(1), // OPJ_STREAM_READ
+        };
+        if stream.ptr.is_null() {
+            return None;
+        }
+        (fns.stream_set_read_function)(stream.ptr, opj_mem_read);
+        (fns.stream_set_skip_function)(stream.ptr, opj_mem_skip);
+        (fns.stream_set_seek_function)(stream.ptr, opj_mem_seek);
+        (fns.stream_set_user_data)(
+            stream.ptr,
+            &raw mut mem as *mut c_void,
+            core::ptr::null(),
+        );
+        (fns.stream_set_user_data_length)(stream.ptr, bytes.len() as u64);
+
+        if (fns.setup_decoder)(codec.ptr, params.as_mut_ptr() as *mut c_void) == 0 {
+            return None;
+        }
+        let mut raw_image: *mut OpjImage = core::ptr::null_mut();
+        if (fns.read_header)(stream.ptr, codec.ptr, &raw mut raw_image) == 0
+            || raw_image.is_null()
+        {
+            if !raw_image.is_null() {
+                (fns.image_destroy)(raw_image);
+            }
+            return None;
+        }
+        let image = ImageGuard {
+            fns,
+            ptr: raw_image,
+        };
+        if (fns.decode)(codec.ptr, stream.ptr, image.ptr) == 0 {
+            return None;
+        }
+        let _ = (fns.end_decompress)(codec.ptr, stream.ptr);
+
+        let img = &*image.ptr;
+        if img.numcomps == 0 || img.comps.is_null() {
+            return None;
+        }
+        let used_comps = (img.numcomps as usize).min(4);
+        let comps = core::slice::from_raw_parts(img.comps, img.numcomps as usize);
+        let w = comps[0].w;
+        let h = comps[0].h;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        for c in &comps[..used_comps] {
+            if c.data.is_null() || c.w == 0 || c.h == 0 {
+                return None;
+            }
+        }
+        let is_sycc = img.color_space == 3; // OPJ_CLRSPC_SYCC
+        let wu = w as usize;
+        let hu = h as usize;
+        let mut out = vec![0u8; wu * hu * 4];
+        let sample = |ci: usize, x: usize, y: usize| -> u8 {
+            let c = &comps[ci];
+            let cx = (x * (c.w as usize)) / wu;
+            let cy = (y * (c.h as usize)) / hu;
+            let val = *c.data.add(cy * (c.w as usize) + cx);
+            opj_sample_to_u8(val, c.prec, c.sgnd)
+        };
+        let sycc_to_rgb = |y: u8, cb: u8, cr: u8| -> (u8, u8, u8) {
+            let yf = y as f64;
+            let cbf = (cb as f64) - 128.0;
+            let crf = (cr as f64) - 128.0;
+            let r = (yf + 1.402 * crf).round().clamp(0.0, 255.0) as u8;
+            let g = (yf - 0.344136 * cbf - 0.714136 * crf)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (yf + 1.772 * cbf).round().clamp(0.0, 255.0) as u8;
+            (r, g, b)
+        };
+        for y in 0..hu {
+            for x in 0..wu {
+                let (r, g, b, a) = match used_comps {
+                    4 => {
+                        let (c0, c1, c2, c3) =
+                            (sample(0, x, y), sample(1, x, y), sample(2, x, y), sample(3, x, y));
+                        let (r, g, b) = if is_sycc {
+                            sycc_to_rgb(c0, c1, c2)
+                        } else {
+                            (c0, c1, c2)
+                        };
+                        (r, g, b, c3)
+                    }
+                    3 => {
+                        let (c0, c1, c2) = (sample(0, x, y), sample(1, x, y), sample(2, x, y));
+                        let (r, g, b) = if is_sycc {
+                            sycc_to_rgb(c0, c1, c2)
+                        } else {
+                            (c0, c1, c2)
+                        };
+                        (r, g, b, 255)
+                    }
+                    2 => {
+                        let gray = sample(0, x, y);
+                        (gray, gray, gray, sample(1, x, y))
+                    }
+                    _ => {
+                        let gray = sample(0, x, y);
+                        (gray, gray, gray, 255)
+                    }
+                };
+                let di = (y * wu + x) * 4;
+                out[di] = b;
+                out[di + 1] = g;
+                out[di + 2] = r;
+                out[di + 3] = a;
+            }
+        }
+        Some((w, h, out))
+    }
+}
+
+/// Area-averaged (>2x downscale) or bilinear-scaled alpha-blended BGRA blit into a destination BGRA framebuffer.
 #[allow(clippy::too_many_arguments)]
 pub fn blit_bgra_scaled_alpha(
     dst: &mut [u8],
@@ -967,6 +1338,53 @@ pub fn blit_bgra_scaled_alpha(
     }
     let sw = src_w as f64;
     let sh = src_h as f64;
+    if (src_w as i32) > dw * 2 || (src_h as i32) > dh * 2 {
+        let src_wu = src_w as usize;
+        let src_hu = src_h as usize;
+        for y in y0..y1 {
+            let sy_f0 = (y - dy) as f64 * sh / (dh as f64);
+            let sy_f1 = (y - dy + 1) as f64 * sh / (dh as f64);
+            let iy0 = (sy_f0.floor() as usize).min(src_hu - 1);
+            let iy1 = (sy_f1.ceil() as usize).max(iy0 + 1).min(src_hu);
+            for x in x0..x1 {
+                let sx_f0 = (x - dx) as f64 * sw / (dw as f64);
+                let sx_f1 = (x - dx + 1) as f64 * sw / (dw as f64);
+                let ix0 = (sx_f0.floor() as usize).min(src_wu - 1);
+                let ix1 = (sx_f1.ceil() as usize).max(ix0 + 1).min(src_wu);
+                let mut sum_b = 0u64;
+                let mut sum_g = 0u64;
+                let mut sum_r = 0u64;
+                let mut sum_a = 0u64;
+                let mut count = 0u64;
+                for sy in iy0..iy1 {
+                    let row = sy * src_wu;
+                    for sx in ix0..ix1 {
+                        let i = (row + sx) * 4;
+                        let a = src[i + 3] as u64;
+                        sum_b += (src[i] as u64) * a;
+                        sum_g += (src[i + 1] as u64) * a;
+                        sum_r += (src[i + 2] as u64) * a;
+                        sum_a += a;
+                        count += 1;
+                    }
+                }
+                if sum_a == 0 || count == 0 {
+                    continue;
+                }
+                let sa = (sum_a as f64) / ((count as f64) * 255.0);
+                let sb = (sum_b as f64) / (sum_a as f64);
+                let sg = (sum_g as f64) / (sum_a as f64);
+                let sr = (sum_r as f64) / (sum_a as f64);
+                let di = ((y as usize) * dst_w + (x as usize)) * 4;
+                let inv = 1.0 - sa;
+                dst[di] = (sb * sa + (dst[di] as f64) * inv).clamp(0.0, 255.0) as u8;
+                dst[di + 1] = (sg * sa + (dst[di + 1] as f64) * inv).clamp(0.0, 255.0) as u8;
+                dst[di + 2] = (sr * sa + (dst[di + 2] as f64) * inv).clamp(0.0, 255.0) as u8;
+                dst[di + 3] = 255;
+            }
+        }
+        return;
+    }
     for y in y0..y1 {
         let sy = (((y - dy) as f64 + 0.5) * sh / (dh as f64) - 0.5).clamp(0.0, sh - 1.0);
         let sy0 = sy.floor() as usize;
@@ -1032,5 +1450,71 @@ mod icc_tests {
             assert_eq!(off % 4, 0, "tag {i} offset not 4-byte aligned");
             assert!(off + len <= icc.len(), "tag {i} exceeds profile bounds");
         }
+    }
+
+    #[test]
+    fn blit_bgra_scaled_alpha_box_downscale_averages_without_dark_halo() {
+        let mut src = vec![0u8; 16 * 16 * 4];
+        // Checkerboard alternating opaque white and transparent black.
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = (y * 16 + x) * 4;
+                if (x + y) % 2 == 0 {
+                    src[i] = 255;
+                    src[i + 1] = 255;
+                    src[i + 2] = 255;
+                    src[i + 3] = 255;
+                }
+            }
+        }
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        for px in dst.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 30, 40, 255]);
+        }
+        blit_bgra_scaled_alpha(&mut dst, 4, 4, 0, 0, 4, 4, &src, 16, 16);
+        for px in dst.chunks_exact(4) {
+            assert_eq!(px[3], 255);
+            // ~50% opaque white over [20, 30, 40] -> [137, 142, 147]
+            assert!((130..=145).contains(&px[0]), "b={}", px[0]);
+            assert!((135..=150).contains(&px[1]), "g={}", px[1]);
+            assert!((140..=155).contains(&px[2]), "r={}", px[2]);
+        }
+    }
+
+    #[test]
+    fn decode_jp2_and_icns_reject_corrupt_or_unknown_inputs() {
+        assert!(decode_jp2_bgra(b"").is_none());
+        assert!(decode_jp2_bgra(b"not a jp2").is_none());
+        assert!(decode_jp2_bgra(b"\x00\x00\x00\x0cjP  \r\n\x87\n").is_none());
+        assert!(decode_jp2_bgra(b"\xFF\x4F\xFF\x51\x00\x01").is_none());
+        assert!(decode_icns_bgra(b"").is_none());
+        assert!(decode_icns_bgra(b"icns\x00\x00\x00\x10ic10\x00\x00\x00\x08").is_none());
+    }
+
+    #[test]
+    fn decode_icns_bgra_decodes_arena_jp2_icon_if_present() {
+        let path = "/home/okuu/distroshelf/archeon/.local/share/macrun/prefixes/streaming/Applications/Resolume Arena/Arena.app/Contents/Resources/Arena.icns";
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let decoded = decode_icns_bgra(&bytes).expect("Arena.icns should decode via libopenjp2");
+        assert_eq!(decoded.0, 1024);
+        assert_eq!(decoded.1, 1024);
+        assert_eq!(decoded.2.len(), 1024 * 1024 * 4);
+        // Corner (0, 0) should be transparent.
+        assert_eq!(decoded.2[3], 0);
+        // Interior should contain non-transparent colored pixels.
+        let mut opaque_count = 0usize;
+        let mut colored_count = 0usize;
+        for px in decoded.2.chunks_exact(4) {
+            if px[3] > 200 {
+                opaque_count += 1;
+                if px[0] != px[1] || px[1] != px[2] {
+                    colored_count += 1;
+                }
+            }
+        }
+        assert!(opaque_count > 100_000, "opaque_count={opaque_count}");
+        assert!(colored_count > 1_000, "colored_count={colored_count}");
     }
 }

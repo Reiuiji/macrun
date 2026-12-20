@@ -82,6 +82,7 @@ type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 
 struct EglApi {
     display: *mut c_void,
+    is_wayland: bool,
     egl_bind_api: FnEglBindApi,
     egl_choose_config: FnEglChooseConfig,
     egl_get_config_attrib: FnEglGetConfigAttrib,
@@ -135,6 +136,7 @@ fn gl_libs() -> &'static GlLibs {
 
 fn init_egl() -> Option<EglApi> {
     let native = x11_backend::native_display()?;
+    let is_wayland = matches!(native, x11_backend::NativeDisplay::Wayland(_));
     let (egl_platform, native_dpy) = match native {
         x11_backend::NativeDisplay::Wayland(p) => (EGL_PLATFORM_WAYLAND_KHR, p),
         x11_backend::NativeDisplay::X11(p) => (EGL_PLATFORM_X11_KHR, p),
@@ -191,6 +193,7 @@ fn init_egl() -> Option<EglApi> {
         }
         Some(EglApi {
             display,
+            is_wayland,
             egl_bind_api,
             egl_choose_config,
             egl_get_config_attrib,
@@ -344,6 +347,49 @@ struct CglPixelFormatObj {
     native_visual_id: u32,
 }
 
+#[inline]
+fn effective_egl_swap_interval(is_wayland: bool, requested: c_int) -> c_int {
+    if is_wayland { 0 } else { requested }
+}
+
+#[inline]
+fn wayland_swap_pace_duration(swap_interval: c_int, refresh_hz: f64) -> Option<std::time::Duration> {
+    if swap_interval <= 0 {
+        return None;
+    }
+    let hz = if refresh_hz.is_finite() && refresh_hz > 0.0 {
+        refresh_hz.clamp(30.0, 360.0)
+    } else {
+        60.0
+    };
+    let secs = (swap_interval as f64 / hz).clamp(0.001, 0.050);
+    Some(std::time::Duration::from_secs_f64(secs))
+}
+
+fn cached_wayland_refresh_hz() -> f64 {
+    static HZ: OnceLock<f64> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        let displays = x11_backend::list_displays();
+        let hz = displays
+            .iter()
+            .find(|d| d.is_main)
+            .or_else(|| displays.first())
+            .map(|d| d.refresh_hz)
+            .unwrap_or(60.0);
+        if hz.is_finite() && hz > 0.0 {
+            hz.clamp(30.0, 360.0)
+        } else {
+            60.0
+        }
+    })
+}
+
+fn fast_gl_flush() -> Option<unsafe extern "C" fn()> {
+    static GL_FLUSH: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = (*GL_FLUSH.get_or_init(|| resolve_gl_proc("glFlush")))?;
+    Some(unsafe { core::mem::transmute::<usize, unsafe extern "C" fn()>(addr) })
+}
+
 struct CglContextState {
     egl_ctx: usize,
     offscreen_surface: usize,
@@ -357,6 +403,7 @@ struct CglContextState {
     swap_interval: c_int,
     surface_opacity: c_int,
     backing_size: (c_int, c_int),
+    last_swap: Option<std::time::Instant>,
 }
 
 #[repr(C)]
@@ -367,6 +414,9 @@ struct CglContextObj {
     pixel_format: usize,
     egl_config: usize,
     native_visual_id: u32,
+    /// Strict lock ordering: always lock `surface_op_lock` BEFORE `state`.
+    /// Never sleep while holding either lock.
+    surface_op_lock: Mutex<()>,
     state: Mutex<CglContextState>,
     lock_state: Mutex<(Option<std::thread::ThreadId>, usize)>,
     lock_cv: Condvar,
@@ -851,6 +901,7 @@ pub extern "C" fn cgl_create_context(
         pixel_format: retained_pix,
         egl_config,
         native_visual_id,
+        surface_op_lock: Mutex::new(()),
         lock_state: Mutex::new((None, 0)),
         lock_cv: Condvar::new(),
         state: Mutex::new(CglContextState {
@@ -866,6 +917,7 @@ pub extern "C" fn cgl_create_context(
             swap_interval: 1,
             surface_opacity: 1,
             backing_size: (1, 1),
+            last_swap: None,
         }),
     })) as *mut c_void;
     unsafe { *ctx_out = ctx };
@@ -888,46 +940,53 @@ pub extern "C" fn cgl_release_context(ctx: *mut c_void) {
                     CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
                 }
             });
-            let (egl_ctx, offscreen_surface, window_surface, child_xwin) = {
-                let mut st = obj.state.lock().unwrap();
-                let res = (
-                    st.egl_ctx,
-                    st.offscreen_surface,
-                    st.window_surface,
-                    st.child_xwin,
-                );
-                st.egl_ctx = 0;
-                st.offscreen_surface = 0;
-                st.window_surface = 0;
-                st.child_xwin = 0;
-                res
-            };
-            if let Some(egl) = egl_api() {
-                unsafe {
-                    if egl_ctx != 0 && (egl.egl_get_current_context)() == egl_ctx as *mut c_void {
-                        let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
-                        let _ = (egl.egl_make_current)(
-                            egl.display,
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                        );
-                        CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
-                    }
-                    if window_surface != 0 {
-                        let _ = (egl.egl_destroy_surface)(egl.display, window_surface as *mut c_void);
-                    }
-                    if offscreen_surface != 0 {
-                        let _ =
-                            (egl.egl_destroy_surface)(egl.display, offscreen_surface as *mut c_void);
-                    }
-                    if egl_ctx != 0 {
-                        let _ = (egl.egl_destroy_context)(egl.display, egl_ctx as *mut c_void);
+            {
+                let _surf_guard = obj.surface_op_lock.lock().unwrap();
+                let (egl_ctx, offscreen_surface, window_surface, child_xwin) = {
+                    let mut st = obj.state.lock().unwrap();
+                    let res = (
+                        st.egl_ctx,
+                        st.offscreen_surface,
+                        st.window_surface,
+                        st.child_xwin,
+                    );
+                    st.egl_ctx = 0;
+                    st.offscreen_surface = 0;
+                    st.window_surface = 0;
+                    st.child_xwin = 0;
+                    res
+                };
+                if let Some(egl) = egl_api() {
+                    unsafe {
+                        if egl_ctx != 0 && (egl.egl_get_current_context)() == egl_ctx as *mut c_void
+                        {
+                            let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
+                            let _ = (egl.egl_make_current)(
+                                egl.display,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                            );
+                            CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
+                        }
+                        if window_surface != 0 {
+                            let _ =
+                                (egl.egl_destroy_surface)(egl.display, window_surface as *mut c_void);
+                        }
+                        if offscreen_surface != 0 {
+                            let _ = (egl.egl_destroy_surface)(
+                                egl.display,
+                                offscreen_surface as *mut c_void,
+                            );
+                        }
+                        if egl_ctx != 0 {
+                            let _ = (egl.egl_destroy_context)(egl.display, egl_ctx as *mut c_void);
+                        }
                     }
                 }
-            }
-            if child_xwin != 0 {
-                x11_backend::destroy_gl_child_window(child_xwin);
+                if child_xwin != 0 {
+                    x11_backend::destroy_gl_child_window(child_xwin);
+                }
             }
             if obj.pixel_format != 0 {
                 cgl_release_pixel_format(obj.pixel_format as *mut c_void);
@@ -983,19 +1042,24 @@ pub extern "C" fn cgl_set_current_context(ctx: *mut c_void) -> c_int {
         (st.egl_ctx, active, st.offscreen_surface, st.swap_interval)
     };
 
+    let egl_opt = egl_api();
+    let eff_interval = egl_opt
+        .map(|e| effective_egl_swap_interval(e.is_wayland, swap_interval))
+        .unwrap_or(swap_interval);
+
     let cur_cgl = CURRENT_CGL_CONTEXT.with(|c| c.get());
     let cur_egl = CURRENT_EGL_BOUND.with(|b| b.get());
-    if cur_cgl == ctx as usize && cur_egl == (egl_ctx, active_surface, swap_interval) {
+    if cur_cgl == ctx as usize && cur_egl == (egl_ctx, active_surface, eff_interval) {
         return 0;
     }
 
     if egl_ctx != 0 {
-        if let Some(egl) = egl_api() {
+        if let Some(egl) = egl_opt {
             unsafe {
                 if cur_egl.0 == egl_ctx && cur_egl.1 == active_surface {
-                    if cur_egl.2 != swap_interval {
-                        let _ = (egl.egl_swap_interval)(egl.display, swap_interval);
-                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, active_surface, swap_interval)));
+                    if cur_egl.2 != eff_interval {
+                        let _ = (egl.egl_swap_interval)(egl.display, eff_interval);
+                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, active_surface, eff_interval)));
                     }
                 } else {
                     let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
@@ -1019,8 +1083,8 @@ pub extern "C" fn cgl_set_current_context(ctx: *mut c_void) -> c_int {
                         );
                     }
                     if ok == EGL_TRUE {
-                        let _ = (egl.egl_swap_interval)(egl.display, swap_interval);
-                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, bound_surface, swap_interval)));
+                        let _ = (egl.egl_swap_interval)(egl.display, eff_interval);
+                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, bound_surface, eff_interval)));
                     } else {
                         CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
                     }
@@ -1057,6 +1121,7 @@ pub fn cgl_set_view_window(
         return cgl_clear_drawable(ctx);
     }
 
+    let _surf_guard = obj.surface_op_lock.lock().unwrap();
     let cw = w.max(1);
     let ch = h.max(1);
     let mut st = obj.state.lock().unwrap();
@@ -1093,8 +1158,8 @@ pub fn cgl_set_view_window(
                         egl_ctx as *mut c_void,
                     ) == EGL_TRUE
                     {
-                        CURRENT_EGL_BOUND
-                            .with(|b| b.set((egl_ctx, offscreen_surface, st.swap_interval)));
+                        let eff = effective_egl_swap_interval(egl.is_wayland, st.swap_interval);
+                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, offscreen_surface, eff)));
                     } else {
                         CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
                     }
@@ -1135,9 +1200,11 @@ pub fn cgl_set_view_window(
                                 egl_ctx as *mut c_void,
                             ) == EGL_TRUE
                             {
-                                let _ = (egl.egl_swap_interval)(egl.display, st.swap_interval);
+                                let eff =
+                                    effective_egl_swap_interval(egl.is_wayland, st.swap_interval);
+                                let _ = (egl.egl_swap_interval)(egl.display, eff);
                                 CURRENT_EGL_BOUND
-                                    .with(|b| b.set((egl_ctx, surf as usize, st.swap_interval)));
+                                    .with(|b| b.set((egl_ctx, surf as usize, eff)));
                             }
                         }
                     }
@@ -1172,6 +1239,7 @@ pub fn cgl_clear_drawable(ctx: *mut c_void) -> c_int {
     let Some(obj) = (unsafe { as_cgl_ctx(ctx) }) else {
         return K_CGL_BAD_CONTEXT;
     };
+    let _surf_guard = obj.surface_op_lock.lock().unwrap();
     let (window_surface, offscreen_surface, egl_ctx, child_xwin, swap_interval) = {
         let mut st = obj.state.lock().unwrap();
         let res = (
@@ -1200,8 +1268,8 @@ pub fn cgl_clear_drawable(ctx: *mut c_void) -> c_int {
                         egl_ctx as *mut c_void,
                     ) == EGL_TRUE
                     {
-                        CURRENT_EGL_BOUND
-                            .with(|b| b.set((egl_ctx, offscreen_surface, swap_interval)));
+                        let eff = effective_egl_swap_interval(egl.is_wayland, swap_interval);
+                        CURRENT_EGL_BOUND.with(|b| b.set((egl_ctx, offscreen_surface, eff)));
                     } else {
                         CURRENT_EGL_BOUND.with(|b| b.set((0, 0, -1)));
                     }
@@ -1330,50 +1398,94 @@ pub extern "C" fn cgl_flush_drawable(ctx: *mut c_void) -> c_int {
     let Some(obj) = (unsafe { as_cgl_ctx(ctx) }) else {
         return 0;
     };
-    let (map_child, window_surface, offscreen_surface, egl_ctx, win_id, w, h) = {
-        let mut st = obj.state.lock().unwrap();
-        st.has_flushed = true;
-        let mut map_child = 0;
-        if st.child_xwin != 0 && !st.hidden && !st.mapped {
-            st.mapped = true;
-            map_child = st.child_xwin;
-        }
-        (
+    let egl_opt = egl_api();
+    let is_wayland = egl_opt.is_some_and(|e| e.is_wayland);
+    let (window_surface, swap_interval, prev_swap) = {
+        let _surf_guard = obj.surface_op_lock.lock().unwrap();
+        let (
+            skip_wayland_window_swap,
             map_child,
-            st.window_surface,
-            st.offscreen_surface,
-            st.egl_ctx,
-            st.win_id,
-            st.rect.2,
-            st.rect.3,
-        )
-    };
-    if map_child != 0 {
-        x11_backend::map_gl_child_window(map_child);
-    }
-    let active_surface = if window_surface != 0 {
-        window_surface
-    } else {
-        offscreen_surface
-    };
-    if active_surface != 0 {
-        if let Some(egl) = egl_api() {
-            let need_trace = (cached_trace_gl_fps() || cached_dump_frames_dir().is_some())
-                && window_surface != 0
-                && egl_ctx != 0;
-            let bound_here = CURRENT_EGL_BOUND.with(|b| b.get().0 == egl_ctx);
-            if need_trace
-                && bound_here
-                && unsafe { (egl.egl_get_current_context)() } == egl_ctx as *mut c_void
-            {
-                maybe_dump_gl_frame(win_id, w, h);
+            window_surface,
+            offscreen_surface,
+            egl_ctx,
+            win_id,
+            w,
+            h,
+            swap_interval,
+            prev_swap,
+        ) = {
+            let mut st = obj.state.lock().unwrap();
+            let skip = is_wayland
+                && st.window_surface != 0
+                && (st.hidden
+                    || (st.win_id != 0 && !x11_backend::is_window_visible_and_configured(st.win_id)));
+            st.has_flushed = true;
+            let mut map_child = 0;
+            if !skip && st.child_xwin != 0 && !st.hidden && !st.mapped {
+                st.mapped = true;
+                map_child = st.child_xwin;
             }
-            unsafe {
-                if !bound_here {
-                    let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
+            (
+                skip,
+                map_child,
+                st.window_surface,
+                st.offscreen_surface,
+                st.egl_ctx,
+                st.win_id,
+                st.rect.2,
+                st.rect.3,
+                st.swap_interval,
+                st.last_swap,
+            )
+        };
+        if skip_wayland_window_swap {
+            if egl_ctx != 0 && CURRENT_EGL_BOUND.with(|b| b.get().0 == egl_ctx) {
+                if let Some(gl_flush) = fast_gl_flush() {
+                    unsafe { gl_flush() };
                 }
-                let _ = (egl.egl_swap_buffers)(egl.display, active_surface as *mut c_void);
             }
+        } else {
+            if map_child != 0 {
+                x11_backend::map_gl_child_window(map_child);
+            }
+            let active_surface = if window_surface != 0 {
+                window_surface
+            } else {
+                offscreen_surface
+            };
+            if active_surface != 0 {
+                if let Some(egl) = egl_opt {
+                    let need_trace = (cached_trace_gl_fps() || cached_dump_frames_dir().is_some())
+                        && window_surface != 0
+                        && egl_ctx != 0;
+                    let bound_here = CURRENT_EGL_BOUND.with(|b| b.get().0 == egl_ctx);
+                    if need_trace
+                        && bound_here
+                        && unsafe { (egl.egl_get_current_context)() } == egl_ctx as *mut c_void
+                    {
+                        maybe_dump_gl_frame(win_id, w, h);
+                    }
+                    unsafe {
+                        if !bound_here {
+                            let _ = (egl.egl_bind_api)(EGL_OPENGL_API);
+                        }
+                        let _ = (egl.egl_swap_buffers)(egl.display, active_surface as *mut c_void);
+                    }
+                }
+            }
+        }
+        (window_surface, swap_interval, prev_swap)
+    };
+    if is_wayland && window_surface != 0 {
+        if let Some(period) = wayland_swap_pace_duration(swap_interval, cached_wayland_refresh_hz())
+        {
+            if let Some(prev) = prev_swap {
+                let elapsed = std::time::Instant::now().saturating_duration_since(prev);
+                if elapsed < period {
+                    std::thread::sleep(period - elapsed);
+                }
+            }
+            obj.state.lock().unwrap().last_swap = Some(std::time::Instant::now());
         }
     }
     0
@@ -1439,13 +1551,14 @@ pub extern "C" fn cgl_set_parameter(
     }
     if let Some((egl_ctx, interval)) = swap_to_apply {
         if let Some(egl) = egl_api() {
+            let eff = effective_egl_swap_interval(egl.is_wayland, interval);
             unsafe {
                 if (egl.egl_get_current_context)() == egl_ctx as *mut c_void {
-                    let _ = (egl.egl_swap_interval)(egl.display, interval);
+                    let _ = (egl.egl_swap_interval)(egl.display, eff);
                     CURRENT_EGL_BOUND.with(|b| {
                         let cur = b.get();
                         if cur.0 == egl_ctx {
-                            b.set((cur.0, cur.1, interval));
+                            b.set((cur.0, cur.1, eff));
                         }
                     });
                 }
@@ -1981,6 +2094,75 @@ mod tests {
         assert_eq!(cgl_lock_context(ctx), 0);
         assert_eq!(cgl_unlock_context(ctx), 0);
         assert_eq!(cgl_unlock_context(ctx), 0);
+        assert_eq!(cgl_destroy_context(ctx), 0);
+        cgl_release_pixel_format(pix);
+    }
+
+    #[test]
+    fn wayland_effective_swap_interval_and_pacing() {
+        assert_eq!(effective_egl_swap_interval(true, 1), 0);
+        assert_eq!(effective_egl_swap_interval(true, 2), 0);
+        assert_eq!(effective_egl_swap_interval(true, 0), 0);
+        assert_eq!(effective_egl_swap_interval(false, 1), 1);
+        assert_eq!(effective_egl_swap_interval(false, 0), 0);
+
+        assert!(wayland_swap_pace_duration(0, 165.0).is_none());
+        assert!(wayland_swap_pace_duration(-1, 60.0).is_none());
+
+        let d165 = wayland_swap_pace_duration(1, 165.0).unwrap();
+        assert!(
+            (std::time::Duration::from_millis(5)..=std::time::Duration::from_millis(7))
+                .contains(&d165),
+            "unexpected 165Hz period: {d165:?}"
+        );
+
+        let d60 = wayland_swap_pace_duration(1, 60.0).unwrap();
+        assert!(
+            (std::time::Duration::from_millis(15)..=std::time::Duration::from_millis(18))
+                .contains(&d60),
+            "unexpected 60Hz period: {d60:?}"
+        );
+
+        assert_eq!(
+            wayland_swap_pace_duration(10, 60.0).unwrap(),
+            std::time::Duration::from_millis(50)
+        );
+
+        let d_nan = wayland_swap_pace_duration(1, f64::NAN).unwrap();
+        assert!(
+            (std::time::Duration::from_millis(15)..=std::time::Duration::from_millis(18))
+                .contains(&d_nan),
+            "unexpected NaN fallback period: {d_nan:?}"
+        );
+    }
+
+    #[test]
+    fn cgl_clear_drawable_and_flush_do_not_deadlock_on_zero_window() {
+        let attribs = [99, 0x4100, 0];
+        let mut pix = core::ptr::null_mut();
+        let mut npix = 0i32;
+        assert_eq!(
+            cgl_choose_pixel_format(attribs.as_ptr(), &raw mut pix, &raw mut npix),
+            0
+        );
+        let mut ctx = core::ptr::null_mut();
+        assert_eq!(
+            cgl_create_context(pix, core::ptr::null_mut(), &raw mut ctx),
+            0
+        );
+
+        let mut swap_val = -1i32;
+        assert_eq!(cgl_get_parameter(ctx, 222, &raw mut swap_val), 0);
+        assert_eq!(swap_val, 1);
+
+        let zero = 0i32;
+        assert_eq!(cgl_set_parameter(ctx, 222, &zero), 0);
+        assert_eq!(cgl_get_parameter(ctx, 222, &raw mut swap_val), 0);
+        assert_eq!(swap_val, 0);
+
+        // Must not recursively lock surface_op_lock when delegating win_id == 0 to cgl_clear_drawable.
+        assert_eq!(cgl_set_view_window(ctx, 0, 0, 0, 100, 100), 0);
+        assert_eq!(cgl_flush_drawable(ctx), 0);
         assert_eq!(cgl_destroy_context(ctx), 0);
         cgl_release_pixel_format(pix);
     }

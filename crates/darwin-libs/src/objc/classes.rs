@@ -276,6 +276,20 @@ pub(crate) fn is_nsapp(obj: *const c_void) -> bool {
 pub static NS_CONCRETE_GLOBAL_BLOCK: [usize; 8] = [0; 8];
 #[unsafe(no_mangle)]
 pub static NS_CONCRETE_STACK_BLOCK: [usize; 8] = [0; 8];
+#[unsafe(no_mangle)]
+pub static NS_CONCRETE_MALLOC_BLOCK: [usize; 8] = [0; 8];
+
+#[inline]
+pub(crate) fn is_objc_block(obj: *const c_void) -> bool {
+    let addr = obj as usize;
+    if !is_valid_ptr(addr) {
+        return false;
+    }
+    let isa = unsafe { *(obj as *const usize) };
+    isa == (&raw const NS_CONCRETE_STACK_BLOCK) as usize
+        || isa == (&raw const NS_CONCRETE_GLOBAL_BLOCK) as usize
+        || isa == (&raw const NS_CONCRETE_MALLOC_BLOCK) as usize
+}
 
 #[repr(C)]
 pub(super) struct SingletonInstance {

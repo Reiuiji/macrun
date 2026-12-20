@@ -31,6 +31,7 @@ mod runtime;
 pub mod runtime_ext;
 mod state;
 mod view_layout;
+mod xml_dom;
 
 #[cfg(test)]
 mod tests;
@@ -71,13 +72,15 @@ pub use runtime::{
     objc_msg_send_fpret, objc_msg_send_stret, objc_msg_send_super2, objc_opt_class,
     objc_opt_is_kind_of_class, objc_opt_new, objc_opt_responds_to_selector,
     objc_register_class_pair, objc_release, objc_retain, objc_retain_autoreleased_return_value,
-    objc_set_associated_object, objc_set_property, objc_set_property_simple, objc_store_strong,
+    objc_set_associated_object, objc_set_property, objc_set_property_copy,
+    objc_set_property_simple, objc_store_strong,
     object_get_class, object_get_class_name, register_objc_categories, sel_register_name,
 };
 use state::*;
 pub(crate) use state::DYNAMIC_METHODS;
 pub use state::create_vulkan_mtl_device;
 use view_layout::*;
+use xml_dom::*;
 
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     macro_rules! reg {
@@ -226,6 +229,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_NSApp", &raw mut DARWIN_NSAPP);
     reg!("__NSConcreteGlobalBlock", &raw const NS_CONCRETE_GLOBAL_BLOCK);
     reg!("__NSConcreteStackBlock", &raw const NS_CONCRETE_STACK_BLOCK);
+    reg!("__NSConcreteMallocBlock", &raw const NS_CONCRETE_MALLOC_BLOCK);
     reg!("__Block_object_assign", crate::dispatch::block_object_assign);
     reg!("__Block_object_dispose", crate::dispatch::block_object_dispose);
     reg!("_class_addMethod", objc_class_add_method);
@@ -269,8 +273,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_objc_setProperty", objc_set_property);
     reg!("_objc_setProperty_atomic", objc_set_property_simple);
     reg!("_objc_setProperty_nonatomic", objc_set_property_simple);
-    reg!("_objc_setProperty_atomic_copy", objc_set_property_simple);
-    reg!("_objc_setProperty_nonatomic_copy", objc_set_property_simple);
+    reg!("_objc_setProperty_atomic_copy", objc_set_property_copy);
+    reg!("_objc_setProperty_nonatomic_copy", objc_set_property_copy);
     reg!("_NSSearchPathForDirectoriesInDomains", ns_search_path_for_directories_in_domains);
     reg!("_NSStringFromSelector", ns_string_from_selector);
     reg!("_NSStringFromClass", ns_string_from_class);

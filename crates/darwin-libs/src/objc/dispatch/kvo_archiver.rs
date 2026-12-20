@@ -1,7 +1,361 @@
 use crate::objc::*;
 use super::MsgArgs;
 
-static HTTP_URL_RESPONSES: crate::StateMap<usize, i64> = crate::StateMap::new();
+pub(super) fn url_for_http_request_or_response(obj: *mut c_void) -> Option<*mut c_void> {
+    let url = URL_REQUESTS
+        .lock()
+        .get(&(obj as usize))
+        .map(|s| s.url.clone())
+        .or_else(|| HTTP_URL_RESPONSES.lock().get(&(obj as usize)).map(|s| s.url.clone()))?;
+    if url.is_empty() {
+        return None;
+    }
+    let s = cf::create_cf_string_from_str(&url);
+    let u = cf::cf_url_create_with_string(core::ptr::null(), s, core::ptr::null());
+    if u.is_null() { None } else { Some(u) }
+}
+
+fn read_url_string_arg(obj: *const c_void) -> String {
+    if obj.is_null() {
+        return String::new();
+    }
+    cf::read_cf_string(cf::cf_url_get_string(obj))
+        .or_else(|| cf::read_cf_string(obj))
+        .unwrap_or_default()
+}
+
+fn set_header_ci(headers: &mut Vec<(String, String)>, key: &str, val: Option<&str>) {
+    if let Some(pos) = headers.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        if let Some(v) = val {
+            headers[pos].1 = v.to_string();
+        } else {
+            headers.remove(pos);
+        }
+    } else if let Some(v) = val {
+        headers.push((key.to_string(), v.to_string()));
+    }
+}
+
+fn add_header_ci(headers: &mut Vec<(String, String)>, key: &str, val: &str) {
+    if let Some(pos) = headers.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        if !headers[pos].1.is_empty() {
+            headers[pos].1.push_str(", ");
+        }
+        headers[pos].1.push_str(val);
+    } else {
+        headers.push((key.to_string(), val.to_string()));
+    }
+}
+
+fn merge_headers(base: &[(String, String)], overrides: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = base.to_vec();
+    for (k, v) in overrides {
+        set_header_ci(&mut out, k, Some(v));
+    }
+    out
+}
+
+fn read_headers_dict(dict: *const c_void) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if dict.is_null() {
+        return out;
+    }
+    let count = cf::cf_dictionary_get_count(dict);
+    if count <= 0 {
+        return out;
+    }
+    let n = count as usize;
+    let mut keys = vec![core::ptr::null::<c_void>(); n];
+    let mut vals = vec![core::ptr::null::<c_void>(); n];
+    cf::cf_dictionary_get_keys_and_values(dict, keys.as_mut_ptr(), vals.as_mut_ptr());
+    for i in 0..n {
+        if let (Some(k), Some(v)) = (cf::read_cf_string(keys[i]), cf::read_cf_string(vals[i])) {
+            if !k.is_empty() {
+                set_header_ci(&mut out, &k, Some(&v));
+            }
+        }
+    }
+    out
+}
+
+fn build_headers_dict(headers: &[(String, String)]) -> *mut c_void {
+    let mut keys = Vec::with_capacity(headers.len());
+    let mut vals = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        keys.push(cf::create_cf_string_from_str(k) as *const c_void);
+        vals.push(cf::create_cf_string_from_str(v) as *const c_void);
+    }
+    cf::cf_dictionary_create(
+        core::ptr::null(),
+        keys.as_ptr(),
+        vals.as_ptr(),
+        headers.len() as isize,
+        core::ptr::null(),
+        core::ptr::null(),
+    )
+}
+
+fn parse_content_type_mime(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.split(';').next().unwrap_or(v).trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string())
+}
+
+fn parse_expected_content_length(headers: &[(String, String)], body_len: usize) -> i64 {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+        .unwrap_or(body_len as i64)
+}
+
+fn suggested_filename_from_url(url: &str) -> String {
+    let stripped = url.split('?').next().unwrap_or(url);
+    let stripped = stripped.split('#').next().unwrap_or(stripped);
+    stripped
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download")
+        .to_string()
+}
+
+fn http_status_reason(code: i64) -> &'static str {
+    match code {
+        100 => "continue",
+        101 => "switching protocols",
+        200 => "no error",
+        201 => "created",
+        202 => "accepted",
+        204 => "no content",
+        206 => "partial content",
+        301 => "moved permanently",
+        302 => "found",
+        304 => "not modified",
+        307 => "temporary redirect",
+        308 => "permanent redirect",
+        400 => "bad request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not found",
+        405 => "method not allowed",
+        408 => "request timeout",
+        409 => "conflict",
+        429 => "too many requests",
+        500 => "internal server error",
+        502 => "bad gateway",
+        503 => "service unavailable",
+        504 => "gateway timeout",
+        _ => "unknown",
+    }
+}
+
+fn curl_code_to_nsurl_error(code: i32) -> isize {
+    match code {
+        3 => -1000,          // NSURLErrorBadURL
+        6 => -1003,          // NSURLErrorCannotFindHost
+        7 => -1004,          // NSURLErrorCannotConnectToHost
+        28 => -1001,         // NSURLErrorTimedOut
+        42 => -999,          // NSURLErrorCancelled
+        52 | 56 => -1005,    // NSURLErrorNetworkConnectionLost
+        60 => -1202,         // NSURLErrorServerCertificateUntrusted
+        _ => -1009,          // NSURLErrorNotConnectedToInternet
+    }
+}
+
+fn create_nsurl_error(code: isize, message: &str) -> *mut c_void {
+    let domain = cf::create_cf_string_from_str("NSURLErrorDomain");
+    let desc_key = cf::create_cf_string_from_str("NSLocalizedDescription") as *const c_void;
+    let desc_val = cf::create_cf_string_from_str(message) as *const c_void;
+    let user_info = cf::cf_dictionary_create(
+        core::ptr::null(),
+        &raw const desc_key,
+        &raw const desc_val,
+        1,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    crate::objc::doc_pasteboard::create_ns_error(core::ptr::null_mut(), true, domain, code, user_info)
+}
+
+fn run_on_delegate_queue<F: FnOnce() + Send + 'static>(delegate_queue: usize, f: F) {
+    let main_op_q = OP_QUEUE_MAIN_SINGLETON.load(Ordering::Acquire);
+    let need_main = delegate_queue != 0 && delegate_queue == main_op_q && !cf::is_main_thread();
+    if !need_main {
+        f();
+        return;
+    }
+    struct SyncCtx {
+        func: Option<Box<dyn FnOnce() + Send>>,
+        done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    extern "C" fn trampoline(raw: *mut c_void) {
+        let mut ctx = unsafe { Box::from_raw(raw as *mut SyncCtx) };
+        let _ = crate::init_thread_tsd();
+        if let Some(cb) = ctx.func.take() {
+            cb();
+        }
+        let (lock, cv) = &*ctx.done;
+        let mut g = lock.lock().unwrap();
+        *g = true;
+        cv.notify_all();
+    }
+    let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let raw = Box::into_raw(Box::new(SyncCtx {
+        func: Some(Box::new(f)),
+        done: std::sync::Arc::clone(&done),
+    })) as *mut c_void;
+    let main_q = (&raw const crate::dispatch::DISPATCH_MAIN_Q) as *mut c_void;
+    crate::dispatch::dispatch_async_f(main_q, raw, trampoline);
+    let (lock, cv) = &*done;
+    let g = lock.lock().unwrap();
+    if !*g {
+        let _ = cv.wait_timeout_while(g, std::time::Duration::from_secs(15), |d| !*d);
+    }
+}
+
+#[repr(C)]
+struct ResponseDispositionDesc {
+    reserved: usize,
+    size: usize,
+}
+
+#[repr(C)]
+struct ResponseDispositionBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: extern "C" fn(*mut c_void, isize),
+    descriptor: *const ResponseDispositionDesc,
+    state: *const (std::sync::Mutex<Option<isize>>, std::sync::Condvar),
+}
+
+static RESPONSE_DISP_DESC: ResponseDispositionDesc = ResponseDispositionDesc {
+    reserved: 0,
+    size: core::mem::size_of::<ResponseDispositionBlock>(),
+};
+
+extern "C" fn response_disposition_invoke(blk: *mut c_void, disposition: isize) {
+    if blk.is_null() {
+        return;
+    }
+    let b = unsafe { &*(blk as *const ResponseDispositionBlock) };
+    if b.state.is_null() {
+        return;
+    }
+    let st = unsafe { &*b.state };
+    let mut g = st.0.lock().unwrap();
+    *g = Some(disposition);
+    st.1.notify_all();
+}
+
+fn make_http_response_obj(resp: &crate::host_bridges::HostHttpResponse) -> *mut c_void {
+    let obj = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSHTTPURLRESPONSE) as *mut c_void);
+    let mime_type = parse_content_type_mime(&resp.headers);
+    let expected_content_length = parse_expected_content_length(&resp.headers, resp.body.len());
+    HTTP_URL_RESPONSES.lock().insert(
+        obj as usize,
+        HttpUrlResponseState {
+            status_code: resp.status_code,
+            url: resp.final_url.clone(),
+            headers: resp.headers.clone(),
+            expected_content_length,
+            mime_type,
+        },
+    );
+    obj
+}
+
+fn alloc_url_request(url: String, cache_policy: usize, timeout_secs: f64) -> *mut c_void {
+    let obj = objc_alloc((&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEURLREQUEST) as *mut c_void);
+    URL_REQUESTS.lock().insert(
+        obj as usize,
+        UrlRequestState {
+            url,
+            method: "GET".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_secs: if timeout_secs > 0.0 && timeout_secs.is_finite() {
+                timeout_secs
+            } else {
+                30.0
+            },
+            cache_policy,
+        },
+    );
+    obj
+}
+
+fn create_task_from_request(
+    session: *mut c_void,
+    req_obj: *const c_void,
+    is_download: bool,
+    completion_block: *mut c_void,
+) -> *mut c_void {
+    let sess_state = URL_SESSIONS.lock().get(&(session as usize)).cloned();
+    let req_state = if !req_obj.is_null() {
+        URL_REQUESTS.lock().get(&(req_obj as usize)).cloned()
+    } else {
+        None
+    };
+
+    let (url, method, req_headers, body, req_timeout) = if let Some(rs) = req_state {
+        (rs.url, rs.method, rs.headers, rs.body, rs.timeout_secs)
+    } else {
+        (read_url_string_arg(req_obj), "GET".to_string(), Vec::new(), Vec::new(), 30.0)
+    };
+
+    let (sess_headers, sess_timeout, delegate, delegate_queue) = if let Some(ss) = sess_state {
+        (ss.additional_headers, ss.timeout_secs, ss.delegate, ss.delegate_queue)
+    } else {
+        (Vec::new(), 30.0, 0, 0)
+    };
+
+    let headers = merge_headers(&sess_headers, &req_headers);
+    let timeout_secs = if req_timeout > 0.0 && req_timeout.is_finite() {
+        req_timeout
+    } else {
+        sess_timeout
+    };
+    let copied_blk = if !completion_block.is_null() {
+        crate::dispatch::block_copy(completion_block) as usize
+    } else {
+        0
+    };
+    let task = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    if !session.is_null() && is_valid_ptr(session as usize) {
+        objc_retain(session);
+    }
+    let req_ptr = if !req_obj.is_null() && is_valid_ptr(req_obj as usize) {
+        objc_retain(req_obj as *mut c_void);
+        req_obj as usize
+    } else {
+        0
+    };
+    URL_SESSION_TASKS.lock().insert(
+        task as usize,
+        UrlSessionTaskSpec {
+            session: session as usize,
+            request: req_ptr,
+            url,
+            method,
+            headers,
+            body,
+            timeout_secs,
+            is_download,
+            completion_block: copied_blk,
+            delegate,
+            delegate_queue,
+            response: 0,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            started: false,
+        },
+    );
+    task
+}
 
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
@@ -1080,78 +1434,996 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "query" => cf::cf_url_copy_query_string(self_obj, core::ptr::null()),
         "fragment" => cf::cf_url_copy_fragment(self_obj, core::ptr::null()),
+        // --- Tier 0: NSURLRequest / NSMutableURLRequest ---
+        "requestWithURL:" | "initWithURL:" => {
+            let url = read_url_string_arg(a1 as *const c_void);
+            if is_objc_class(self_obj) {
+                alloc_url_request(url, 0, 30.0)
+            } else {
+                URL_REQUESTS.lock().insert(
+                    self_obj as usize,
+                    UrlRequestState {
+                        url,
+                        method: "GET".to_string(),
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                        timeout_secs: 30.0,
+                        cache_policy: 0,
+                    },
+                );
+                self_obj
+            }
+        }
+        "requestWithURL:cachePolicy:timeoutInterval:"
+        | "initWithURL:cachePolicy:timeoutInterval:" => {
+            let url = read_url_string_arg(a1 as *const c_void);
+            let timeout = if xmm0 > 0.0 && xmm0.is_finite() { xmm0 } else { 30.0 };
+            if is_objc_class(self_obj) {
+                alloc_url_request(url, a2, timeout)
+            } else {
+                URL_REQUESTS.lock().insert(
+                    self_obj as usize,
+                    UrlRequestState {
+                        url,
+                        method: "GET".to_string(),
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                        timeout_secs: timeout,
+                        cache_policy: a2,
+                    },
+                );
+                self_obj
+            }
+        }
+        "setHTTPMethod:" => {
+            if let Some(m) = cf::read_cf_string(a1 as *const c_void) {
+                if let Some(st) = URL_REQUESTS.lock().get_mut(&(self_obj as usize)) {
+                    st.method = m.to_ascii_uppercase();
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "HTTPMethod" => {
+            let m = URL_REQUESTS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.method.clone())
+                .unwrap_or_else(|| "GET".to_string());
+            cf::create_cf_string_from_str(&m)
+        }
+        "setHTTPBody:" => {
+            let bytes = if !a1.is_null() {
+                let len = cf::cf_data_get_length(a1 as *const c_void).max(0) as usize;
+                let ptr = cf::cf_data_get_byte_ptr(a1 as *const c_void);
+                if !ptr.is_null() && len > 0 {
+                    unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some(st) = URL_REQUESTS.lock().get_mut(&(self_obj as usize)) {
+                st.body = bytes;
+            }
+            core::ptr::null_mut()
+        }
+        "HTTPBody" => {
+            let bytes = URL_REQUESTS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.body.clone())
+                .unwrap_or_default();
+            if bytes.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+            }
+        }
+        "setValue:forHTTPHeaderField:" => {
+            if let Some(field) = cf::read_cf_string(a2 as *const c_void) {
+                let val = if a1.is_null() {
+                    None
+                } else {
+                    cf::read_cf_string(a1 as *const c_void)
+                };
+                if let Some(st) = URL_REQUESTS.lock().get_mut(&(self_obj as usize)) {
+                    set_header_ci(&mut st.headers, &field, val.as_deref());
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "addValue:forHTTPHeaderField:" => {
+            if let (Some(val), Some(field)) = (
+                cf::read_cf_string(a1 as *const c_void),
+                cf::read_cf_string(a2 as *const c_void),
+            ) {
+                if let Some(st) = URL_REQUESTS.lock().get_mut(&(self_obj as usize)) {
+                    add_header_ci(&mut st.headers, &field, &val);
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setAllHTTPHeaderFields:" => {
+            let hdrs = read_headers_dict(a1 as *const c_void);
+            if let Some(st) = URL_REQUESTS.lock().get_mut(&(self_obj as usize)) {
+                st.headers = hdrs;
+            }
+            core::ptr::null_mut()
+        }
+        "allHTTPHeaderFields" | "allHeaderFields" => {
+            if let Some(st) = HTTP_URL_RESPONSES.lock().get(&(self_obj as usize)) {
+                return build_headers_dict(&st.headers);
+            }
+            let hdrs = URL_REQUESTS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.headers.clone())
+                .unwrap_or_default();
+            build_headers_dict(&hdrs)
+        }
+        "setTimeoutInterval:" => {
+            if xmm0 > 0.0 && xmm0.is_finite() {
+                if let Some(st) = URL_REQUESTS.lock().get_mut(&(self_obj as usize)) {
+                    st.timeout_secs = xmm0;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setCachePolicy:" => {
+            if let Some(st) = URL_REQUESTS.lock().get_mut(&(self_obj as usize)) {
+                st.cache_policy = a1 as usize;
+            }
+            core::ptr::null_mut()
+        }
+        // --- Tier 0: NSHTTPURLResponse ---
         "statusCode" => {
             HTTP_URL_RESPONSES
                 .lock()
                 .get(&(self_obj as usize))
-                .copied()
+                .map(|s| s.status_code)
                 .unwrap_or(200) as usize as *mut c_void
         }
+        "expectedContentLength" => {
+            HTTP_URL_RESPONSES
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.expected_content_length)
+                .unwrap_or(-1) as isize as usize as *mut c_void
+        }
+        "MIMEType" => {
+            let mime = HTTP_URL_RESPONSES
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.mime_type.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            cf::create_cf_string_from_str(&mime)
+        }
+        "suggestedFilename" => {
+            let url = HTTP_URL_RESPONSES
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.url.clone())
+                .unwrap_or_default();
+            cf::create_cf_string_from_str(&suggested_filename_from_url(&url))
+        }
+        "localizedStringForStatusCode:" => {
+            cf::create_cf_string_from_str(http_status_reason(a1 as isize as i64))
+        }
+        // --- Tier 0: NSURLSessionConfiguration ---
+        "defaultSessionConfiguration" | "ephemeralSessionConfiguration" => {
+            let cfg = objc_alloc(
+                (&raw const crate::objc_extra::OBJC_CLASS_NSURLSESSIONCONFIGURATION) as *mut c_void,
+            );
+            URL_SESSION_CONFIGS.lock().insert(
+                cfg as usize,
+                UrlSessionConfigState {
+                    additional_headers: Vec::new(),
+                    timeout_secs: 30.0,
+                },
+            );
+            cfg
+        }
+        "setHTTPAdditionalHeaders:" => {
+            let hdrs = read_headers_dict(a1 as *const c_void);
+            if let Some(st) = URL_SESSION_CONFIGS.lock().get_mut(&(self_obj as usize)) {
+                st.additional_headers = hdrs;
+            }
+            core::ptr::null_mut()
+        }
+        "HTTPAdditionalHeaders" => {
+            let hdrs = URL_SESSION_CONFIGS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|s| s.additional_headers.clone())
+                .unwrap_or_default();
+            build_headers_dict(&hdrs)
+        }
+        "setTimeoutIntervalForRequest:" | "setTimeoutIntervalForResource:" => {
+            if xmm0 > 0.0 && xmm0.is_finite() {
+                if let Some(st) = URL_SESSION_CONFIGS.lock().get_mut(&(self_obj as usize)) {
+                    st.timeout_secs = xmm0;
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "setRequestCachePolicy:" | "setURLCache:" => core::ptr::null_mut(),
         // --- Tier 0: NSURLSession (backed by host libcurl.so.4) ---
         "sharedSession" | "sessionWithConfiguration:" => {
-            objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
-        }
-        "dataTaskWithURL:completionHandler:" | "dataTaskWithRequest:completionHandler:" => {
-            let url_str = if sname == "dataTaskWithRequest:completionHandler:" && !a1.is_null() {
-                let u_obj = msg_send0(a1, c"URL");
-                cf::read_cf_string(cf::cf_url_get_string(u_obj as *const c_void)).unwrap_or_default()
-            } else if !a1.is_null() {
-                cf::read_cf_string(cf::cf_url_get_string(a1 as *const c_void))
-                    .or_else(|| cf::read_cf_string(a1 as *const c_void))
-                    .unwrap_or_default()
+            let (headers, timeout_secs) = if sname == "sessionWithConfiguration:" && !a1.is_null() {
+                URL_SESSION_CONFIGS
+                    .lock()
+                    .get(&(a1 as usize))
+                    .map(|c| (c.additional_headers.clone(), c.timeout_secs))
+                    .unwrap_or_else(|| (Vec::new(), 30.0))
             } else {
-                String::new()
+                (Vec::new(), 30.0)
             };
-            let copied_blk = if a2 != 0 {
-                crate::dispatch::block_copy(a2 as *mut c_void) as usize
+            let sess = objc_alloc(
+                (&raw const crate::objc_extra::OBJC_CLASS_NSURLSESSION) as *mut c_void,
+            );
+            URL_SESSIONS.lock().insert(
+                sess as usize,
+                UrlSessionState {
+                    delegate: 0,
+                    delegate_queue: 0,
+                    additional_headers: headers,
+                    timeout_secs,
+                    invalidated: false,
+                },
+            );
+            sess
+        }
+        "sessionWithConfiguration:delegate:delegateQueue:" => {
+            let (headers, timeout_secs) = if !a1.is_null() {
+                URL_SESSION_CONFIGS
+                    .lock()
+                    .get(&(a1 as usize))
+                    .map(|c| (c.additional_headers.clone(), c.timeout_secs))
+                    .unwrap_or_else(|| (Vec::new(), 30.0))
+            } else {
+                (Vec::new(), 30.0)
+            };
+            let del = if a2 != 0 && is_valid_ptr(a2) {
+                objc_retain(a2 as *mut c_void);
+                a2
             } else {
                 0
             };
-            let task = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
-            URL_SESSION_TASKS.lock()
-                .insert(
-                    task as usize,
-                    UrlSessionTaskSpec {
-                        url: url_str,
-                        completion_block: copied_blk,
-                    },
-                );
-            task
+            let sess = objc_alloc(
+                (&raw const crate::objc_extra::OBJC_CLASS_NSURLSESSION) as *mut c_void,
+            );
+            URL_SESSIONS.lock().insert(
+                sess as usize,
+                UrlSessionState {
+                    delegate: del,
+                    delegate_queue: a3,
+                    additional_headers: headers,
+                    timeout_secs,
+                    invalidated: false,
+                },
+            );
+            sess
         }
+        "finishTasksAndInvalidate" | "invalidateAndCancel" => {
+            let cancel_tasks = sname == "invalidateAndCancel";
+            let sess_ptr = self_obj as usize;
+            let (del, dq) = {
+                let mut g = URL_SESSIONS.lock();
+                if let Some(st) = g.get_mut(&sess_ptr) {
+                    st.invalidated = true;
+                    (st.delegate, st.delegate_queue)
+                } else {
+                    (0, 0)
+                }
+            };
+            if cancel_tasks {
+                let g = URL_SESSION_TASKS.lock();
+                for t in g.values() {
+                    if t.session == sess_ptr {
+                        t.cancelled.store(true, Ordering::Release);
+                    }
+                }
+            }
+            if del != 0 && is_valid_ptr(del) {
+                run_on_delegate_queue(dq, move || {
+                    let sel = sel_register_name(c"URLSession:didBecomeInvalidWithError:".as_ptr());
+                    let imp = resolve_macho_imp(del as *mut c_void, sel);
+                    if imp != 0 {
+                        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) =
+                            unsafe { core::mem::transmute(imp) };
+                        f(del as *mut c_void, sel, sess_ptr as *mut c_void, core::ptr::null_mut());
+                    }
+                });
+            }
+            core::ptr::null_mut()
+        }
+        "dataTaskWithRequest:" => create_task_from_request(self_obj, a1 as *const c_void, false, core::ptr::null_mut()),
+        "downloadTaskWithRequest:" => create_task_from_request(self_obj, a1 as *const c_void, true, core::ptr::null_mut()),
+        "dataTaskWithURL:" => create_task_from_request(self_obj, a1 as *const c_void, false, core::ptr::null_mut()),
+        "downloadTaskWithURL:" => create_task_from_request(self_obj, a1 as *const c_void, true, core::ptr::null_mut()),
+        "dataTaskWithURL:completionHandler:" | "dataTaskWithRequest:completionHandler:" => {
+            create_task_from_request(self_obj, a1 as *const c_void, false, a2 as *mut c_void)
+        }
+        "cancel" => {
+            if let Some(st) = URL_SESSION_TASKS.lock().get(&(self_obj as usize)) {
+                st.cancelled.store(true, Ordering::Release);
+            }
+            core::ptr::null_mut()
+        }
+        "response" => URL_SESSION_TASKS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|s| s.response as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "originalRequest" | "currentRequest" => URL_SESSION_TASKS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|s| s.request as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
         "resume" => {
-            let spec = URL_SESSION_TASKS.lock().remove(&(self_obj as usize));
+            let task_ptr = self_obj as usize;
+            let spec = {
+                let mut g = URL_SESSION_TASKS.lock();
+                if let Some(st) = g.get_mut(&task_ptr) {
+                    if st.started {
+                        None
+                    } else {
+                        st.started = true;
+                        Some(st.clone())
+                    }
+                } else {
+                    None
+                }
+            };
             if let Some(spec) = spec {
-                if !spec.url.is_empty() && spec.completion_block != 0 {
-                    let blk = spec.completion_block;
-                    let url = spec.url;
+                let sess_ptr = spec.session;
+                let del_ptr = spec.delegate;
+                if is_valid_ptr(task_ptr) {
+                    objc_retain(task_ptr as *mut c_void);
+                }
+                if sess_ptr != 0 && is_valid_ptr(sess_ptr) {
+                    objc_retain(sess_ptr as *mut c_void);
+                }
+                if del_ptr != 0 && is_valid_ptr(del_ptr) {
+                    objc_retain(del_ptr as *mut c_void);
+                }
+                std::thread::spawn(move || {
+                    let _ = crate::init_thread_tsd();
+                    let req = crate::host_bridges::HostHttpRequest {
+                        url: spec.url.clone(),
+                        method: spec.method.clone(),
+                        headers: spec.headers.clone(),
+                        body: spec.body.clone(),
+                        timeout_secs: spec.timeout_secs.ceil().max(1.0) as i64,
+                        follow_redirects: true,
+                    };
+                    let res = if spec.cancelled.load(Ordering::Acquire) {
+                        Err((42, "cancelled".to_string()))
+                    } else {
+                        crate::host_bridges::host_http_request(&req)
+                    };
+
+                    if spec.completion_block != 0 {
+                        let blk = spec.completion_block;
+                        run_on_delegate_queue(spec.delegate_queue, move || {
+                            let invoke = unsafe { *((blk + 16) as *const usize) };
+                            if invoke != 0 {
+                                let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) =
+                                    unsafe { core::mem::transmute(invoke) };
+                                match res {
+                                    Ok(resp) => {
+                                        let data = cf::cf_data_create(
+                                            core::ptr::null(),
+                                            resp.body.as_ptr(),
+                                            resp.body.len() as isize,
+                                        );
+                                        let resp_obj = make_http_response_obj(&resp);
+                                        if let Some(st) = URL_SESSION_TASKS.lock().get_mut(&task_ptr) {
+                                            st.response = resp_obj as usize;
+                                        }
+                                        f(blk as *mut c_void, data, resp_obj, core::ptr::null_mut());
+                                    }
+                                    Err((code, msg)) => {
+                                        let err = create_nsurl_error(curl_code_to_nsurl_error(code), &msg);
+                                        f(blk as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), err);
+                                    }
+                                }
+                            }
+                            if is_valid_ptr(task_ptr) {
+                                objc_release(task_ptr as *mut c_void);
+                            }
+                            if sess_ptr != 0 && is_valid_ptr(sess_ptr) {
+                                objc_release(sess_ptr as *mut c_void);
+                            }
+                            if del_ptr != 0 && is_valid_ptr(del_ptr) {
+                                objc_release(del_ptr as *mut c_void);
+                            }
+                        });
+                    } else if del_ptr != 0 && is_valid_ptr(del_ptr) {
+                        let is_download = spec.is_download;
+                        let cancelled = spec.cancelled.clone();
+                        run_on_delegate_queue(spec.delegate_queue, move || {
+                            let delegate = del_ptr as *mut c_void;
+                            let session = sess_ptr as *mut c_void;
+                            let task = task_ptr as *mut c_void;
+                            let sel_complete = sel_register_name(c"URLSession:task:didCompleteWithError:".as_ptr());
+                            let imp_complete = resolve_macho_imp(delegate, sel_complete);
+                            match res {
+                                Ok(resp) => {
+                                    let resp_obj = make_http_response_obj(&resp);
+                                    if let Some(st) = URL_SESSION_TASKS.lock().get_mut(&task_ptr) {
+                                        st.response = resp_obj as usize;
+                                    }
+                                    let mut final_err = core::ptr::null_mut();
+                                    if is_download {
+                                        static DL_SEQ: std::sync::atomic::AtomicU64 =
+                                            std::sync::atomic::AtomicU64::new(1);
+                                        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+                                        let tmp_path = std::env::temp_dir()
+                                            .join(format!("macrun_dl_{}_{seq}.tmp", std::process::id()));
+                                        if let Err(e) = std::fs::write(&tmp_path, &resp.body) {
+                                            final_err = create_nsurl_error(-3000, &e.to_string());
+                                        } else {
+                                            let len = resp.body.len() as i64;
+                                            let sel_write = sel_register_name(
+                                                c"URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:".as_ptr(),
+                                            );
+                                            let imp_write = resolve_macho_imp(delegate, sel_write);
+                                            if imp_write != 0 {
+                                                let f: extern "C" fn(
+                                                    *mut c_void,
+                                                    *const c_char,
+                                                    *mut c_void,
+                                                    *mut c_void,
+                                                    i64,
+                                                    i64,
+                                                    i64,
+                                                ) = unsafe { core::mem::transmute(imp_write) };
+                                                f(delegate, sel_write, session, task, len, len, len);
+                                            }
+                                            let sel_fin = sel_register_name(
+                                                c"URLSession:downloadTask:didFinishDownloadingToURL:".as_ptr(),
+                                            );
+                                            let imp_fin = resolve_macho_imp(delegate, sel_fin);
+                                            if imp_fin != 0 {
+                                                let path_cf = cf::create_cf_string_from_str(
+                                                    &tmp_path.to_string_lossy(),
+                                                );
+                                                let file_url = cf::cf_url_create_with_file_system_path(
+                                                    core::ptr::null(),
+                                                    path_cf,
+                                                    0,
+                                                    0,
+                                                );
+                                                let f: extern "C" fn(
+                                                    *mut c_void,
+                                                    *const c_char,
+                                                    *mut c_void,
+                                                    *mut c_void,
+                                                    *mut c_void,
+                                                ) = unsafe { core::mem::transmute(imp_fin) };
+                                                f(delegate, sel_fin, session, task, file_url);
+                                            }
+                                            let _ = std::fs::remove_file(&tmp_path);
+                                        }
+                                    } else {
+                                        let mut allow = true;
+                                        let sel_resp = sel_register_name(
+                                            c"URLSession:dataTask:didReceiveResponse:completionHandler:".as_ptr(),
+                                        );
+                                        let imp_resp = resolve_macho_imp(delegate, sel_resp);
+                                        if imp_resp != 0 {
+                                            let disp_state = Box::new((
+                                                std::sync::Mutex::new(None::<isize>),
+                                                std::sync::Condvar::new(),
+                                            ));
+                                            let disp_ptr = &*disp_state as *const _;
+                                            let mut blk = ResponseDispositionBlock {
+                                                isa: (&raw const OBJC_CLASS_NSOBJECT) as *const c_void,
+                                                flags: 1 << 28, // BLOCK_IS_GLOBAL
+                                                reserved: 0,
+                                                invoke: response_disposition_invoke,
+                                                descriptor: &raw const RESPONSE_DISP_DESC,
+                                                state: disp_ptr,
+                                            };
+                                            let f: extern "C" fn(
+                                                *mut c_void,
+                                                *const c_char,
+                                                *mut c_void,
+                                                *mut c_void,
+                                                *mut c_void,
+                                                *mut c_void,
+                                            ) = unsafe { core::mem::transmute(imp_resp) };
+                                            f(
+                                                delegate,
+                                                sel_resp,
+                                                session,
+                                                task,
+                                                resp_obj,
+                                                (&raw mut blk) as *mut c_void,
+                                            );
+                                            let disp = {
+                                                let g = disp_state.0.lock().unwrap();
+                                                if g.is_some() || cf::is_main_thread() {
+                                                    (*g).unwrap_or(1)
+                                                } else {
+                                                    let (g2, _) = disp_state
+                                                        .1
+                                                        .wait_timeout_while(
+                                                            g,
+                                                            std::time::Duration::from_millis(500),
+                                                            |v| v.is_none(),
+                                                        )
+                                                        .unwrap();
+                                                    (*g2).unwrap_or(1)
+                                                }
+                                            };
+                                            allow = disp != 0;
+                                        }
+                                        if allow && !cancelled.load(Ordering::Acquire) && !resp.body.is_empty() {
+                                            let sel_data = sel_register_name(
+                                                c"URLSession:dataTask:didReceiveData:".as_ptr(),
+                                            );
+                                            let imp_data = resolve_macho_imp(delegate, sel_data);
+                                            if imp_data != 0 {
+                                                let data = cf::cf_data_create(
+                                                    core::ptr::null(),
+                                                    resp.body.as_ptr(),
+                                                    resp.body.len() as isize,
+                                                );
+                                                let f: extern "C" fn(
+                                                    *mut c_void,
+                                                    *const c_char,
+                                                    *mut c_void,
+                                                    *mut c_void,
+                                                    *mut c_void,
+                                                ) = unsafe { core::mem::transmute(imp_data) };
+                                                f(delegate, sel_data, session, task, data);
+                                            }
+                                        } else if cancelled.load(Ordering::Acquire) {
+                                            final_err = create_nsurl_error(-999, "cancelled");
+                                        }
+                                    }
+                                    if imp_complete != 0 {
+                                        let f: extern "C" fn(
+                                            *mut c_void,
+                                            *const c_char,
+                                            *mut c_void,
+                                            *mut c_void,
+                                            *mut c_void,
+                                        ) = unsafe { core::mem::transmute(imp_complete) };
+                                        f(delegate, sel_complete, session, task, final_err);
+                                    }
+                                }
+                                Err((code, msg)) => {
+                                    if imp_complete != 0 {
+                                        let err = create_nsurl_error(curl_code_to_nsurl_error(code), &msg);
+                                        let f: extern "C" fn(
+                                            *mut c_void,
+                                            *const c_char,
+                                            *mut c_void,
+                                            *mut c_void,
+                                            *mut c_void,
+                                        ) = unsafe { core::mem::transmute(imp_complete) };
+                                        f(delegate, sel_complete, session, task, err);
+                                    }
+                                }
+                            }
+                            if is_valid_ptr(task_ptr) {
+                                objc_release(task_ptr as *mut c_void);
+                            }
+                            if sess_ptr != 0 && is_valid_ptr(sess_ptr) {
+                                objc_release(sess_ptr as *mut c_void);
+                            }
+                            if del_ptr != 0 && is_valid_ptr(del_ptr) {
+                                objc_release(del_ptr as *mut c_void);
+                            }
+                        });
+                    } else {
+                        if is_valid_ptr(task_ptr) {
+                            objc_release(task_ptr as *mut c_void);
+                        }
+                        if sess_ptr != 0 && is_valid_ptr(sess_ptr) {
+                            objc_release(sess_ptr as *mut c_void);
+                        }
+                    }
+                });
+            } else {
+                let conn_ptr = task_ptr;
+                let should_invalidate = {
+                    let mut g = XPC_CONNECTIONS.lock();
+                    if let Some(st) = g.get_mut(&conn_ptr) {
+                        if !st.resumed && !st.invalidated {
+                            st.resumed = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_invalidate {
+                    if is_valid_ptr(conn_ptr) {
+                        objc_retain(conn_ptr as *mut c_void);
+                    }
                     std::thread::spawn(move || {
-                        crate::init_thread_tsd();
-                        let res = crate::host_bridges::host_http_get(&url, 10);
-                        let invoke = unsafe { *((blk + 16) as *const usize) };
-                        if invoke != 0 {
-                            let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) =
-                                unsafe { core::mem::transmute(invoke) };
-                            if let Some((status, body)) = res {
-                                let data = cf::cf_data_create(
-                                    core::ptr::null(),
-                                    body.as_ptr(),
-                                    body.len() as isize,
-                                );
-                                let resp = objc_alloc(
-                                    (&raw const crate::objc_extra::OBJC_CLASS_NSHTTPURLRESPONSE)
-                                        as *mut c_void,
-                                );
-                                HTTP_URL_RESPONSES.lock().insert(resp as usize, status as i64);
-                                f(blk as *mut c_void, data, resp, core::ptr::null_mut());
-                            } else {
-                                f(blk as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        extern "C" fn xpc_inv_cb(raw: *mut c_void) {
+                            let _ = crate::init_thread_tsd();
+                            let cptr = raw as usize;
+                            let blk = {
+                                let mut g = XPC_CONNECTIONS.lock();
+                                if let Some(st) = g.get_mut(&cptr) {
+                                    if st.invalidated {
+                                        0
+                                    } else {
+                                        st.invalidated = true;
+                                        let h = st.invalidation_handler;
+                                        st.invalidation_handler = 0;
+                                        st.interruption_handler = 0;
+                                        h
+                                    }
+                                } else {
+                                    0
+                                }
+                            };
+                            if blk != 0 {
+                                let invoke = unsafe { *((blk + 16) as *const usize) };
+                                if invoke != 0 {
+                                    let f: extern "C" fn(*mut c_void) =
+                                        unsafe { core::mem::transmute(invoke) };
+                                    f(blk as *mut c_void);
+                                }
+                            }
+                            if is_valid_ptr(cptr) {
+                                objc_release(cptr as *mut c_void);
                             }
                         }
+                        let main_q = (&raw const crate::dispatch::DISPATCH_MAIN_Q) as *mut c_void;
+                        crate::dispatch::dispatch_async_f(
+                            main_q,
+                            conn_ptr as *mut c_void,
+                            xpc_inv_cb,
+                        );
                     });
                 }
             }
             core::ptr::null_mut()
         }
+        // --- NSXPCConnection / NSXPCInterface ---
+        "initWithMachServiceName:options:"
+        | "initWithServiceName:"
+        | "initWithListenerEndpoint:" => {
+            let service_name = if sname == "initWithListenerEndpoint:" {
+                String::new()
+            } else {
+                cf::read_cf_string(a1).unwrap_or_default()
+            };
+            XPC_CONNECTIONS.lock().insert(
+                self_obj as usize,
+                XpcConnectionState {
+                    service_name,
+                    ..Default::default()
+                },
+            );
+            self_obj
+        }
+        "interfaceWithProtocol:" => objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void),
+        "setRemoteObjectInterface:" | "setExportedInterface:" | "setExportedObject:" => {
+            core::ptr::null_mut()
+        }
+        "setInvalidationHandler:" => {
+            let copied = if a1.is_null() {
+                0
+            } else {
+                crate::dispatch::block_copy(a1) as usize
+            };
+            XPC_CONNECTIONS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .invalidation_handler = copied;
+            core::ptr::null_mut()
+        }
+        "invalidationHandler" => XPC_CONNECTIONS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|st| st.invalidation_handler as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "setInterruptionHandler:" => {
+            let copied = if a1.is_null() {
+                0
+            } else {
+                crate::dispatch::block_copy(a1) as usize
+            };
+            XPC_CONNECTIONS
+                .lock()
+                .entry(self_obj as usize)
+                .or_default()
+                .interruption_handler = copied;
+            core::ptr::null_mut()
+        }
+        "interruptionHandler" => XPC_CONNECTIONS
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|st| st.interruption_handler as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
+        "remoteObjectProxy" => {
+            let existing = XPC_CONNECTIONS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|st| st.proxy_obj)
+                .unwrap_or(0);
+            if existing != 0 {
+                existing as *mut c_void
+            } else {
+                let proxy = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                XPC_CONNECTIONS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .proxy_obj = proxy as usize;
+                proxy
+            }
+        }
+        "remoteObjectProxyWithErrorHandler:"
+        | "synchronousRemoteObjectProxyWithErrorHandler:" => {
+            let existing = XPC_CONNECTIONS
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|st| st.proxy_obj)
+                .unwrap_or(0);
+            let proxy = if existing != 0 {
+                existing as *mut c_void
+            } else {
+                let p = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+                XPC_CONNECTIONS
+                    .lock()
+                    .entry(self_obj as usize)
+                    .or_default()
+                    .proxy_obj = p as usize;
+                p
+            };
+            if !a1.is_null() {
+                let err_blk = crate::dispatch::block_copy(a1) as usize;
+                if err_blk != 0 {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        extern "C" fn xpc_err_cb(raw: *mut c_void) {
+                            let _ = crate::init_thread_tsd();
+                            let blk = raw as usize;
+                            let domain = cf::create_cf_string_from_str("NSCocoaErrorDomain");
+                            let k = cf::create_cf_string_from_str("NSLocalizedDescription")
+                                as *const c_void;
+                            let v = cf::create_cf_string_from_str(
+                                "Couldn't communicate with a helper application.",
+                            ) as *const c_void;
+                            let ui = cf::cf_dictionary_create(
+                                core::ptr::null(),
+                                &raw const k,
+                                &raw const v,
+                                1,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                            );
+                            let err = crate::objc::doc_pasteboard::create_ns_error(
+                                core::ptr::null_mut(),
+                                true,
+                                domain,
+                                4099,
+                                ui,
+                            );
+                            let invoke = unsafe { *((blk + 16) as *const usize) };
+                            if invoke != 0 {
+                                let f: extern "C" fn(*mut c_void, *mut c_void) =
+                                    unsafe { core::mem::transmute(invoke) };
+                                f(blk as *mut c_void, err);
+                            }
+                        }
+                        let main_q = (&raw const crate::dispatch::DISPATCH_MAIN_Q) as *mut c_void;
+                        crate::dispatch::dispatch_async_f(main_q, err_blk as *mut c_void, xpc_err_cb);
+                    });
+                }
+            }
+            proxy
+        }
+        "invalidate" => {
+            if let Some(st) = XPC_CONNECTIONS.lock().get_mut(&(self_obj as usize)) {
+                st.invalidated = true;
+                st.invalidation_handler = 0;
+                st.interruption_handler = 0;
+            }
+            core::ptr::null_mut()
+        }
+        // --- NSXMLDocument / NSXMLNode / NSXMLElement ---
+        "initWithData:options:error:" | "initWithXMLString:options:error:" => {
+            let xml_opt = if sname == "initWithXMLString:options:error:" {
+                cf::read_cf_string(a1)
+            } else if !a1.is_null() {
+                let len = cf::cf_data_get_length(a1 as *const c_void).max(0) as usize;
+                let ptr = cf::cf_data_get_byte_ptr(a1 as *const c_void);
+                if !ptr.is_null() && len > 0 {
+                    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+                    Some(String::from_utf8_lossy(bytes).into_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ok = xml_opt
+                .as_deref()
+                .is_some_and(|xml| parse_xml_into_document(self_obj as usize, xml));
+            if ok {
+                self_obj
+            } else {
+                if a3 != 0 && is_valid_ptr(a3) {
+                    let domain = cf::create_cf_string_from_str("NSXMLParserErrorDomain");
+                    let k = cf::create_cf_string_from_str("NSLocalizedDescription") as *const c_void;
+                    let v = cf::create_cf_string_from_str("Failed to parse XML document.")
+                        as *const c_void;
+                    let ui = cf::cf_dictionary_create(
+                        core::ptr::null(),
+                        &raw const k,
+                        &raw const v,
+                        1,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                    );
+                    let err = crate::objc::doc_pasteboard::create_ns_error(
+                        core::ptr::null_mut(),
+                        true,
+                        domain,
+                        1,
+                        ui,
+                    );
+                    unsafe { *(a3 as *mut *mut c_void) = err };
+                }
+                core::ptr::null_mut()
+            }
+        }
+        "rootElement" => {
+            let guard = XML_NODES.lock();
+            guard
+                .get(&(self_obj as usize))
+                .and_then(|n| {
+                    n.children.iter().copied().find(|ch| {
+                        guard.get(ch).is_some_and(|cn| cn.kind == XML_KIND_ELEMENT)
+                    })
+                })
+                .unwrap_or(0) as *mut c_void
+        }
+        "nodesForXPath:error:" => {
+            let Some(xp) = cf::read_cf_string(a1) else {
+                return cf::cf_array_create(
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                );
+            };
+            let matches = xml_nodes_for_xpath(self_obj as usize, &xp);
+            let ptrs: Vec<*const c_void> = matches.into_iter().map(|p| p as *const c_void).collect();
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "children" => {
+            let ptrs: Option<Vec<*const c_void>> = XML_NODES
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|n| n.children.iter().map(|&p| p as *const c_void).collect());
+            match ptrs {
+                Some(v) if !v.is_empty() => cf::cf_array_create(
+                    core::ptr::null(),
+                    v.as_ptr(),
+                    v.len() as isize,
+                    core::ptr::null(),
+                ),
+                _ => core::ptr::null_mut(),
+            }
+        }
+        "childCount" => XML_NODES
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|n| n.children.len())
+            .unwrap_or(0) as *mut c_void,
+        "childAtIndex:" => XML_NODES
+            .lock()
+            .get(&(self_obj as usize))
+            .and_then(|n| n.children.get(a1 as usize).copied())
+            .unwrap_or(0) as *mut c_void,
+        "parent" => XML_NODES
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|n| n.parent)
+            .unwrap_or(0) as *mut c_void,
+        "nextSibling" => xml_node_sibling(self_obj as usize, 1) as *mut c_void,
+        "previousSibling" => xml_node_sibling(self_obj as usize, -1) as *mut c_void,
+        "attributes" => {
+            let ptrs: Vec<*const c_void> = XML_NODES
+                .lock()
+                .get(&(self_obj as usize))
+                .map(|n| n.attributes.iter().map(|&p| p as *const c_void).collect())
+                .unwrap_or_default();
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "attributeForName:" => {
+            let Some(target) = cf::read_cf_string(a1) else {
+                return core::ptr::null_mut();
+            };
+            let guard = XML_NODES.lock();
+            guard
+                .get(&(self_obj as usize))
+                .and_then(|n| {
+                    n.attributes.iter().copied().find(|ap| {
+                        guard
+                            .get(ap)
+                            .is_some_and(|an| an.name == target || an.local_name == target)
+                    })
+                })
+                .unwrap_or(0) as *mut c_void
+        }
+        "elementsForName:" => {
+            let Some(target) = cf::read_cf_string(a1) else {
+                return cf::cf_array_create(
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                );
+            };
+            let guard = XML_NODES.lock();
+            let ptrs: Vec<*const c_void> = guard
+                .get(&(self_obj as usize))
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .copied()
+                        .filter(|ch| {
+                            guard.get(ch).is_some_and(|cn| {
+                                cn.kind == XML_KIND_ELEMENT
+                                    && (cn.name == target || cn.local_name == target)
+                            })
+                        })
+                        .map(|p| p as *const c_void)
+                        .collect()
+                })
+                .unwrap_or_default();
+            drop(guard);
+            cf::cf_array_create(
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                core::ptr::null(),
+            )
+        }
+        "localName" => XML_NODES
+            .lock()
+            .get(&(self_obj as usize))
+            .filter(|n| !n.local_name.is_empty())
+            .map(|n| cf::create_cf_string_from_str(&n.local_name))
+            .unwrap_or(core::ptr::null_mut()),
+        "URI" => XML_NODES
+            .lock()
+            .get(&(self_obj as usize))
+            .and_then(|n| n.uri.as_deref().map(cf::create_cf_string_from_str))
+            .unwrap_or(core::ptr::null_mut()),
+        "kind" => XML_NODES
+            .lock()
+            .get(&(self_obj as usize))
+            .map(|n| n.kind as *mut c_void)
+            .unwrap_or(core::ptr::null_mut()),
         // --- Tier 1: NSImage decoding via ImageIO/libpng16/ICNS ---
         "initWithData:" => {
             if !a1.is_null() {
@@ -1797,12 +3069,81 @@ pub(super) const SELECTORS: &[&str] = &[
     "port",
     "query",
     "fragment",
+    "requestWithURL:",
+    "initWithURL:",
+    "requestWithURL:cachePolicy:timeoutInterval:",
+    "initWithURL:cachePolicy:timeoutInterval:",
+    "setHTTPMethod:",
+    "HTTPMethod",
+    "setHTTPBody:",
+    "HTTPBody",
+    "setValue:forHTTPHeaderField:",
+    "addValue:forHTTPHeaderField:",
+    "setAllHTTPHeaderFields:",
+    "allHTTPHeaderFields",
+    "allHeaderFields",
+    "setTimeoutInterval:",
+    "setCachePolicy:",
     "statusCode",
+    "expectedContentLength",
+    "MIMEType",
+    "suggestedFilename",
+    "localizedStringForStatusCode:",
+    "defaultSessionConfiguration",
+    "ephemeralSessionConfiguration",
+    "setHTTPAdditionalHeaders:",
+    "HTTPAdditionalHeaders",
+    "setTimeoutIntervalForRequest:",
+    "setTimeoutIntervalForResource:",
+    "setRequestCachePolicy:",
+    "setURLCache:",
     "sharedSession",
     "sessionWithConfiguration:",
+    "sessionWithConfiguration:delegate:delegateQueue:",
+    "finishTasksAndInvalidate",
+    "invalidateAndCancel",
+    "dataTaskWithRequest:",
+    "downloadTaskWithRequest:",
+    "dataTaskWithURL:",
+    "downloadTaskWithURL:",
     "dataTaskWithURL:completionHandler:",
     "dataTaskWithRequest:completionHandler:",
+    "cancel",
+    "response",
+    "originalRequest",
+    "currentRequest",
     "resume",
+    "initWithMachServiceName:options:",
+    "initWithServiceName:",
+    "initWithListenerEndpoint:",
+    "interfaceWithProtocol:",
+    "setRemoteObjectInterface:",
+    "setExportedInterface:",
+    "setExportedObject:",
+    "setInvalidationHandler:",
+    "invalidationHandler",
+    "setInterruptionHandler:",
+    "interruptionHandler",
+    "remoteObjectProxy",
+    "remoteObjectProxyWithErrorHandler:",
+    "synchronousRemoteObjectProxyWithErrorHandler:",
+    "invalidate",
+    "initWithData:options:error:",
+    "initWithXMLString:options:error:",
+    "rootElement",
+    "nodesForXPath:error:",
+    "children",
+    "childCount",
+    "childAtIndex:",
+    "parent",
+    "nextSibling",
+    "previousSibling",
+    "attributes",
+    "attributeForName:",
+    "elementsForName:",
+    "localName",
+    "URI",
+    "kind",
     "initWithData:",
     "initWithContentsOfFile:",
     "CGImageForProposedRect:context:hints:",

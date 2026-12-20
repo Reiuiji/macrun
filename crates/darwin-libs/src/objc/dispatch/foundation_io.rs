@@ -16,7 +16,6 @@ struct NsValuePayload {
 }
 
 static NSVALUE_BYTES: crate::StateMap<usize, NsValuePayload> = crate::StateMap::new();
-static NSBUNDLE_PATHS: crate::StateMap<usize, String> = crate::StateMap::new();
 static BOOL_NUMBERS: crate::StateSet<usize> = crate::StateSet::new();
 static JSON_NSNULL_OBJ: AtomicUsize = AtomicUsize::new(0);
 
@@ -66,7 +65,9 @@ pub(in crate::objc) fn nsvalue_read_rect(ptr: usize) -> Option<darwin_gui::coreg
 pub(in crate::objc) fn nsbundle_try_load(bundle_ptr: usize) -> Option<bool> {
     let bpath = NSBUNDLE_PATHS.lock().get(&bundle_ptr).cloned()?;
     let host_root = PathBuf::from(translate_host_path(&bpath));
-    let info_str = std::fs::read_to_string(host_root.join("Contents/Info.plist")).unwrap_or_default();
+    let info_str = bundle_info_plist_for(&host_root)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     let exe_name = info_plist_string(&info_str, "CFBundleExecutable").unwrap_or_else(|| {
         host_root
             .file_stem()
@@ -149,13 +150,6 @@ fn read_path_arg(ptr: *const c_void) -> Option<String> {
         return cf::read_cf_string(p);
     }
     None
-}
-
-fn bundle_root_for(receiver: *mut c_void) -> PathBuf {
-    if let Some(custom) = NSBUNDLE_PATHS.lock().get(&(receiver as usize)).cloned() {
-        return PathBuf::from(translate_host_path(&custom));
-    }
-    main_bundle_root()
 }
 
 // --- Minimal JSON Serializer & Deserializer for NSJSONSerialization ---
@@ -743,7 +737,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let root = bundle_root_for(self_obj);
             cf::create_cf_string_from_str(&root.join("Contents/PlugIns").to_string_lossy())
         }
-        "bundleWithPath:" | "initWithPath:" => {
+        "bundleWithPath:" | "bundleWithURL:" | "initWithPath:" => {
             let Some(p) = read_path_arg(a1) else {
                 return core::ptr::null_mut();
             };
@@ -758,7 +752,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "principalClass" => {
             let _ = nsbundle_try_load(self_obj as usize);
             let root = bundle_root_for(self_obj);
-            let info = std::fs::read_to_string(root.join("Contents/Info.plist")).unwrap_or_default();
+            let info = bundle_info_plist_for(&root)
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
             if let Some(cls_name) = info_plist_string(&info, "NSPrincipalClass") {
                 if let Ok(cname) = std::ffi::CString::new(cls_name) {
                     let cls = objc_look_up_class(cname.as_ptr());
@@ -782,7 +778,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             } else {
                 format!("{res_name}.{ext}")
             };
-            let res_root = bundle_root_for(self_obj).join("Contents/Resources");
+            let res_root = bundle_resources_dir_for(&bundle_root_for(self_obj));
             let mut candidates = Vec::new();
             if !subdir.is_empty() {
                 candidates.push(res_root.join(&subdir).join(&fname));
@@ -805,7 +801,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             } else {
                 format!("{res_name}.{ext}")
             };
-            let res_root = bundle_root_for(self_obj).join("Contents/Resources");
+            let res_root = bundle_resources_dir_for(&bundle_root_for(self_obj));
             for cand in [
                 res_root.join(&fname),
                 res_root.join("Base.lproj").join(&fname),
@@ -1143,6 +1139,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "initWithData:encoding:",
     "builtInPlugInsPath",
     "bundleWithPath:",
+    "bundleWithURL:",
     "initWithPath:",
     "principalClass",
     "pathForResource:ofType:",

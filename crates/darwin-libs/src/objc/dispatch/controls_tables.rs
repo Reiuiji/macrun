@@ -267,7 +267,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "stringValue" => {
-            if let Some(t) = NIB_VIEW_META.lock().get(&(self_obj as usize)).map(|md| md.title.clone())
+            if XML_NODES.with(|m| m.contains_key(&(self_obj as usize))) {
+                cf::create_cf_string_from_str(&xml_node_string_value(self_obj as usize))
+            } else if let Some(t) =
+                NIB_VIEW_META.lock().get(&(self_obj as usize)).map(|md| md.title.clone())
             {
                 cf::create_cf_string_from_str(&t)
             } else if let Some(s) = ATTRIBUTED_STRINGS.lock().get(&(self_obj as usize)).cloned()

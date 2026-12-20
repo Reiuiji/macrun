@@ -948,17 +948,50 @@ pub extern "C" fn objc_get_property(
 
 pub extern "C" fn objc_set_property(
     obj: *mut c_void,
-    _sel: *const c_char,
+    sel: *const c_char,
     offset: isize,
     new_val: *mut c_void,
     _atomic: u8,
-    _copy: u8,
+    copy: u8,
 ) {
+    if copy != 0 {
+        objc_set_property_copy(obj, sel, new_val, offset);
+        return;
+    }
     if obj.is_null() || offset < 0 {
         return;
     }
     let slot = unsafe { (obj as *mut u8).offset(offset) as *mut *mut c_void };
     objc_store_strong(slot, new_val);
+}
+
+pub extern "C" fn objc_set_property_copy(
+    obj: *mut c_void,
+    _sel: *const c_char,
+    new_val: *mut c_void,
+    offset: isize,
+) {
+    if obj.is_null() || offset < 0 {
+        return;
+    }
+    let slot = unsafe { (obj as *mut u8).offset(offset) as *mut *mut c_void };
+    let prev = unsafe { *slot };
+    if prev == new_val && !is_objc_block(new_val) {
+        return;
+    }
+    let copied = if new_val.is_null() {
+        core::ptr::null_mut()
+    } else if is_objc_block(new_val) {
+        crate::dispatch::block_copy(new_val)
+    } else {
+        let c = msg_send0(new_val, c"copy");
+        if c.is_null() { new_val } else { c }
+    };
+    if copied == new_val && !copied.is_null() && !is_objc_block(copied) {
+        objc_retain(copied);
+    }
+    unsafe { *slot = copied };
+    objc_release(prev);
 }
 
 pub extern "C" fn objc_set_property_simple(
