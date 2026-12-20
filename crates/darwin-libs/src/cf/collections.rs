@@ -95,6 +95,30 @@ pub extern "C" fn cf_data_append_bytes(data: *mut c_void, bytes: *const u8, len:
     }
 }
 
+pub extern "C" fn cf_data_replace_bytes(
+    data: *mut c_void,
+    loc: isize,
+    len: isize,
+    new_bytes: *const u8,
+    new_len: isize,
+) {
+    if loc < 0 || len < 0 || new_len < 0 {
+        return;
+    }
+    if let Some(obj) = unsafe { as_cf_obj(data) } {
+        if let CfPayload::Data(ref mut v) = obj.payload {
+            let start = (loc as usize).min(v.len());
+            let end = start.saturating_add(len as usize).min(v.len());
+            let replacement = if !new_bytes.is_null() && new_len > 0 {
+                unsafe { core::slice::from_raw_parts(new_bytes, new_len as usize) }
+            } else {
+                &[]
+            };
+            v.splice(start..end, replacement.iter().copied());
+        }
+    }
+}
+
 pub extern "C" fn cf_data_get_mutable_byte_ptr(data: *mut c_void) -> *mut u8 {
     if let Some(obj) = unsafe { as_cf_obj(data) } {
         if let CfPayload::Data(ref mut v) = obj.payload {

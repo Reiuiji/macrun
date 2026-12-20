@@ -595,6 +595,26 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             URL_COMPONENTS.lock().insert(comp as usize, (base, Vec::new()));
             comp
         }
+        "componentsWithURL:resolvingAgainstBaseURL:"
+        | "initWithURL:resolvingAgainstBaseURL:" => {
+            let base = if !a1.is_null() {
+                let s = cf::cf_url_get_string(a1 as *const c_void);
+                cf::read_cf_string(s)
+                    .or_else(|| cf::read_cf_string(a1))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let comp = if is_objc_class(self_obj) {
+                objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void)
+            } else {
+                self_obj
+            };
+            if !comp.is_null() {
+                URL_COMPONENTS.lock().insert(comp as usize, (base, Vec::new()));
+            }
+            comp
+        }
         "queryItemWithName:value:" => {
             let name = cf::read_cf_string(a1).unwrap_or_default();
             let val = cf::read_cf_string(a2 as *const c_void).unwrap_or_default();
@@ -933,6 +953,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "predicateWithFormat:",
     "sortedArrayUsingDescriptors:",
     "componentsWithString:",
+    "componentsWithURL:resolvingAgainstBaseURL:",
+    "initWithURL:resolvingAgainstBaseURL:",
     "queryItemWithName:value:",
     "setQueryItems:",
     "regularExpressionWithPattern:options:error:",

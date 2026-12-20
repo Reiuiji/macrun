@@ -145,6 +145,8 @@ pub(super) struct UrlSessionState {
     pub(super) additional_headers: Vec<(String, String)>,
     pub(super) timeout_secs: f64,
     pub(super) invalidated: bool,
+    pub(super) active_tasks: usize,
+    pub(super) finish_pending: bool,
 }
 
 #[derive(Clone)]

@@ -249,6 +249,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_CFDataCreateWithBytesNoCopy", cf_data_create_with_bytes_nocopy);
     reg!("_CFDataCreateMutable", cf_data_create_mutable);
     reg!("_CFDataAppendBytes", cf_data_append_bytes);
+    reg!("_CFDataReplaceBytes", cf_data_replace_bytes);
     reg!("_CFDataGetLength", cf_data_get_length);
     reg!("_CFDataGetBytePtr", cf_data_get_byte_ptr);
     reg!("_CFDataGetBytes", cf_data_get_bytes);

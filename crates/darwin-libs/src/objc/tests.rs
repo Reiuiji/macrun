@@ -3829,3 +3829,383 @@ fn nsalert_alert_with_error_extracts_fields_and_runs_headless() {
     assert!(MODAL_STOPPED.swap(false, Ordering::AcqRel));
     assert_eq!(MODAL_STOP_CODE.load(Ordering::Acquire), 1001);
 }
+
+#[test]
+fn juce_url_session_percent_encoding_deferred_invalidate_and_mutable_data_drain() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = b"registration-ok-payload";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    // 1. URLQueryAllowedCharacterSet + stringByAddingPercentEncodingWithAllowedCharacters:
+    let raw_url = cf::create_cf_string_from_str(&format!(
+        "http://127.0.0.1:{port}/register?serial=TEST KEY"
+    ));
+    let allowed = msg_send0(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        c"URLQueryAllowedCharacterSet",
+    );
+    let escaped = msg_send1(
+        raw_url,
+        sel_register_name(c"stringByAddingPercentEncodingWithAllowedCharacters:".as_ptr()),
+        allowed,
+    );
+    let escaped_str = cf::read_cf_string(escaped).unwrap_or_default();
+    assert_eq!(
+        escaped_str,
+        format!("http://127.0.0.1:{port}/register?serial=TEST%20KEY")
+    );
+    let unescaped = cf::read_cf_string(msg_send0(escaped, c"stringByRemovingPercentEncoding"))
+        .unwrap_or_default();
+    assert_eq!(
+        unescaped,
+        format!("http://127.0.0.1:{port}/register?serial=TEST KEY")
+    );
+
+    // 2. NSURLComponents initWithURL:resolvingAgainstBaseURL: + setQueryItems:
+    let base_url = msg_send1(
+        (&raw const OBJC_CLASS_NSURL) as *mut c_void,
+        sel_register_name(c"URLWithString:".as_ptr()),
+        cf::create_cf_string_from_str(&format!("http://127.0.0.1:{port}/register")),
+    );
+    let comps = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+    let init_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, usize) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let comps = init_fn(
+        comps,
+        sel_register_name(c"initWithURL:resolvingAgainstBaseURL:".as_ptr()),
+        base_url,
+        0,
+    );
+    let qi_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let qi = qi_fn(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        sel_register_name(c"queryItemWithName:value:".as_ptr()),
+        cf::create_cf_string_from_str("serial"),
+        cf::create_cf_string_from_str("TESTKEY"),
+    );
+    let qi_arr = cf::cf_array_create(
+        core::ptr::null(),
+        &raw const qi as *const *const c_void,
+        1,
+        core::ptr::null(),
+    );
+    msg_send1(comps, sel_register_name(c"setQueryItems:".as_ptr()), qi_arr);
+    let built_url = msg_send0(comps, c"URL");
+    assert!(!built_url.is_null());
+
+    // 3. JUCE delegate receiving response, data, complete, THEN deferred invalidate,
+    // mirroring Arena's exact ObjC call sequence (ivar "state", [NSMutableData data],
+    // [NSOperationQueue currentQueue], isKindOfClass:NSHTTPURLResponse, setLength:0,
+    // allHeaderFields, appendData:, suspend).
+    #[derive(Default)]
+    struct JuceDelState {
+        status: i64,
+        has_headers: bool,
+        events: Vec<&'static str>,
+        buf: usize,
+        sent_body: i64,
+    }
+    type JuceStateSlot = Mutex<(JuceDelState, Arc<(Mutex<bool>, Condvar)>)>;
+
+    unsafe fn read_delegate_state(self_obj: *mut c_void) -> &'static JuceStateSlot {
+        let mut raw: *mut c_void = core::ptr::null_mut();
+        crate::objc::runtime_ext::darwin_object_get_instance_variable(
+            self_obj,
+            c"state".as_ptr(),
+            &raw mut raw,
+        );
+        assert!(!raw.is_null(), "delegate ivar 'state' must round-trip non-null");
+        unsafe { &*(raw as *const JuceStateSlot) }
+    }
+
+    extern "C" fn j_did_send_body(
+        self_obj: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _task: *mut c_void,
+        _bytes_sent: i64,
+        total_sent: i64,
+        _total_expected: i64,
+    ) {
+        let slot = unsafe { read_delegate_state(self_obj) };
+        let mut g = slot.lock().unwrap();
+        g.0.sent_body = total_sent;
+        g.0.events.push("sent_body");
+    }
+    extern "C" fn j_did_resp(
+        self_obj: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _task: *mut c_void,
+        resp: *mut c_void,
+        completion: *mut c_void,
+    ) {
+        let http_cls = objc_opt_class(
+            (&raw const crate::objc_extra::OBJC_CLASS_NSHTTPURLRESPONSE) as *const *const ObjcClass,
+        ) as *const c_void;
+        assert_ne!(
+            objc_opt_is_kind_of_class(resp, http_cls),
+            0,
+            "response must be kind of NSHTTPURLResponse"
+        );
+        let hdrs = msg_send0(resp, c"allHeaderFields");
+        let code = msg_send0(resp, c"statusCode") as isize as i64;
+        let slot = unsafe { read_delegate_state(self_obj) };
+        {
+            let mut g = slot.lock().unwrap();
+            msg_send1(
+                g.0.buf as *mut c_void,
+                sel_register_name(c"setLength:".as_ptr()),
+                core::ptr::null_mut(),
+            );
+            g.0.status = code;
+            g.0.has_headers = !hdrs.is_null();
+            g.0.events.push("response");
+        }
+        let invoke = unsafe { *((completion as usize + 16) as *const usize) };
+        let f: extern "C" fn(*mut c_void, isize) = unsafe { core::mem::transmute(invoke) };
+        f(completion, 1);
+    }
+    extern "C" fn j_did_data(
+        self_obj: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        task: *mut c_void,
+        data: *mut c_void,
+    ) {
+        let slot = unsafe { read_delegate_state(self_obj) };
+        {
+            let mut g = slot.lock().unwrap();
+            msg_send1(
+                g.0.buf as *mut c_void,
+                sel_register_name(c"appendData:".as_ptr()),
+                data,
+            );
+            g.0.events.push("data");
+        }
+        let _ = msg_send0(task, c"suspend");
+    }
+    extern "C" fn j_did_complete(
+        self_obj: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _task: *mut c_void,
+        _err: *mut c_void,
+    ) {
+        let slot = unsafe { read_delegate_state(self_obj) };
+        slot.lock().unwrap().0.events.push("complete");
+    }
+    extern "C" fn j_did_invalidate(
+        self_obj: *mut c_void,
+        _sel: *const c_char,
+        _session: *mut c_void,
+        _err: *mut c_void,
+    ) {
+        let slot = unsafe { read_delegate_state(self_obj) };
+        let done = {
+            let mut g = slot.lock().unwrap();
+            g.0.events.push("invalidated");
+            Arc::clone(&g.1)
+        };
+        let (lk, cv) = &*done;
+        *lk.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let cls = objc_allocate_class_pair(
+        &raw const OBJC_CLASS_NSOBJECT,
+        c"TestJuceURLSessionDelegate".as_ptr(),
+        0,
+    );
+    assert!(crate::objc::runtime_ext::darwin_class_add_ivar(
+        cls as *mut c_void,
+        c"state".as_ptr(),
+        core::mem::size_of::<*mut c_void>(),
+        3,
+        c"^v".as_ptr(),
+    ));
+    objc_class_add_method(
+        cls,
+        sel_register_name(
+            c"URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:".as_ptr(),
+        ),
+        j_did_send_body as *const () as usize as *mut c_void,
+        c"v@:@@qqq".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"URLSession:dataTask:didReceiveResponse:completionHandler:".as_ptr()),
+        j_did_resp as *const () as usize as *mut c_void,
+        c"v@:@@@@".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"URLSession:dataTask:didReceiveData:".as_ptr()),
+        j_did_data as *const () as usize as *mut c_void,
+        c"v@:@@@".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"URLSession:task:didCompleteWithError:".as_ptr()),
+        j_did_complete as *const () as usize as *mut c_void,
+        c"v@:@@@".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"URLSession:didBecomeInvalidWithError:".as_ptr()),
+        j_did_invalidate as *const () as usize as *mut c_void,
+        c"v@:@@".as_ptr(),
+    );
+    objc_register_class_pair(cls);
+
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let mdata = msg_send0(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEDATA) as *mut c_void,
+        c"data",
+    );
+    assert!(!mdata.is_null(), "[NSMutableData data] must return a valid mutable data object");
+    assert_eq!(msg_send0(mdata, c"length") as usize, 0);
+
+    let state_slot: JuceStateSlot = Mutex::new((
+        JuceDelState {
+            buf: mdata as usize,
+            ..Default::default()
+        },
+        Arc::clone(&done),
+    ));
+
+    let del_raw = crate::objc::extra::class_create_instance(cls as *mut c_void, 0);
+    let del = msg_send0(del_raw, c"init");
+    crate::objc::runtime_ext::darwin_object_set_instance_variable(
+        del,
+        c"state".as_ptr(),
+        (&raw const state_slot) as *mut c_void,
+    );
+
+    let cfg = msg_send0(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSURLSESSIONCONFIGURATION) as *mut c_void,
+        c"defaultSessionConfiguration",
+    );
+    let del_queue = msg_send0(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSOPERATIONQUEUE) as *mut c_void,
+        c"currentQueue",
+    );
+    assert!(
+        del_queue.is_null(),
+        "[NSOperationQueue currentQueue] must return nil off-queue to avoid deadlocks"
+    );
+    let sess_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let session = sess_fn(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSURLSESSION) as *mut c_void,
+        sel_register_name(c"sessionWithConfiguration:delegate:delegateQueue:".as_ptr()),
+        cfg,
+        del,
+        del_queue,
+    );
+
+    let req = msg_send1(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEURLREQUEST) as *mut c_void,
+        sel_register_name(c"requestWithURL:".as_ptr()),
+        built_url,
+    );
+    msg_send1(
+        req,
+        sel_register_name(c"setHTTPMethod:".as_ptr()),
+        cf::create_cf_string_from_str("POST"),
+    );
+    let post_body = b"serial=TESTKEY";
+    msg_send1(
+        req,
+        sel_register_name(c"setHTTPBody:".as_ptr()),
+        cf::cf_data_create(core::ptr::null(), post_body.as_ptr(), post_body.len() as isize),
+    );
+    let task = msg_send1(session, sel_register_name(c"dataTaskWithRequest:".as_ptr()), req);
+    msg_send0(task, c"resume");
+    // JUCE immediately calls finishTasksAndInvalidate right after [task resume]!
+    msg_send0(session, c"finishTasksAndInvalidate");
+
+    let (lk, cv) = &*done;
+    let g = lk.lock().unwrap();
+    let (g2, _) = cv
+        .wait_timeout_while(g, std::time::Duration::from_secs(5), |d| !*d)
+        .unwrap();
+    assert!(*g2, "timed out waiting for deferred URLSession:didBecomeInvalidWithError:");
+    let _ = srv.join();
+
+    let (status, has_headers, events, sent_body) = {
+        let g = state_slot.lock().unwrap();
+        (g.0.status, g.0.has_headers, g.0.events.clone(), g.0.sent_body)
+    };
+    assert_eq!(status, 200);
+    assert!(has_headers, "allHeaderFields must be non-null");
+    assert_eq!(sent_body, post_body.len() as i64);
+    assert_eq!(
+        events,
+        vec!["sent_body", "response", "data", "complete", "invalidated"]
+    );
+
+    // 4. Drain NSMutableData chunk by chunk using getBytes:length: + replaceBytesInRange:withBytes:length:
+    let mut drained = Vec::new();
+    let get_bytes_fn: extern "C" fn(*mut c_void, *const c_char, *mut u8, usize) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let replace_fn: extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        usize,
+        usize,
+        *const u8,
+        usize,
+    ) -> *mut c_void = unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let sel_gb = sel_register_name(c"getBytes:length:".as_ptr());
+    let sel_rep = sel_register_name(c"replaceBytesInRange:withBytes:length:".as_ptr());
+    loop {
+        let rem = msg_send0(mdata, c"length") as usize;
+        if rem == 0 {
+            break;
+        }
+        let take = rem.min(6);
+        let mut chunk = vec![0u8; take];
+        get_bytes_fn(mdata, sel_gb, chunk.as_mut_ptr(), take);
+        replace_fn(mdata, sel_rep, 0, take, core::ptr::null(), 0);
+        drained.extend_from_slice(&chunk);
+    }
+    assert_eq!(msg_send0(mdata, c"length") as usize, 0);
+    assert_eq!(drained, b"registration-ok-payload");
+
+    // 5. Verify [NSMutableData data] + appendData: multi-chunk and self-append safety.
+    let self_buf = msg_send0(
+        (&raw const crate::objc_extra::OBJC_CLASS_NSMUTABLEDATA) as *mut c_void,
+        c"data",
+    );
+    let seed = cf::cf_data_create(core::ptr::null(), b"ab".as_ptr(), 2);
+    msg_send1(self_buf, sel_register_name(c"appendData:".as_ptr()), seed);
+    msg_send1(self_buf, sel_register_name(c"appendData:".as_ptr()), self_buf);
+    let out_len = msg_send0(self_buf, c"length") as usize;
+    assert_eq!(out_len, 4);
+    let mut out_bytes = vec![0u8; out_len];
+    get_bytes_fn(self_buf, sel_gb, out_bytes.as_mut_ptr(), out_len);
+    assert_eq!(&out_bytes, b"abab");
+}

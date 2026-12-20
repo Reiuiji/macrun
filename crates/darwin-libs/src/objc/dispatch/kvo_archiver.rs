@@ -181,6 +181,43 @@ fn create_nsurl_error(code: isize, message: &str) -> *mut c_void {
     crate::objc::doc_pasteboard::create_ns_error(core::ptr::null_mut(), true, domain, code, user_info)
 }
 
+fn notify_session_invalidated(sess_ptr: usize, del: usize, dq: usize) {
+    if del != 0 && is_valid_ptr(del) {
+        run_on_delegate_queue(dq, move || {
+            let sel = sel_register_name(c"URLSession:didBecomeInvalidWithError:".as_ptr());
+            let imp = resolve_macho_imp(del as *mut c_void, sel);
+            if imp != 0 {
+                let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) =
+                    unsafe { core::mem::transmute(imp) };
+                f(del as *mut c_void, sel, sess_ptr as *mut c_void, core::ptr::null_mut());
+            }
+        });
+    }
+}
+
+fn finish_session_task(sess_ptr: usize) {
+    if sess_ptr == 0 {
+        return;
+    }
+    let notify = {
+        let mut g = URL_SESSIONS.lock();
+        if let Some(st) = g.get_mut(&sess_ptr) {
+            st.active_tasks = st.active_tasks.saturating_sub(1);
+            if st.active_tasks == 0 && st.finish_pending {
+                st.finish_pending = false;
+                Some((st.delegate, st.delegate_queue))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((del, dq)) = notify {
+        notify_session_invalidated(sess_ptr, del, dq);
+    }
+}
+
 fn run_on_delegate_queue<F: FnOnce() + Send + 'static>(delegate_queue: usize, f: F) {
     let main_op_q = OP_QUEUE_MAIN_SINGLETON.load(Ordering::Acquire);
     let need_main = delegate_queue != 0 && delegate_queue == main_op_q && !cf::is_main_thread();
@@ -1670,6 +1707,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     additional_headers: headers,
                     timeout_secs,
                     invalidated: false,
+                    active_tasks: 0,
+                    finish_pending: false,
                 },
             );
             sess
@@ -1701,6 +1740,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     additional_headers: headers,
                     timeout_secs,
                     invalidated: false,
+                    active_tasks: 0,
+                    finish_pending: false,
                 },
             );
             sess
@@ -1708,13 +1749,19 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "finishTasksAndInvalidate" | "invalidateAndCancel" => {
             let cancel_tasks = sname == "invalidateAndCancel";
             let sess_ptr = self_obj as usize;
-            let (del, dq) = {
+            let notify_now = {
                 let mut g = URL_SESSIONS.lock();
                 if let Some(st) = g.get_mut(&sess_ptr) {
                     st.invalidated = true;
-                    (st.delegate, st.delegate_queue)
+                    if st.active_tasks == 0 {
+                        st.finish_pending = false;
+                        Some((st.delegate, st.delegate_queue))
+                    } else {
+                        st.finish_pending = true;
+                        None
+                    }
                 } else {
-                    (0, 0)
+                    None
                 }
             };
             if cancel_tasks {
@@ -1725,16 +1772,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     }
                 }
             }
-            if del != 0 && is_valid_ptr(del) {
-                run_on_delegate_queue(dq, move || {
-                    let sel = sel_register_name(c"URLSession:didBecomeInvalidWithError:".as_ptr());
-                    let imp = resolve_macho_imp(del as *mut c_void, sel);
-                    if imp != 0 {
-                        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) =
-                            unsafe { core::mem::transmute(imp) };
-                        f(del as *mut c_void, sel, sess_ptr as *mut c_void, core::ptr::null_mut());
-                    }
-                });
+            if let Some((del, dq)) = notify_now {
+                notify_session_invalidated(sess_ptr, del, dq);
             }
             core::ptr::null_mut()
         }
@@ -1751,6 +1790,8 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             core::ptr::null_mut()
         }
+        "suspend" => core::ptr::null_mut(),
+        "currentQueue" => core::ptr::null_mut(),
         "response" => URL_SESSION_TASKS
             .lock()
             .get(&(self_obj as usize))
@@ -1779,6 +1820,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             if let Some(spec) = spec {
                 let sess_ptr = spec.session;
                 let del_ptr = spec.delegate;
+                if sess_ptr != 0 {
+                    if let Some(st) = URL_SESSIONS.lock().get_mut(&sess_ptr) {
+                        st.active_tasks = st.active_tasks.saturating_add(1);
+                    }
+                }
                 if is_valid_ptr(task_ptr) {
                     objc_retain(task_ptr as *mut c_void);
                 }
@@ -1788,6 +1834,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if del_ptr != 0 && is_valid_ptr(del_ptr) {
                     objc_retain(del_ptr as *mut c_void);
                 }
+                let body_len = spec.body.len() as i64;
                 std::thread::spawn(move || {
                     let _ = crate::init_thread_tsd();
                     let req = crate::host_bridges::HostHttpRequest {
@@ -1833,6 +1880,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                             if is_valid_ptr(task_ptr) {
                                 objc_release(task_ptr as *mut c_void);
                             }
+                            finish_session_task(sess_ptr);
                             if sess_ptr != 0 && is_valid_ptr(sess_ptr) {
                                 objc_release(sess_ptr as *mut c_void);
                             }
@@ -1847,6 +1895,24 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                             let delegate = del_ptr as *mut c_void;
                             let session = sess_ptr as *mut c_void;
                             let task = task_ptr as *mut c_void;
+                            if !is_download && body_len > 0 {
+                                let sel_sent = sel_register_name(
+                                    c"URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:".as_ptr(),
+                                );
+                                let imp_sent = resolve_macho_imp(delegate, sel_sent);
+                                if imp_sent != 0 {
+                                    let f: extern "C" fn(
+                                        *mut c_void,
+                                        *const c_char,
+                                        *mut c_void,
+                                        *mut c_void,
+                                        i64,
+                                        i64,
+                                        i64,
+                                    ) = unsafe { core::mem::transmute(imp_sent) };
+                                    f(delegate, sel_sent, session, task, body_len, body_len, body_len);
+                                }
+                            }
                             let sel_complete = sel_register_name(c"URLSession:task:didCompleteWithError:".as_ptr());
                             let imp_complete = resolve_macho_imp(delegate, sel_complete);
                             match res {
@@ -2013,6 +2079,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                             if is_valid_ptr(task_ptr) {
                                 objc_release(task_ptr as *mut c_void);
                             }
+                            finish_session_task(sess_ptr);
                             if sess_ptr != 0 && is_valid_ptr(sess_ptr) {
                                 objc_release(sess_ptr as *mut c_void);
                             }
@@ -2024,6 +2091,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                         if is_valid_ptr(task_ptr) {
                             objc_release(task_ptr as *mut c_void);
                         }
+                        finish_session_task(sess_ptr);
                         if sess_ptr != 0 && is_valid_ptr(sess_ptr) {
                             objc_release(sess_ptr as *mut c_void);
                         }
@@ -3109,6 +3177,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "dataTaskWithURL:completionHandler:",
     "dataTaskWithRequest:completionHandler:",
     "cancel",
+    "suspend",
+    "currentQueue",
     "response",
     "originalRequest",
     "currentRequest",

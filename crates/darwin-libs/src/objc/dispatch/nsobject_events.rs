@@ -1228,6 +1228,122 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let trimmed = s.trim_matches(|c| cs.contains(c));
             cf::create_cf_string_from_str(trimmed)
         }
+        "URLQueryAllowedCharacterSet" | "URLFragmentAllowedCharacterSet" => {
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                CHARSET_STRINGS.lock().insert(
+                    obj as usize,
+                    "!$&'()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~"
+                        .to_string(),
+                );
+            }
+            obj
+        }
+        "URLPathAllowedCharacterSet" => {
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                CHARSET_STRINGS.lock().insert(
+                    obj as usize,
+                    "!$&'()*+,-./0123456789:=@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~"
+                        .to_string(),
+                );
+            }
+            obj
+        }
+        "URLHostAllowedCharacterSet" => {
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                CHARSET_STRINGS.lock().insert(
+                    obj as usize,
+                    "!$&'()*+,-.0123456789:;=[]ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~"
+                        .to_string(),
+                );
+            }
+            obj
+        }
+        "URLUserAllowedCharacterSet" | "URLPasswordAllowedCharacterSet" => {
+            let obj = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
+            if !obj.is_null() {
+                CHARSET_STRINGS.lock().insert(
+                    obj as usize,
+                    "!$&'()*+,-.0123456789;=ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~"
+                        .to_string(),
+                );
+            }
+            obj
+        }
+        "stringByAddingPercentEncodingWithAllowedCharacters:" => {
+            let Some(s) = cf::read_cf_string(self_obj) else {
+                return core::ptr::null_mut();
+            };
+            const DEFAULT_QUERY_ALLOWED: &str =
+                "!$&'()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~";
+            let allowed = CHARSET_STRINGS
+                .lock()
+                .get(&(a1 as usize))
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_QUERY_ALLOWED.to_string());
+            let allowed_bytes = allowed.as_bytes();
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                if b < 0x80 && allowed_bytes.contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push('%');
+                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    out.push(HEX[(b >> 4) as usize] as char);
+                    out.push(HEX[(b & 0x0f) as usize] as char);
+                }
+            }
+            cf::create_cf_string_from_str(&out)
+        }
+        "stringByAddingPercentEscapesUsingEncoding:" => {
+            let Some(s) = cf::read_cf_string(self_obj) else {
+                return core::ptr::null_mut();
+            };
+            const RFC3986_URL: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%";
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                if b < 0x80 && RFC3986_URL.contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push('%');
+                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    out.push(HEX[(b >> 4) as usize] as char);
+                    out.push(HEX[(b & 0x0f) as usize] as char);
+                }
+            }
+            cf::create_cf_string_from_str(&out)
+        }
+        "stringByRemovingPercentEncoding" => {
+            let Some(s) = cf::read_cf_string(self_obj) else {
+                return core::ptr::null_mut();
+            };
+            let bytes = s.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0usize;
+            let hex_val = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            cf::create_cf_string_from_str(&String::from_utf8_lossy(&out))
+        }
         "initWithBase64EncodedString:options:" => {
             let s = cf::read_cf_string(a1).unwrap_or_default();
             let mut decoded = Vec::new();
@@ -2104,6 +2220,15 @@ pub(super) const SELECTORS: &[&str] = &[
     "whitespaceAndNewlineCharacterSet",
     "characterSetWithCharactersInString:",
     "stringByTrimmingCharactersInSet:",
+    "URLQueryAllowedCharacterSet",
+    "URLFragmentAllowedCharacterSet",
+    "URLPathAllowedCharacterSet",
+    "URLHostAllowedCharacterSet",
+    "URLUserAllowedCharacterSet",
+    "URLPasswordAllowedCharacterSet",
+    "stringByAddingPercentEncodingWithAllowedCharacters:",
+    "stringByAddingPercentEscapesUsingEncoding:",
+    "stringByRemovingPercentEncoding",
     "initWithBase64EncodedString:options:",
     "initWithLocaleIdentifier:",
     "timeZoneForSecondsFromGMT:",

@@ -145,6 +145,28 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             cf::cf_data_append_bytes(self_obj, a1 as *const u8, a2 as isize);
             core::ptr::null_mut()
         }
+        "appendData:" => {
+            if !a1.is_null() {
+                let len = cf::cf_data_get_length(a1 as *const c_void);
+                let ptr = cf::cf_data_get_byte_ptr(a1 as *const c_void);
+                if !ptr.is_null() && len > 0 {
+                    if a1 == self_obj {
+                        let copy = unsafe { core::slice::from_raw_parts(ptr, len as usize) }.to_vec();
+                        cf::cf_data_append_bytes(self_obj, copy.as_ptr(), copy.len() as isize);
+                    } else {
+                        cf::cf_data_append_bytes(self_obj, ptr, len);
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "data" => {
+            if is_objc_class(self_obj) {
+                cf::cf_data_create_mutable(core::ptr::null(), 0)
+            } else {
+                core::ptr::null_mut()
+            }
+        }
         "isEqualToDictionary:" => {
             (cf::cf_equal(self_obj, a1) as usize) as *mut c_void
         }
@@ -202,6 +224,17 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 let take = len.min(total - loc);
                 unsafe { core::ptr::copy_nonoverlapping(ptr.add(loc), a1 as *mut u8, take) };
             }
+            core::ptr::null_mut()
+        }
+        "replaceBytesInRange:withBytes:length:" => {
+            // SysV x86_64: a1 = range.location, a2 = range.length, a3 = bytes, a4 = replacementLength
+            cf::cf_data_replace_bytes(
+                self_obj,
+                a1 as isize,
+                a2 as isize,
+                a3 as *const u8,
+                a4 as isize,
+            );
             core::ptr::null_mut()
         }
         "countByEnumeratingWithState:objects:count:" => {
@@ -1256,6 +1289,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "UTF8String",
     "length",
     "appendBytes:length:",
+    "appendData:",
+    "data",
     "isEqualToDictionary:",
     "bytes",
     "mutableBytes",
@@ -1268,6 +1303,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "getBytes:",
     "getBytes:length:",
     "getBytes:range:",
+    "replaceBytesInRange:withBytes:length:",
     "countByEnumeratingWithState:objects:count:",
     "count",
     "indexOfObjectWithOptions:passingTest:",
