@@ -630,6 +630,8 @@ pub struct HostMediaStreamInfo {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    pub nb_frames: Option<i64>,
+    pub is_vfr: bool,
     pub duration_secs: f64,
     pub is_attached_pic: bool,
 }
@@ -661,7 +663,7 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=index,codec_type,codec_name,sample_rate,channels,width,height,r_frame_rate,duration:stream_disposition=attached_pic",
+            "format=duration:stream=index,codec_type,codec_name,sample_rate,channels,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_disposition=attached_pic",
             "-of",
             "default=noprint_wrappers=0",
             path,
@@ -675,6 +677,20 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
     let mut fmt_duration = 0.0_f64;
     let mut streams: Vec<HostMediaStreamInfo> = Vec::new();
     let mut cur: Option<HostMediaStreamInfo> = None;
+    let mut cur_avg_fps: Option<f64> = None;
+    let mut cur_r_fps: Option<f64> = None;
+
+    let finalize_stream = |mut s: HostMediaStreamInfo,
+                           avg_fps: Option<f64>,
+                           r_fps: Option<f64>,
+                           out: &mut Vec<HostMediaStreamInfo>| {
+        s.fps = avg_fps.or(r_fps).unwrap_or(30.0);
+        s.is_vfr = match (avg_fps, r_fps) {
+            (Some(a), Some(r)) => (a - r).abs() > 0.5,
+            _ => false,
+        };
+        out.push(s);
+    };
 
     for line in txt.lines() {
         let line = line.trim();
@@ -683,7 +699,7 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
         }
         if line == "[/STREAM]" || line == "[FORMAT]" {
             if let Some(prev) = cur.take() {
-                streams.push(prev);
+                finalize_stream(prev, cur_avg_fps.take(), cur_r_fps.take(), &mut streams);
             }
             continue;
         }
@@ -692,8 +708,10 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
         }
         if let Some(v) = line.strip_prefix("index=") {
             if let Some(prev) = cur.take() {
-                streams.push(prev);
+                finalize_stream(prev, cur_avg_fps.take(), cur_r_fps.take(), &mut streams);
             }
+            cur_avg_fps = None;
+            cur_r_fps = None;
             cur = Some(HostMediaStreamInfo {
                 index: v.trim().parse::<i32>().unwrap_or(streams.len() as i32),
                 codec_type: String::new(),
@@ -703,6 +721,8 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
                 width: 0,
                 height: 0,
                 fps: 30.0,
+                nb_frames: None,
+                is_vfr: false,
                 duration_secs: 0.0,
                 is_attached_pic: false,
             });
@@ -731,10 +751,21 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
                 s.width = v.trim().parse::<u32>().unwrap_or(0);
             } else if let Some(v) = line.strip_prefix("height=") {
                 s.height = v.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("avg_frame_rate=") {
+                let r = parse_ffprobe_rate(v);
+                if r.is_finite() && (0.5..=240.0).contains(&r) {
+                    cur_avg_fps = Some(r);
+                }
             } else if let Some(v) = line.strip_prefix("r_frame_rate=") {
                 let r = parse_ffprobe_rate(v);
-                if r > 0.0 && r.is_finite() {
-                    s.fps = r;
+                if r.is_finite() && (0.5..=240.0).contains(&r) {
+                    cur_r_fps = Some(r);
+                }
+            } else if let Some(v) = line.strip_prefix("nb_frames=") {
+                if let Ok(n) = v.trim().parse::<i64>() {
+                    if n > 1 {
+                        s.nb_frames = Some(n);
+                    }
                 }
             } else if let Some(v) = line.strip_prefix("duration=") {
                 let d = v.trim().parse::<f64>().unwrap_or(0.0);
@@ -750,7 +781,7 @@ pub fn probe_media_streams(path: &str) -> Option<HostMediaDetail> {
         }
     }
     if let Some(last) = cur.take() {
-        streams.push(last);
+        finalize_stream(last, cur_avg_fps.take(), cur_r_fps.take(), &mut streams);
     }
     if fmt_duration <= 0.0 {
         fmt_duration = streams
@@ -1068,9 +1099,12 @@ pub struct StreamingVideoDecoder {
     looping: bool,
     use_hwaccel: bool,
     use_nv12: bool,
+    fps: f64,
+    is_vfr: bool,
     delivered_any: bool,
     waited_initial: bool,
     last_delivered: i64,
+    last_target: Option<i64>,
     shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
     child: std::process::Child,
     reader_thread: Option<std::thread::JoinHandle<()>>,
@@ -1098,6 +1132,7 @@ fn spawn_ffmpeg_and_reader(
     src_size: Option<(u32, u32)>,
     use_hwaccel: bool,
     use_nv12: bool,
+    cfr_fps: Option<f64>,
     expected: usize,
     shared: std::sync::Arc<(std::sync::Mutex<VideoRingState>, std::sync::Condvar)>,
 ) -> Option<(std::process::Child, std::thread::JoinHandle<()>)> {
@@ -1134,6 +1169,9 @@ fn spawn_ffmpeg_and_reader(
     cmd.args(["-i", path]);
     if src_size != Some((width, height)) {
         cmd.args(["-vf", &format!("scale={width}:{height}")]);
+    }
+    if let Some(r) = cfr_fps.filter(|v| v.is_finite() && *v > 0.5) {
+        cmd.args(["-fps_mode", "cfr", "-r", &format!("{r:.4}")]);
     }
     cmd.args([
         "-f",
@@ -1204,6 +1242,7 @@ fn spawn_ffmpeg_and_reader(
 }
 
 impl StreamingVideoDecoder {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         path: &str,
         start_secs: f64,
@@ -1213,7 +1252,9 @@ impl StreamingVideoDecoder {
         src_size: Option<(u32, u32)>,
         total_frames: Option<i64>,
         codec_name: Option<&str>,
-        explicit_seek: bool,
+        fps: f64,
+        is_vfr: bool,
+        _explicit_seek: bool,
     ) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
@@ -1225,11 +1266,8 @@ impl StreamingVideoDecoder {
             (width as usize).checked_mul(height as usize)?.checked_mul(4)?
         };
         let total_frames = total_frames.filter(|&n| n > 1);
-        let loop_frames = if explicit_seek {
-            total_frames.filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n))
-        } else {
-            total_frames
-        };
+        let loop_frames =
+            total_frames.filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n));
         let use_hwaccel =
             codec_supports_hwaccel(codec_name) && detect_video_hwaccel() != VideoHwAccel::Cpu;
         let free_bufs = (0..4)
@@ -1258,6 +1296,7 @@ impl StreamingVideoDecoder {
             src_size,
             use_hwaccel,
             use_nv12,
+            is_vfr.then_some(fps),
             expected,
             std::sync::Arc::clone(&shared),
         )?;
@@ -1270,9 +1309,12 @@ impl StreamingVideoDecoder {
             looping: loop_frames.is_some(),
             use_hwaccel,
             use_nv12,
+            fps,
+            is_vfr,
             delivered_any: false,
             waited_initial: false,
             last_delivered: if loop_frames.is_some() { -1 } else { start_frame_idx - 1 },
+            last_target: None,
             shared,
             child,
             reader_thread: Some(reader_thread),
@@ -1284,7 +1326,7 @@ impl StreamingVideoDecoder {
         start_secs: f64,
         start_frame_idx: i64,
         src_size: Option<(u32, u32)>,
-        explicit_seek: bool,
+        _explicit_seek: bool,
     ) -> bool {
         {
             let (lock, cv) = &*self.shared;
@@ -1315,12 +1357,9 @@ impl StreamingVideoDecoder {
         if expected == 0 {
             return false;
         }
-        let loop_frames = if explicit_seek {
-            self.total_frames
-                .filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n))
-        } else {
-            self.total_frames
-        };
+        let loop_frames = self
+            .total_frames
+            .filter(|&n| start_frame_idx >= 0 && start_frame_idx <= loop_max_forward(n));
         let Some((child, reader_thread)) = spawn_ffmpeg_and_reader(
             &self.path,
             start_secs,
@@ -1331,6 +1370,7 @@ impl StreamingVideoDecoder {
             src_size,
             self.use_hwaccel,
             self.use_nv12,
+            self.is_vfr.then_some(self.fps),
             expected,
             std::sync::Arc::clone(&self.shared),
         ) else {
@@ -1342,6 +1382,7 @@ impl StreamingVideoDecoder {
         self.delivered_any = false;
         self.waited_initial = false;
         self.last_delivered = if self.looping { -1 } else { start_frame_idx - 1 };
+        self.last_target = None;
         true
     }
 
@@ -1382,66 +1423,145 @@ impl StreamingVideoDecoder {
         }
     }
 
-    pub fn has_ready_frame(&self, _target_idx: i64) -> bool {
+    pub fn has_ready_frame(&self, target_idx: i64) -> bool {
         let st = self.shared.0.lock().unwrap();
-        !st.ready.is_empty() || st.eof || st.stopped
+        if st.eof || st.stopped {
+            return true;
+        }
+        let Some(&(front_idx, _)) = st.ready.front() else {
+            return false;
+        };
+        if self.looping {
+            if let Some(n) = self.total_frames {
+                let max_fwd = loop_max_forward(n);
+                let ahead = (front_idx - target_idx).rem_euclid(n);
+                if ahead > 0 && ahead <= max_fwd {
+                    return false;
+                }
+            }
+        } else if front_idx > target_idx && front_idx <= target_idx + 30 {
+            return false;
+        }
+        true
     }
 
     /// Non-blocking zero-copy frame acquisition (waits up to 50ms once on initial open, 0ms thereafter).
-    /// In non-seeking loop mode, never returns `NeedReopen` due to forward drift so slow 4K decode
-    /// never triggers a respawn storm.
+    /// Frame-exact pacing: never pops frames ahead of `target_idx` and never discards unread frames
+    /// beyond the target step budget, so clips always play at 1.0x speed.
     pub fn take_frame_buf(
         &mut self,
         target_idx: i64,
         explicit_seek: bool,
     ) -> FrameTakeResult {
-        let non_seeking_loop = self.looping && !explicit_seek;
-        let in_window = self.is_within_forward_window(target_idx);
-        if !non_seeking_loop && !in_window {
+        if explicit_seek && !self.is_within_forward_window(target_idx) {
             return FrameTakeResult::NeedReopen;
         }
+        if !self.looping && !self.is_within_forward_window(target_idx) {
+            return FrameTakeResult::NeedReopen;
+        }
+        let non_seeking_loop = self.looping && !explicit_seek;
         let loop_n = self.looping.then_some(self.total_frames).flatten();
+        let step_budget: i64 = if non_seeking_loop {
+            if let Some(n) = loop_n {
+                if target_idx < 0 || target_idx >= n {
+                    return FrameTakeResult::NeedReopen;
+                }
+                let max_fwd = loop_max_forward(n);
+                if let Some(prev_t) = self.last_target {
+                    let target_step = (target_idx - prev_t).rem_euclid(n);
+                    if target_step > max_fwd {
+                        return FrameTakeResult::NeedReopen;
+                    }
+                    target_step.clamp(1, max_fwd)
+                } else {
+                    1
+                }
+            } else {
+                1
+            }
+        } else {
+            1
+        };
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
         loop {
-            while st.ready.len() > 1 {
-                let Some(&(idx, _)) = st.ready.front() else {
-                    break;
-                };
-                let drop_front = if non_seeking_loop {
-                    if in_window {
-                        if let Some(n) = loop_n {
-                            let max_fwd = loop_max_forward(n);
-                            idx != target_idx
-                                && (1..=max_fwd).contains(&(target_idx - idx).rem_euclid(n))
+            if non_seeking_loop {
+                if let Some(n) = loop_n {
+                    let max_fwd = loop_max_forward(n);
+                    if let Some(&(first_idx, _)) = st.ready.front() {
+                        let behind = (target_idx - first_idx).rem_euclid(n);
+                        let ahead = (first_idx - target_idx).rem_euclid(n);
+                        if behind <= max_fwd {
+                            while st.ready.len() > 1 {
+                                let Some(&(idx, _)) = st.ready.front() else {
+                                    break;
+                                };
+                                let d = (target_idx - idx).rem_euclid(n);
+                                if idx != target_idx && d <= max_fwd {
+                                    if let Some((_, old_buf)) = st.ready.pop_front() {
+                                        st.free_bufs.push(old_buf);
+                                    }
+                                    cv.notify_all();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(&(front_idx, _)) = st.ready.front() {
+                                let d = (target_idx - front_idx).rem_euclid(n);
+                                if front_idx == target_idx || d <= max_fwd {
+                                    if let Some((idx, buf)) = st.ready.pop_front() {
+                                        cv.notify_all();
+                                        self.last_delivered = idx;
+                                        self.last_target = Some(target_idx);
+                                        self.delivered_any = true;
+                                        self.waited_initial = true;
+                                        return FrameTakeResult::Frame(buf);
+                                    }
+                                } else {
+                                    self.last_target = Some(target_idx);
+                                    return FrameTakeResult::NotReady;
+                                }
+                            }
+                        } else if ahead > 0 && ahead <= max_fwd {
+                            self.last_target = Some(target_idx);
+                            return FrameTakeResult::NotReady;
                         } else {
-                            true
+                            // Decoder drifted > max_fwd behind during smooth forward playback:
+                            // advance by at most step_budget frames so we never fast-forward.
+                            let mut dropped = 0i64;
+                            while st.ready.len() > 1 && dropped < step_budget - 1 {
+                                if let Some((_, old_buf)) = st.ready.pop_front() {
+                                    st.free_bufs.push(old_buf);
+                                }
+                                cv.notify_all();
+                                dropped += 1;
+                            }
+                            if let Some((idx, buf)) = st.ready.pop_front() {
+                                cv.notify_all();
+                                self.last_delivered = idx;
+                                self.last_target = Some(target_idx);
+                                self.delivered_any = true;
+                                self.waited_initial = true;
+                                return FrameTakeResult::Frame(buf);
+                            }
                         }
-                    } else {
-                        true
                     }
-                } else {
-                    idx < target_idx
-                };
-                if drop_front {
-                    if let Some((_, old_buf)) = st.ready.pop_front() {
-                        st.free_bufs.push(old_buf);
-                    }
-                    cv.notify_all();
-                } else {
-                    break;
                 }
-            }
-            if let Some(&(front_idx, _)) = st.ready.front() {
-                if non_seeking_loop {
-                    if let Some((idx, buf)) = st.ready.pop_front() {
+            } else {
+                while st.ready.len() > 1 {
+                    let Some(&(idx, _)) = st.ready.front() else {
+                        break;
+                    };
+                    if idx < target_idx {
+                        if let Some((_, old_buf)) = st.ready.pop_front() {
+                            st.free_bufs.push(old_buf);
+                        }
                         cv.notify_all();
-                        self.last_delivered = idx;
-                        self.delivered_any = true;
-                        self.waited_initial = true;
-                        return FrameTakeResult::Frame(buf);
+                    } else {
+                        break;
                     }
-                } else {
+                }
+                if let Some(&(front_idx, _)) = st.ready.front() {
                     let can_deliver = if front_idx == target_idx {
                         true
                     } else if let Some(n) = loop_n {
@@ -1456,6 +1576,7 @@ impl StreamingVideoDecoder {
                         if let Some((idx, buf)) = st.ready.pop_front() {
                             cv.notify_all();
                             self.last_delivered = idx;
+                            self.last_target = Some(target_idx);
                             self.delivered_any = true;
                             self.waited_initial = true;
                             return FrameTakeResult::Frame(buf);
@@ -2825,6 +2946,8 @@ mod tests {
                     Some((32, 24)),
                     Some(6),
                     Some("h264"),
+                    30.0,
+                    false,
                     false,
                 )
                 .expect("open looping StreamingVideoDecoder");
@@ -2849,6 +2972,8 @@ mod tests {
                     Some((32, 24)),
                     Some(6),
                     Some("h264"),
+                    30.0,
+                    false,
                     false,
                 )
                 .expect("open looping StreamingVideoDecoder at frame 2");
@@ -2899,8 +3024,29 @@ mod tests {
                     "ffmpeg must not respawn across 8 unrecycled frames"
                 );
 
-                // Opening past loop_max_forward(6)==3 with explicit_seek=false still loops,
-                // never returns NeedReopen on out-of-window forward drift, and honors explicit_seek=true.
+                // Frame-exact pacing: when the decoder ring is ahead of target_idx (e.g. re-requesting
+                // frame 4 after frame 5 is already decoded), take_frame_buf MUST return NotReady
+                // rather than racing ahead of wall-clock time.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(
+                    matches!(dec2.take_frame_buf(4, false), FrameTakeResult::NotReady),
+                    "must not pop frame ahead of target_idx"
+                );
+                assert!(
+                    !dec2.has_ready_frame(4),
+                    "has_ready_frame must return false when front frame is ahead of target_idx"
+                );
+                assert!(
+                    matches!(dec2.take_frame_buf(100, false), FrameTakeResult::NeedReopen),
+                    "large jump in target_idx must trigger NeedReopen"
+                );
+                assert!(
+                    matches!(dec2.take_frame_buf(100, true), FrameTakeResult::NeedReopen),
+                    "explicit_seek=true must return NeedReopen on out-of-window target_idx"
+                );
+
+                // Opening past loop_max_forward(6)==3 starts in exact-seek mode (`-ss`)
+                // so mid-clip playback starts at the requested timestamp without fast-forwarding.
                 let mut dec3 = StreamingVideoDecoder::open(
                     tmp.to_str().unwrap(),
                     0.166,
@@ -2910,10 +3056,12 @@ mod tests {
                     Some((32, 24)),
                     Some(6),
                     Some("h264"),
+                    30.0,
+                    false,
                     false,
                 )
-                .expect("open looping StreamingVideoDecoder late at frame 5");
-                assert!(dec3.is_looping(), "late non-seeking open must still loop");
+                .expect("open StreamingVideoDecoder mid-clip at frame 5");
+                assert!(!dec3.is_looping(), "mid-clip open past max_forward must use exact -ss seek");
                 let mut got_late = false;
                 for _ in 0..100 {
                     match dec3.take_frame_buf(5, false) {
@@ -2925,18 +3073,14 @@ mod tests {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
                         FrameTakeResult::NeedReopen => {
-                            panic!("unexpected NeedReopen on late non-seeking open");
+                            panic!("unexpected NeedReopen on mid-clip exact open");
                         }
                     }
                 }
-                assert!(got_late, "expected frame on late non-seeking open");
+                assert!(got_late, "expected frame on mid-clip exact open");
                 assert!(
-                    !matches!(dec3.take_frame_buf(100, false), FrameTakeResult::NeedReopen),
-                    "non-seeking loop must never return NeedReopen on out-of-window target_idx"
-                );
-                assert!(
-                    matches!(dec3.take_frame_buf(100, true), FrameTakeResult::NeedReopen),
-                    "explicit_seek=true must return NeedReopen on out-of-window target_idx"
+                    matches!(dec3.take_frame_buf(100, false), FrameTakeResult::NeedReopen),
+                    "exact-seek decoder must return NeedReopen on out-of-window target_idx"
                 );
             }
         }
@@ -2965,6 +3109,8 @@ mod tests {
                     Some((64, 64)),
                     Some(6),
                     Some("h264"),
+                    30.0,
+                    false,
                     false,
                 )
                 .expect("open NV12 StreamingVideoDecoder");
@@ -2993,6 +3139,36 @@ mod tests {
                 let alpha = unsafe { *(base as *const u8).add(3) };
                 assert_eq!(alpha, 255, "converted BGRA pixel should be opaque");
                 crate::media::cv_pixel_buffer_release(pb);
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn probe_media_streams_prefers_avg_fps_and_parses_nb_frames() {
+        let tmp = std::env::temp_dir().join(format!("macrun_probe_av_{}.mp4", std::process::id()));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=s=64x64:r=24:d=0.5",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.8",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                tmp.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                let detail = probe_media_streams(tmp.to_str().unwrap()).expect("probe audio+video mp4");
+                let v = detail
+                    .streams
+                    .iter()
+                    .find(|s| s.codec_type == "video")
+                    .expect("video stream");
+                assert!((v.fps - 24.0).abs() < 0.1, "expected fps ~24, got {}", v.fps);
+                assert_eq!(v.nb_frames, Some(12), "expected exact 12 video frames despite longer audio");
+                assert!(!v.is_vfr, "constant 24fps stream should not be flagged VFR");
+                assert!(detail.duration_secs >= 0.7, "container duration reflects longer audio");
             }
         }
         let _ = std::fs::remove_file(&tmp);

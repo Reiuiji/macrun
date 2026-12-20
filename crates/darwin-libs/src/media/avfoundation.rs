@@ -686,7 +686,9 @@ fn is_image_generator_receiver(obj: *mut c_void) -> bool {
         || crate::objc::objc_opt_is_kind_of_class(obj as *const c_void, cls) != 0
 }
 
-fn find_video_track_for_item(item_u: usize) -> Option<(String, u32, u32, f64, f64, String)> {
+fn find_video_track_for_item(
+    item_u: usize,
+) -> Option<(String, u32, u32, f64, f64, String, Option<i64>, bool)> {
     let asset_u = AV_PLAYER_ITEMS.lock().get(&item_u).map(|it| it.asset_ptr)?;
     ensure_asset_loaded(asset_u);
     let trks = AV_ASSETS.lock().get(&asset_u)?.tracks.clone();
@@ -701,6 +703,8 @@ fn find_video_track_for_item(item_u: usize) -> Option<(String, u32, u32, f64, f6
                 t.info.fps.max(1.0),
                 t.duration_secs.max(0.0),
                 t.info.codec_name.clone(),
+                t.info.nb_frames,
+                t.info.is_vfr,
             ))
         } else {
             None
@@ -855,16 +859,15 @@ pub extern "C" fn av_player_set_rate(self_obj: *mut c_void, _sel: *const c_char,
     }
 }
 
-fn reset_video_outputs_for_item(item_ptr: usize, seek_secs: f64) {
+fn reset_video_outputs_for_item(item_ptr: usize, _seek_secs: f64) {
     if item_ptr == 0 {
         return;
     }
-    let is_explicit = seek_secs > 0.25;
     let mut g = AV_VIDEO_OUTPUTS.lock();
     for vo in g.values_mut() {
         if vo.item_ptr == item_ptr {
             vo.last_frame_key = None;
-            vo.explicit_seek = is_explicit;
+            vo.explicit_seek = true;
         }
     }
 }
@@ -932,12 +935,28 @@ pub extern "C" fn av_player_seek_to_time_tolerance_completion(
     }
 }
 
-fn video_frame_index_and_total(req_secs: f64, fps: f64, dur: f64) -> (f64, i64, Option<i64>) {
+fn video_frame_index_and_total(
+    req_secs: f64,
+    fps: f64,
+    dur: f64,
+    nb_frames: Option<i64>,
+    is_vfr: bool,
+) -> (f64, i64, Option<i64>) {
     let req = req_secs.max(0.0);
     let clamped = if dur > 0.0 { req.min(dur) } else { req };
-    let total_frames = (dur > 0.0 && fps > 0.0)
-        .then(|| (dur * fps).round() as i64)
-        .filter(|&n| n > 1);
+    let total_frames = if !is_vfr {
+        nb_frames
+            .filter(|&n| n > 1 && fps > 0.0 && (dur <= 0.0 || ((n as f64 / fps) - dur).abs() < 1.0))
+            .or_else(|| {
+                (dur > 0.0 && fps > 0.0)
+                    .then(|| (dur * fps).round() as i64)
+                    .filter(|&n| n > 1)
+            })
+    } else {
+        (dur > 0.0 && fps > 0.0)
+            .then(|| (dur * fps).round() as i64)
+            .filter(|&n| n > 1)
+    };
     let mut frame_idx = (clamped * fps).floor() as i64;
     if let Some(n) = total_frames {
         if frame_idx >= n {
@@ -960,11 +979,14 @@ pub extern "C" fn av_video_output_has_new_pixel_buffer(
     if vo.item_ptr == 0 {
         return 0;
     }
-    let Some((path, trk_w, trk_h, fps, dur, _codec_name)) = find_video_track_for_item(vo.item_ptr) else {
+    let Some((path, trk_w, trk_h, fps, dur, _codec_name, nb_frames, is_vfr)) =
+        find_video_track_for_item(vo.item_ptr)
+    else {
         return 0;
     };
     let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0);
-    let (_clamped, frame_idx, _total_frames) = video_frame_index_and_total(req_secs, fps, dur);
+    let (_clamped, frame_idx, _total_frames) =
+        video_frame_index_and_total(req_secs, fps, dur, nb_frames, is_vfr);
     if vo.last_frame_key == Some((vo.item_ptr as u64, frame_idx)) {
         return 0;
     }
@@ -1046,11 +1068,14 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
     let Some(vo) = AV_VIDEO_OUTPUTS.lock().get(&self_u).cloned() else {
         return core::ptr::null_mut();
     };
-    let Some((path, trk_w, trk_h, fps, dur, codec_name)) = find_video_track_for_item(vo.item_ptr) else {
+    let Some((path, trk_w, trk_h, fps, dur, codec_name, nb_frames, is_vfr)) =
+        find_video_track_for_item(vo.item_ptr)
+    else {
         return core::ptr::null_mut();
     };
     let req_secs = cmtime_to_secs(item_time).unwrap_or(0.0);
-    let (clamped, frame_idx, total_frames) = video_frame_index_and_total(req_secs, fps, dur);
+    let (clamped, frame_idx, total_frames) =
+        video_frame_index_and_total(req_secs, fps, dur, nb_frames, is_vfr);
     let w = if vo.width > 0 { vo.width } else { trk_w };
     let h = if vo.height > 0 { vo.height } else { trk_h };
 
@@ -1117,6 +1142,8 @@ pub extern "C" fn av_video_output_copy_pixel_buffer(
                 Some((trk_w, trk_h)),
                 total_frames,
                 Some(&codec_name),
+                fps,
+                is_vfr,
                 explicit_seek,
             );
             *slot = opened;
@@ -2584,11 +2611,15 @@ mod tests {
 
     #[test]
     fn video_frame_index_clamps_end_of_clip_to_last_frame() {
-        assert_eq!(video_frame_index_and_total(0.0, 30.0, 3.0), (0.0, 0, Some(90)));
-        assert_eq!(video_frame_index_and_total(2.99, 30.0, 3.0), (2.99, 89, Some(90)));
-        assert_eq!(video_frame_index_and_total(3.0, 30.0, 3.0), (3.0, 89, Some(90)));
-        assert_eq!(video_frame_index_and_total(3.5, 30.0, 3.0), (3.0, 89, Some(90)));
-        assert_eq!(video_frame_index_and_total(-0.5, 30.0, 3.0), (0.0, 0, Some(90)));
-        assert_eq!(video_frame_index_and_total(1.0, 30.0, 0.0), (1.0, 30, None));
+        assert_eq!(video_frame_index_and_total(0.0, 30.0, 3.0, None, false), (0.0, 0, Some(90)));
+        assert_eq!(video_frame_index_and_total(2.99, 30.0, 3.0, None, false), (2.99, 89, Some(90)));
+        assert_eq!(video_frame_index_and_total(3.0, 30.0, 3.0, None, false), (3.0, 89, Some(90)));
+        assert_eq!(video_frame_index_and_total(3.5, 30.0, 3.0, None, false), (3.0, 89, Some(90)));
+        assert_eq!(video_frame_index_and_total(-0.5, 30.0, 3.0, None, false), (0.0, 0, Some(90)));
+        assert_eq!(video_frame_index_and_total(1.0, 30.0, 0.0, None, false), (1.0, 30, None));
+        // Audio-padded MP4: prefer exact nb_frames over duration * fps when close.
+        assert_eq!(video_frame_index_and_total(0.0, 30.0, 4.3, Some(120), false), (0.0, 0, Some(120)));
+        // VFR clip falls back to duration * fps.
+        assert_eq!(video_frame_index_and_total(0.0, 24.0, 4.0, Some(80), true), (0.0, 0, Some(96)));
     }
 }
