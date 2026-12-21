@@ -27,6 +27,7 @@ pub const DARWIN_RTLD_DEFAULT: usize = (-2isize) as usize;
 pub const DARWIN_RTLD_SELF: usize = (-3isize) as usize;
 pub const DARWIN_RTLD_MAIN_ONLY: usize = (-5isize) as usize;
 
+pub const DARWIN_RTLD_LOCAL: c_int = 0x4;
 pub const DARWIN_RTLD_GLOBAL: c_int = 0x8;
 
 #[repr(C)]

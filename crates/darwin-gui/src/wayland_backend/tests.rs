@@ -257,3 +257,64 @@ fn stale_configure_filter_preserves_programmatic_resize_but_honors_forced_states
     assert!(!should_ignore_stale_configure((800, 600), (160, 122), false, &recent));
     assert!(!should_ignore_stale_configure((160, 122), (160, 122), false, &recent));
 }
+
+#[test]
+fn parse_uri_list_paths_decodes_files_and_filters_comments_and_non_file_uris() {
+    let raw = "\
+# comment line\r\n\
+\r\n\
+file:///home/user/My%20Videos/clip%201.mov\r\n\
+file://localhost/tmp/cafe%C3%A9.mp4\n\
+https://example.com/ignored.mp4\n\
+   \n\
+file:///var/data/a%2Fb%23c.png\r\n";
+    let parsed = super::parse_uri_list_paths(raw);
+    assert_eq!(
+        parsed,
+        vec![
+            "/home/user/My Videos/clip 1.mov",
+            "/tmp/cafeé.mp4",
+            "/var/data/a/b#c.png",
+        ]
+    );
+}
+
+#[test]
+fn dnd_copy_action_and_finish_follow_wayland_protocol_rules() {
+    use super::{
+        WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+        WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE, choose_dnd_copy_action, should_send_dnd_finish,
+    };
+
+    const MOVE: u32 = 2;
+
+    // Accept copy when uri-list offered, window valid, and copy is allowed (or source_actions unset).
+    assert_eq!(
+        choose_dnd_copy_action(true, true, 0),
+        (true, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+    );
+    assert_eq!(
+        choose_dnd_copy_action(true, true, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | MOVE),
+        (true, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+    );
+    // Reject when uri-list absent, window invalid, or source only offers MOVE.
+    assert_eq!(
+        choose_dnd_copy_action(false, true, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY),
+        (false, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE)
+    );
+    assert_eq!(
+        choose_dnd_copy_action(true, false, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY),
+        (false, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE)
+    );
+    assert_eq!(
+        choose_dnd_copy_action(true, true, MOVE),
+        (false, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE)
+    );
+
+    // Finish is only legal on v3+ when accepted and final action is concrete (neither NONE nor ASK).
+    assert!(should_send_dnd_finish(3, true, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY));
+    assert!(!should_send_dnd_finish(2, true, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY));
+    assert!(!should_send_dnd_finish(3, false, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY));
+    assert!(!should_send_dnd_finish(3, true, WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE));
+    assert!(!should_send_dnd_finish(3, true, WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK));
+}

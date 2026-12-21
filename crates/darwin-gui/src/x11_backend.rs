@@ -502,6 +502,12 @@ pub enum X11Event {
     CloseRequested {
         win_id: u64,
     },
+    FileDrop {
+        win_id: u64,
+        x: i32,
+        y: i32,
+        paths: Vec<String>,
+    },
 }
 
 struct X11Api {

@@ -960,6 +960,16 @@ pub fn pump_x11_events() -> usize {
                     mark_window_dirty(nswin);
                 }
             }
+            darwin_gui::x11_backend::X11Event::FileDrop {
+                win_id,
+                x,
+                y,
+                paths,
+            } => {
+                if let Some(nswin) = find_nswin_by_win_id(win_id) {
+                    dispatch_external_file_drop(nswin, x, y, paths);
+                }
+            }
             darwin_gui::x11_backend::X11Event::CloseRequested { win_id } => {
                 if crate::video_player::handle_stage_window_close(win_id) {
                     continue;

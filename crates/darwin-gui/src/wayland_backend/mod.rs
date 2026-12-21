@@ -34,6 +34,9 @@ unsafe extern "C" {
     fn unlink(path: *const c_char) -> c_int;
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn getpid() -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 }
 
 #[repr(C)]
@@ -44,6 +47,10 @@ struct PollFd {
 }
 
 const POLLIN: i16 = 0x0001;
+const POLLHUP: i16 = 0x0010;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = 0x0800;
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 0x01;
@@ -137,6 +144,103 @@ const WL_SURFACE_COMMIT: u32 = 6;
 const WL_SURFACE_DAMAGE_BUFFER: u32 = 9;
 const WL_SEAT_GET_POINTER: u32 = 0;
 const WL_SEAT_GET_KEYBOARD: u32 = 1;
+const WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE: u32 = 1;
+const WL_DATA_OFFER_ACCEPT: u32 = 0;
+const WL_DATA_OFFER_RECEIVE: u32 = 1;
+const WL_DATA_OFFER_DESTROY: u32 = 2;
+const WL_DATA_OFFER_FINISH: u32 = 3;
+const WL_DATA_OFFER_SET_ACTIONS: u32 = 4;
+const WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE: u32 = 0;
+const WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY: u32 = 1;
+const WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK: u32 = 4;
+
+/// Choose whether to accept `text/uri-list` with `copy` action only (never `move`, so the drag
+/// source never deletes the user's file).
+pub(super) fn choose_dnd_copy_action(
+    has_uri_list: bool,
+    win_valid: bool,
+    source_actions: u32,
+) -> (bool, u32, u32) {
+    let can_copy =
+        source_actions == 0 || (source_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) != 0;
+    if has_uri_list && win_valid && can_copy {
+        (
+            true,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+        )
+    } else {
+        (
+            false,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE,
+        )
+    }
+}
+
+/// Per `wayland.xml`, `wl_data_offer.finish` MUST only be sent on v3+ offers when a mime type
+/// was accepted AND a final non-none, non-ask action was received from `wl_data_offer.action`.
+pub(super) fn should_send_dnd_finish(
+    offer_version: u32,
+    accepted: bool,
+    selected_action: u32,
+) -> bool {
+    offer_version >= 3
+        && accepted
+        && selected_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE
+        && selected_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse a `text/uri-list` payload into local filesystem paths.
+/// Skips comments and blank lines, strips CRLF, handles `file:///` and `file://localhost/`,
+/// percent-decodes UTF-8 bytes, and ignores non-`file://` URIs.
+pub(crate) fn parse_uri_list_paths(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("file://localhost/") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("file:///") {
+            r
+        } else {
+            continue;
+        };
+        let path = format!("/{}", percent_decode_utf8(rest));
+        out.push(path);
+    }
+    out
+}
 
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;

@@ -1,6 +1,42 @@
 use crate::objc::*;
 use super::MsgArgs;
 
+fn drag_drop_files_for_pboard(self_obj: *mut c_void) -> Option<Vec<String>> {
+    let is_drag_pb = (self_obj as usize) == (&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize;
+    let has_active_drag = ACTIVE_DRAG.lock().unwrap().is_some();
+    if !is_drag_pb && !has_active_drag {
+        return None;
+    }
+    let files = DRAG_DROP_FILES.lock().unwrap().clone();
+    if files.is_empty() { None } else { Some(files) }
+}
+
+fn ns_array_contains_url_class(arr: *const c_void) -> bool {
+    if arr.is_null() {
+        return true;
+    }
+    let n = cf::cf_array_get_count(arr).max(0);
+    if n == 0 {
+        return true;
+    }
+    let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as usize;
+    for i in 0..n {
+        let cls = cf::cf_array_get_value_at_index(arr, i);
+        if cls as usize == nsurl_cls {
+            return true;
+        }
+        let name_ptr = object_get_class_name(cls as *const *const ObjcClass);
+        if !name_ptr.is_null() {
+            if let Ok(s) = unsafe { CStr::from_ptr(name_ptr) }.to_str() {
+                if s == "NSURL" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
     let MsgArgs {
@@ -569,6 +605,17 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
         }
         "types" => {
+            if drag_drop_files_for_pboard(self_obj).is_some() {
+                let p0 = cf::create_cf_string_from_str("NSFilenamesPboardType") as *const c_void;
+                let p1 = cf::create_cf_string_from_str("public.file-url") as *const c_void;
+                let ptrs = [p0, p1];
+                return cf::cf_array_create(
+                    core::ptr::null(),
+                    ptrs.as_ptr(),
+                    ptrs.len() as isize,
+                    core::ptr::null(),
+                );
+            }
             let tys = darwin_gui::pasteboard::clipboard_types();
             let ptrs: Vec<*const c_void> = tys
                 .iter()
@@ -580,6 +627,47 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 ptrs.len() as isize,
                 core::ptr::null(),
             )
+        }
+        "propertyListForType:" => {
+            let ty = cf::read_cf_string(a1).unwrap_or_default();
+            if ty == "NSFilenamesPboardType" || ty == "public.file-url" {
+                if let Some(files) = drag_drop_files_for_pboard(self_obj) {
+                    let ptrs: Vec<*const c_void> = files
+                        .iter()
+                        .map(|p| cf::create_cf_string_from_str(p) as *const c_void)
+                        .collect();
+                    return cf::cf_array_create(
+                        core::ptr::null(),
+                        ptrs.as_ptr(),
+                        ptrs.len() as isize,
+                        core::ptr::null(),
+                    );
+                }
+            }
+            core::ptr::null_mut()
+        }
+        "availableTypeFromArray:" => {
+            if a1.is_null() {
+                return core::ptr::null_mut();
+            }
+            let available: Vec<String> = if drag_drop_files_for_pboard(self_obj).is_some() {
+                vec![
+                    "NSFilenamesPboardType".to_string(),
+                    "public.file-url".to_string(),
+                ]
+            } else {
+                darwin_gui::pasteboard::clipboard_types()
+            };
+            let n = cf::cf_array_get_count(a1).max(0);
+            for i in 0..n {
+                let item = cf::cf_array_get_value_at_index(a1, i);
+                if let Some(want) = cf::read_cf_string(item) {
+                    if available.iter().any(|t| t == &want) {
+                        return item as *mut c_void;
+                    }
+                }
+            }
+            core::ptr::null_mut()
         }
         "writeObjects:" => {
             if !a1.is_null() {
@@ -594,6 +682,27 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             1usize as *mut c_void
         }
         "readObjectsForClasses:options:" => {
+            if let Some(files) = drag_drop_files_for_pboard(self_obj) {
+                let want_urls = ns_array_contains_url_class(a1);
+                let ptrs: Vec<*const c_void> = files
+                    .iter()
+                    .map(|p| {
+                        let cf_p = cf::create_cf_string_from_str(p);
+                        if want_urls {
+                            cf::cf_url_create_with_file_system_path(core::ptr::null(), cf_p, 0, 0)
+                                as *const c_void
+                        } else {
+                            cf_p as *const c_void
+                        }
+                    })
+                    .collect();
+                return cf::cf_array_create(
+                    core::ptr::null(),
+                    ptrs.as_ptr(),
+                    ptrs.len() as isize,
+                    core::ptr::null(),
+                );
+            }
             if let Some(bytes) = darwin_gui::pasteboard::clipboard_get_data("public.utf8-plain-text") {
                 let s = String::from_utf8_lossy(&bytes);
                 let cf_s = cf::create_cf_string_from_str(&s) as *const c_void;
@@ -1631,6 +1740,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "setData:forType:",
     "dataForType:",
     "types",
+    "propertyListForType:",
+    "availableTypeFromArray:",
     "writeObjects:",
     "readObjectsForClasses:options:",
     "errorWithDomain:code:userInfo:",

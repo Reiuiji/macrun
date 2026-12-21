@@ -80,7 +80,7 @@ pub extern "C" fn cf_bundle_load_executable(bundle: *mut c_void) -> u8 {
         Ok(Some(info)) => info.executable_path.to_string_lossy().into_owned(),
         _ => return 0,
     };
-    let handle = darwin_dyld::runtime::rt_dlopen(Some(&exe_path), darwin_dyld::runtime::DARWIN_RTLD_GLOBAL);
+    let handle = darwin_dyld::runtime::rt_dlopen(Some(&exe_path), darwin_dyld::runtime::DARWIN_RTLD_LOCAL);
     if handle == 0 {
         return 0;
     }

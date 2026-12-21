@@ -4220,3 +4220,196 @@ fn juce_url_session_percent_encoding_deferred_invalidate_and_mutable_data_drain(
     get_bytes_fn(self_buf, sel_gb, out_bytes.as_mut_ptr(), out_len);
     assert_eq!(&out_bytes, b"abab");
 }
+
+#[test]
+fn external_file_drop_dispatches_dragging_protocol_and_pasteboard_files() {
+    #[derive(Default)]
+    struct DropLog {
+        events: Vec<&'static str>,
+        avail_type: String,
+        plist_paths: Vec<String>,
+        url_paths: Vec<String>,
+        loc: (f64, f64),
+    }
+    static DROP_LOG: Mutex<Option<DropLog>> = Mutex::new(None);
+
+    extern "C" fn on_entered(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        sender: *mut c_void,
+    ) -> usize {
+        let pb = msg_send0(sender, c"draggingPasteboard");
+        let get_pt: extern "C" fn(*mut c_void, *const c_char) -> darwin_gui::coregraphics::CGPoint =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let pt = get_pt(sender, sel_register_name(c"draggingLocation".as_ptr()));
+        let want0 = cf::create_cf_string_from_str("public.text") as *const c_void;
+        let want1 = cf::create_cf_string_from_str("NSFilenamesPboardType") as *const c_void;
+        let want_arr = cf::cf_array_create(
+            core::ptr::null(),
+            [want0, want1].as_ptr(),
+            2,
+            core::ptr::null(),
+        );
+        let avail = msg_send1(
+            pb,
+            sel_register_name(c"availableTypeFromArray:".as_ptr()),
+            want_arr,
+        );
+        let types = msg_send0(pb, c"types");
+        assert!(cf::cf_array_get_count(types) >= 2);
+        if let Some(ref mut log) = *DROP_LOG.lock().unwrap() {
+            log.events.push("entered");
+            log.avail_type = cf::read_cf_string(avail).unwrap_or_default();
+            log.loc = (pt.x, pt.y);
+        }
+        1 // NSDragOperationCopy
+    }
+
+    extern "C" fn on_prepare(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        _sender: *mut c_void,
+    ) -> usize {
+        if let Some(ref mut log) = *DROP_LOG.lock().unwrap() {
+            log.events.push("prepare");
+        }
+        1
+    }
+
+    extern "C" fn on_perform(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        sender: *mut c_void,
+    ) -> usize {
+        let pb = msg_send0(sender, c"draggingPasteboard");
+        let pl = msg_send1(
+            pb,
+            sel_register_name(c"propertyListForType:".as_ptr()),
+            cf::create_cf_string_from_str("NSFilenamesPboardType"),
+        );
+        let mut plist_paths = Vec::new();
+        for i in 0..cf::cf_array_get_count(pl).max(0) {
+            if let Some(s) = cf::read_cf_string(cf::cf_array_get_value_at_index(pl, i)) {
+                plist_paths.push(s);
+            }
+        }
+
+        let nsurl_cls = (&raw const OBJC_CLASS_NSURL) as *const c_void;
+        let classes = cf::cf_array_create(
+            core::ptr::null(),
+            &raw const nsurl_cls,
+            1,
+            core::ptr::null(),
+        );
+        let read_fn: extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+        let urls = read_fn(
+            pb,
+            sel_register_name(c"readObjectsForClasses:options:".as_ptr()),
+            classes,
+            core::ptr::null_mut(),
+        );
+        let mut url_paths = Vec::new();
+        for i in 0..cf::cf_array_get_count(urls).max(0) {
+            let u = cf::cf_array_get_value_at_index(urls, i);
+            assert_eq!(
+                msg_send0(u as *mut c_void, c"isFileURL") as usize,
+                1,
+                "dropped file NSURL must report isFileURL == YES"
+            );
+            let p = cf::cf_url_copy_file_system_path(u, 0);
+            if let Some(s) = cf::read_cf_string(p) {
+                url_paths.push(s);
+            }
+        }
+        let web_url = msg_send1(
+            (&raw const OBJC_CLASS_NSURL) as *mut c_void,
+            sel_register_name(c"URLWithString:".as_ptr()),
+            cf::create_cf_string_from_str("https://example.com"),
+        );
+        assert_eq!(
+            msg_send0(web_url, c"isFileURL") as usize,
+            0,
+            "https NSURL must report isFileURL == NO"
+        );
+
+        if let Some(ref mut log) = *DROP_LOG.lock().unwrap() {
+            log.events.push("perform");
+            log.plist_paths = plist_paths;
+            log.url_paths = url_paths;
+        }
+        1
+    }
+
+    extern "C" fn on_conclude(
+        _self: *mut c_void,
+        _sel: *const c_char,
+        _sender: *mut c_void,
+    ) {
+        if let Some(ref mut log) = *DROP_LOG.lock().unwrap() {
+            log.events.push("conclude");
+        }
+    }
+
+    let cls = objc_allocate_class_pair(
+        &raw const OBJC_CLASS_NSVIEW,
+        c"TestExternalFileDropView".as_ptr(),
+        0,
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"draggingEntered:".as_ptr()),
+        on_entered as *const () as usize as *mut c_void,
+        c"Q@:@".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"prepareForDragOperation:".as_ptr()),
+        on_prepare as *const () as usize as *mut c_void,
+        c"B@:@".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"performDragOperation:".as_ptr()),
+        on_perform as *const () as usize as *mut c_void,
+        c"B@:@".as_ptr(),
+    );
+    objc_class_add_method(
+        cls,
+        sel_register_name(c"concludeDragOperation:".as_ptr()),
+        on_conclude as *const () as usize as *mut c_void,
+        c"v@:@".as_ptr(),
+    );
+    objc_register_class_pair(cls);
+
+    let win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let view = objc_alloc(cls as *mut c_void);
+    WINDOW_FRAMES.lock().insert(
+        win as usize,
+        darwin_gui::coregraphics::CGRect {
+            origin: darwin_gui::coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            size: darwin_gui::coregraphics::CGSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        },
+    );
+    WINDOW_VIEWS.lock().insert(win as usize, view as usize);
+    VIEW_TO_WINDOW.lock().insert(view as usize, win as usize);
+
+    *DROP_LOG.lock().unwrap() = Some(DropLog::default());
+    let dropped = vec![
+        "/home/user/clip 1.mov".to_string(),
+        "/tmp/overlay.png".to_string(),
+    ];
+    dispatch_external_file_drop(win as usize, 120, 150, dropped.clone());
+
+    let log = DROP_LOG.lock().unwrap().take().unwrap();
+    assert_eq!(log.events, vec!["entered", "prepare", "perform", "conclude"]);
+    assert_eq!(log.avail_type, "NSFilenamesPboardType");
+    assert_eq!(log.plist_paths, dropped);
+    assert_eq!(log.url_paths, dropped);
+    assert_eq!(log.loc, (120.0, 450.0));
+    assert!(DRAG_DROP_FILES.lock().unwrap().is_empty());
+    assert!(ACTIVE_DRAG.lock().unwrap().is_none());
+}

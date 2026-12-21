@@ -261,3 +261,105 @@ pub(in crate::objc) fn finish_active_drag(nswin_opt: Option<(usize, i32, i32, us
         mark_window_dirty(kw);
     }
 }
+
+pub(in crate::objc) fn dispatch_external_file_drop(
+    nswin: usize,
+    x: i32,
+    y: i32,
+    paths: Vec<String>,
+) {
+    if paths.is_empty() || nswin == 0 {
+        return;
+    }
+    let frame = window_frame_or_default(nswin);
+    let cocoa_y = (frame.size.height - y as f64).max(0.0);
+    let loc = darwin_gui::coregraphics::CGPoint {
+        x: x as f64,
+        y: cocoa_y,
+    };
+    let screen_pt = darwin_gui::coregraphics::CGPoint {
+        x: frame.origin.x + x as f64,
+        y: frame.origin.y + cocoa_y,
+    };
+    *LAST_SCREEN_MOUSE.lock().unwrap() = screen_pt;
+
+    let session_obj = objc_alloc((&raw const OBJC_CLASS_NSDRAGGINGSESSION) as *mut c_void);
+    let seq = NEXT_DRAG_SEQ.fetch_add(1, Ordering::Relaxed);
+    *DRAG_DROP_FILES.lock().unwrap() = paths;
+
+    let root_view = view_for_window(nswin).unwrap_or(0);
+    let mut target_view = root_view;
+    let perform_sel = sel_register_name(c"performDragOperation:".as_ptr());
+    let mut cur = root_view;
+    for _ in 0..24 {
+        if cur == 0 || !is_valid_ptr(cur) {
+            break;
+        }
+        if resolve_macho_imp(cur as *mut c_void, perform_sel) != 0 {
+            target_view = cur;
+            break;
+        }
+        cur = VIEW_TO_SUPER.lock().get(&cur).copied().unwrap_or(0);
+    }
+
+    *ACTIVE_DRAG.lock().unwrap() = Some(ActiveDragState {
+        source_view: 0,
+        session_obj: session_obj as usize,
+        pasteboard: (&raw const NSPASTEBOARD_DRAG_SINGLETON) as usize,
+        source_op_mask: 1, // NSDragOperationCopy
+        current_dest_view: target_view,
+        current_dest_win: nswin,
+        last_op: 0,
+        location_in_window: loc,
+        last_screen_pt: screen_pt,
+        sequence_number: seq,
+    });
+
+    let mut entered_op = 0usize;
+    let mut performed = false;
+    if target_view != 0 {
+        let op = send_drag_dest_op(target_view, c"draggingEntered:", session_obj as usize);
+        entered_op = op;
+        if let Some(ref mut st) = *ACTIVE_DRAG.lock().unwrap() {
+            st.last_op = op;
+        }
+        if op != 0 {
+            let prep_sel = sel_register_name(c"prepareForDragOperation:".as_ptr());
+            let should_perform = if resolve_macho_imp(target_view as *mut c_void, prep_sel) != 0 {
+                (send_drag_dest_op(target_view, c"prepareForDragOperation:", session_obj as usize)
+                    & 0xff)
+                    != 0
+            } else {
+                true
+            };
+            if should_perform {
+                let ok =
+                    send_drag_dest_op(target_view, c"performDragOperation:", session_obj as usize);
+                if (ok & 0xff) != 0 {
+                    performed = true;
+                    let conclude_sel = sel_register_name(c"concludeDragOperation:".as_ptr());
+                    if resolve_macho_imp(target_view as *mut c_void, conclude_sel) != 0 {
+                        let _ = send_drag_dest_op(
+                            target_view,
+                            c"concludeDragOperation:",
+                            session_obj as usize,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if {
+        static TRACE_GUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE_GUI.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+    } {
+        eprintln!(
+            "[macrun-gui] external file drop(win=0x{nswin:x}, view=0x{target_view:x}, pos=({x},{y}), cocoa_y={cocoa_y:.1}, entered_op=0x{entered_op:x}, performed={performed})"
+        );
+    }
+
+    *ACTIVE_DRAG.lock().unwrap() = None;
+    DRAG_DROP_FILES.lock().unwrap().clear();
+    mark_window_dirty(nswin);
+}

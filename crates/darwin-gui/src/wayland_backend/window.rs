@@ -51,6 +51,10 @@ pub(super) fn init_wayland() -> Option<Box<WaylandState>> {
         let if_pointer: *const WlInterface = dlsym(lib, c"wl_pointer_interface".as_ptr()) as *const WlInterface;
         let if_keyboard: *const WlInterface = dlsym(lib, c"wl_keyboard_interface".as_ptr()) as *const WlInterface;
         let if_output: *const WlInterface = dlsym(lib, c"wl_output_interface".as_ptr()) as *const WlInterface;
+        let if_data_device_manager: *const WlInterface =
+            dlsym(lib, c"wl_data_device_manager_interface".as_ptr()) as *const WlInterface;
+        let if_data_device: *const WlInterface =
+            dlsym(lib, c"wl_data_device_interface".as_ptr()) as *const WlInterface;
         if if_registry.is_null()
             || if_compositor.is_null()
             || if_surface.is_null()
@@ -136,6 +140,8 @@ pub(super) fn init_wayland() -> Option<Box<WaylandState>> {
             if_pointer,
             if_keyboard,
             if_output,
+            if_data_device_manager,
+            if_data_device,
             xdg,
             wl_egl,
             xkb_fns,
@@ -152,6 +158,14 @@ pub(super) fn init_wayland() -> Option<Box<WaylandState>> {
             seat: core::ptr::null_mut(),
             pointer: core::ptr::null_mut(),
             keyboard: core::ptr::null_mut(),
+            data_device_manager: core::ptr::null_mut(),
+            data_device: core::ptr::null_mut(),
+            data_offers: HashMap::new(),
+            dnd_active_offer: core::ptr::null_mut(),
+            dnd_active_serial: 0,
+            dnd_focus_win: None,
+            dnd_focus_offset: (0, 0),
+            dnd_pos: (0, 0),
             outputs: Vec::new(),
             output_infos: Vec::new(),
             screen_width: 1920,

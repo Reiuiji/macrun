@@ -44,6 +44,8 @@ def_dispatcher!(dispatch_output, on_output_event);
 def_dispatcher!(dispatch_seat, on_seat_event);
 def_dispatcher!(dispatch_pointer, on_pointer_event);
 def_dispatcher!(dispatch_keyboard, on_keyboard_event);
+def_dispatcher!(dispatch_data_device, on_data_device_event);
+def_dispatcher!(dispatch_data_offer, on_data_offer_event);
 def_dispatcher!(dispatch_xdg_wm_base, on_xdg_wm_base_event);
 def_dispatcher!(dispatch_xdg_surface, on_xdg_surface_event);
 def_dispatcher!(dispatch_xdg_toplevel, on_xdg_toplevel_event);
@@ -178,6 +180,17 @@ impl WaylandState {
                 if !p.is_null() {
                     self.seat = p;
                     unsafe { self.add_dispatcher(p, dispatch_seat) };
+                    unsafe { self.ensure_data_device() };
+                }
+            }
+            "wl_data_device_manager"
+                if self.data_device_manager.is_null() && !self.if_data_device_manager.is_null() =>
+            {
+                let v = version.min(3);
+                let p = unsafe { self.bind_global(name, self.if_data_device_manager, v) };
+                if !p.is_null() {
+                    self.data_device_manager = p;
+                    unsafe { self.ensure_data_device() };
                 }
             }
             "wl_output" => {
@@ -311,6 +324,391 @@ impl WaylandState {
                 self.keyboard = k;
                 unsafe { self.add_dispatcher(k, dispatch_keyboard) };
             }
+        }
+    }
+
+    pub(super) unsafe fn ensure_data_device(&mut self) {
+        if self.data_device_manager.is_null()
+            || self.seat.is_null()
+            || !self.data_device.is_null()
+            || self.if_data_device.is_null()
+        {
+            return;
+        }
+        let mut args = [WlArgument::new_id(), WlArgument::obj(self.seat)];
+        let dd = unsafe {
+            self.marshal(
+                self.data_device_manager,
+                WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE,
+                self.if_data_device,
+                0,
+                &mut args,
+            )
+        };
+        if !dd.is_null() {
+            self.data_device = dd;
+            unsafe { self.add_dispatcher(dd, dispatch_data_device) };
+        }
+    }
+
+    pub(super) unsafe fn destroy_data_offer(&mut self, offer: *mut c_void) {
+        if offer.is_null() {
+            return;
+        }
+        self.data_offers.remove(&(offer as usize));
+        unsafe {
+            let _ = self.marshal(
+                offer,
+                WL_DATA_OFFER_DESTROY,
+                core::ptr::null(),
+                WL_MARSHAL_FLAG_DESTROY,
+                &mut [],
+            );
+        }
+    }
+
+    pub(super) unsafe fn on_data_offer_event(
+        &mut self,
+        target: *mut c_void,
+        opcode: u32,
+        args: *mut WlArgument,
+    ) {
+        if target.is_null() {
+            return;
+        }
+        let entry = self.data_offers.entry(target as usize).or_default();
+        match opcode {
+            0 => {
+                // offer(mime_type)
+                let mime_ptr = unsafe { (*args.add(0)).s };
+                if mime_ptr.is_null() {
+                    return;
+                }
+                if let Ok(mime) = unsafe { CStr::from_ptr(mime_ptr) }.to_str() {
+                    entry.mimes.push(mime.to_string());
+                }
+            }
+            1 => {
+                // source_actions(source_actions)
+                entry.source_actions = unsafe { (*args.add(0)).u };
+            }
+            2 => {
+                // action(dnd_action)
+                entry.selected_action = unsafe { (*args.add(0)).u };
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) unsafe fn on_data_device_event(
+        &mut self,
+        _target: *mut c_void,
+        opcode: u32,
+        args: *mut WlArgument,
+    ) {
+        #[inline]
+        fn trace_dnd() -> bool {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var_os("MACRUN_TRACE_GUI").is_some())
+        }
+        match opcode {
+            0 => {
+                // data_offer(id)
+                let offer = unsafe { (*args.add(0)).o };
+                if !offer.is_null() {
+                    self.data_offers.entry(offer as usize).or_default();
+                    unsafe { self.add_dispatcher(offer, dispatch_data_offer) };
+                }
+            }
+            1 => {
+                // enter(serial, surface, x, y, id)
+                let serial = unsafe { (*args.add(0)).u };
+                let surf = unsafe { (*args.add(1)).o } as usize;
+                let sx = unsafe { (*args.add(2)).f } / 256;
+                let sy = unsafe { (*args.add(3)).f } / 256;
+                let offer = unsafe { (*args.add(4)).o };
+                let prev = self.dnd_active_offer;
+                if !prev.is_null() && prev != offer {
+                    unsafe { self.destroy_data_offer(prev) };
+                }
+                self.dnd_active_serial = serial;
+                self.dnd_active_offer = offer;
+                if let Some((win_id, ox, oy)) = self.resolve_surface_for_input(surf) {
+                    self.dnd_focus_win = Some(win_id);
+                    self.dnd_focus_offset = (ox, oy);
+                    self.dnd_pos = (sx.saturating_add(ox), sy.saturating_add(oy));
+                } else {
+                    self.dnd_focus_win = None;
+                    self.dnd_focus_offset = (0, 0);
+                    self.dnd_pos = (sx, sy);
+                }
+                if !offer.is_null() {
+                    let (has_uri_list, source_actions) = self
+                        .data_offers
+                        .get(&(offer as usize))
+                        .map(|o| {
+                            (
+                                o.mimes.iter().any(|s| s == "text/uri-list"),
+                                o.source_actions,
+                            )
+                        })
+                        .unwrap_or((false, 0));
+                    let (accept_uri, actions, preferred) = choose_dnd_copy_action(
+                        has_uri_list,
+                        self.dnd_focus_win.is_some(),
+                        source_actions,
+                    );
+                    if let Some(st) = self.data_offers.get_mut(&(offer as usize)) {
+                        st.accepted = accept_uri;
+                    }
+                    let mime_ptr = if accept_uri {
+                        c"text/uri-list".as_ptr()
+                    } else {
+                        core::ptr::null()
+                    };
+                    let mut accept_args = [WlArgument::uint(serial), WlArgument::str(mime_ptr)];
+                    unsafe {
+                        let _ = self.marshal(
+                            offer,
+                            WL_DATA_OFFER_ACCEPT,
+                            core::ptr::null(),
+                            0,
+                            &mut accept_args,
+                        );
+                        if (self.wl_proxy_get_version)(offer) >= 3 {
+                            let mut action_args = [
+                                WlArgument::uint(actions),
+                                WlArgument::uint(preferred),
+                            ];
+                            let _ = self.marshal(
+                                offer,
+                                WL_DATA_OFFER_SET_ACTIONS,
+                                core::ptr::null(),
+                                0,
+                                &mut action_args,
+                            );
+                        }
+                        (self.wl_display_flush)(self.display);
+                    }
+                    if trace_dnd() {
+                        eprintln!(
+                            "[macrun-gui] Wayland dnd enter(win={:?}, accept={accept_uri}, src_actions=0x{source_actions:x}, chosen=0x{actions:x})",
+                            self.dnd_focus_win
+                        );
+                    }
+                }
+            }
+            2 => {
+                // leave()
+                let prev = self.dnd_active_offer;
+                self.dnd_active_offer = core::ptr::null_mut();
+                self.dnd_focus_win = None;
+                self.dnd_focus_offset = (0, 0);
+                if !prev.is_null() {
+                    unsafe { self.destroy_data_offer(prev) };
+                }
+                unsafe {
+                    (self.wl_display_flush)(self.display);
+                }
+                if trace_dnd() {
+                    eprintln!("[macrun-gui] Wayland dnd leave");
+                }
+            }
+            3 => {
+                // motion(time, x, y)
+                let sx = unsafe { (*args.add(1)).f } / 256;
+                let sy = unsafe { (*args.add(2)).f } / 256;
+                let (ox, oy) = self.dnd_focus_offset;
+                self.dnd_pos = (sx.saturating_add(ox), sy.saturating_add(oy));
+                let offer = self.dnd_active_offer;
+                if !offer.is_null() {
+                    let (has_uri_list, source_actions, prev_accepted) = self
+                        .data_offers
+                        .get(&(offer as usize))
+                        .map(|o| {
+                            (
+                                o.mimes.iter().any(|s| s == "text/uri-list"),
+                                o.source_actions,
+                                o.accepted,
+                            )
+                        })
+                        .unwrap_or((false, 0, false));
+                    let (accept_uri, actions, preferred) = choose_dnd_copy_action(
+                        has_uri_list,
+                        self.dnd_focus_win.is_some(),
+                        source_actions,
+                    );
+                    if let Some(st) = self.data_offers.get_mut(&(offer as usize)) {
+                        st.accepted = accept_uri;
+                    }
+                    let mime_ptr = if accept_uri {
+                        c"text/uri-list".as_ptr()
+                    } else {
+                        core::ptr::null()
+                    };
+                    let mut accept_args = [
+                        WlArgument::uint(self.dnd_active_serial),
+                        WlArgument::str(mime_ptr),
+                    ];
+                    unsafe {
+                        let _ = self.marshal(
+                            offer,
+                            WL_DATA_OFFER_ACCEPT,
+                            core::ptr::null(),
+                            0,
+                            &mut accept_args,
+                        );
+                        if accept_uri != prev_accepted && (self.wl_proxy_get_version)(offer) >= 3 {
+                            let mut action_args = [
+                                WlArgument::uint(actions),
+                                WlArgument::uint(preferred),
+                            ];
+                            let _ = self.marshal(
+                                offer,
+                                WL_DATA_OFFER_SET_ACTIONS,
+                                core::ptr::null(),
+                                0,
+                                &mut action_args,
+                            );
+                        }
+                        (self.wl_display_flush)(self.display);
+                    }
+                }
+            }
+            4 => {
+                // drop()
+                let offer = self.dnd_active_offer;
+                let win_id = self.dnd_focus_win;
+                let (x, y) = self.dnd_pos;
+                self.dnd_active_offer = core::ptr::null_mut();
+                self.dnd_focus_win = None;
+                self.dnd_focus_offset = (0, 0);
+                if offer.is_null() {
+                    return;
+                }
+                let (accepted, selected_action) = self
+                    .data_offers
+                    .get(&(offer as usize))
+                    .map(|o| (o.accepted, o.selected_action))
+                    .unwrap_or((false, 0));
+                let mut raw = Vec::<u8>::new();
+                let mut paths = Vec::new();
+                if win_id.is_some() && accepted {
+                    let mut fds = [-1 as c_int; 2];
+                    if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                        let rfd = fds[0];
+                        let wfd = fds[1];
+                        let flags = unsafe { fcntl(rfd, F_GETFL) };
+                        if flags >= 0 {
+                            unsafe { fcntl(rfd, F_SETFL, flags | O_NONBLOCK) };
+                        }
+                        let mut recv_args = [
+                            WlArgument::str(c"text/uri-list".as_ptr()),
+                            WlArgument::fd(wfd),
+                        ];
+                        unsafe {
+                            let _ = self.marshal(
+                                offer,
+                                WL_DATA_OFFER_RECEIVE,
+                                core::ptr::null(),
+                                0,
+                                &mut recv_args,
+                            );
+                            close(wfd);
+                            (self.wl_display_flush)(self.display);
+                        }
+                        let mut tmp = [0u8; 4096];
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(1000);
+                        while raw.len() < 256 * 1024 {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let timeout_ms = (rem.as_millis() as c_int).clamp(1, 200);
+                            let mut pfd = PollFd {
+                                fd: rfd,
+                                events: POLLIN | POLLHUP,
+                                revents: 0,
+                            };
+                            let pr = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
+                            if pr < 0 {
+                                let kind = std::io::Error::last_os_error().kind();
+                                if kind == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                break;
+                            }
+                            if pr == 0 {
+                                continue;
+                            }
+                            let n =
+                                unsafe { read(rfd, tmp.as_mut_ptr() as *mut c_void, tmp.len()) };
+                            if n > 0 {
+                                let take = (n as usize).min(256 * 1024 - raw.len());
+                                raw.extend_from_slice(&tmp[..take]);
+                            } else if n == 0 {
+                                break;
+                            } else {
+                                let kind = std::io::Error::last_os_error().kind();
+                                if kind == std::io::ErrorKind::WouldBlock
+                                    || kind == std::io::ErrorKind::Interrupted
+                                {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        unsafe { close(rfd) };
+                        paths = parse_uri_list_paths(&String::from_utf8_lossy(&raw));
+                    }
+                }
+                unsafe {
+                    let ver = (self.wl_proxy_get_version)(offer);
+                    if should_send_dnd_finish(ver, accepted, selected_action) {
+                        let _ = self.marshal(
+                            offer,
+                            WL_DATA_OFFER_FINISH,
+                            core::ptr::null(),
+                            0,
+                            &mut [],
+                        );
+                    }
+                    self.destroy_data_offer(offer);
+                    (self.wl_display_flush)(self.display);
+                }
+                if trace_dnd() {
+                    eprintln!(
+                        "[macrun-gui] Wayland dnd drop(win={win_id:?}, accepted={accepted}, action=0x{selected_action:x}, bytes={}, paths={})",
+                        raw.len(),
+                        paths.len()
+                    );
+                }
+                if let Some(wid) = win_id {
+                    if !paths.is_empty() {
+                        self.events.push(X11Event::FileDrop {
+                            win_id: wid,
+                            x,
+                            y,
+                            paths,
+                        });
+                    }
+                }
+            }
+            5 => {
+                // selection(id) — we use wl-paste/wl-copy for clipboard, so release unused offers.
+                let offer = unsafe { (*args.add(0)).o };
+                if !offer.is_null()
+                    && offer != self.dnd_active_offer
+                    && self.data_offers.contains_key(&(offer as usize))
+                {
+                    unsafe {
+                        self.destroy_data_offer(offer);
+                        (self.wl_display_flush)(self.display);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1383,6 +1781,7 @@ impl WaylandState {
                 (self.wl_display_cancel_read)(self.display);
             }
             let _ = (self.wl_display_dispatch_pending)(self.display);
+            let _ = (self.wl_display_flush)(self.display);
         }
     }
 }

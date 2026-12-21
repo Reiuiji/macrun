@@ -112,6 +112,14 @@ pub(super) struct WlOutputRecord {
     pub(super) description: String,
 }
 
+#[derive(Default)]
+pub(super) struct DataOfferState {
+    pub(super) mimes: Vec<String>,
+    pub(super) source_actions: u32,
+    pub(super) selected_action: u32,
+    pub(super) accepted: bool,
+}
+
 pub(super) struct WaylandState {
     pub(super) display: *mut c_void,
     pub(super) fd: c_int,
@@ -138,6 +146,8 @@ pub(super) struct WaylandState {
     pub(super) if_pointer: *const WlInterface,
     pub(super) if_keyboard: *const WlInterface,
     pub(super) if_output: *const WlInterface,
+    pub(super) if_data_device_manager: *const WlInterface,
+    pub(super) if_data_device: *const WlInterface,
     pub(super) xdg: XdgInterfaces,
 
     pub(super) wl_egl: Option<WlEglFns>,
@@ -157,6 +167,14 @@ pub(super) struct WaylandState {
     pub(super) seat: *mut c_void,
     pub(super) pointer: *mut c_void,
     pub(super) keyboard: *mut c_void,
+    pub(super) data_device_manager: *mut c_void,
+    pub(super) data_device: *mut c_void,
+    pub(super) data_offers: HashMap<usize, DataOfferState>,
+    pub(super) dnd_active_offer: *mut c_void,
+    pub(super) dnd_active_serial: u32,
+    pub(super) dnd_focus_win: Option<u64>,
+    pub(super) dnd_focus_offset: (i32, i32),
+    pub(super) dnd_pos: (i32, i32),
     pub(super) outputs: Vec<*mut c_void>,
     pub(super) output_infos: Vec<WlOutputRecord>,
 

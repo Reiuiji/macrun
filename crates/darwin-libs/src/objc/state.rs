@@ -423,6 +423,8 @@ pub(super) struct ActiveDragState {
 }
 
 pub(super) static ACTIVE_DRAG: Mutex<Option<ActiveDragState>> = Mutex::new(None);
+pub(in crate::objc) static DRAG_DROP_FILES: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 // (win_id, button, x, y, timestamp_secs, click_count)
 pub(super) static LAST_CLICK: Mutex<Option<(u64, u32, i32, i32, f64, isize)>> = Mutex::new(None);
 

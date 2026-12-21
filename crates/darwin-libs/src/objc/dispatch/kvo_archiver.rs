@@ -1471,6 +1471,11 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "query" => cf::cf_url_copy_query_string(self_obj, core::ptr::null()),
         "fragment" => cf::cf_url_copy_fragment(self_obj, core::ptr::null()),
+        "isFileURL" => {
+            let s = cf::read_cf_string(cf::cf_url_get_string(self_obj)).unwrap_or_default();
+            let is_file = s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://");
+            (if is_file { 1usize } else { 0usize }) as *mut c_void
+        }
         // --- Tier 0: NSURLRequest / NSMutableURLRequest ---
         "requestWithURL:" | "initWithURL:" => {
             let url = read_url_string_arg(a1 as *const c_void);
@@ -3137,6 +3142,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "port",
     "query",
     "fragment",
+    "isFileURL",
     "requestWithURL:",
     "initWithURL:",
     "requestWithURL:cachePolicy:timeoutInterval:",
