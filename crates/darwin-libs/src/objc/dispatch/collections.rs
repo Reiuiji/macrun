@@ -1,6 +1,26 @@
 use crate::objc::*;
 use super::MsgArgs;
 
+fn objc_items_equal(a: usize, b: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    if a == 0 || b == 0 {
+        return false;
+    }
+    let nv = {
+        let g = NONRETAINED_VALUES.lock();
+        match (g.get(&a), g.get(&b)) {
+            (Some(&va), Some(&vb)) => Some(va == vb),
+            _ => None,
+        }
+    };
+    if let Some(same_ptr) = nv {
+        return same_ptr;
+    }
+    cf::cf_equal(a as *const c_void, b as *const c_void) != 0
+}
+
 #[allow(unused_variables)]
 pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
     let MsgArgs {
@@ -416,11 +436,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             let existing_set = MUTABLE_SETS.lock().get(&(self_obj as usize)).cloned();
             let handled_set = if let Some(items) = existing_set {
                 let item = a1 as usize;
-                let already = item == 0
-                    || items.iter().any(|&x| {
-                        x == item
-                            || (x != 0 && cf::cf_equal(x as *const c_void, a1 as *const c_void) != 0)
-                    });
+                let already = item == 0 || items.iter().any(|&x| objc_items_equal(x, item));
                 if !already {
                     if let Some(m) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize)) {
                         m.push(item);
@@ -447,10 +463,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     .into_iter()
                     .filter(|&x| {
                         !(x == a1 as usize
-                            || (!identical
-                                && x != 0
-                                && !a1.is_null()
-                                && cf::cf_equal(x as *const c_void, a1 as *const c_void) != 0))
+                            || (!identical && objc_items_equal(x, a1 as usize)))
                     })
                     .collect();
                 if let Some(m) = MUTABLE_SETS.lock().get_mut(&(self_obj as usize)) {
@@ -828,12 +841,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "containsObject:" => {
             if let Some(items) = MUTABLE_SETS.lock().get(&(self_obj as usize)).cloned() {
-                let has = items.iter().any(|&x| {
-                    x == a1 as usize
-                        || (x != 0
-                            && !a1.is_null()
-                            && cf::cf_equal(x as *const c_void, a1 as *const c_void) != 0)
-                });
+                let has = items.iter().any(|&x| objc_items_equal(x, a1 as usize));
                 return (if has { 1usize } else { 0usize }) as *mut c_void;
             }
             let cnt = cf::cf_array_get_count(self_obj).max(0) as isize;

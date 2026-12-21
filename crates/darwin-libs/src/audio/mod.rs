@@ -40,10 +40,61 @@ fn midi_block_release(block: *mut c_void) {
     crate::dispatch::block_release(block);
 }
 
+fn midi_create_cf_dict(entries: &[(&str, darwin_gui::coremidi::MidiPropVal)]) -> *mut c_void {
+    let dict = crate::cf::cf_dictionary_create_mutable(
+        core::ptr::null(),
+        entries.len() as isize,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    if dict.is_null() {
+        return core::ptr::null_mut();
+    }
+    for (k, v) in entries {
+        let cf_k = crate::cf::create_cf_string_from_str(k);
+        let cf_v = match v {
+            darwin_gui::coremidi::MidiPropVal::Str(s) => crate::cf::create_cf_string_from_str(s),
+            darwin_gui::coremidi::MidiPropVal::Int(n) => {
+                crate::cf::cf_number_create(core::ptr::null(), 3, (n as *const i32) as *const c_void)
+            }
+        };
+        if !cf_k.is_null() && !cf_v.is_null() {
+            crate::cf::cf_dictionary_set_value(dict, cf_k, cf_v);
+        }
+    }
+    dict
+}
+
+fn midi_create_cf_data(bytes: &[u8]) -> *mut c_void {
+    crate::cf::cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+}
+
+fn midi_read_cf_data(ptr: *const c_void) -> Option<Vec<u8>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let len = crate::cf::cf_data_get_length(ptr);
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let p = crate::cf::cf_data_get_byte_ptr(ptr);
+    if p.is_null() {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(p, len as usize) }.to_vec())
+}
+
 pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     darwin_gui::coremidi::set_coremidi_bridge(darwin_gui::coremidi::CoreMidiBridge {
         create_cf_str: crate::cf::create_cf_string_from_str,
         read_cf_str: crate::cf::read_cf_string,
+        create_cf_dict: midi_create_cf_dict,
+        create_cf_data: midi_create_cf_data,
+        read_cf_data: midi_read_cf_data,
+        wake_main_runloop: crate::cf::wake_main_runloop,
         block_copy: midi_block_copy,
         block_release: midi_block_release,
         init_thread_tsd: init_midi_thread_tsd,

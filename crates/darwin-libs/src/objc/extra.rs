@@ -1036,10 +1036,6 @@ pub extern "C" fn ns_rect_from_string(s: *const c_void) -> NsRect {
     }
 }
 
-pub extern "C" fn ns_all_map_table_entries(_table: *const c_void) -> *mut c_void {
-    cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
-}
-
 pub extern "C" fn ns_accessibility_post_notification_with_user_info(
     _element: *const c_void,
     _notification: *const c_void,
@@ -1050,8 +1046,15 @@ pub extern "C" fn ns_accessibility_post_notification_with_user_info(
 pub extern "C" fn ns_draw_three_part_image_noop() {}
 pub extern "C" fn ns_set_focus_ring_style_noop(_placement: usize) {}
 
-pub extern "C" fn objc_get_class_list(_buffer: *mut *const c_void, _buffer_count: c_int) -> c_int {
-    0
+pub extern "C" fn objc_get_class_list(buffer: *mut *const c_void, buffer_count: c_int) -> c_int {
+    let classes = crate::objc::all_registered_classes();
+    if !buffer.is_null() && buffer_count > 0 {
+        let n = classes.len().min(buffer_count as usize);
+        for (i, &cls) in classes.iter().take(n).enumerate() {
+            unsafe { *buffer.add(i) = cls };
+        }
+    }
+    classes.len() as c_int
 }
 
 #[repr(C)]
@@ -1103,7 +1106,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_objc_retainBlock", objc_retain_block);
     reg!("_objc_unsafeClaimAutoreleasedReturnValue", objc_unsafe_claim_autoreleased_return_value);
     reg!("_objc_allocWithZone", crate::objc::objc_alloc);
-    reg!("_objc_opt_self", objc_retain);
+    reg!("_objc_opt_self", crate::objc::objc_opt_self);
     reg!("_objc_initWeak", objc_store_weak);
     reg!("_objc_storeWeak", objc_store_weak);
     reg!("_objc_loadWeak", objc_load_weak_retained);
@@ -1162,8 +1165,6 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_NSPointFromString", ns_point_from_string);
     reg!("_NSSizeFromString", ns_size_from_string);
     reg!("_NSRectFromString", ns_rect_from_string);
-    reg!("_NSAllMapTableKeys", ns_all_map_table_entries);
-    reg!("_NSAllMapTableValues", ns_all_map_table_entries);
     reg!("_NSAccessibilityPostNotificationWithUserInfo", ns_accessibility_post_notification_with_user_info);
     reg!("_NSDrawThreePartImage", ns_draw_three_part_image_noop);
     reg!("_NSFrameRectWithWidthUsingOperation", ns_draw_three_part_image_noop);

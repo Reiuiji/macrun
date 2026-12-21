@@ -289,8 +289,8 @@ impl LibSystemResolver {
         reg!("_link", darwin_link);
         reg!("_realpath", darwin_realpath);
         reg!("_realpath$DARWIN_EXTSN", darwin_realpath);
-        reg!("_dup", dup);
-        reg!("_dup2", dup2);
+        reg!("_dup", darwin_dup);
+        reg!("_dup2", darwin_dup2);
         reg!("_pipe", pipe);
         reg!("_fsync", fsync);
         reg!("_truncate", darwin_truncate);
@@ -843,8 +843,48 @@ impl LibSystemResolver {
             read_cf_url_path: cf::read_cf_url_path,
         });
         darwin_gui::coretext::init_ct_keys();
+        darwin_sys::set_fd_lifecycle_hooks(kqueue::on_fd_duped, kqueue::on_fd_closed);
         darwin_gui::iokit::set_guest_thread_init_hook(|| {
             crate::init_thread_tsd();
+        });
+        darwin_gui::iokit::set_iokit_cf_bridge(darwin_gui::iokit::IoKitCfBridge {
+            create_matching_dict: |name| {
+                let dict = cf::cf_dictionary_create_mutable(
+                    core::ptr::null(),
+                    1,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                );
+                if !dict.is_null() {
+                    let k = cf::create_cf_string_from_str("IOProviderClass");
+                    let v = cf::create_cf_string_from_str(name);
+                    if !k.is_null() && !v.is_null() {
+                        cf::cf_dictionary_set_value(dict, k, v);
+                    }
+                }
+                dict
+            },
+            create_entry_id_dict: |entry_id| {
+                let dict = cf::cf_dictionary_create_mutable(
+                    core::ptr::null(),
+                    1,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                );
+                if !dict.is_null() {
+                    let k = cf::create_cf_string_from_str("IORegistryEntryID");
+                    let id_i64 = entry_id as i64;
+                    let v = cf::cf_number_create(
+                        core::ptr::null(),
+                        4,
+                        (&raw const id_i64) as *const c_void,
+                    );
+                    if !k.is_null() && !v.is_null() {
+                        cf::cf_dictionary_set_value(dict, k, v);
+                    }
+                }
+                dict
+            },
         });
         darwin_gui::coregraphics::set_cf_dict_int_lookup(|dict, key| {
             let val = cf::cf_dictionary_get_value(dict, key);

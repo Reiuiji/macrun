@@ -283,7 +283,6 @@ unsafe extern "C" {
     pub(crate) fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize;
     pub(crate) fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int;
     pub(crate) fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int;
-    pub(crate) fn dup(oldfd: c_int) -> c_int;
     pub(crate) fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     pub(crate) fn pipe(fds: *mut c_int) -> c_int;
     pub(crate) fn fsync(fd: c_int) -> c_int;

@@ -268,6 +268,12 @@ pub(in crate::objc) fn resolve_guest_macho_imp(self_obj: *mut c_void, sel: *cons
 }
 
 pub(in crate::objc) extern "C" fn resolve_macho_imp(self_obj: *mut c_void, sel: *const c_char) -> usize {
+    if !self_obj.is_null() && !sel.is_null() && is_objc_class(self_obj as *const c_void) {
+        let sname = sel_str(sel);
+        if !matches!(sname, "initialize" | "load") {
+            ensure_class_initialized(self_obj as *const c_void);
+        }
+    }
     let imp = resolve_guest_macho_imp(self_obj, sel);
     if imp != 0 {
         return imp;
@@ -507,10 +513,62 @@ pub extern "C" fn objc_alloc(cls: *mut c_void) -> *mut c_void {
     objc_alloc_extra(cls, 0)
 }
 
+static INITIALIZED_CLASSES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashSet<usize>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+/// Invoke `+initialize` on a guest/dynamic Objective-C class once (superclass first),
+/// without holding `INITIALIZED_CLASSES` across guest code.
+pub(crate) fn ensure_class_initialized(cls: *const c_void) {
+    let cls_addr = cls as usize;
+    if !is_valid_ptr(cls_addr) {
+        return;
+    }
+    if INITIALIZED_CLASSES.read().unwrap().contains(&cls_addr) {
+        return;
+    }
+    if !is_objc_class(cls) {
+        return;
+    }
+    let mc = unsafe { &*(cls as *const MachOObjcClass) };
+    let meta = mc.isa;
+    if !is_valid_ptr(meta as usize)
+        || (meta as usize) == (&raw const OBJC_METACLASS_NSOBJECT) as usize
+    {
+        return;
+    }
+    {
+        let mut guard = INITIALIZED_CLASSES.write().unwrap();
+        if !guard.insert(cls_addr) {
+            return;
+        }
+    }
+    let sup = mc.superclass as *const c_void;
+    if !sup.is_null() && sup != cls {
+        ensure_class_initialized(sup);
+    }
+    let imp = lookup_imp_from_class(meta, "initialize");
+    if imp != 0 {
+        let init_sel = sel_register_name(c"initialize".as_ptr());
+        let f: extern "C" fn(*mut c_void, *const c_char) = unsafe { core::mem::transmute(imp) };
+        f(cls as *mut c_void, init_sel);
+    }
+}
+
+/// Real `_objc_opt_self`: ensures class `+initialize` runs when called on a class object,
+/// and returns `obj` directly without retaining.
+pub extern "C" fn objc_opt_self(obj: *mut c_void) -> *mut c_void {
+    if !obj.is_null() && is_objc_class(obj as *const c_void) {
+        ensure_class_initialized(obj as *const c_void);
+    }
+    obj
+}
+
 pub fn objc_alloc_extra(cls: *mut c_void, extra_bytes: usize) -> *mut c_void {
     if cls.is_null() {
         return core::ptr::null_mut();
     }
+    ensure_class_initialized(cls as *const c_void);
     let sz = macho_instance_size(cls).saturating_add(extra_bytes.min(1024 * 1024));
     let mem = unsafe { calloc(1, sz) };
     if !mem.is_null() {
@@ -1170,14 +1228,18 @@ pub(in crate::objc) fn objc_class_of(obj: *const c_void) -> *const c_void {
 }
 
 pub extern "C" fn objc_opt_class(obj: *const *const ObjcClass) -> *const ObjcClass {
-    objc_class_of(obj as *const c_void) as *const ObjcClass
+    let cls = objc_class_of(obj as *const c_void) as *const ObjcClass;
+    if !cls.is_null() {
+        ensure_class_initialized(cls as *const c_void);
+    }
+    cls
 }
 
 pub extern "C" fn objc_opt_responds_to_selector(obj: *const c_void, sel: *const c_void) -> c_int {
     if !is_valid_ptr(obj as usize) || sel.is_null() {
         return 0;
     }
-    if resolve_macho_imp(obj as *mut c_void, sel as *const c_char) != 0 {
+    if resolve_guest_macho_imp(obj as *mut c_void, sel as *const c_char) != 0 {
         return 1;
     }
     let sname = sel_str(sel as *const c_char);

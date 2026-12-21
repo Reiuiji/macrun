@@ -788,3 +788,20 @@ fn darwin_atomic_uuid_fgetln_and_getsectiondata() {
     assert_eq!(unsafe { core::slice::from_raw_parts(data, 4) }, &[0xde, 0xad, 0xbe, 0xef]);
     let _ = &mut img;
 }
+
+#[test]
+fn iokit_service_matching_returns_provider_class_dict() {
+    let resolver = LibSystemResolver::new();
+    let addr = resolver
+        .resolve(None, "_IOServiceMatching")
+        .expect("_IOServiceMatching must be registered");
+    let f: extern "C" fn(*const std::ffi::c_char) -> *mut c_void =
+        unsafe { core::mem::transmute(addr) };
+    let dict = f(c"IOUSBDevice".as_ptr());
+    assert!(!dict.is_null(), "IOServiceMatching must return non-null CFDictionary");
+    let key = crate::cf::create_cf_string_from_str("IOProviderClass");
+    let val = crate::cf::cf_dictionary_get_value(dict, key);
+    assert!(!val.is_null(), "IOServiceMatching dict must contain IOProviderClass");
+    assert_eq!(crate::cf::read_cf_string(val).as_deref(), Some("IOUSBDevice"));
+    assert!(f(core::ptr::null()).is_null(), "NULL name must return NULL");
+}

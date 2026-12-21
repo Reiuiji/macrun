@@ -1180,14 +1180,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 a4 as *mut *mut c_void,
             )
         }
-        "setWithArray:" | "setWithSet:" | "setWithObject:" => {
-            let obj = objc_alloc((&raw const OBJC_CLASS_NSMUTABLESET) as *mut c_void);
+        "setWithArray:" | "setWithSet:" | "setWithObject:" | "initWithSet:" => {
+            let obj = if sname == "initWithSet:" && !self_obj.is_null() && !is_objc_class(self_obj) {
+                self_obj
+            } else {
+                objc_alloc((&raw const OBJC_CLASS_NSMUTABLESET) as *mut c_void)
+            };
             let mut items = Vec::new();
             if sname == "setWithObject:" {
                 if !a1.is_null() {
                     items.push(a1 as usize);
                 }
-            } else if sname == "setWithSet:" {
+            } else if sname == "setWithSet:" || sname == "initWithSet:" {
                 if let Some(src) = MUTABLE_SETS.lock().get(&(a1 as usize)).cloned()
                 {
                     items = src;
@@ -1295,13 +1299,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             };
             (if eq { 1usize } else { 0usize }) as *mut c_void
         }
-        "valueWithNonretainedObject:" => {
+        "valueWithNonretainedObject:" | "valueWithPointer:" => {
             let val = objc_alloc((&raw const OBJC_CLASS_NSOBJECT) as *mut c_void);
             NONRETAINED_VALUES.lock()
                 .insert(val as usize, a1 as usize);
             val
         }
-        "nonretainedObjectValue" => NONRETAINED_VALUES.lock().get(&(self_obj as usize)).copied()
+        "nonretainedObjectValue" | "pointerValue" => NONRETAINED_VALUES.lock().get(&(self_obj as usize)).copied()
             .unwrap_or(0) as *mut c_void,
         "numberWithInteger:"
         | "numberWithLong:"
@@ -1465,6 +1469,28 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .unwrap_or_else(|| (&raw const NSSCREEN_MAIN_SINGLETON) as *mut c_void)
         }
         "localizedName" => {
+            if self_obj == (&raw const NSRUNNINGAPP_SINGLETON) as *mut c_void
+                || is_class_named_obj(self_obj, "NSRunningApplication")
+            {
+                let root = main_bundle_root();
+                let info = bundle_info_plist_for(&root)
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default();
+                let name = info_plist_string(&info, "CFBundleDisplayName")
+                    .or_else(|| info_plist_string(&info, "CFBundleName"))
+                    .or_else(|| info_plist_string(&info, "CFBundleExecutable"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        let exe = crate::get_executable_path();
+                        std::path::Path::new(&exe)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Application")
+                            .to_string()
+                    });
+                return cf::create_cf_string_from_str(&name);
+            }
             let screens = ensure_nsscreens();
             let name = screens
                 .iter()
@@ -1657,6 +1683,7 @@ pub(super) const SELECTORS: &[&str] = &[
     "setWithArray:",
     "setWithSet:",
     "setWithObject:",
+    "initWithSet:",
     "dictionaryWithObject:forKey:",
     "dictionaryWithDictionary:",
     "initWithDictionary:",
@@ -1676,6 +1703,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "isEqualToNumber:",
     "valueWithNonretainedObject:",
     "nonretainedObjectValue",
+    "valueWithPointer:",
+    "pointerValue",
     "numberWithInteger:",
     "numberWithLong:",
     "numberWithLongLong:",

@@ -4413,3 +4413,222 @@ fn external_file_drop_dispatches_dragging_protocol_and_pasteboard_files() {
     assert!(DRAG_DROP_FILES.lock().unwrap().is_empty());
     assert!(ACTIVE_DRAG.lock().unwrap().is_none());
 }
+
+#[test]
+fn objc_get_class_list_and_nsvalue_pointer_set_pruning() {
+    let cls_base = objc_allocate_class_pair(
+        (&raw const OBJC_CLASS_NSOBJECT) as *const ObjcClass,
+        c"TestMidiBase_Snoize".as_ptr(),
+        0,
+    );
+    assert!(!cls_base.is_null());
+    objc_register_class_pair(cls_base);
+
+    let cls_sub = objc_allocate_class_pair(
+        cls_base as *const ObjcClass,
+        c"TestMidiSub_Snoize".as_ptr(),
+        0,
+    );
+    assert!(!cls_sub.is_null());
+    objc_register_class_pair(cls_sub);
+
+    let cls_base = cls_base as *const c_void;
+    let cls_sub = cls_sub as *const c_void;
+
+    // objc_getClassList returns registered classes (retry loop handles parallel registrations)
+    let mut total = crate::objc_extra::objc_get_class_list(core::ptr::null_mut(), 0);
+    assert!(total >= 2);
+    let mut buf: Vec<*const c_void>;
+    loop {
+        buf = vec![core::ptr::null::<c_void>(); total as usize];
+        let filled = crate::objc_extra::objc_get_class_list(buf.as_mut_ptr(), total);
+        if filled <= total {
+            buf.truncate(filled as usize);
+            break;
+        }
+        total = filled;
+    }
+    assert!(buf.contains(&cls_base));
+    assert!(buf.contains(&cls_sub));
+
+    // +[Class superclass] returns cls_base for cls_sub (not metaclass superclass)
+    let got_super = msg_send0(cls_sub as *mut c_void, c"superclass");
+    assert_eq!(got_super as *const c_void, cls_base);
+
+    // NSValue valueWithPointer: / pointerValue + NSSet equality pruning
+    let v_base_1 = msg_send1(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        sel_register_name(c"valueWithPointer:".as_ptr()),
+        cls_base as *mut c_void,
+    );
+    let v_base_2 = msg_send1(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        sel_register_name(c"valueWithPointer:".as_ptr()),
+        cls_base as *mut c_void,
+    );
+    let v_sub = msg_send1(
+        (&raw const OBJC_CLASS_NSOBJECT) as *mut c_void,
+        sel_register_name(c"valueWithPointer:".as_ptr()),
+        cls_sub as *mut c_void,
+    );
+    assert_ne!(v_base_1, v_base_2);
+    assert_eq!(msg_send0(v_base_1, c"pointerValue") as *const c_void, cls_base);
+    assert_eq!(
+        msg_send1(v_base_1, sel_register_name(c"isEqual:".as_ptr()), v_base_2) as usize,
+        1
+    );
+    assert_eq!(
+        msg_send1(v_base_1, sel_register_name(c"isEqual:".as_ptr()), v_sub) as usize,
+        0
+    );
+
+    let set1 = msg_send0((&raw const OBJC_CLASS_NSMUTABLESET) as *mut c_void, c"set");
+    msg_send1(set1, sel_register_name(c"addObject:".as_ptr()), v_base_1);
+    msg_send1(set1, sel_register_name(c"addObject:".as_ptr()), v_sub);
+    let set2 = msg_send1(
+        objc_alloc((&raw const OBJC_CLASS_NSMUTABLESET) as *mut c_void),
+        sel_register_name(c"initWithSet:".as_ptr()),
+        set1,
+    );
+    assert_eq!(
+        msg_send1(set2, sel_register_name(c"containsObject:".as_ptr()), v_base_2) as usize,
+        1
+    );
+    msg_send1(set2, sel_register_name(c"removeObject:".as_ptr()), v_base_2);
+    assert_eq!(
+        msg_send1(set2, sel_register_name(c"containsObject:".as_ptr()), v_base_1) as usize,
+        0
+    );
+    assert_eq!(
+        msg_send1(set2, sel_register_name(c"containsObject:".as_ptr()), v_sub) as usize,
+        1
+    );
+
+    // cf_dictionary_add_value retains value across CFRelease (SnoizeMIDI initialMIDISetup)
+    let outer = cf::cf_dictionary_create_mutable(
+        core::ptr::null(),
+        0,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    let inner = cf::cf_dictionary_create_mutable(
+        core::ptr::null(),
+        0,
+        core::ptr::null(),
+        core::ptr::null(),
+    );
+    let k = cf::create_cf_string_from_str("k");
+    let v = cf::create_cf_string_from_str("v");
+    cf::cf_dictionary_set_value(inner, k, v);
+    cf::cf_dictionary_add_value(outer, cls_sub, inner);
+    cf::cf_release(inner);
+    let got_inner = cf::cf_dictionary_get_value(outer, cls_sub);
+    assert_eq!(got_inner, inner as *const c_void);
+    assert_eq!(cf::cf_dictionary_get_count(got_inner), 1);
+    cf::cf_release(outer);
+}
+
+#[test]
+fn objc_opt_self_invokes_initialize_superclass_first_once() {
+    static ORDER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    extern "C" fn base_init(_self: *mut c_void, _sel: *const c_char) {
+        ORDER.lock().unwrap().push("base");
+    }
+    extern "C" fn sub_init(_self: *mut c_void, _sel: *const c_char) {
+        ORDER.lock().unwrap().push("sub");
+    }
+    ORDER.lock().unwrap().clear();
+
+    let base = objc_allocate_class_pair(
+        (&raw const OBJC_CLASS_NSOBJECT) as *const ObjcClass,
+        c"TestInitBase_OptSelf".as_ptr(),
+        0,
+    );
+    assert!(!base.is_null());
+    let base_meta = unsafe { (*(base as *const ObjcClass)).isa as *mut c_void };
+    objc_class_add_method(
+        base_meta,
+        sel_register_name(c"initialize".as_ptr()),
+        base_init as *const () as *const c_void,
+        c"v@:".as_ptr(),
+    );
+    objc_register_class_pair(base);
+
+    let sub = objc_allocate_class_pair(
+        base as *const ObjcClass,
+        c"TestInitSub_OptSelf".as_ptr(),
+        0,
+    );
+    assert!(!sub.is_null());
+    let sub_meta = unsafe { (*(sub as *const ObjcClass)).isa as *mut c_void };
+    objc_class_add_method(
+        sub_meta,
+        sel_register_name(c"initialize".as_ptr()),
+        sub_init as *const () as *const c_void,
+        c"v@:".as_ptr(),
+    );
+    objc_register_class_pair(sub);
+
+    assert_eq!(objc_opt_self(sub), sub);
+    assert_eq!(*ORDER.lock().unwrap(), vec!["base", "sub"]);
+    // Subsequent calls must not re-invoke +initialize
+    assert_eq!(objc_opt_self(sub), sub);
+    assert_eq!(objc_opt_self(base), base);
+    assert_eq!(*ORDER.lock().unwrap(), vec!["base", "sub"]);
+}
+
+#[test]
+fn nsrunning_application_current_application_and_properties() {
+    let cls = (&raw const OBJC_CLASS_NSRUNNINGAPPLICATION) as *mut c_void;
+    let cur = msg_send0(cls, c"currentApplication");
+    assert!(!cur.is_null());
+    assert_eq!(
+        msg_send1(cur, sel_register_name(c"isKindOfClass:".as_ptr()), cls) as usize,
+        1
+    );
+
+    let pid = unsafe { crate::getpid() };
+    assert_eq!(msg_send0(cur, c"processIdentifier") as usize as i32, pid);
+    assert_eq!(
+        msg_send1(
+            cur,
+            sel_register_name(c"activateWithOptions:".as_ptr()),
+            1usize as *mut c_void
+        ) as usize,
+        1
+    );
+    assert_eq!(msg_send0(cur, c"isFinishedLaunching") as usize, 1);
+    assert_eq!(msg_send0(cur, c"isTerminated") as usize, 0);
+
+    let name_obj = msg_send0(cur, c"localizedName");
+    let name = cf::read_cf_string(name_obj).expect("localizedName must return NSString");
+    assert!(!name.is_empty());
+    assert_ne!(name, "Built-in Display");
+
+    assert_eq!(
+        msg_send1(
+            cls,
+            sel_register_name(c"runningApplicationWithProcessIdentifier:".as_ptr()),
+            pid as usize as *mut c_void
+        ),
+        cur
+    );
+    assert!(
+        msg_send1(
+            cls,
+            sel_register_name(c"runningApplicationWithProcessIdentifier:".as_ptr()),
+            (-1i32) as usize as *mut c_void
+        )
+        .is_null()
+    );
+
+    let app = (&raw const NSAPP_SINGLETON) as *mut c_void;
+    assert_eq!(
+        msg_send1(
+            app,
+            sel_register_name(c"setActivationPolicy:".as_ptr()),
+            0usize as *mut c_void
+        ) as usize,
+        1
+    );
+}

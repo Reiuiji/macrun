@@ -318,6 +318,9 @@ pub(super) static NSTHREAD_MAIN_SINGLETON: SingletonInstance = SingletonInstance
 pub(super) static NSWORKSPACE_SINGLETON: SingletonInstance = SingletonInstance {
     isa: &raw const OBJC_CLASS_NSWORKSPACE,
 };
+pub(super) static NSRUNNINGAPP_SINGLETON: SingletonInstance = SingletonInstance {
+    isa: &raw const OBJC_CLASS_NSRUNNINGAPPLICATION,
+};
 pub(super) static NSPASTEBOARD_DRAG_SINGLETON: SingletonInstance = SingletonInstance {
     isa: &raw const OBJC_CLASS_NSPASTEBOARD,
 };

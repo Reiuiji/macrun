@@ -465,6 +465,9 @@ pub extern "C" fn cf_dictionary_add_value(
                 if unsafe { as_cf_obj(key) }.is_some() {
                     let _ = cf_retain(key as *mut c_void);
                 }
+                if unsafe { as_cf_obj(val) }.is_some() {
+                    let _ = cf_retain(val as *mut c_void);
+                }
                 m.insert(key as usize, val as usize);
             }
         }

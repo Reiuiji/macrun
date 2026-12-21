@@ -12,6 +12,11 @@ static NS_VIEW_NO_INTRINSIC_METRIC: f64 = -1.0;
 static NS_EDGE_INSETS_ZERO: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
 static K_CI_FORMAT_BGRA8: i32 = 266;
 
+/// No-op stub for Carbon Process Manager `TransformProcessType`.
+pub extern "C" fn transform_process_type(_psn: *const c_void, _state: u32) -> i32 {
+    0
+}
+
 /// Returns an empty `CFArray` indicating zero Metal devices are available.
 pub extern "C" fn mtl_copy_all_devices() -> *mut c_void {
     cf_array_create(
@@ -495,6 +500,9 @@ const FRAMEWORK_CF_STRING_KEYS: &[(&str, &str)] = &[
     ("_MTLDeviceWasAddedNotification", "MTLDeviceWasAddedNotification"),
     ("_kIOSurfaceIsGlobal", "IOSurfaceIsGlobal"),
     ("_kSecKeyAlgorithmRSAEncryptionRaw", "algid:encrypt:RSA:raw"),
+    // OSAKit keys
+    ("_OSAScriptErrorMessageKey", "OSAScriptErrorMessage"),
+    ("_OSAScriptErrorRangeKey", "OSAScriptErrorRange"),
 ];
 
 /// Registers all 106 AppKit, AVFoundation, Vision, MediaPlayer, CoreBluetooth,
@@ -535,6 +543,10 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     s.insert(
         "_kCIFormatBGRA8",
         (&raw const K_CI_FORMAT_BGRA8) as usize,
+    );
+    s.insert(
+        "_TransformProcessType",
+        transform_process_type as *const () as usize,
     );
 }
 

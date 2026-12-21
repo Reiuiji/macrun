@@ -431,10 +431,18 @@ pub extern "C" fn darwin_objc_get_future_class(name: *const c_char) -> *const c_
 }
 
 pub extern "C" fn darwin_objc_copy_class_list(out_count: *mut c_uint) -> *mut *const c_void {
+    let classes = crate::objc::all_registered_classes();
     if !out_count.is_null() {
-        unsafe { *out_count = 0 };
+        unsafe { *out_count = classes.len() as c_uint };
     }
-    core::ptr::null_mut()
+    let buf = unsafe { calloc(classes.len() + 1, core::mem::size_of::<*const c_void>()) }
+        as *mut *const c_void;
+    if !buf.is_null() {
+        for (i, &cls) in classes.iter().enumerate() {
+            unsafe { *buf.add(i) = cls };
+        }
+    }
+    buf
 }
 
 pub extern "C" fn darwin_objc_copy_image_names(out_count: *mut c_uint) -> *mut *const c_char {

@@ -581,6 +581,34 @@ pub(crate) extern "C" fn darwin_sysctlbyname(
     }
 }
 
+pub(crate) extern "C" fn darwin_dup(oldfd: c_int) -> c_int {
+    match dispatch_darwin_syscall(
+        DarwinSyscall::Unix(darwin_abi::syscalls::bsd::SYS_DUP),
+        [oldfd as u64, 0, 0, 0, 0, 0],
+    ) {
+        SyscallResult::BsdOk { rax, .. } => rax as c_int,
+        SyscallResult::BsdErr(e) => {
+            set_darwin_errno(e);
+            -1
+        }
+        SyscallResult::Raw(r) => r as c_int,
+    }
+}
+
+pub(crate) extern "C" fn darwin_dup2(oldfd: c_int, newfd: c_int) -> c_int {
+    match dispatch_darwin_syscall(
+        DarwinSyscall::Unix(darwin_abi::syscalls::bsd::SYS_DUP2),
+        [oldfd as u64, newfd as u64, 0, 0, 0, 0],
+    ) {
+        SyscallResult::BsdOk { rax, .. } => rax as c_int,
+        SyscallResult::BsdErr(e) => {
+            set_darwin_errno(e);
+            -1
+        }
+        SyscallResult::Raw(r) => r as c_int,
+    }
+}
+
 pub(crate) extern "C" fn darwin_close(fd: c_int) -> c_int {
     kqueue::on_fd_closed(fd);
     unsafe { close(fd) }

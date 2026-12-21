@@ -8,6 +8,7 @@ pub mod security;
 pub mod sysctl;
 pub mod vfs;
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use darwin_abi::errno::{
@@ -28,6 +29,13 @@ use darwin_abi::syscalls::{DarwinSyscall, bsd, mdep};
 use crate::linux::*;
 
 static TRACE_SYSCALLS: AtomicBool = AtomicBool::new(false);
+static FD_DUP_HOOK: OnceLock<fn(i32, i32)> = OnceLock::new();
+static FD_CLOSE_HOOK: OnceLock<fn(i32)> = OnceLock::new();
+
+pub fn set_fd_lifecycle_hooks(on_dup: fn(i32, i32), on_close: fn(i32)) {
+    let _ = FD_DUP_HOOK.set(on_dup);
+    let _ = FD_CLOSE_HOOK.set(on_close);
+}
 
 pub fn set_syscall_tracing(enabled: bool) {
     TRACE_SYSCALLS.store(enabled, Ordering::Relaxed);
@@ -138,6 +146,9 @@ fn dispatch_bsd(num: u32, args: [u64; 6]) -> SyscallResult {
             })
         }
         bsd::SYS_CLOSE | bsd::SYS_CLOSE_NOCANCEL => {
+            if let Some(hook) = FD_CLOSE_HOOK.get() {
+                hook(args[0] as i32);
+            }
             from_linux(unsafe { raw_syscall1(NR_CLOSE, args[0]) })
         }
         bsd::SYS_UNLINK => {
@@ -260,8 +271,24 @@ fn dispatch_bsd(num: u32, args: [u64; 6]) -> SyscallResult {
         bsd::SYS_THREAD_SELFID => from_linux(unsafe { raw_syscall0(NR_GETTID) }),
         bsd::SYS_ISSETUGID => SyscallResult::BsdOk { rax: 0, rdx: None },
         bsd::SYS_UMASK => from_linux(unsafe { raw_syscall1(NR_UMASK, args[0]) }),
-        bsd::SYS_DUP => from_linux(unsafe { raw_syscall1(NR_DUP, args[0]) }),
-        bsd::SYS_DUP2 => from_linux(unsafe { raw_syscall2(NR_DUP2, args[0], args[1]) }),
+        bsd::SYS_DUP => {
+            let res = from_linux(unsafe { raw_syscall1(NR_DUP, args[0]) });
+            if let SyscallResult::BsdOk { rax, .. } = res {
+                if let Some(hook) = FD_DUP_HOOK.get() {
+                    hook(args[0] as i32, rax as i32);
+                }
+            }
+            res
+        }
+        bsd::SYS_DUP2 => {
+            let res = from_linux(unsafe { raw_syscall2(NR_DUP2, args[0], args[1]) });
+            if let SyscallResult::BsdOk { rax, .. } = res {
+                if let Some(hook) = FD_DUP_HOOK.get() {
+                    hook(args[0] as i32, rax as i32);
+                }
+            }
+            res
+        }
         bsd::SYS_PIPE => {
             // Darwin pipe(2) returns fds in RAX (read fd) and RDX (write fd)!
             let mut fds = [0i32; 2];
@@ -332,7 +359,16 @@ fn dispatch_bsd(num: u32, args: [u64; 6]) -> SyscallResult {
             let cmd = args[1] as i32;
             let arg = args[2];
             match cmd {
-                DARWIN_F_DUPFD | DARWIN_F_GETFD | DARWIN_F_SETFD => {
+                DARWIN_F_DUPFD => {
+                    let res = from_linux(unsafe { raw_syscall3(NR_FCNTL, fd, cmd as u64, arg) });
+                    if let SyscallResult::BsdOk { rax, .. } = res {
+                        if let Some(hook) = FD_DUP_HOOK.get() {
+                            hook(fd as i32, rax as i32);
+                        }
+                    }
+                    res
+                }
+                DARWIN_F_GETFD | DARWIN_F_SETFD => {
                     from_linux(unsafe { raw_syscall3(NR_FCNTL, fd, cmd as u64, arg) })
                 }
                 DARWIN_F_GETFL => {
@@ -351,7 +387,13 @@ fn dispatch_bsd(num: u32, args: [u64; 6]) -> SyscallResult {
                 }
                 DARWIN_F_DUPFD_CLOEXEC => {
                     // Linux F_DUPFD_CLOEXEC == 1030
-                    from_linux(unsafe { raw_syscall3(NR_FCNTL, fd, 1030, arg) })
+                    let res = from_linux(unsafe { raw_syscall3(NR_FCNTL, fd, 1030, arg) });
+                    if let SyscallResult::BsdOk { rax, .. } = res {
+                        if let Some(hook) = FD_DUP_HOOK.get() {
+                            hook(fd as i32, rax as i32);
+                        }
+                    }
+                    res
                 }
                 DARWIN_F_GETLK
                 | DARWIN_F_SETLK

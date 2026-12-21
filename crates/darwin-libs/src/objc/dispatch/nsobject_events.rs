@@ -538,18 +538,10 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         }
         "superclass" => {
             if is_valid_ptr(self_obj as usize) {
-                let cls = object_get_class(self_obj as *const *const ObjcClass);
-                let target_cls = if cls as usize == (&raw const OBJC_METACLASS_NSOBJECT) as usize
-                    || unsafe { (*cls).vtable as usize == OBJC_CLASS_MAGIC }
-                {
-                    let self_mc = unsafe { &*(self_obj as *const MachOObjcClass) };
-                    if self_mc.vtable as usize == OBJC_CLASS_MAGIC {
-                        self_obj as *const ObjcClass
-                    } else {
-                        cls
-                    }
+                let target_cls = if is_objc_class(self_obj) {
+                    self_obj as *const ObjcClass
                 } else {
-                    cls
+                    object_get_class(self_obj as *const *const ObjcClass)
                 };
                 if !target_cls.is_null() {
                     unsafe { (*target_cls).superclass as *mut c_void }
@@ -1655,7 +1647,18 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             ) {
                 usize::from((a - b).abs() < 1e-9)
             } else if !self_obj.is_null() && !a1.is_null() {
-                cf::cf_equal(self_obj, a1) as usize
+                let nv = {
+                    let g = NONRETAINED_VALUES.lock();
+                    match (g.get(&(self_obj as usize)), g.get(&(a1 as usize))) {
+                        (Some(&va), Some(&vb)) => Some(va == vb),
+                        _ => None,
+                    }
+                };
+                if let Some(same_ptr) = nv {
+                    usize::from(same_ptr)
+                } else {
+                    cf::cf_equal(self_obj, a1) as usize
+                }
             } else {
                 0usize
             };

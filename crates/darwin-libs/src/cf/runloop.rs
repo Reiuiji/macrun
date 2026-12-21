@@ -699,6 +699,7 @@ pub(super) fn pump_runloop_inner(rl: usize) -> usize {
             fired += hook();
         }
         fired += crate::dispatch::drain_main_queue();
+        fired += darwin_gui::coremidi::drain_pending_notifications();
     }
 
     let mut src_snapshot: Vec<(usize, isize)> = {

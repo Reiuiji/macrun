@@ -1362,6 +1362,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         | "setAppleMenu:"
         | "setServicesMenu:" => core::ptr::null_mut(),
         "activationPolicy" => core::ptr::null_mut(),
+        "setActivationPolicy:" => 1usize as *mut c_void,
         "windows" => {
             let wins: Vec<*const c_void> = WINDOW_IDS
                 .lock()
@@ -1528,5 +1529,6 @@ pub(super) const SELECTORS: &[&str] = &[
     "setAppleMenu:",
     "setServicesMenu:",
     "activationPolicy",
+    "setActivationPolicy:",
     "windows",
 ];

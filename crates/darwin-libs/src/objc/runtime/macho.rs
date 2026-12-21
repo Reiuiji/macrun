@@ -729,23 +729,13 @@ pub(in crate::objc) fn scan_image_classlist(header: usize, slide: isize, out: &m
     }
 }
 
-/// Resolve a class defined by a loaded guest image (main executable, bundled frameworks, plugins).
-/// Main executables rarely export `_OBJC_CLASS_$_*`, so `objc_getClass("AppDelegate")`,
-/// `NSClassFromString(...)` and `NSPrincipalClass` lookups go through `__objc_classlist` instead.
-pub(crate) fn lookup_guest_class(name: &str) -> *const c_void {
-    if name.is_empty() {
-        return core::ptr::null();
-    }
-    {
-        let guard = GUEST_CLASS_INDEX.lock().unwrap();
-        if let Some(&p) = guard.1.as_ref().and_then(|m| m.get(name)) {
-            return p as *const c_void;
-        }
-    }
+/// Scan any newly loaded dyld images into `GUEST_CLASS_INDEX` without holding the index lock
+/// across `rt_dyld_*` calls.
+fn refresh_guest_class_index() {
     let count = darwin_dyld::runtime::rt_dyld_image_count() as usize;
     let start = GUEST_CLASS_INDEX.lock().unwrap().0;
     if count <= start {
-        return core::ptr::null();
+        return;
     }
     // Query dyld before taking our own lock (dyld locks its runtime per call).
     let images: Vec<(usize, isize)> = (start..count)
@@ -766,9 +756,50 @@ pub(crate) fn lookup_guest_class(name: &str) -> *const c_void {
     for (k, v) in found {
         map.entry(k).or_insert(v);
     }
-    map.get(name)
+}
+
+/// Resolve a class defined by a loaded guest image (main executable, bundled frameworks, plugins).
+/// Main executables rarely export `_OBJC_CLASS_$_*`, so `objc_getClass("AppDelegate")`,
+/// `NSClassFromString(...)` and `NSPrincipalClass` lookups go through `__objc_classlist` instead.
+pub(crate) fn lookup_guest_class(name: &str) -> *const c_void {
+    if name.is_empty() {
+        return core::ptr::null();
+    }
+    {
+        let guard = GUEST_CLASS_INDEX.lock().unwrap();
+        if let Some(&p) = guard.1.as_ref().and_then(|m| m.get(name)) {
+            return p as *const c_void;
+        }
+    }
+    refresh_guest_class_index();
+    let guard = GUEST_CLASS_INDEX.lock().unwrap();
+    guard
+        .1
+        .as_ref()
+        .and_then(|m| m.get(name))
         .map(|&p| p as *const c_void)
         .unwrap_or(core::ptr::null())
+}
+
+/// Return all unique non-null Objective-C class pointers from loaded guest images and
+/// dynamically registered runtime classes (`objc_registerClassPair`).
+pub(crate) fn all_registered_classes() -> Vec<*const c_void> {
+    refresh_guest_class_index();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Some(map) = GUEST_CLASS_INDEX.lock().unwrap().1.as_ref() {
+        for &p in map.values() {
+            if p != 0 && seen.insert(p) {
+                out.push(p as *const c_void);
+            }
+        }
+    }
+    for &p in CLASSES.lock().values() {
+        if p != 0 && seen.insert(p) {
+            out.push(p as *const c_void);
+        }
+    }
+    out
 }
 
 /// True when `cls` is a class object that is (or inherits from) `ancestor`.

@@ -556,23 +556,74 @@ fn kqueues() -> &'static Mutex<HashMap<c_int, Arc<Mutex<KqueueInner>>>> {
     KQUEUES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn on_fd_closed(fd: c_int) {
-    let entry = kqueues().lock().unwrap().remove(&fd);
-    if let Some(kq) = entry {
-        let mut inner = kq.lock().unwrap();
-        let ports: Vec<u32> = inner.mach_ports.keys().copied().collect();
-        for p in ports {
-            mach::unregister_port_wake_fd(p, inner.wake_fd);
+fn teardown_kqueue(kq: Arc<Mutex<KqueueInner>>) {
+    let mut inner = kq.lock().unwrap();
+    let ports: Vec<u32> = inner.mach_ports.keys().copied().collect();
+    for p in ports {
+        mach::unregister_port_wake_fd(p, inner.wake_fd);
+    }
+    inner.mach_ports.clear();
+    for (_, v) in inner.vnodes.drain() {
+        if v.inotify_fd >= 0 {
+            unsafe { crate::close(v.inotify_fd) };
         }
-        inner.mach_ports.clear();
-        for (_, v) in inner.vnodes.drain() {
-            if v.inotify_fd >= 0 {
-                unsafe { crate::close(v.inotify_fd) };
+    }
+    unsafe {
+        crate::close(inner.wake_fd);
+    }
+}
+
+pub(crate) fn on_fd_duped(old_fd: c_int, new_fd: c_int) {
+    if old_fd == new_fd || new_fd < 0 {
+        return;
+    }
+    let (replaced_to_teardown, new_primary) = {
+        let mut map = kqueues().lock().unwrap();
+        let src = map.get(&old_fd).cloned();
+        let prev = map.remove(&new_fd);
+        if let Some(state) = src {
+            map.insert(new_fd, state);
+        }
+        match prev {
+            Some(p) => {
+                if let Some((&live_fd, _)) = map.iter().find(|(_, other)| Arc::ptr_eq(other, &p)) {
+                    (None, Some((p, live_fd)))
+                } else {
+                    (Some(p), None)
+                }
             }
+            None => (None, None),
         }
-        unsafe {
-            crate::close(inner.wake_fd);
+    };
+    if let Some((kq, live_fd)) = new_primary {
+        let mut inner = kq.lock().unwrap();
+        if inner.epfd == new_fd {
+            inner.epfd = live_fd;
         }
+    } else if let Some(prev) = replaced_to_teardown {
+        teardown_kqueue(prev);
+    }
+}
+
+pub(crate) fn on_fd_closed(fd: c_int) {
+    let (to_teardown, new_primary) = {
+        let mut map = kqueues().lock().unwrap();
+        let Some(kq) = map.remove(&fd) else {
+            return;
+        };
+        if let Some((&live_fd, _)) = map.iter().find(|(_, other)| Arc::ptr_eq(other, &kq)) {
+            (None, Some((kq, live_fd)))
+        } else {
+            (Some(kq), None)
+        }
+    };
+    if let Some((kq, live_fd)) = new_primary {
+        let mut inner = kq.lock().unwrap();
+        if inner.epfd == fd {
+            inner.epfd = live_fd;
+        }
+    } else if let Some(kq) = to_teardown {
+        teardown_kqueue(kq);
     }
 }
 
@@ -637,6 +688,7 @@ fn kevent64_internal(
 
     {
         let mut inner = state.lock().unwrap();
+        inner.epfd = kq;
         for &ch in changes {
             let res = inner.apply_change(ch);
             let want_receipt = (ch.flags & EV_RECEIPT) != 0;
@@ -1323,5 +1375,98 @@ mod tests {
         on_fd_closed(kq);
         unsafe { crate::close(kq) };
         mach::darwin_mach_port_destroy(darwin_sys::mach::MACH_TASK_SELF_PORT, port);
+    }
+
+    #[test]
+    fn kqueue_dup_and_fcntl_dupfd_cloexec_preserves_state_after_closing_original() {
+        darwin_sys::set_fd_lifecycle_hooks(on_fd_duped, on_fd_closed);
+
+        let kq = darwin_kqueue();
+        assert!(kq >= 0);
+
+        let user_add = DarwinKevent {
+            ident: 101,
+            filter: EVFILT_USER,
+            flags: EV_ADD | EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: 0x5555,
+        };
+        assert_eq!(
+            darwin_kevent(
+                kq,
+                &raw const user_add,
+                1,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null()
+            ),
+            0
+        );
+
+        let dup_kq = crate::sys::darwin_fcntl(kq, darwin_abi::flags::DARWIN_F_DUPFD_CLOEXEC, 3);
+        assert!(dup_kq >= 3 && dup_kq != kq);
+        assert_eq!(crate::sys::darwin_close(kq), 0);
+
+        // Trigger and receive EVFILT_USER on the duplicated fd after original was closed.
+        let user_trig = DarwinKevent {
+            ident: 101,
+            filter: EVFILT_USER,
+            flags: 0,
+            fflags: NOTE_TRIGGER | NOTE_FFCOPY | 0x99,
+            data: 0,
+            udata: 0x5555,
+        };
+        let mut out = DarwinKevent::default();
+        let ts = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            darwin_kevent(
+                dup_kq,
+                &raw const user_trig,
+                1,
+                &raw mut out,
+                1,
+                &raw const ts
+            ),
+            1
+        );
+        assert_eq!(out.filter, EVFILT_USER);
+        assert_eq!(out.ident, 101);
+        assert_eq!(out.fflags, 0x99);
+        assert_eq!(out.udata, 0x5555);
+
+        // Also check dup() and self-dup2()
+        let dup_kq2 = crate::sys::darwin_dup(dup_kq);
+        assert!(dup_kq2 >= 0 && dup_kq2 != dup_kq);
+        assert_eq!(crate::sys::darwin_dup2(dup_kq2, dup_kq2), dup_kq2);
+        assert_eq!(crate::sys::darwin_close(dup_kq), 0);
+        assert_eq!(
+            darwin_kevent(
+                dup_kq2,
+                &raw const user_trig,
+                1,
+                &raw mut out,
+                1,
+                &raw const ts
+            ),
+            1
+        );
+        assert_eq!(out.ident, 101);
+
+        assert_eq!(crate::sys::darwin_close(dup_kq2), 0);
+        assert_eq!(
+            darwin_kevent(
+                dup_kq2,
+                core::ptr::null(),
+                0,
+                &raw mut out,
+                1,
+                &raw const ts
+            ),
+            -1
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! IOHID device/manager, DiskArbitration, and `libpmenergy` ABI shims.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -12,6 +12,43 @@ use std::time::Duration;
 // ============================================================================
 
 static GUEST_THREAD_INIT: OnceLock<fn()> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+pub struct IoKitCfBridge {
+    pub create_matching_dict: fn(&str) -> *mut c_void,
+    pub create_entry_id_dict: fn(u64) -> *mut c_void,
+}
+
+static IOKIT_CF_BRIDGE: OnceLock<IoKitCfBridge> = OnceLock::new();
+
+pub fn set_iokit_cf_bridge(bridge: IoKitCfBridge) {
+    let _ = IOKIT_CF_BRIDGE.set(bridge);
+}
+
+/// `IOServiceMatching(const char *name)`: returns a mutable CFDictionary with
+/// `{"IOProviderClass": name}` so callers (e.g. `BMDUsb_InstallDeviceNotification`)
+/// receive a valid matching dictionary.
+pub extern "C" fn iokit_service_matching(name: *const c_char) -> *mut c_void {
+    if name.is_null() {
+        return core::ptr::null_mut();
+    }
+    let Ok(s) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return core::ptr::null_mut();
+    };
+    IOKIT_CF_BRIDGE
+        .get()
+        .map(|b| (b.create_matching_dict)(s))
+        .unwrap_or(core::ptr::null_mut())
+}
+
+/// `IORegistryEntryIDMatching(uint64_t entryID)`: returns a mutable CFDictionary with
+/// `{"IORegistryEntryID": entryID}`.
+pub extern "C" fn iokit_registry_entry_id_matching(entry_id: u64) -> *mut c_void {
+    IOKIT_CF_BRIDGE
+        .get()
+        .map(|b| (b.create_entry_id_dict)(entry_id))
+        .unwrap_or(core::ptr::null_mut())
+}
 
 /// Register a callback (such as `darwin_libs::init_thread_tsd`) executed once at the
 /// start of any `CVDisplayLink` worker thread before invoking guest Mach-O code.
@@ -694,7 +731,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     // IOKit / IOPM / IOPS / IOHID / DiskArbitration / ImageIO keys
     reg!("_kIOMasterPortDefault", &raw const K_IO_MASTER_PORT_DEFAULT);
     reg!("_kIOMainPortDefault", &raw const K_IO_MASTER_PORT_DEFAULT);
-    reg!("_IOServiceMatching", iokit_return_null);
+    reg!("_IOServiceMatching", iokit_service_matching);
     reg!("_IOServiceGetMatchingService", iokit_return_zero);
     reg!("_IOServiceGetMatchingServices", iokit_service_get_matching_services);
     reg!("_IOServiceAddMatchingNotification", iokit_service_add_matching_notification);
@@ -711,7 +748,7 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_IORegistryEntryGetName", iokit_registry_entry_get_name);
     reg!("_IORegistryEntryGetParentEntry", iokit_registry_entry_get_parent_entry);
     reg!("_IORegistryEntryGetRegistryEntryID", iokit_registry_entry_get_id);
-    reg!("_IORegistryEntryIDMatching", iokit_return_null);
+    reg!("_IORegistryEntryIDMatching", iokit_registry_entry_id_matching);
     s.entry("_IORegistryEntrySearchCFProperty")
         .or_insert(iokit_return_null as *const () as usize);
     reg!("_IOObjectRelease", iokit_return_zero);
