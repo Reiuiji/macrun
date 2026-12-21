@@ -189,6 +189,7 @@ pub fn ensure_main_thread_selector_hook() {
 
 pub fn pump_x11_events() -> usize {
     ensure_main_thread_selector_hook();
+    darwin_gui::webkit::pump_events();
     let _ = drain_main_thread_selectors();
     let mut events = darwin_gui::x11_backend::pump_events();
     events.extend(take_autoclick_events());
@@ -529,7 +530,12 @@ pub fn pump_x11_events() -> usize {
                     timestamp: event_timestamp_secs(),
                 });
                 CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
-                let down_view = MOUSE_DOWN_VIEW.swap(0, Ordering::AcqRel);
+                let raw_down = MOUSE_DOWN_VIEW.swap(0, Ordering::AcqRel);
+                let down_view = if is_live_mouse_view(raw_down) {
+                    raw_down
+                } else {
+                    0
+                };
                 let guest_up = (down_view != 0 && Some(down_view) != view_for_window(nswin)).then(|| {
                     let cls = unsafe { *(down_view as *const *const MachOObjcClass) };
                     lookup_imp_from_class(cls, sel_str(sel_register_name(sel.as_ptr()))) != 0
@@ -550,6 +556,9 @@ pub fn pump_x11_events() -> usize {
                         mark_window_dirty(nswin);
                         continue;
                     }
+                }
+                if raw_down != 0 && down_view == 0 {
+                    continue;
                 }
                 if button == 1 && hit_test_and_dispatch_nib_click(nswin, x as f64, cocoa_y) {
                     continue;
@@ -704,9 +713,8 @@ pub fn pump_x11_events() -> usize {
                     timestamp: event_timestamp_secs(),
                 });
                 CURRENT_EVENT.store(ev_ptr as usize, Ordering::Release);
-                let down_view = MOUSE_DOWN_VIEW.load(Ordering::Acquire);
-                let target = if pressed != 0 && down_view != 0 {
-                    Some(down_view)
+                let target = if pressed != 0 {
+                    live_mouse_down_view()
                 } else {
                     view_for_window(nswin)
                 };
@@ -983,6 +991,7 @@ pub fn pump_x11_events() -> usize {
                     .iter()
                     .any(|&(_, w)| w == nswin);
                 if is_modal {
+                    clear_mouse_down_view_for_window(nswin);
                     MODAL_STOP_CODE.store(-1001, Ordering::Release); // NSModalResponseAbort
                     MODAL_STOPPED.store(true, Ordering::Release);
                     WINDOW_VISIBLE.lock()
@@ -1005,6 +1014,7 @@ pub fn pump_x11_events() -> usize {
                     true
                 };
                 if should_close {
+                    clear_mouse_down_view_for_window(nswin);
                     post_ns_notification("NSWindowWillCloseNotification", nswin as *mut c_void);
                     invoke_window_delegate_sel(nswin, c"windowWillClose:");
                     WINDOW_VISIBLE.lock()

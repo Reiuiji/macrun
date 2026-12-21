@@ -157,6 +157,7 @@ macro_rules! for_each_extra_subclass {
             (OBJC_CLASS_NSTREEECONTROLLER, OBJC_META_NSTREEECONTROLLER, "NSTreeController", c"NSTreeController", "_OBJC_CLASS_$_NSTreeController", "_OBJC_METACLASS_$_NSTreeController", OBJC_CLASS_NSOBJECTCONTROLLER, OBJC_META_NSOBJECTCONTROLLER),
             (OBJC_CLASS_NSDICTIONARYCONTROLLER, OBJC_META_NSDICTIONARYCONTROLLER, "NSDictionaryController", c"NSDictionaryController", "_OBJC_CLASS_$_NSDictionaryController", "_OBJC_METACLASS_$_NSDictionaryController", OBJC_CLASS_NSARRAYCONTROLLER, OBJC_META_NSARRAYCONTROLLER),
             (OBJC_CLASS_NSUSERDEFAULTSCONTROLLER, OBJC_META_NSUSERDEFAULTSCONTROLLER, "NSUserDefaultsController", c"NSUserDefaultsController", "_OBJC_CLASS_$_NSUserDefaultsController", "_OBJC_METACLASS_$_NSUserDefaultsController", OBJC_CLASS_NSCONTROLLER, OBJC_META_NSCONTROLLER),
+            (OBJC_CLASS_WKWEBVIEW, OBJC_META_WKWEBVIEW, "WKWebView", c"WKWebView", "_OBJC_CLASS_$_WKWebView", "_OBJC_METACLASS_$_WKWebView", OBJC_CLASS_NSVIEW, OBJC_META_NSVIEW),
         }
     };
 }
@@ -364,8 +365,18 @@ macro_rules! for_each_extra_class {
             // WebKit classes
             (OBJC_CLASS_WKUSERCONTENTCONTROLLER, OBJC_META_WKUSERCONTENTCONTROLLER, "WKUserContentController", c"WKUserContentController", "_OBJC_CLASS_$_WKUserContentController"),
             (OBJC_CLASS_WKUSERSCRIPT, OBJC_META_WKUSERSCRIPT, "WKUserScript", c"WKUserScript", "_OBJC_CLASS_$_WKUserScript"),
-            (OBJC_CLASS_WKWEBVIEW, OBJC_META_WKWEBVIEW, "WKWebView", c"WKWebView", "_OBJC_CLASS_$_WKWebView"),
             (OBJC_CLASS_WKWEBVIEWCONFIGURATION, OBJC_META_WKWEBVIEWCONFIGURATION, "WKWebViewConfiguration", c"WKWebViewConfiguration", "_OBJC_CLASS_$_WKWebViewConfiguration"),
+            (OBJC_CLASS_WKWEBSITEDATASTORE, OBJC_META_WKWEBSITEDATASTORE, "WKWebsiteDataStore", c"WKWebsiteDataStore", "_OBJC_CLASS_$_WKWebsiteDataStore"),
+            (OBJC_CLASS_WKPREFERENCES, OBJC_META_WKPREFERENCES, "WKPreferences", c"WKPreferences", "_OBJC_CLASS_$_WKPreferences"),
+            (OBJC_CLASS_WKWEBPAGEPREFERENCES, OBJC_META_WKWEBPAGEPREFERENCES, "WKWebpagePreferences", c"WKWebpagePreferences", "_OBJC_CLASS_$_WKWebpagePreferences"),
+            (OBJC_CLASS_WKURLSCHEMETASK, OBJC_META_WKURLSCHEMETASK, "WKURLSchemeTask", c"WKURLSchemeTask", "_OBJC_CLASS_$_WKURLSchemeTask"),
+            (OBJC_CLASS_WKSCRIPTMESSAGE, OBJC_META_WKSCRIPTMESSAGE, "WKScriptMessage", c"WKScriptMessage", "_OBJC_CLASS_$_WKScriptMessage"),
+            (OBJC_CLASS_WKNAVIGATIONACTION, OBJC_META_WKNAVIGATIONACTION, "WKNavigationAction", c"WKNavigationAction", "_OBJC_CLASS_$_WKNavigationAction"),
+            (OBJC_CLASS_WKNAVIGATIONRESPONSE, OBJC_META_WKNAVIGATIONRESPONSE, "WKNavigationResponse", c"WKNavigationResponse", "_OBJC_CLASS_$_WKNavigationResponse"),
+            (OBJC_CLASS_WKFRAMEINFO, OBJC_META_WKFRAMEINFO, "WKFrameInfo", c"WKFrameInfo", "_OBJC_CLASS_$_WKFrameInfo"),
+            (OBJC_CLASS_WKNAVIGATION, OBJC_META_WKNAVIGATION, "WKNavigation", c"WKNavigation", "_OBJC_CLASS_$_WKNavigation"),
+            (OBJC_CLASS_WKSECURITYORIGIN, OBJC_META_WKSECURITYORIGIN, "WKSecurityOrigin", c"WKSecurityOrigin", "_OBJC_CLASS_$_WKSecurityOrigin"),
+            (OBJC_CLASS_WKHTTPCOOKIESTORE, OBJC_META_WKHTTPCOOKIESTORE, "WKHTTPCookieStore", c"WKHTTPCookieStore", "_OBJC_CLASS_$_WKHTTPCookieStore"),
             (OBJC_CLASS_WEBPREFERENCES, OBJC_META_WEBPREFERENCES, "WebPreferences", c"WebPreferences", "_OBJC_CLASS_$_WebPreferences"),
             (OBJC_CLASS_WEBVIEW, OBJC_META_WEBVIEW, "WebView", c"WebView", "_OBJC_CLASS_$_WebView"),
             // MetalKit, OSLog, CoreAudioKit classes

@@ -729,6 +729,13 @@ pub(crate) extern "C" fn darwin_rmdir(path: *const c_char) -> c_int {
 }
 
 pub(crate) extern "C" fn darwin_access(path: *const c_char, mode: c_int) -> c_int {
+    if is_virtual_macos_open_cpath(path) {
+        if (mode & 2) != 0 {
+            set_darwin_errno(darwin_abi::errno::DARWIN_EACCES);
+            return -1;
+        }
+        return 0;
+    }
     if (mode & 2) != 0 && reject_if_ro(path) {
         return -1;
     }

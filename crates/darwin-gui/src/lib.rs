@@ -8,6 +8,7 @@ pub mod iokit;
 pub mod opengl;
 pub mod pasteboard;
 pub mod wayland_backend;
+pub mod webkit;
 pub mod x11_backend;
 
 use std::collections::HashMap;

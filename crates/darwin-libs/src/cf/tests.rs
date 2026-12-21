@@ -243,8 +243,11 @@ fn preferences_set_copy_remove_and_plist_roundtrip() {
     let _ = std::fs::remove_file(plist_file);
 }
 
+static KEYCHAIN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn security_framework_shims_work() {
+    let _kc_guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use darwin_sys::security::{
         CodeSigningMode, KeychainMode, MacSecuritySettings, TrustCertsMode,
         set_active_security_settings,
@@ -1025,4 +1028,209 @@ fn cf_retain_and_release_bridge_cg_context_and_cg_image() {
     cf_release(img);
     assert_eq!(darwin_gui::coregraphics::cg_image_get_width(img), 2);
     cf_release(img);
+}
+
+#[test]
+fn sec_keychain_domain_default_and_generic_password_roundtrip() {
+    let _kc_guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use darwin_sys::security::{
+        CodeSigningMode, KeychainMode, MacSecuritySettings, TrustCertsMode,
+        active_security_settings, set_active_security_settings,
+    };
+
+    let prev = active_security_settings();
+    set_active_security_settings(MacSecuritySettings {
+        trust_certs: TrustCertsMode::None,
+        ca_bundle: None,
+        code_signing: CodeSigningMode::Allow,
+        keychain: KeychainMode::Memory,
+    });
+
+    let mut kc = core::ptr::null_mut();
+    assert_eq!(sec_keychain_copy_domain_default(0, &raw mut kc), 0);
+    assert!(!kc.is_null());
+    cf_release(kc);
+
+    let mut kc2 = core::ptr::null_mut();
+    assert_eq!(sec_keychain_copy_default(&raw mut kc2), 0);
+    assert!(!kc2.is_null());
+    cf_release(kc2);
+
+    assert_eq!(sec_keychain_get_type_id(), 44);
+    assert_eq!(sec_keychain_item_get_type_id(), 45);
+
+    let svc = b"com.example.macrun.keychain-test";
+    let acct = b"session-token";
+    let pw1 = b"initial-secret";
+    let pw2 = b"updated-secret-value";
+
+    let mut pw_len = 99u32;
+    let mut pw_ptr = 0x1234usize as *mut c_void;
+    let mut item_ref = 0x1234usize as *mut c_void;
+    assert_eq!(
+        sec_keychain_find_generic_password(
+            core::ptr::null(),
+            svc.len() as u32,
+            svc.as_ptr() as *const c_char,
+            acct.len() as u32,
+            acct.as_ptr() as *const c_char,
+            &raw mut pw_len,
+            &raw mut pw_ptr,
+            &raw mut item_ref,
+        ),
+        -25300
+    );
+    assert_eq!(pw_len, 0);
+    assert!(pw_ptr.is_null());
+    assert!(item_ref.is_null());
+
+    // Add + duplicate rejection
+    let mut added_ref = core::ptr::null_mut();
+    assert_eq!(
+        sec_keychain_add_generic_password(
+            core::ptr::null(),
+            svc.len() as u32,
+            svc.as_ptr() as *const c_char,
+            acct.len() as u32,
+            acct.as_ptr() as *const c_char,
+            pw1.len() as u32,
+            pw1.as_ptr() as *const c_void,
+            &raw mut added_ref,
+        ),
+        0
+    );
+    assert!(!added_ref.is_null());
+    assert_eq!(
+        sec_keychain_add_generic_password(
+            core::ptr::null(),
+            svc.len() as u32,
+            svc.as_ptr() as *const c_char,
+            acct.len() as u32,
+            acct.as_ptr() as *const c_char,
+            pw1.len() as u32,
+            pw1.as_ptr() as *const c_void,
+            core::ptr::null_mut(),
+        ),
+        -25299
+    );
+
+    // Find & verify bytes + free_content
+    assert_eq!(
+        sec_keychain_find_generic_password(
+            core::ptr::null(),
+            svc.len() as u32,
+            svc.as_ptr() as *const c_char,
+            acct.len() as u32,
+            acct.as_ptr() as *const c_char,
+            &raw mut pw_len,
+            &raw mut pw_ptr,
+            &raw mut item_ref,
+        ),
+        0
+    );
+    assert_eq!(pw_len as usize, pw1.len());
+    assert!(!pw_ptr.is_null());
+    assert!(!item_ref.is_null());
+    let got = unsafe { core::slice::from_raw_parts(pw_ptr as *const u8, pw_len as usize) };
+    assert_eq!(got, pw1);
+    assert_eq!(sec_keychain_item_free_content(core::ptr::null_mut(), pw_ptr), 0);
+
+    // Modify + verify updated bytes
+    assert_eq!(
+        sec_keychain_item_modify_attributes_and_data(
+            item_ref,
+            core::ptr::null(),
+            pw2.len() as u32,
+            pw2.as_ptr() as *const c_void,
+        ),
+        0
+    );
+    assert_eq!(
+        sec_keychain_find_generic_password(
+            core::ptr::null(),
+            svc.len() as u32,
+            svc.as_ptr() as *const c_char,
+            acct.len() as u32,
+            acct.as_ptr() as *const c_char,
+            &raw mut pw_len,
+            &raw mut pw_ptr,
+            core::ptr::null_mut(),
+        ),
+        0
+    );
+    assert_eq!(pw_len as usize, pw2.len());
+    let got2 = unsafe { core::slice::from_raw_parts(pw_ptr as *const u8, pw_len as usize) };
+    assert_eq!(got2, pw2);
+    assert_eq!(sec_keychain_item_free_content(core::ptr::null_mut(), pw_ptr), 0);
+
+    // Delete + verify gone
+    assert_eq!(sec_keychain_item_delete(item_ref), 0);
+    assert_eq!(
+        sec_keychain_find_generic_password(
+            core::ptr::null(),
+            svc.len() as u32,
+            svc.as_ptr() as *const c_char,
+            acct.len() as u32,
+            acct.as_ptr() as *const c_char,
+            &raw mut pw_len,
+            &raw mut pw_ptr,
+            core::ptr::null_mut(),
+        ),
+        -25300
+    );
+
+    cf_release(item_ref);
+    cf_release(added_ref);
+    set_active_security_settings(prev);
+}
+
+#[test]
+fn pump_main_runloop_drains_cf_run_loop_perform_block() {
+    let _main_rl_guard = MAIN_RL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[repr(C)]
+    struct BlockDesc {
+        reserved: usize,
+        size: usize,
+    }
+    unsafe impl Sync for BlockDesc {}
+
+    #[repr(C)]
+    struct PerformBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut PerformBlock),
+        descriptor: *const BlockDesc,
+        count: *const std::sync::atomic::AtomicUsize,
+    }
+
+    static DESC: BlockDesc = BlockDesc {
+        reserved: 0,
+        size: core::mem::size_of::<PerformBlock>(),
+    };
+
+    extern "C" fn run_blk(blk: *mut PerformBlock) {
+        unsafe {
+            (*(*blk).count).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let mut blk = PerformBlock {
+        isa: (&raw const crate::objc::NS_CONCRETE_STACK_BLOCK) as *const c_void,
+        flags: 0,
+        reserved: 0,
+        invoke: run_blk,
+        descriptor: &raw const DESC,
+        count: &raw const count,
+    };
+
+    cf_run_loop_perform_block(
+        cf_run_loop_get_main(),
+        core::ptr::null(),
+        (&raw mut blk) as *mut c_void,
+    );
+    let fired = pump_main_runloop();
+    assert!(fired >= 1);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
 }

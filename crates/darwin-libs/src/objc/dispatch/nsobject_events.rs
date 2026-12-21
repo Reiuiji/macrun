@@ -1747,11 +1747,41 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             }
             1usize as *mut c_void
         }
+        "currentApplication" => (&raw const NSRUNNINGAPP_SINGLETON) as *mut c_void,
         "runningApplications" => {
-            let cur = (&raw const NSAPP_SINGLETON) as *const c_void;
+            let cur = (&raw const NSRUNNINGAPP_SINGLETON) as *const c_void;
             cf::cf_array_create(core::ptr::null(), &raw const cur, 1, core::ptr::null())
         }
-        "frontmostApplication" => (&raw const NSAPP_SINGLETON) as *mut c_void,
+        "frontmostApplication" => (&raw const NSRUNNINGAPP_SINGLETON) as *mut c_void,
+        "runningApplicationsWithBundleIdentifier:" => {
+            let want = cf::read_cf_string(a1).unwrap_or_default();
+            let root = main_bundle_root();
+            let info = bundle_info_plist_for(&root)
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            let cur_id = info_plist_string(&info, "CFBundleIdentifier")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "dev.macrun.app".to_string());
+            if !want.is_empty() && want == cur_id {
+                let cur = (&raw const NSRUNNINGAPP_SINGLETON) as *const c_void;
+                cf::cf_array_create(core::ptr::null(), &raw const cur, 1, core::ptr::null())
+            } else {
+                cf::cf_array_create(core::ptr::null(), core::ptr::null(), 0, core::ptr::null())
+            }
+        }
+        "runningApplicationWithProcessIdentifier:" => {
+            let pid = a1 as usize as i32;
+            if pid == unsafe { crate::getpid() } {
+                (&raw const NSRUNNINGAPP_SINGLETON) as *mut c_void
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "processIdentifier" => (unsafe { crate::getpid() }) as usize as *mut c_void,
+        "activateWithOptions:" | "isFinishedLaunching" | "ownsMenuBar" | "hide" | "unhide" => {
+            1usize as *mut c_void
+        }
+        "isTerminated" => core::ptr::null_mut(),
         "iconForFile:" | "iconForContentType:" => {
             if sname == "iconForFile:" {
                 if let Some(path) = cf::read_cf_string(a1) {
@@ -2310,8 +2340,18 @@ pub(super) const SELECTORS: &[&str] = &[
     "sharedWorkspace",
     "activateFileViewerSelectingURLs:",
     "selectFile:inFileViewerRootedAtPath:",
+    "currentApplication",
     "runningApplications",
     "frontmostApplication",
+    "runningApplicationsWithBundleIdentifier:",
+    "runningApplicationWithProcessIdentifier:",
+    "processIdentifier",
+    "activateWithOptions:",
+    "isFinishedLaunching",
+    "ownsMenuBar",
+    "hide",
+    "unhide",
+    "isTerminated",
     "iconForFile:",
     "iconForContentType:",
     "currentNotificationCenter",

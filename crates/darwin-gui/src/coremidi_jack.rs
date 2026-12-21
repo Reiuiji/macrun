@@ -470,7 +470,9 @@ pub(crate) fn enumerate_jack_midi_ports() -> Vec<(String, bool, bool)> {
                 break;
             }
             if let Ok(name) = unsafe { CStr::from_ptr(p) }.to_str() {
-                if !name.starts_with("macrun:") {
+                if !name.starts_with("macrun:")
+                    && (super::include_midi_through() || !super::is_midi_through_name(name))
+                {
                     let entry = map.entry(name.to_string()).or_insert((false, false));
                     if is_src {
                         entry.0 = true;

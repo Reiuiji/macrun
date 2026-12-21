@@ -91,6 +91,58 @@ pub(in crate::objc) fn win_id_for_window(nswin: usize) -> Option<u64> {
 /// View that received the last `mouseDown:` (AppKit routes drags/up to the same view).
 pub(in crate::objc) static MOUSE_DOWN_VIEW: AtomicUsize = AtomicUsize::new(0);
 
+pub(in crate::objc) fn clear_mouse_down_view_if(view: usize) {
+    if view != 0 {
+        let _ = MOUSE_DOWN_VIEW.compare_exchange(view, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+pub(in crate::objc) fn clear_mouse_down_view_for_window(nswin: usize) {
+    if nswin == 0 {
+        return;
+    }
+    let down = MOUSE_DOWN_VIEW.load(Ordering::Acquire);
+    if down == 0 {
+        return;
+    }
+    let belongs = down == nswin
+        || VIEW_TO_WINDOW.lock().get(&down).copied() == Some(nswin)
+        || view_for_window(nswin) == Some(down);
+    if belongs {
+        let _ = MOUSE_DOWN_VIEW.compare_exchange(down, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+pub(in crate::objc) fn is_live_mouse_view(view: usize) -> bool {
+    if view == 0 || !is_valid_ptr(view) {
+        return false;
+    }
+    let Some(win) = VIEW_TO_WINDOW.lock().get(&view).copied() else {
+        return false;
+    };
+    WINDOW_VISIBLE.lock().get(&win).copied() == Some(true)
+        && VIEW_HIDDEN.lock().get(&view).copied() != Some(true)
+}
+
+pub(in crate::objc) fn live_mouse_down_view() -> Option<usize> {
+    let down = MOUSE_DOWN_VIEW.load(Ordering::Acquire);
+    if down == 0 {
+        return None;
+    }
+    if is_live_mouse_view(down) {
+        Some(down)
+    } else {
+        let _ = MOUSE_DOWN_VIEW.compare_exchange(down, 0, Ordering::AcqRel, Ordering::Acquire);
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub(in crate::objc) fn take_live_mouse_down_view() -> Option<usize> {
+    let down = MOUSE_DOWN_VIEW.swap(0, Ordering::AcqRel);
+    is_live_mouse_view(down).then_some(down)
+}
+
 /// AppKit-style `hitTest:`: topmost live control under the point whose guest class
 /// implements `sel` (e.g. QLab's `CueBarIcon -mouseDown:`/`-mouseUp:`).
 pub(in crate::objc) fn hit_test_guest_view(nswin: usize, x: f64, cocoa_y: f64, sel_cstr: &CStr) -> Option<usize> {

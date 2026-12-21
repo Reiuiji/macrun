@@ -65,7 +65,7 @@ static SELECTOR_TABLE: LazyLock<HashMap<&'static str, DomainDispatcher>> = LazyL
 
 #[inline]
 pub(in crate::objc) fn has_builtin_selector(sname: &str) -> bool {
-    SELECTOR_TABLE.contains_key(sname)
+    SELECTOR_TABLE.contains_key(sname) || crate::objc::webkit::has_webkit_selector(sname)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,6 +158,11 @@ fn objc_msg_send_builtin_inner(
         );
     }
     if let Some(res) = crate::avfoundation::try_dispatch_selector(self_obj, sname, a1, a2, a3) {
+        return res;
+    }
+    if let Some(res) =
+        crate::objc::webkit::try_dispatch_selector(self_obj, sname, a1, a2, a3, a4, xmm0, stack_rect)
+    {
         return res;
     }
     if let Some(&handler) = SELECTOR_TABLE.get(sname) {

@@ -452,12 +452,20 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
         "_SecKeychainGetUserInteractionAllowed",
         sec_keychain_get_user_interaction_allowed
     );
+    reg!("_SecKeychainCopyDefault", sec_keychain_copy_default);
+    reg!("_SecKeychainCopyDomainDefault", sec_keychain_copy_domain_default);
+    reg!("_SecKeychainGetTypeID", sec_keychain_get_type_id);
+    reg!("_SecKeychainItemGetTypeID", sec_keychain_item_get_type_id);
     reg!("_SecKeychainCopySearchList", sec_keychain_copy_search_list);
     reg!("_SecKeychainOpen", sec_keychain_open);
     reg!("_SecKeychainFindGenericPassword", sec_keychain_find_generic_password);
-    reg!("_SecKeychainAddGenericPassword", sec_return_success);
-    reg!("_SecKeychainItemDelete", sec_return_success);
-    reg!("_SecKeychainItemFreeContent", cf_run_loop_noop);
+    reg!("_SecKeychainAddGenericPassword", sec_keychain_add_generic_password);
+    reg!(
+        "_SecKeychainItemModifyAttributesAndData",
+        sec_keychain_item_modify_attributes_and_data
+    );
+    reg!("_SecKeychainItemDelete", sec_keychain_item_delete);
+    reg!("_SecKeychainItemFreeContent", sec_keychain_item_free_content);
     reg!("_SecItemUpdate", sec_return_success);
     reg!("_SecTaskCreateFromSelf", cf_run_loop_create_obj);
     reg!("_SecTaskCopySigningIdentifier", sec_task_copy_signing_identifier);

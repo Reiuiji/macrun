@@ -171,7 +171,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     st.title = title;
                 }
             } else if let Some(wid) = win_id_for_window(self_obj as usize) {
+                WINDOW_TITLES.lock().insert(self_obj as usize, title.clone());
                 darwin_gui::x11_backend::set_window_title(wid, &title);
+                webkit::on_nswindow_set_title(self_obj as usize, &title);
             } else {
                 {
                     let mut guard = NIB_VIEW_META.lock();
@@ -488,6 +490,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .lock()
                 .get(&(self_obj as usize))
                 .map(|m| m.title.clone())
+                .filter(|s| !s.is_empty())
+            {
+                cf::create_cf_string_from_str(&t)
+            } else if let Some(t) = WINDOW_TITLES
+                .lock()
+                .get(&(self_obj as usize))
+                .cloned()
                 .filter(|s| !s.is_empty())
             {
                 cf::create_cf_string_from_str(&t)

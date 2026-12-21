@@ -336,6 +336,7 @@ pub(super) fn attach_subtree_to_window(root_view: usize, nswin: usize) {
         }
     }
     for &v in &views {
+        webkit::on_webview_attached_to_window(v, nswin);
         let cgl_ctxs = gl_contexts_for_view(v);
         if cgl_ctxs.is_empty() {
             continue;
@@ -368,6 +369,8 @@ pub(super) fn detach_subtree_from_window(root_view: usize) {
         any
     };
     for &v in &views {
+        clear_mouse_down_view_if(v);
+        webkit::on_webview_detached_from_window(v);
         let cgl_ctxs = gl_contexts_for_view(v);
         for cgl_ctx in cgl_ctxs {
             darwin_gui::opengl::cgl_clear_drawable(cgl_ctx as *mut c_void);

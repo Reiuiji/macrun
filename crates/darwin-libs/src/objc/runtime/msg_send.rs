@@ -1271,6 +1271,9 @@ pub extern "C" fn objc_opt_responds_to_selector(obj: *const c_void, sel: *const 
     ) {
         return 1;
     }
+    if crate::objc::webkit::responds_to_selector(obj, sname) {
+        return 1;
+    }
     if matches!(
         sname,
         "setWantsBestResolutionOpenGLSurface:"

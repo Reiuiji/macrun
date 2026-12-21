@@ -194,6 +194,33 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
         "dataWithBytes:length:" | "initWithBytes:length:" => {
             cf::cf_data_create(core::ptr::null(), a1 as *const u8, a2 as isize)
         }
+        "initWithBytesNoCopy:length:deallocator:" => {
+            let d = cf::cf_data_create(core::ptr::null(), a1 as *const u8, a2 as isize);
+            if a3 != 0 && is_valid_ptr(a3) {
+                let invoke = unsafe { *((a3 + 16) as *const usize) };
+                if invoke != 0 {
+                    let f: extern "C" fn(*mut c_void, *mut c_void, usize) =
+                        unsafe { core::mem::transmute(invoke) };
+                    f(a3 as *mut c_void, a1, a2);
+                }
+            }
+            d
+        }
+        "initWithBytesNoCopy:length:freeWhenDone:"
+        | "dataWithBytesNoCopy:length:freeWhenDone:" => {
+            let d = cf::cf_data_create(core::ptr::null(), a1 as *const u8, a2 as isize);
+            if a3 != 0 && !a1.is_null() {
+                unsafe { crate::free(a1) };
+            }
+            d
+        }
+        "initWithBytesNoCopy:length:" | "dataWithBytesNoCopy:length:" => {
+            let d = cf::cf_data_create(core::ptr::null(), a1 as *const u8, a2 as isize);
+            if !a1.is_null() {
+                unsafe { crate::free(a1) };
+            }
+            d
+        }
         "dataWithLength:" | "initWithLength:" => {
             let len = (a1 as usize).min(256 * 1024 * 1024) as isize;
             let d = cf::cf_data_create_mutable(core::ptr::null(), len);
@@ -1307,6 +1334,11 @@ pub(super) const SELECTORS: &[&str] = &[
     "initWithLength:",
     "setLength:",
     "initWithBytes:length:",
+    "initWithBytesNoCopy:length:deallocator:",
+    "initWithBytesNoCopy:length:freeWhenDone:",
+    "dataWithBytesNoCopy:length:freeWhenDone:",
+    "initWithBytesNoCopy:length:",
+    "dataWithBytesNoCopy:length:",
     "subdataWithRange:",
     "getBytes:",
     "getBytes:length:",

@@ -6,6 +6,8 @@ pub(super) static CLASSES: crate::StateMap<String, usize> = crate::StateMap::new
 pub(crate) static DYNAMIC_METHODS: crate::StateMap<(usize, String), usize> = crate::StateMap::new();
 pub(super) static ASSOC_OBJECTS: crate::StateMap<(usize, usize), usize> = crate::StateMap::new();
 pub(super) static WINDOW_IDS: crate::StateMap<usize, u64> = crate::StateMap::new();
+pub(super) static WINDOW_TITLES: crate::StateMap<usize, String> = crate::StateMap::new();
+pub(super) static STATUS_ITEM_BUTTONS: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static WINDOW_FRAMES: crate::StateMap<usize, darwin_gui::coregraphics::CGRect> = crate::StateMap::new();
 pub(super) static WINDOW_STYLE_MASKS: crate::StateMap<usize, usize> = crate::StateMap::new();
 pub(super) static WINDOW_LEVELS: crate::StateMap<usize, isize> = crate::StateMap::new();
@@ -871,6 +873,8 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     if ptr == 0 {
         return;
     }
+    clear_mouse_down_view_if(ptr);
+    clear_mouse_down_view_for_window(ptr);
     remove_from_superview_impl(ptr);
     if let Some(children) = VIEW_SUBVIEWS.lock().remove(&ptr) {
         let mut sup = VIEW_TO_SUPER.lock();
@@ -995,6 +999,9 @@ pub(in crate::objc) fn cleanup_deallocated_objc_object(ptr: usize) {
     BEZIER_PATH_RECTS.lock().remove(&ptr);
     NS_GRADIENTS.lock().remove(&ptr);
     WK_WEBVIEW_HTML.lock().remove(&ptr);
+    WINDOW_TITLES.lock().remove(&ptr);
+    STATUS_ITEM_BUTTONS.lock().remove(&ptr);
+    crate::objc::webkit::purge_object(ptr);
     MTL_DEVICE_NAMES.lock().remove(&ptr);
     BLOCK_OP_BLOCKS.lock().remove(&ptr);
     cleanup_bindings_for_object(ptr);

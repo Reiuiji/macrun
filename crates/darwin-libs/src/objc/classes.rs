@@ -190,6 +190,14 @@ define_objc_class!(
     OBJC_META_NSPANEL
 );
 define_objc_class!(OBJC_CLASS_NSSTATUSBAR, OBJC_META_NSSTATUSBAR, c"NSStatusBar");
+define_objc_class!(OBJC_CLASS_NSSTATUSITEM, OBJC_META_NSSTATUSITEM, c"NSStatusItem");
+define_objc_class!(
+    OBJC_CLASS_NSSTATUSBARBUTTON,
+    OBJC_META_NSSTATUSBARBUTTON,
+    c"NSStatusBarButton",
+    OBJC_CLASS_NSBUTTON,
+    OBJC_META_NSBUTTON
+);
 define_objc_class!(
     OBJC_CLASS_NSTEXTFIELD,
     OBJC_META_NSTEXTFIELD,
@@ -320,6 +328,9 @@ pub(super) static NSWORKSPACE_SINGLETON: SingletonInstance = SingletonInstance {
 };
 pub(super) static NSRUNNINGAPP_SINGLETON: SingletonInstance = SingletonInstance {
     isa: &raw const OBJC_CLASS_NSRUNNINGAPPLICATION,
+};
+pub(super) static NSSTATUSBAR_SINGLETON: SingletonInstance = SingletonInstance {
+    isa: &raw const OBJC_CLASS_NSSTATUSBAR,
 };
 pub(super) static NSPASTEBOARD_DRAG_SINGLETON: SingletonInstance = SingletonInstance {
     isa: &raw const OBJC_CLASS_NSPASTEBOARD,

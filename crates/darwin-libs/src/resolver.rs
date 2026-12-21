@@ -675,6 +675,10 @@ impl LibSystemResolver {
         reg!("_responsibility_spawnattrs_setdisclaim", darwin_pthread_noop_ok);
         reg!("_posix_spawn", darwin_posix_spawn);
         reg!("_posix_spawnp", darwin_posix_spawnp);
+        reg!("_execve", darwin_execve);
+        reg!("_execv", darwin_execv);
+        reg!("_execvp", darwin_execvp);
+        reg!("_execvP", darwin_execv_p);
         reg!("_waitpid", darwin_waitpid);
         reg!("_waitpid$NOCANCEL", darwin_waitpid);
         reg!("_wait", darwin_wait);

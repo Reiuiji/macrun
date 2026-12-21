@@ -367,6 +367,7 @@ pub(super) struct ParsedKeychainQuery {
     pub(super) value_data: Option<Vec<u8>>,
     pub(super) return_data: bool,
     pub(super) return_attrs: bool,
+    pub(super) return_ref: bool,
 }
 
 pub(super) fn parse_keychain_query(query: *const c_void) -> Option<ParsedKeychainQuery> {
@@ -386,6 +387,7 @@ pub(super) fn parse_keychain_query(query: *const c_void) -> Option<ParsedKeychai
         value_data: dict_data_by_name(m, "v_Data"),
         return_data: dict_bool_by_name(m, "r_Data"),
         return_attrs: dict_bool_by_name(m, "r_Attributes"),
+        return_ref: dict_bool_by_name(m, "r_Ref"),
     })
 }
 
@@ -534,6 +536,8 @@ pub extern "C" fn sec_item_copy_matching(
     if !result.is_null() {
         let out_obj = if q.return_attrs {
             build_keychain_attrs_dict(&q, bytes)
+        } else if q.return_ref && !q.return_data {
+            create_cf_string_from_str(&q.composite_key)
         } else {
             cf_data_create(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
         };
@@ -671,12 +675,45 @@ pub extern "C" fn sec_keychain_open(
     ERR_SEC_SUCCESS
 }
 
+fn read_c_bytes(ptr: *const c_char, len: u32) -> String {
+    if ptr.is_null() || len == 0 {
+        return String::new();
+    }
+    let slice = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+pub extern "C" fn sec_keychain_copy_default(out_kc: *mut *mut c_void) -> i32 {
+    if !out_kc.is_null() {
+        unsafe { *out_kc = cf_run_loop_create_obj() };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_keychain_copy_domain_default(
+    _domain: i32,
+    out_kc: *mut *mut c_void,
+) -> i32 {
+    if !out_kc.is_null() {
+        unsafe { *out_kc = cf_run_loop_create_obj() };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_keychain_get_type_id() -> u64 {
+    44
+}
+
+pub extern "C" fn sec_keychain_item_get_type_id() -> u64 {
+    45
+}
+
 pub extern "C" fn sec_keychain_find_generic_password(
     _keychain_or_array: *const c_void,
-    _service_name_length: u32,
-    _service_name: *const c_char,
-    _account_name_length: u32,
-    _account_name: *const c_char,
+    service_name_length: u32,
+    service_name: *const c_char,
+    account_name_length: u32,
+    account_name: *const c_char,
     password_length: *mut u32,
     password_data: *mut *mut c_void,
     item_ref: *mut *mut c_void,
@@ -690,7 +727,143 @@ pub extern "C" fn sec_keychain_find_generic_password(
     if !item_ref.is_null() {
         unsafe { *item_ref = core::ptr::null_mut() };
     }
-    ERR_SEC_ITEM_NOT_FOUND
+    let sec = darwin_sys::security::active_security_settings();
+    if sec.keychain == darwin_sys::security::KeychainMode::Disabled {
+        return ERR_SEC_ITEM_NOT_FOUND;
+    }
+    let service = read_c_bytes(service_name, service_name_length);
+    let account = read_c_bytes(account_name, account_name_length);
+    let composite_key = format!("genp\x1f{service}\x1f{account}");
+    let file_path = active_keychain_file_path(sec.keychain);
+    let mut guard = KEYCHAIN_STORE.lock().unwrap();
+    load_keychain_store_locked(&mut guard, &file_path);
+    let Some((_, ref map)) = *guard else {
+        return ERR_SEC_ITEM_NOT_FOUND;
+    };
+    let Some(bytes) = map.get(&composite_key) else {
+        return ERR_SEC_ITEM_NOT_FOUND;
+    };
+    if !password_length.is_null() {
+        unsafe { *password_length = bytes.len() as u32 };
+    }
+    if !password_data.is_null() {
+        let buf = unsafe { crate::malloc(bytes.len().max(1)) };
+        if !buf.is_null() && !bytes.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
+            }
+        }
+        unsafe { *password_data = buf };
+    }
+    if !item_ref.is_null() {
+        unsafe { *item_ref = create_cf_string_from_str(&composite_key) };
+    }
+    ERR_SEC_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn sec_keychain_add_generic_password(
+    _keychain: *const c_void,
+    service_name_length: u32,
+    service_name: *const c_char,
+    account_name_length: u32,
+    account_name: *const c_char,
+    password_length: u32,
+    password_data: *const c_void,
+    item_ref: *mut *mut c_void,
+) -> i32 {
+    if !item_ref.is_null() {
+        unsafe { *item_ref = core::ptr::null_mut() };
+    }
+    let sec = darwin_sys::security::active_security_settings();
+    if sec.keychain == darwin_sys::security::KeychainMode::Disabled {
+        return ERR_SEC_INTERACTION_NOT_ALLOWED;
+    }
+    let service = read_c_bytes(service_name, service_name_length);
+    let account = read_c_bytes(account_name, account_name_length);
+    let composite_key = format!("genp\x1f{service}\x1f{account}");
+    let pw_bytes = if !password_data.is_null() && password_length > 0 {
+        unsafe { core::slice::from_raw_parts(password_data as *const u8, password_length as usize) }
+            .to_vec()
+    } else {
+        Vec::new()
+    };
+    let file_path = active_keychain_file_path(sec.keychain);
+    let mut guard = KEYCHAIN_STORE.lock().unwrap();
+    load_keychain_store_locked(&mut guard, &file_path);
+    let Some((_, ref mut map)) = *guard else {
+        return ERR_SEC_INTERACTION_NOT_ALLOWED;
+    };
+    if map.contains_key(&composite_key) {
+        return ERR_SEC_DUPLICATE_ITEM;
+    }
+    map.insert(composite_key.clone(), pw_bytes);
+    save_keychain_store_locked(&file_path, map);
+    if !item_ref.is_null() {
+        unsafe { *item_ref = create_cf_string_from_str(&composite_key) };
+    }
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_keychain_item_modify_attributes_and_data(
+    item_ref: *const c_void,
+    _attr_list: *const c_void,
+    length: u32,
+    data: *const c_void,
+) -> i32 {
+    let sec = darwin_sys::security::active_security_settings();
+    if sec.keychain == darwin_sys::security::KeychainMode::Disabled {
+        return ERR_SEC_INTERACTION_NOT_ALLOWED;
+    }
+    let Some(composite_key) = read_cf_string(item_ref) else {
+        return ERR_SEC_ITEM_NOT_FOUND;
+    };
+    let new_bytes = if !data.is_null() && length > 0 {
+        unsafe { core::slice::from_raw_parts(data as *const u8, length as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let file_path = active_keychain_file_path(sec.keychain);
+    let mut guard = KEYCHAIN_STORE.lock().unwrap();
+    load_keychain_store_locked(&mut guard, &file_path);
+    let Some((_, ref mut map)) = *guard else {
+        return ERR_SEC_INTERACTION_NOT_ALLOWED;
+    };
+    map.insert(composite_key, new_bytes);
+    save_keychain_store_locked(&file_path, map);
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_keychain_item_delete(item_ref: *const c_void) -> i32 {
+    let sec = darwin_sys::security::active_security_settings();
+    if sec.keychain == darwin_sys::security::KeychainMode::Disabled {
+        return ERR_SEC_ITEM_NOT_FOUND;
+    }
+    let Some(composite_key) = read_cf_string(item_ref) else {
+        return ERR_SEC_ITEM_NOT_FOUND;
+    };
+    let file_path = active_keychain_file_path(sec.keychain);
+    let mut guard = KEYCHAIN_STORE.lock().unwrap();
+    load_keychain_store_locked(&mut guard, &file_path);
+    let Some((_, ref mut map)) = *guard else {
+        return ERR_SEC_ITEM_NOT_FOUND;
+    };
+    if map.remove(&composite_key).is_some() {
+        save_keychain_store_locked(&file_path, map);
+        ERR_SEC_SUCCESS
+    } else {
+        ERR_SEC_ITEM_NOT_FOUND
+    }
+}
+
+pub extern "C" fn sec_keychain_item_free_content(
+    _attr_list: *mut c_void,
+    data: *mut c_void,
+) -> i32 {
+    if !data.is_null() {
+        unsafe { crate::free(data) };
+    }
+    ERR_SEC_SUCCESS
 }
 
 pub extern "C" fn sec_policy_get_type_id() -> u64 {

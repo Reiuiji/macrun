@@ -1816,7 +1816,7 @@ pub const XCODE27_STANDARD_PROTOCOLS: &[&str] = &[
     "VTFrameProcessorConfiguration", "VTFrameProcessorParameters", "VZCustomVirtioDeviceConfigurationDelegate", "VZCustomVirtioDeviceDelegate",
     "VZGraphicsDisplayObserver", "VZNetworkBlockDeviceStorageDeviceAttachmentDelegate", "VZUSBControllerDelegate", "VZUSBDevice",
     "VZUSBDeviceConfiguration", "VZVirtioConsoleDeviceDelegate", "VZVirtioSocketListenerDelegate", "VZVirtualMachineDelegate",
-    "WKNavigationDelegate", "WKScriptMessageHandler", "WKUIDelegate",
+    "WKDownloadDelegate", "WKNavigationDelegate", "WKScriptMessageHandler", "WKUIDelegate", "WKURLSchemeHandler",
 ];
 
 static STANDARD_PROTOCOLS_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();

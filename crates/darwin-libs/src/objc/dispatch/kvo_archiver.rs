@@ -1619,6 +1619,51 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         // --- Tier 0: NSHTTPURLResponse ---
+        "initWithURL:statusCode:HTTPVersion:headerFields:" => {
+            let url = read_url_string_arg(a1 as *const c_void);
+            let status_code = a2 as isize as i64;
+            let headers = read_headers_dict(a4 as *const c_void);
+            let mime_type = parse_content_type_mime(&headers);
+            let expected_content_length = parse_expected_content_length(&headers, 0);
+            HTTP_URL_RESPONSES.lock().insert(
+                self_obj as usize,
+                HttpUrlResponseState {
+                    status_code,
+                    url,
+                    headers,
+                    expected_content_length,
+                    mime_type,
+                },
+            );
+            self_obj
+        }
+        "initWithURL:MIMEType:expectedContentLength:textEncodingName:" => {
+            let url = read_url_string_arg(a1 as *const c_void);
+            let mime_type = cf::read_cf_string(a2 as *const c_void)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let expected_content_length = a3 as isize as i64;
+            let mut headers = Vec::new();
+            set_header_ci(&mut headers, "Content-Type", Some(&mime_type));
+            if expected_content_length >= 0 {
+                set_header_ci(
+                    &mut headers,
+                    "Content-Length",
+                    Some(&expected_content_length.to_string()),
+                );
+            }
+            HTTP_URL_RESPONSES.lock().insert(
+                self_obj as usize,
+                HttpUrlResponseState {
+                    status_code: 200,
+                    url,
+                    headers,
+                    expected_content_length,
+                    mime_type,
+                },
+            );
+            self_obj
+        }
         "statusCode" => {
             HTTP_URL_RESPONSES
                 .lock()
@@ -3158,6 +3203,8 @@ pub(super) const SELECTORS: &[&str] = &[
     "allHeaderFields",
     "setTimeoutInterval:",
     "setCachePolicy:",
+    "initWithURL:statusCode:HTTPVersion:headerFields:",
+    "initWithURL:MIMEType:expectedContentLength:textEncodingName:",
     "statusCode",
     "expectedContentLength",
     "MIMEType",

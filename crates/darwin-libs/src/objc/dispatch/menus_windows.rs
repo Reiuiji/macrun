@@ -579,27 +579,35 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 if let Some(wid) = win_id_for_window(self_obj as usize) {
                     let inset = darwin_gui::x11_backend::window_top_inset(wid);
                     let (x11_x, x11_y) = cocoa_rect_to_x11_pos(r, inset);
-                    darwin_gui::x11_backend::set_window_frame(
-                        wid,
-                        x11_x,
-                        x11_y,
-                        r.size.width as u32,
-                        r.size.height as u32,
-                    );
-                    let style_mask = window_style_mask(self_obj as usize);
-                    if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
-                        let visible = WINDOW_VISIBLE
-                            .lock()
-                            .get(&(self_obj as usize))
-                            .copied()
-                            .unwrap_or(false);
-                        if visible {
-                            darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
-                        } else {
-                            darwin_gui::x11_backend::set_window_fullscreen_on_display(wid, did);
-                        }
+                    if webkit::is_webkit_hosted_window(self_obj as usize) {
+                        webkit::on_nswindow_set_size(
+                            self_obj as usize,
+                            r.size.width as i32,
+                            r.size.height as i32,
+                        );
                     } else {
-                        darwin_gui::x11_backend::unset_window_fullscreen(wid);
+                        darwin_gui::x11_backend::set_window_frame(
+                            wid,
+                            x11_x,
+                            x11_y,
+                            r.size.width as u32,
+                            r.size.height as u32,
+                        );
+                        let style_mask = window_style_mask(self_obj as usize);
+                        if let Some(did) = matching_fullscreen_display_id(r, style_mask) {
+                            let visible = WINDOW_VISIBLE
+                                .lock()
+                                .get(&(self_obj as usize))
+                                .copied()
+                                .unwrap_or(false);
+                            if visible {
+                                darwin_gui::x11_backend::show_window_fullscreen_on_display(wid, did);
+                            } else {
+                                darwin_gui::x11_backend::set_window_fullscreen_on_display(wid, did);
+                            }
+                        } else {
+                            darwin_gui::x11_backend::unset_window_fullscreen(wid);
+                        }
                     }
                 }
                 if let Some(v) = view {
@@ -815,6 +823,7 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 }
                 mark_window_dirty(self_obj as usize);
             } else {
+                clear_mouse_down_view_for_window(self_obj as usize);
                 if KEY_WINDOW.load(Ordering::Acquire) == self_obj as usize {
                     set_key_window(0);
                 } else if !window_can_become_key(self_obj as usize) {
@@ -831,7 +840,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             WINDOW_VISIBLE.lock()
                 .insert(self_obj as usize, true);
             sync_primary_menubar_on_show(self_obj as usize);
-            if !window_is_transparent(self_obj as usize) {
+            if webkit::is_webkit_hosted_window(self_obj as usize) {
+                webkit::on_nswindow_show(self_obj as usize);
+            } else if !window_is_transparent(self_obj as usize) {
                 if let Some(wid) = win_id_for_window(self_obj as usize) {
                     let r = window_frame_or_default(self_obj as usize);
                     let style_mask = window_style_mask(self_obj as usize);
@@ -853,7 +864,9 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             WINDOW_VISIBLE.lock()
                 .insert(self_obj as usize, true);
             sync_primary_menubar_on_show(self_obj as usize);
-            if !window_is_transparent(self_obj as usize) {
+            if webkit::is_webkit_hosted_window(self_obj as usize) {
+                webkit::on_nswindow_show(self_obj as usize);
+            } else if !window_is_transparent(self_obj as usize) {
                 if let Some(wid) = win_id_for_window(self_obj as usize) {
                     let r = window_frame_or_default(self_obj as usize);
                     let style_mask = window_style_mask(self_obj as usize);
@@ -872,10 +885,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
             core::ptr::null_mut()
         }
         "orderOut:" => {
+            clear_mouse_down_view_for_window(self_obj as usize);
             WINDOW_VISIBLE.lock()
                 .insert(self_obj as usize, false);
             sync_primary_menubar_on_hide(self_obj as usize);
-            if let Some(wid) = win_id_for_window(self_obj as usize) {
+            if webkit::is_webkit_hosted_window(self_obj as usize) {
+                webkit::on_nswindow_hide(self_obj as usize);
+            } else if let Some(wid) = win_id_for_window(self_obj as usize) {
                 darwin_gui::x11_backend::hide_window(wid);
             }
             if KEY_WINDOW.load(Ordering::Acquire) == self_obj as usize {
@@ -910,12 +926,15 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                     true
                 };
                 if should_close {
+                    clear_mouse_down_view_for_window(target_win);
                     post_ns_notification("NSWindowWillCloseNotification", target_win as *mut c_void);
                     invoke_window_delegate_sel(target_win, c"windowWillClose:");
                     WINDOW_VISIBLE.lock()
                         .insert(target_win, false);
                     sync_primary_menubar_on_hide(target_win);
-                    if let Some(wid) = win_id_for_window(target_win) {
+                    if webkit::is_webkit_hosted_window(target_win) {
+                        webkit::on_nswindow_hide(target_win);
+                    } else if let Some(wid) = win_id_for_window(target_win) {
                         darwin_gui::x11_backend::hide_window(wid);
                     }
                     if KEY_WINDOW.load(Ordering::Acquire) == target_win {
@@ -931,11 +950,13 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 .get(&(self_obj as usize))
                 .copied()
                 .unwrap_or(self_obj as usize);
+            clear_mouse_down_view_for_window(target_win);
             post_ns_notification("NSWindowWillCloseNotification", target_win as *mut c_void);
             invoke_window_delegate_sel(target_win, c"windowWillClose:");
             WINDOW_VISIBLE.lock().insert(target_win, false);
             sync_primary_menubar_on_hide(target_win);
             let owned_by_ctrl = WINDOW_TO_CTRL.with(|m| m.contains_key(&target_win));
+            webkit::on_nswindow_close(target_win);
             if owned_by_ctrl {
                 if let Some(wid) = win_id_for_window(target_win) {
                     darwin_gui::x11_backend::hide_window(wid);
@@ -1378,6 +1399,59 @@ pub(super) fn dispatch(args: &MsgArgs, handled: &mut bool) -> *mut c_void {
                 core::ptr::null(),
             )
         }
+        "systemStatusBar" => (&raw const NSSTATUSBAR_SINGLETON) as *mut c_void,
+        "statusItemWithLength:" => {
+            let item = objc_alloc((&raw const OBJC_CLASS_NSSTATUSITEM) as *mut c_void);
+            if !item.is_null() {
+                let btn = objc_alloc((&raw const OBJC_CLASS_NSSTATUSBARBUTTON) as *mut c_void);
+                if !btn.is_null() {
+                    STATUS_ITEM_BUTTONS.lock().insert(item as usize, btn as usize);
+                }
+                WINDOW_VISIBLE.lock().insert(item as usize, true);
+            }
+            item
+        }
+        "removeStatusItem:" => {
+            if !a1.is_null() {
+                STATUS_ITEM_BUTTONS.lock().remove(&(a1 as usize));
+                WINDOW_VISIBLE.lock().insert(a1 as usize, false);
+            }
+            core::ptr::null_mut()
+        }
+        "button" => {
+            if let Some(&btn) = STATUS_ITEM_BUTTONS.lock().get(&(self_obj as usize)) {
+                btn as *mut c_void
+            } else if !self_obj.is_null()
+                && !is_objc_class(self_obj)
+                && objc_opt_is_kind_of_class(
+                    self_obj,
+                    (&raw const OBJC_CLASS_NSSTATUSITEM) as *const c_void,
+                ) != 0
+            {
+                let btn = objc_alloc((&raw const OBJC_CLASS_NSSTATUSBARBUTTON) as *mut c_void);
+                if !btn.is_null() {
+                    STATUS_ITEM_BUTTONS
+                        .lock()
+                        .insert(self_obj as usize, btn as usize);
+                }
+                btn
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+        "setVisible:" => {
+            if !self_obj.is_null() {
+                WINDOW_VISIBLE
+                    .lock()
+                    .insert(self_obj as usize, (a1 as usize) != 0);
+            }
+            core::ptr::null_mut()
+        }
+        "popUpStatusItemMenu:"
+        | "setTemplate:"
+        | "isTemplate"
+        | "setImagePosition:"
+        | "sendActionOn:" => core::ptr::null_mut(),
         _ => {
             *handled = false;
             core::ptr::null_mut()
@@ -1531,4 +1605,14 @@ pub(super) const SELECTORS: &[&str] = &[
     "activationPolicy",
     "setActivationPolicy:",
     "windows",
+    "systemStatusBar",
+    "statusItemWithLength:",
+    "removeStatusItem:",
+    "button",
+    "setVisible:",
+    "popUpStatusItemMenu:",
+    "setTemplate:",
+    "isTemplate",
+    "setImagePosition:",
+    "sendActionOn:",
 ];

@@ -31,6 +31,7 @@ mod runtime;
 pub mod runtime_ext;
 mod state;
 mod view_layout;
+pub(crate) mod webkit;
 mod xml_dom;
 
 #[cfg(test)]
@@ -180,6 +181,8 @@ pub fn register_symbols(s: &mut HashMap<&'static str, usize>) {
     reg!("_OBJC_CLASS_$_NSSavePanel", &raw const OBJC_CLASS_NSSAVEPANEL);
     reg!("_OBJC_METACLASS_$_NSSavePanel", &raw const OBJC_META_NSSAVEPANEL);
     reg!("_OBJC_CLASS_$_NSStatusBar", &raw const OBJC_CLASS_NSSTATUSBAR);
+    reg!("_OBJC_CLASS_$_NSStatusItem", &raw const OBJC_CLASS_NSSTATUSITEM);
+    reg!("_OBJC_CLASS_$_NSStatusBarButton", &raw const OBJC_CLASS_NSSTATUSBARBUTTON);
     reg!("_OBJC_CLASS_$_NSTextField", &raw const OBJC_CLASS_NSTEXTFIELD);
     reg!("_OBJC_METACLASS_$_NSTextField", &raw const OBJC_META_NSTEXTFIELD);
     reg!("_OBJC_CLASS_$_NSTextInputContext", &raw const OBJC_CLASS_NSTEXTINPUTCONTEXT);

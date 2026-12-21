@@ -4632,3 +4632,163 @@ fn nsrunning_application_current_application_and_properties() {
         1
     );
 }
+
+#[test]
+fn nsstatus_bar_system_status_bar_and_status_item_button() {
+    let sb_cls = (&raw const OBJC_CLASS_NSSTATUSBAR) as *mut c_void;
+    let si_cls = (&raw const OBJC_CLASS_NSSTATUSITEM) as *mut c_void;
+    let btn_cls = (&raw const OBJC_CLASS_NSBUTTON) as *mut c_void;
+
+    let sb = msg_send0(sb_cls, c"systemStatusBar");
+    assert!(!sb.is_null());
+    assert_eq!(
+        msg_send1(sb, sel_register_name(c"isKindOfClass:".as_ptr()), sb_cls) as usize,
+        1
+    );
+
+    let item_fn: extern "C" fn(*mut c_void, *const c_char, f64) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let item = item_fn(
+        sb,
+        sel_register_name(c"statusItemWithLength:".as_ptr()),
+        -1.0,
+    );
+    assert!(!item.is_null());
+    assert_eq!(
+        msg_send1(item, sel_register_name(c"isKindOfClass:".as_ptr()), si_cls) as usize,
+        1
+    );
+
+    let btn = msg_send0(item, c"button");
+    assert!(!btn.is_null());
+    assert_eq!(
+        msg_send1(btn, sel_register_name(c"isKindOfClass:".as_ptr()), btn_cls) as usize,
+        1
+    );
+    assert_eq!(msg_send0(item, c"button"), btn);
+
+    msg_send1(item, sel_register_name(c"setVisible:".as_ptr()), 0usize as *mut c_void);
+    assert_eq!(msg_send0(item, c"isVisible") as usize, 0);
+    msg_send1(item, sel_register_name(c"setVisible:".as_ptr()), 1usize as *mut c_void);
+    assert_eq!(msg_send0(item, c"isVisible") as usize, 1);
+
+    msg_send1(sb, sel_register_name(c"removeStatusItem:".as_ptr()), item);
+    assert_eq!(msg_send0(item, c"isVisible") as usize, 0);
+}
+
+#[test]
+fn nsdata_init_with_bytes_no_copy_deallocator_copies_and_invokes_block() {
+    #[repr(C)]
+    struct BlockDesc {
+        reserved: usize,
+        size: usize,
+    }
+    unsafe impl Sync for BlockDesc {}
+
+    #[repr(C)]
+    struct DeallocBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*mut DeallocBlock, *mut c_void, usize),
+        descriptor: *const BlockDesc,
+        called_ptr: *mut usize,
+        called_len: *mut usize,
+    }
+
+    static DESC: BlockDesc = BlockDesc {
+        reserved: 0,
+        size: core::mem::size_of::<DeallocBlock>(),
+    };
+
+    extern "C" fn on_dealloc(blk: *mut DeallocBlock, ptr: *mut c_void, len: usize) {
+        unsafe {
+            *(*blk).called_ptr = ptr as usize;
+            *(*blk).called_len = len;
+        }
+    }
+
+    let payload = b"lux-tray-icon-bytes";
+    let mut called_ptr = 0usize;
+    let mut called_len = 0usize;
+    let mut blk = DeallocBlock {
+        isa: (&raw const NS_CONCRETE_STACK_BLOCK) as *const c_void,
+        flags: 0,
+        reserved: 0,
+        invoke: on_dealloc,
+        descriptor: &raw const DESC,
+        called_ptr: &raw mut called_ptr,
+        called_len: &raw mut called_len,
+    };
+
+    let raw_data = objc_alloc((&raw const OBJC_CLASS_NSDATA) as *mut c_void);
+    let init_fn: extern "C" fn(*mut c_void, *const c_char, *const u8, usize, *mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(objc_msg_send as *const ()) };
+    let data = init_fn(
+        raw_data,
+        sel_register_name(c"initWithBytesNoCopy:length:deallocator:".as_ptr()),
+        payload.as_ptr(),
+        payload.len(),
+        (&raw mut blk) as *mut c_void,
+    );
+    assert!(!data.is_null());
+    assert_eq!(called_ptr, payload.as_ptr() as usize);
+    assert_eq!(called_len, payload.len());
+    assert_eq!(cf::read_cf_data_bytes(data).as_deref(), Some(&payload[..]));
+    cf::cf_release(data);
+}
+
+#[test]
+fn mouse_down_view_cleared_on_window_hide_close_and_dealloc() {
+    let win = objc_alloc((&raw const OBJC_CLASS_NSWINDOW) as *mut c_void);
+    let cv = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    let sub = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    assert!(!win.is_null() && !cv.is_null() && !sub.is_null());
+
+    msg_send1(win, sel_register_name(c"setContentView:".as_ptr()), cv);
+    msg_send1(cv, sel_register_name(c"addSubview:".as_ptr()), sub);
+    WINDOW_VISIBLE.lock().insert(win as usize, true);
+
+    MOUSE_DOWN_VIEW.store(sub as usize, Ordering::Release);
+    assert_eq!(live_mouse_down_view(), Some(sub as usize));
+
+    // Hiding the owning window via orderOut: clears MOUSE_DOWN_VIEW
+    msg_send1(
+        win,
+        sel_register_name(c"orderOut:".as_ptr()),
+        core::ptr::null_mut(),
+    );
+    assert_eq!(MOUSE_DOWN_VIEW.load(Ordering::Acquire), 0);
+    assert_eq!(live_mouse_down_view(), None);
+
+    // Re-show and detach subview via removeFromSuperview
+    WINDOW_VISIBLE.lock().insert(win as usize, true);
+    MOUSE_DOWN_VIEW.store(sub as usize, Ordering::Release);
+    assert_eq!(live_mouse_down_view(), Some(sub as usize));
+    msg_send0(sub, c"removeFromSuperview");
+    assert_eq!(MOUSE_DOWN_VIEW.load(Ordering::Acquire), 0);
+    assert_eq!(live_mouse_down_view(), None);
+
+    // Re-attach and dealloc content view
+    msg_send1(cv, sel_register_name(c"addSubview:".as_ptr()), sub);
+    MOUSE_DOWN_VIEW.store(cv as usize, Ordering::Release);
+    assert_eq!(live_mouse_down_view(), Some(cv as usize));
+    cleanup_deallocated_objc_object(cv as usize);
+    assert_eq!(MOUSE_DOWN_VIEW.load(Ordering::Acquire), 0);
+    assert_eq!(live_mouse_down_view(), None);
+
+    // Lazily clear if window visibility flips to false directly
+    let cv2 = objc_alloc((&raw const OBJC_CLASS_NSVIEW) as *mut c_void);
+    assert!(!cv2.is_null());
+    msg_send1(win, sel_register_name(c"setContentView:".as_ptr()), cv2);
+    WINDOW_VISIBLE.lock().insert(win as usize, true);
+    MOUSE_DOWN_VIEW.store(cv2 as usize, Ordering::Release);
+    assert_eq!(live_mouse_down_view(), Some(cv2 as usize));
+    WINDOW_VISIBLE.lock().insert(win as usize, false);
+    assert_eq!(live_mouse_down_view(), None);
+    assert_eq!(MOUSE_DOWN_VIEW.load(Ordering::Acquire), 0);
+
+    cleanup_deallocated_objc_object(sub as usize);
+    cleanup_deallocated_objc_object(cv2 as usize);
+    cleanup_deallocated_objc_object(win as usize);
+}

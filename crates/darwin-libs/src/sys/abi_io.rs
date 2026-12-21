@@ -427,6 +427,10 @@ pub(crate) extern "C" fn darwin_mmap(
 }
 
 pub(crate) extern "C" fn darwin_stat64(path: *const c_char, buf: *mut DarwinStat64) -> c_int {
+    if is_virtual_macos_open_cpath(path) {
+        fill_virtual_macos_open_stat(buf);
+        return 0;
+    }
     let mut path_buf = [0u8; 4096];
     let p = vfs::translate_c_path(path as *const u8, &mut path_buf);
     let mut lstat = LinuxStatX86_64::default();
@@ -446,6 +450,10 @@ pub(crate) extern "C" fn darwin_stat64(path: *const c_char, buf: *mut DarwinStat
 }
 
 pub(crate) extern "C" fn darwin_lstat64(path: *const c_char, buf: *mut DarwinStat64) -> c_int {
+    if is_virtual_macos_open_cpath(path) {
+        fill_virtual_macos_open_stat(buf);
+        return 0;
+    }
     let mut path_buf = [0u8; 4096];
     let p = vfs::translate_c_path(path as *const u8, &mut path_buf);
     let mut lstat = LinuxStatX86_64::default();

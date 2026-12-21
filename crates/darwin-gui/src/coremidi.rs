@@ -1229,7 +1229,27 @@ impl MidiPortRegistry {
     }
 }
 
-fn should_skip_client_name(cid: u32, name: &str) -> bool {
+#[cfg(test)]
+static TEST_INCLUDE_MIDI_THROUGH: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_midi_through_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("midi through")
+}
+
+pub(crate) fn include_midi_through() -> bool {
+    let env = std::env::var_os("MACRUN_MIDI_INCLUDE_THROUGH")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    #[cfg(test)]
+    {
+        return env || TEST_INCLUDE_MIDI_THROUGH.load(Ordering::Acquire);
+    }
+    #[cfg(not(test))]
+    {
+        env
+    }
+}
+
+fn should_skip_client_name_with_through(cid: u32, name: &str, include_through: bool) -> bool {
     cid == 0
         || name == "System"
         || name == "PipeWire-System"
@@ -1237,6 +1257,12 @@ fn should_skip_client_name(cid: u32, name: &str) -> bool {
         || name.starts_with("macrun-hotplug")
         || name.starts_with("macrun-query")
         || name.is_empty()
+        || (!include_through && is_midi_through_name(name))
+}
+
+#[allow(dead_code)]
+fn should_skip_client_name(cid: u32, name: &str) -> bool {
+    should_skip_client_name_with_through(cid, name, include_midi_through())
 }
 
 fn parse_quoted_name(s: &str) -> Option<&str> {
@@ -1247,7 +1273,10 @@ fn parse_quoted_name(s: &str) -> Option<&str> {
 }
 
 /// Pure-Rust parser for `/proc/asound/seq/clients`.
-pub(crate) fn parse_alsa_seq_clients(text: &str) -> Vec<MidiPortInfo> {
+pub(crate) fn parse_alsa_seq_clients_with_through(
+    text: &str,
+    include_through: bool,
+) -> Vec<MidiPortInfo> {
     let mut raw = Vec::new();
     let mut cur_client_id: Option<u32> = None;
     let mut cur_client_name = String::new();
@@ -1262,7 +1291,8 @@ pub(crate) fn parse_alsa_seq_clients(text: &str) -> Vec<MidiPortInfo> {
                 .and_then(|s| s.parse::<u32>().ok());
             let name = parse_quoted_name(rest).unwrap_or("").to_string();
             cur_client_id = cid;
-            skip_client = should_skip_client_name(cid.unwrap_or(0), &name);
+            skip_client =
+                should_skip_client_name_with_through(cid.unwrap_or(0), &name, include_through);
             cur_client_name = name;
             continue;
         }
@@ -1281,6 +1311,9 @@ pub(crate) fn parse_alsa_seq_clients(text: &str) -> Vec<MidiPortInfo> {
             let Some(port_name) = parse_quoted_name(rest) else {
                 continue;
             };
+            if !include_through && is_midi_through_name(port_name) {
+                continue;
+            }
             let caps = rest
                 .find('(')
                 .and_then(|p1| rest[p1 + 1..].find(')').map(|p2| &rest[p1 + 1..p1 + 1 + p2]))
@@ -1310,8 +1343,14 @@ pub(crate) fn parse_alsa_seq_clients(text: &str) -> Vec<MidiPortInfo> {
     reg.ports
 }
 
+#[allow(dead_code)]
+pub(crate) fn parse_alsa_seq_clients(text: &str) -> Vec<MidiPortInfo> {
+    parse_alsa_seq_clients_with_through(text, false)
+}
+
 fn query_alsa_seq_ports() -> Option<Vec<RawMidiPort>> {
     let api = alsa_seq_api()?;
+    let include_through = include_midi_through();
     let mut guard = ALSA_SEQ_QUERY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let mut seq: *mut c_void = core::ptr::null_mut();
@@ -1355,7 +1394,7 @@ fn query_alsa_seq_ports() -> Option<Vec<RawMidiPort>> {
                 .to_string_lossy()
                 .into_owned()
         };
-        if should_skip_client_name(cid as u32, &cname) {
+        if should_skip_client_name_with_through(cid as u32, &cname, include_through) {
             continue;
         }
 
@@ -1385,6 +1424,9 @@ fn query_alsa_seq_ports() -> Option<Vec<RawMidiPort>> {
                     .to_string_lossy()
                     .into_owned()
             };
+            if !include_through && is_midi_through_name(&pname) {
+                continue;
+            }
             out.push(RawMidiPort {
                 backend_tag: 0,
                 client_id: cid as u32,
@@ -1430,9 +1472,10 @@ fn query_live_ports() -> Vec<RawMidiPort> {
     if let Some(alsa_ports) = query_alsa_seq_ports() {
         return alsa_ports;
     }
+    let include_through = include_midi_through();
     std::fs::read_to_string("/proc/asound/seq/clients")
         .map(|txt| {
-            parse_alsa_seq_clients(&txt)
+            parse_alsa_seq_clients_with_through(&txt, include_through)
                 .into_iter()
                 .map(|p| RawMidiPort {
                     backend_tag: 0,
@@ -3036,46 +3079,60 @@ Client 143 : "PipeWire-RT-Event" [User Legacy]
   Port   0 : "input" (rwe-) [In/Out]
 "#;
         let ports = parse_alsa_seq_clients(SAMPLE);
-        assert_eq!(ports.len(), 2);
-        assert_eq!(ports[0].client_name, "Midi Through");
-        assert_eq!(ports[0].port_name, "Midi Through Port-0");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].client_name, "SSL 2+");
+        assert_eq!(ports[0].port_name, "SSL 2+ MIDI 1");
         assert!(ports[0].can_source && ports[0].can_dest);
-        assert_eq!(ports[1].client_name, "SSL 2+");
-        assert_eq!(ports[1].port_name, "SSL 2+ MIDI 1");
-        assert!(ports[1].can_source && ports[1].can_dest);
-        assert_ne!(ports[0].device_handle, ports[1].device_handle);
-        assert_ne!(ports[0].source_handle, ports[1].source_handle);
-        assert_ne!(ports[0].dest_handle, ports[1].dest_handle);
 
         // Unique ID lookup + string/int property lookup
         assert_eq!(
-            lookup_uid_in_ports(&ports, ports[1].source_uid),
-            Some((ports[1].source_handle, K_MIDI_OBJ_TYPE_SOURCE))
+            lookup_uid_in_ports(&ports, ports[0].source_uid),
+            Some((ports[0].source_handle, K_MIDI_OBJ_TYPE_SOURCE))
         );
         assert_eq!(
-            lookup_uid_in_ports(&ports, ports[1].dest_uid),
-            Some((ports[1].dest_handle, K_MIDI_OBJ_TYPE_DESTINATION))
+            lookup_uid_in_ports(&ports, ports[0].dest_uid),
+            Some((ports[0].dest_handle, K_MIDI_OBJ_TYPE_DESTINATION))
         );
         assert_eq!(
-            lookup_string_prop_in_ports(&ports, ports[1].source_handle, "name").as_deref(),
+            lookup_string_prop_in_ports(&ports, ports[0].source_handle, "name").as_deref(),
             Some("SSL 2+ MIDI 1")
         );
         assert_eq!(
-            lookup_string_prop_in_ports(&ports, ports[1].device_handle, "name").as_deref(),
+            lookup_string_prop_in_ports(&ports, ports[0].device_handle, "name").as_deref(),
             Some("SSL 2+")
         );
         assert_eq!(
-            lookup_string_prop_in_ports(&ports, ports[1].source_handle, "manufacturer").as_deref(),
+            lookup_string_prop_in_ports(&ports, ports[0].source_handle, "manufacturer").as_deref(),
             Some("SSL 2+")
         );
         assert_eq!(
-            lookup_int_prop_in_ports(&ports, ports[1].source_handle, "uniqueID"),
-            Some(ports[1].source_uid)
+            lookup_int_prop_in_ports(&ports, ports[0].source_handle, "uniqueID"),
+            Some(ports[0].source_uid)
         );
         assert_eq!(
-            lookup_int_prop_in_ports(&ports, ports[1].source_handle, "offline"),
+            lookup_int_prop_in_ports(&ports, ports[0].source_handle, "offline"),
             Some(0)
         );
+
+        let with_through = parse_alsa_seq_clients_with_through(SAMPLE, true);
+        assert_eq!(with_through.len(), 2);
+        assert_eq!(with_through[0].client_name, "Midi Through");
+        assert_eq!(with_through[0].port_name, "Midi Through Port-0");
+        assert!(with_through[0].can_source && with_through[0].can_dest);
+        assert_eq!(with_through[1].client_name, "SSL 2+");
+        assert_eq!(with_through[1].port_name, "SSL 2+ MIDI 1");
+        assert_ne!(with_through[0].device_handle, with_through[1].device_handle);
+        assert_ne!(with_through[0].source_handle, with_through[1].source_handle);
+        assert_ne!(with_through[0].dest_handle, with_through[1].dest_handle);
+    }
+
+    #[test]
+    fn midi_through_name_detection() {
+        assert!(is_midi_through_name("Midi Through"));
+        assert!(is_midi_through_name("Midi Through Port-0"));
+        assert!(is_midi_through_name("Midi-Bridge:Midi Through Port-0 (capture_0)"));
+        assert!(!is_midi_through_name("SSL 2+"));
+        assert!(!is_midi_through_name("SSL 2+ MIDI 1"));
     }
 
     #[test]
@@ -3277,6 +3334,22 @@ Client 143 : "PipeWire-RT-Event" [User Legacy]
 
     #[test]
     fn alsa_sequencer_midi_through_loopback_roundtrip() {
+        struct IncludeThroughGuard;
+        impl IncludeThroughGuard {
+            fn new() -> Self {
+                TEST_INCLUDE_MIDI_THROUGH.store(true, Ordering::Release);
+                MIDI_PORTS_DIRTY.store(true, Ordering::Release);
+                Self
+            }
+        }
+        impl Drop for IncludeThroughGuard {
+            fn drop(&mut self) {
+                TEST_INCLUDE_MIDI_THROUGH.store(false, Ordering::Release);
+                MIDI_PORTS_DIRTY.store(true, Ordering::Release);
+            }
+        }
+        let _guard = IncludeThroughGuard::new();
+
         let Some(mt) = host_midi_ports()
             .into_iter()
             .find(|p| p.port_name.contains("Midi Through"))

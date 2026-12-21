@@ -316,6 +316,30 @@ pub(crate) extern "C" fn darwin_posix_spawn_file_actions_addinherit_np(
     0
 }
 
+pub(crate) fn is_virtual_macos_open_cpath(path: *const c_char) -> bool {
+    if path.is_null() {
+        return false;
+    }
+    unsafe { CStr::from_ptr(path) }.to_bytes() == b"/usr/bin/open"
+}
+
+pub(crate) fn fill_virtual_macos_open_stat(buf: *mut DarwinStat64) {
+    if buf.is_null() {
+        return;
+    }
+    unsafe {
+        *buf = DarwinStat64 {
+            st_mode: 0o100755,
+            st_nlink: 1,
+            st_ino: 0x4f50_454e,
+            st_size: 4096,
+            st_blksize: 4096,
+            st_blocks: 8,
+            ..DarwinStat64::default()
+        };
+    }
+}
+
 pub(crate) fn is_macho_file(path: &str) -> bool {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -336,6 +360,426 @@ pub(crate) fn is_macho_file(path: &str) -> bool {
     )
 }
 
+pub(crate) fn is_app_bundle_dir(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    if !trimmed.ends_with(".app") {
+        return false;
+    }
+    let p = std::path::Path::new(trimmed);
+    p.join("Contents/MacOS").is_dir() || p.join("Contents/Info.plist").is_file()
+}
+
+fn cached_macrun_exe() -> Option<String> {
+    static EXE: OnceLock<Option<String>> = OnceLock::new();
+    EXE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+    })
+    .clone()
+}
+
+fn current_prefix_root() -> Option<String> {
+    vfs::get_prefix_macos_root().map(|macos_root| {
+        macos_root
+            .strip_suffix("/macos")
+            .unwrap_or(&macos_root)
+            .to_string()
+    })
+}
+
+fn find_in_host_path(cmd: &str) -> Option<String> {
+    if cmd.is_empty() || cmd.contains('/') {
+        return None;
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(cmd))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
+fn percent_decode_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn find_app_bundle_by_name(app_spec: &str) -> Option<String> {
+    if app_spec.contains('/') || app_spec.ends_with(".app") {
+        let translated = vfs::translate_path_str(app_spec);
+        if is_app_bundle_dir(&translated) || is_macho_file(&translated) {
+            return Some(translated);
+        }
+    }
+    let macos_root = vfs::get_prefix_macos_root()?;
+    let apps_dir = std::path::Path::new(&macos_root).join("Applications");
+    let target_name = if app_spec.ends_with(".app") {
+        app_spec.to_string()
+    } else {
+        format!("{app_spec}.app")
+    };
+    let target_lower = target_name.to_ascii_lowercase();
+
+    let mut search_dirs = vec![apps_dir.clone()];
+    if let Ok(rd) = std::fs::read_dir(&apps_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.extension().and_then(|e| e.to_str()) != Some("app") {
+                search_dirs.push(p);
+            }
+        }
+    }
+    for dir in &search_dirs {
+        let exact = dir.join(&target_name);
+        if let Some(s) = exact.to_str() {
+            if is_app_bundle_dir(s) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    for dir in &search_dirs {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if fname.to_ascii_lowercase() == target_lower {
+                    let p = entry.path();
+                    if let Some(s) = p.to_str() {
+                        if is_app_bundle_dir(s) {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct MacosOpenCommand {
+    pub(crate) app: Option<String>,
+    pub(crate) targets: Vec<String>,
+    pub(crate) forwarded_args: Vec<String>,
+}
+
+pub(crate) fn parse_macos_open_args(args: &[String]) -> MacosOpenCommand {
+    let mut cmd = MacosOpenCommand::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--args" {
+            cmd.forwarded_args.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        match arg {
+            "-a" => {
+                if i + 1 < args.len() {
+                    cmd.app = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "-u" => {
+                if i + 1 < args.len() {
+                    cmd.targets.push(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "-n" | "-g" | "-W" | "-F" | "-R" | "-e" | "-t" | "-f" | "-j" | "-h"
+            | "--new" | "--background" | "--wait-apps" | "--fresh" | "--reveal" | "--hide" => {
+                i += 1;
+            }
+            "-b" | "-o" | "--env" | "--stdout" | "--stderr" | "--stdin" => {
+                i += 2;
+            }
+            _ => {
+                cmd.targets.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    cmd
+}
+
+fn wrap_macrun_exec(
+    macrun_exe: &str,
+    prefix_root: Option<&str>,
+    target: &str,
+    extra_args: &[String],
+) -> (String, Vec<String>, bool) {
+    let mut argv = vec![macrun_exe.to_string(), "run".to_string()];
+    if let Some(p) = prefix_root {
+        argv.push("--prefix".to_string());
+        argv.push(p.to_string());
+    }
+    argv.push("--".to_string());
+    argv.push(target.to_string());
+    argv.extend(extra_args.iter().cloned());
+    (macrun_exe.to_string(), argv, false)
+}
+
+pub(crate) fn resolve_macos_open_exec(
+    args: &[String],
+    macrun_exe: &str,
+    prefix_root: Option<&str>,
+) -> Option<(String, Vec<String>, bool)> {
+    let cmd = parse_macos_open_args(args);
+    if let Some(ref app) = cmd.app {
+        if let Some(found) = find_app_bundle_by_name(app) {
+            let host_target = std::fs::canonicalize(&found)
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or(found);
+            let mut forwarded = Vec::with_capacity(cmd.targets.len() + cmd.forwarded_args.len());
+            forwarded.extend(cmd.targets.iter().cloned());
+            forwarded.extend(cmd.forwarded_args.iter().cloned());
+            return Some(wrap_macrun_exec(macrun_exe, prefix_root, &host_target, &forwarded));
+        }
+    }
+    let first = cmd.targets.first()?;
+    if first.starts_with("http://") || first.starts_with("https://") || first.starts_with("mailto:") {
+        return Some((
+            "xdg-open".to_string(),
+            vec!["xdg-open".to_string(), first.clone()],
+            true,
+        ));
+    }
+    let raw_target = if let Some(rest) = first.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        percent_decode_str(path_part)
+    } else {
+        first.clone()
+    };
+    let translated = vfs::translate_path_str(&raw_target);
+    let host_target = std::fs::canonicalize(&translated)
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or(translated);
+    if is_app_bundle_dir(&host_target) || is_macho_file(&host_target) {
+        Some(wrap_macrun_exec(
+            macrun_exe,
+            prefix_root,
+            &host_target,
+            &cmd.forwarded_args,
+        ))
+    } else {
+        Some((
+            "xdg-open".to_string(),
+            vec!["xdg-open".to_string(), host_target],
+            true,
+        ))
+    }
+}
+
+struct PreparedExec {
+    exec_path: CString,
+    argv_cstrings: Vec<CString>,
+    argv_ptrs: Vec<*const c_char>,
+    use_execvp: bool,
+}
+
+fn prepare_exec_command(
+    path: *const c_char,
+    argv: *const *const c_char,
+    search_path: bool,
+) -> Result<PreparedExec, c_int> {
+    if path.is_null() || argv.is_null() {
+        return Err(DARWIN_EINVAL);
+    }
+    let raw_path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    let mut guest_args: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let arg = unsafe { *argv.add(idx) };
+        if arg.is_null() {
+            break;
+        }
+        guest_args.push(unsafe { CStr::from_ptr(arg) }.to_string_lossy().into_owned());
+        idx += 1;
+    }
+
+    if raw_path == "open" || raw_path == "/usr/bin/open" {
+        let macrun_exe = cached_macrun_exe().ok_or(DARWIN_EINVAL)?;
+        let prefix_root = current_prefix_root();
+        let open_args = if guest_args.len() > 1 {
+            &guest_args[1..]
+        } else {
+            &[]
+        };
+        let (target_exe, out_argv, use_execvp) =
+            resolve_macos_open_exec(open_args, &macrun_exe, prefix_root.as_deref())
+                .ok_or(darwin_abi::errno::DARWIN_ENOENT)?;
+        let exec_path = CString::new(target_exe).map_err(|_| DARWIN_EINVAL)?;
+        let mut argv_cstrings = Vec::with_capacity(out_argv.len());
+        for a in out_argv {
+            argv_cstrings.push(CString::new(a).map_err(|_| DARWIN_EINVAL)?);
+        }
+        let mut argv_ptrs: Vec<*const c_char> = argv_cstrings.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(core::ptr::null());
+        return Ok(PreparedExec {
+            exec_path,
+            argv_cstrings,
+            argv_ptrs,
+            use_execvp,
+        });
+    }
+
+    let mut resolved_host = vfs::translate_path_str(&raw_path);
+    let mut use_execvp = false;
+    if search_path && !raw_path.contains('/') && !std::path::Path::new(&resolved_host).exists() {
+        if let Some(p) = find_in_host_path(&raw_path) {
+            resolved_host = p;
+        } else {
+            use_execvp = true;
+        }
+    }
+
+    let is_macho_or_app =
+        !use_execvp && (is_macho_file(&resolved_host) || is_app_bundle_dir(&resolved_host));
+    if is_macho_or_app {
+        let macrun_exe = cached_macrun_exe().ok_or(DARWIN_EINVAL)?;
+        let prefix_root = current_prefix_root();
+        let extra = if guest_args.len() > 1 {
+            &guest_args[1..]
+        } else {
+            &[]
+        };
+        let (target_exe, out_argv, vp) =
+            wrap_macrun_exec(&macrun_exe, prefix_root.as_deref(), &resolved_host, extra);
+        let exec_path = CString::new(target_exe).map_err(|_| DARWIN_EINVAL)?;
+        let mut argv_cstrings = Vec::with_capacity(out_argv.len());
+        for a in out_argv {
+            argv_cstrings.push(CString::new(a).map_err(|_| DARWIN_EINVAL)?);
+        }
+        let mut argv_ptrs: Vec<*const c_char> = argv_cstrings.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(core::ptr::null());
+        Ok(PreparedExec {
+            exec_path,
+            argv_cstrings,
+            argv_ptrs,
+            use_execvp: vp,
+        })
+    } else {
+        let target_str = if use_execvp {
+            raw_path
+        } else {
+            resolved_host
+        };
+        let exec_path = CString::new(target_str).map_err(|_| DARWIN_EINVAL)?;
+        let mut argv_cstrings = Vec::with_capacity(guest_args.len());
+        for a in guest_args {
+            argv_cstrings.push(CString::new(a).map_err(|_| DARWIN_EINVAL)?);
+        }
+        let mut argv_ptrs: Vec<*const c_char> = argv_cstrings.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(core::ptr::null());
+        Ok(PreparedExec {
+            exec_path,
+            argv_cstrings,
+            argv_ptrs,
+            use_execvp,
+        })
+    }
+}
+
+struct PreparedEnv {
+    _owned: Vec<CString>,
+    ptrs: Vec<*const c_char>,
+    use_environ: bool,
+}
+
+impl PreparedEnv {
+    fn as_ptr(&self) -> *const *const c_char {
+        if self.use_environ {
+            unsafe { environ as *const *const c_char }
+        } else {
+            self.ptrs.as_ptr()
+        }
+    }
+}
+
+fn prepare_exec_env(envp: *const *const c_char) -> PreparedEnv {
+    if envp.is_null() {
+        return PreparedEnv {
+            _owned: Vec::new(),
+            ptrs: Vec::new(),
+            use_environ: true,
+        };
+    }
+    let mach_dir = mach::ensure_mach_dir();
+    let mut owned: Vec<CString> = Vec::new();
+    let mut ptrs: Vec<*const c_char> = Vec::new();
+    let mut has_mach_dir = false;
+    let mut has_crash_dir = false;
+    let mut has_crash_stdout = false;
+    let mut has_monitor = false;
+    let mut idx = 0usize;
+    loop {
+        let ev = unsafe { *envp.add(idx) };
+        if ev.is_null() {
+            break;
+        }
+        let bytes = unsafe { CStr::from_ptr(ev) }.to_bytes();
+        if bytes.starts_with(b"MACRUN_MACH_DIR=") {
+            has_mach_dir = true;
+        } else if bytes.starts_with(b"MACRUN_CRASH_DIR=") {
+            has_crash_dir = true;
+        } else if bytes.starts_with(b"MACRUN_CRASH_STDOUT=") {
+            has_crash_stdout = true;
+        } else if bytes.starts_with(b"MACRUN_MONITOR=") {
+            has_monitor = true;
+        }
+        ptrs.push(ev);
+        idx += 1;
+    }
+    if !has_mach_dir {
+        if let Ok(c_env) = CString::new(format!("MACRUN_MACH_DIR={mach_dir}")) {
+            ptrs.push(c_env.as_ptr());
+            owned.push(c_env);
+        }
+    }
+    for (present, key) in [
+        (has_crash_dir, "MACRUN_CRASH_DIR"),
+        (has_crash_stdout, "MACRUN_CRASH_STDOUT"),
+        (has_monitor, "MACRUN_MONITOR"),
+    ] {
+        if !present {
+            if let Ok(val) = std::env::var(key) {
+                if !val.is_empty() {
+                    if let Ok(c_env) = CString::new(format!("{key}={val}")) {
+                        ptrs.push(c_env.as_ptr());
+                        owned.push(c_env);
+                    }
+                }
+            }
+        }
+    }
+    ptrs.push(core::ptr::null());
+    PreparedEnv {
+        _owned: owned,
+        ptrs,
+        use_environ: false,
+    }
+}
+
 pub(crate) fn darwin_posix_spawn_common(
     pid_out: *mut c_int,
     path: *const c_char,
@@ -345,147 +789,12 @@ pub(crate) fn darwin_posix_spawn_common(
     envp: *const *const c_char,
     search_path: bool,
 ) -> c_int {
-    if path.is_null() || argv.is_null() {
-        return DARWIN_EINVAL;
-    }
-
-    let raw_path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
-    let mut resolved_host = vfs::translate_path_str(&raw_path);
-    let mut use_execvp = false;
-    if search_path && !raw_path.contains('/') && !std::path::Path::new(&resolved_host).exists() {
-        let found_in_path = std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join(&raw_path))
-                .find(|p| p.is_file())
-        });
-        if let Some(p) = found_in_path {
-            resolved_host = p.to_string_lossy().into_owned();
-        } else {
-            use_execvp = true;
-        }
-    }
-
-    let is_macho = !use_execvp && is_macho_file(&resolved_host);
-
-    // Pre-allocate all CStrings and pointer vectors BEFORE fork() so child is async-signal-safe.
-    let mut owned_cstrings: Vec<CString> = Vec::new();
-    let mut exec_argv_ptrs: Vec<*const c_char> = Vec::new();
-
-    let exec_path_c: CString;
-    if is_macho {
-        let Ok(macrun_exe) = std::env::current_exe() else {
-            return DARWIN_EINVAL;
-        };
-        let Ok(c_exe) = CString::new(macrun_exe.to_string_lossy().as_bytes()) else {
-            return DARWIN_EINVAL;
-        };
-        exec_path_c = c_exe.clone();
-        owned_cstrings.push(c_exe);
-        owned_cstrings.push(CString::new("run").unwrap());
-        if let Some(macos_root) = vfs::get_prefix_macos_root() {
-            let prefix_root = macos_root
-                .strip_suffix("/macos")
-                .unwrap_or(&macos_root)
-                .to_string();
-            owned_cstrings.push(CString::new("--prefix").unwrap());
-            owned_cstrings.push(CString::new(prefix_root).unwrap());
-        }
-        owned_cstrings.push(CString::new("--").unwrap());
-        let Ok(c_target) = CString::new(resolved_host.as_str()) else {
-            return DARWIN_EINVAL;
-        };
-        owned_cstrings.push(c_target);
-        for s in &owned_cstrings {
-            exec_argv_ptrs.push(s.as_ptr());
-        }
-        // Append guest argv[1..]
-        let mut idx = 0usize;
-        loop {
-            let arg = unsafe { *argv.add(idx) };
-            if arg.is_null() {
-                break;
-            }
-            if idx > 0 {
-                exec_argv_ptrs.push(arg);
-            }
-            idx += 1;
-        }
-        exec_argv_ptrs.push(core::ptr::null());
-    } else {
-        let target_str = if use_execvp {
-            raw_path.as_str()
-        } else {
-            resolved_host.as_str()
-        };
-        let Ok(c_target) = CString::new(target_str) else {
-            return DARWIN_EINVAL;
-        };
-        exec_path_c = c_target;
-        let mut idx = 0usize;
-        loop {
-            let arg = unsafe { *argv.add(idx) };
-            exec_argv_ptrs.push(arg);
-            if arg.is_null() {
-                break;
-            }
-            idx += 1;
-        }
-    }
-
-    let mach_dir = mach::ensure_mach_dir();
-    let mut extra_envs: Vec<CString> = Vec::new();
-    let mut env_ptrs: Vec<*const c_char> = Vec::new();
-    let exec_envp: *const *const c_char = if envp.is_null() {
-        unsafe { environ as *const *const c_char }
-    } else {
-        let mut has_mach_dir = false;
-        let mut has_crash_dir = false;
-        let mut has_crash_stdout = false;
-        let mut has_monitor = false;
-        let mut idx = 0usize;
-        loop {
-            let ev = unsafe { *envp.add(idx) };
-            if ev.is_null() {
-                break;
-            }
-            let bytes = unsafe { CStr::from_ptr(ev) }.to_bytes();
-            if bytes.starts_with(b"MACRUN_MACH_DIR=") {
-                has_mach_dir = true;
-            } else if bytes.starts_with(b"MACRUN_CRASH_DIR=") {
-                has_crash_dir = true;
-            } else if bytes.starts_with(b"MACRUN_CRASH_STDOUT=") {
-                has_crash_stdout = true;
-            } else if bytes.starts_with(b"MACRUN_MONITOR=") {
-                has_monitor = true;
-            }
-            env_ptrs.push(ev);
-            idx += 1;
-        }
-        if !has_mach_dir {
-            if let Ok(c_env) = CString::new(format!("MACRUN_MACH_DIR={mach_dir}")) {
-                env_ptrs.push(c_env.as_ptr());
-                extra_envs.push(c_env);
-            }
-        }
-        for (present, key) in [
-            (has_crash_dir, "MACRUN_CRASH_DIR"),
-            (has_crash_stdout, "MACRUN_CRASH_STDOUT"),
-            (has_monitor, "MACRUN_MONITOR"),
-        ] {
-            if !present {
-                if let Ok(val) = std::env::var(key) {
-                    if !val.is_empty() {
-                        if let Ok(c_env) = CString::new(format!("{key}={val}")) {
-                            env_ptrs.push(c_env.as_ptr());
-                            extra_envs.push(c_env);
-                        }
-                    }
-                }
-            }
-        }
-        env_ptrs.push(core::ptr::null());
-        env_ptrs.as_ptr()
+    let prepared = match prepare_exec_command(path, argv, search_path) {
+        Ok(p) => p,
+        Err(e) => return e,
     };
+    let prepared_env = prepare_exec_env(envp);
+    let exec_envp = prepared_env.as_ptr();
 
     let attr_ref: Option<&DarwinSpawnAttr> = if attrp.is_null() {
         None
@@ -561,22 +870,100 @@ pub(crate) fn darwin_posix_spawn_common(
             }
         }
         unsafe {
-            if use_execvp {
-                execvp(exec_path_c.as_ptr(), exec_argv_ptrs.as_ptr());
+            if prepared.use_execvp {
+                execvp(prepared.exec_path.as_ptr(), prepared.argv_ptrs.as_ptr());
             } else {
-                execve(exec_path_c.as_ptr(), exec_argv_ptrs.as_ptr(), exec_envp);
+                execve(
+                    prepared.exec_path.as_ptr(),
+                    prepared.argv_ptrs.as_ptr(),
+                    exec_envp,
+                );
             }
             _exit(127);
         }
     }
 
-    drop(extra_envs);
-    drop(env_ptrs);
+    drop(prepared_env);
+    drop(prepared.argv_cstrings);
 
     if !pid_out.is_null() {
         unsafe { *pid_out = child };
     }
     0
+}
+
+fn darwin_exec_common(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    search_path: bool,
+) -> c_int {
+    let prepared = match prepare_exec_command(path, argv, search_path) {
+        Ok(p) => p,
+        Err(e) => {
+            set_darwin_errno(e);
+            return -1;
+        }
+    };
+    let prepared_env = prepare_exec_env(envp);
+    let exec_envp = prepared_env.as_ptr();
+    let _keep = &prepared.argv_cstrings;
+    unsafe {
+        if prepared.use_execvp {
+            if !prepared_env.use_environ {
+                if let Ok(name) = prepared.exec_path.to_str() {
+                    if let Some(found) = find_in_host_path(name) {
+                        if let Ok(found_c) = CString::new(found) {
+                            execve(found_c.as_ptr(), prepared.argv_ptrs.as_ptr(), exec_envp);
+                            crate::sync_errno_from_host();
+                            return -1;
+                        }
+                    }
+                }
+                set_darwin_errno(darwin_abi::errno::DARWIN_ENOENT);
+                return -1;
+            }
+            execvp(prepared.exec_path.as_ptr(), prepared.argv_ptrs.as_ptr());
+        } else {
+            execve(
+                prepared.exec_path.as_ptr(),
+                prepared.argv_ptrs.as_ptr(),
+                exec_envp,
+            );
+        }
+    }
+    crate::sync_errno_from_host();
+    -1
+}
+
+pub(crate) extern "C" fn darwin_execve(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    darwin_exec_common(path, argv, envp, false)
+}
+
+pub(crate) extern "C" fn darwin_execv(
+    path: *const c_char,
+    argv: *const *const c_char,
+) -> c_int {
+    darwin_exec_common(path, argv, core::ptr::null(), false)
+}
+
+pub(crate) extern "C" fn darwin_execvp(
+    file: *const c_char,
+    argv: *const *const c_char,
+) -> c_int {
+    darwin_exec_common(file, argv, core::ptr::null(), true)
+}
+
+pub(crate) extern "C" fn darwin_execv_p(
+    file: *const c_char,
+    _search_path: *const c_char,
+    argv: *const *const c_char,
+) -> c_int {
+    darwin_exec_common(file, argv, core::ptr::null(), true)
 }
 
 pub(crate) extern "C" fn darwin_posix_spawn(

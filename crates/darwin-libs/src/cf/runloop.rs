@@ -364,10 +364,20 @@ pub extern "C" fn cf_run_loop_remove_timer(
 }
 
 pub extern "C" fn cf_run_loop_timer_set_next_fire_date(timer: *mut c_void, fire_date: f64) {
+    let mut owner = 0usize;
     if let Some(obj) = unsafe { as_cf_obj(timer) } {
-        if let CfPayload::RunLoopTimer { ref next_fire, .. } = obj.payload {
+        if let CfPayload::RunLoopTimer {
+            ref next_fire,
+            ref owner_rl,
+            ..
+        } = obj.payload
+        {
             *next_fire.lock().unwrap() = fire_date;
+            owner = owner_rl.load(Ordering::Acquire);
         }
+    }
+    if owner != 0 {
+        cf_run_loop_wake_up(owner as *mut c_void);
     }
 }
 
@@ -677,7 +687,9 @@ pub(super) fn fire_runloop_observers(rl: usize, activity: usize) {
 pub fn pump_runloop_for(rl: usize) -> usize {
     fire_runloop_observers(rl, K_CF_RUN_LOOP_BEFORE_TIMERS);
     fire_runloop_observers(rl, K_CF_RUN_LOOP_BEFORE_SOURCES);
-    pump_runloop_inner(rl)
+    let state = get_runloop_state(rl);
+    let blocks = drain_pending_blocks(&state);
+    blocks + pump_runloop_inner(rl)
 }
 
 pub(super) static MAIN_THREAD_DRAIN_HOOK: OnceLock<fn() -> usize> = OnceLock::new();

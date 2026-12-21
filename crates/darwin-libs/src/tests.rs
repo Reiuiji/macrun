@@ -805,3 +805,93 @@ fn iokit_service_matching_returns_provider_class_dict() {
     assert_eq!(crate::cf::read_cf_string(val).as_deref(), Some("IOUSBDevice"));
     assert!(f(core::ptr::null()).is_null(), "NULL name must return NULL");
 }
+
+#[test]
+fn virtual_usr_bin_open_stat_and_access() {
+    let mut st = darwin_abi::stat::DarwinStat64::default();
+    assert_eq!(darwin_stat64(c"/usr/bin/open".as_ptr(), &raw mut st), 0);
+    assert_eq!(st.st_mode, 0o100755);
+    assert_eq!(st.st_nlink, 1);
+
+    let mut lst = darwin_abi::stat::DarwinStat64::default();
+    assert_eq!(darwin_lstat64(c"/usr/bin/open".as_ptr(), &raw mut lst), 0);
+    assert_eq!(lst.st_mode, 0o100755);
+
+    assert_eq!(darwin_access(c"/usr/bin/open".as_ptr(), 0 /* F_OK */), 0);
+    assert_eq!(darwin_access(c"/usr/bin/open".as_ptr(), 4 /* R_OK */), 0);
+    assert_eq!(darwin_access(c"/usr/bin/open".as_ptr(), 1 /* X_OK */), 0);
+    assert_eq!(darwin_access(c"/usr/bin/open".as_ptr(), 2 /* W_OK */), -1);
+}
+
+#[test]
+fn macos_open_arg_parsing_and_app_resolution() {
+    let plain = parse_macos_open_args(&["/Applications/Foo.app".to_string()]);
+    assert_eq!(plain.app, None);
+    assert_eq!(plain.targets, vec!["/Applications/Foo.app"]);
+    assert!(plain.forwarded_args.is_empty());
+
+    let with_a = parse_macos_open_args(&[
+        "-a".to_string(),
+        "MyApp".to_string(),
+        "--args".to_string(),
+        "--foo".to_string(),
+        "bar".to_string(),
+    ]);
+    assert_eq!(with_a.app.as_deref(), Some("MyApp"));
+    assert!(with_a.targets.is_empty());
+    assert_eq!(with_a.forwarded_args, vec!["--foo", "bar"]);
+
+    let with_flags = parse_macos_open_args(&[
+        "-n".to_string(),
+        "-g".to_string(),
+        "/path/to/App.app".to_string(),
+    ]);
+    assert_eq!(with_flags.targets, vec!["/path/to/App.app"]);
+
+    let url_cmd = parse_macos_open_args(&["https://example.com".to_string()]);
+    assert_eq!(url_cmd.targets, vec!["https://example.com"]);
+
+    let resolved_url = resolve_macos_open_exec(
+        &["https://example.com".to_string()],
+        "/usr/local/bin/macrun",
+        Some("/tmp/pfx"),
+    )
+    .expect("URL should resolve to xdg-open");
+    assert_eq!(resolved_url.0, "xdg-open");
+    assert_eq!(resolved_url.1, vec!["xdg-open", "https://example.com"]);
+    assert!(resolved_url.2);
+
+    // Build a temporary fake .app bundle and resolve a path containing `..`
+    let base = std::env::temp_dir().join(format!("macrun_open_test_{}", std::process::id()));
+    let app_macos = base.join("TestApp.app/Contents/MacOS");
+    let other_macos = base.join("Other.app/Contents/MacOS");
+    std::fs::create_dir_all(&app_macos).unwrap();
+    std::fs::create_dir_all(&other_macos).unwrap();
+    let rel_target = format!("{}/../../../TestApp.app", other_macos.display());
+    let canonical_app = std::fs::canonicalize(base.join("TestApp.app"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let resolved_app = resolve_macos_open_exec(
+        &[rel_target],
+        "/usr/local/bin/macrun",
+        Some("/tmp/pfx"),
+    )
+    .expect(".app path should resolve to macrun run");
+    assert_eq!(resolved_app.0, "/usr/local/bin/macrun");
+    assert_eq!(
+        resolved_app.1,
+        vec![
+            "/usr/local/bin/macrun",
+            "run",
+            "--prefix",
+            "/tmp/pfx",
+            "--",
+            canonical_app.as_str(),
+        ]
+    );
+    assert!(!resolved_app.2);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
